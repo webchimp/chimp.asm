@@ -1,7 +1,8 @@
 ; ============================================================================
 ; attn.asm — attention pieces of the forward pass (design spec section 5, steps 2.3-2.5)
 ;   gqa_attn_range : copied from shared/transformer.asm (llm.asm, MIT), unchanged
-;   qk_norm_rope, kv_store: added with the attention block (Task 6 of plan 2)
+;   qk_norm_rope   : per-head RMSNorm of q and k, then NeoX RoPE
+;   kv_store       : k, v of this token into the f32 cache [layer][kv_head][pos][head_dim]
 ; All read the model dims and buffers from g_ctx (CTX_* of constants.inc).
 ; ============================================================================
 
@@ -14,10 +15,14 @@ extern g_ctx
 extern dot_f32_avx2
 extern saxpy_f32_avx2
 extern softmax_avx2
+extern rmsnorm_avx2
+extern rope_apply_avx2
 
 section .text
 
 global gqa_attn_range
+global qk_norm_rope
+global kv_store
 
 ; ----------------------------------------------------------------------------
 ; void gqa_attn_range(uint64 layer_kv_base, uint64 pos, uint64 scale_gqa_packed,
@@ -157,4 +162,110 @@ gqa_attn_range:
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void qk_norm_rope(const float *q_norm_w, const float *k_norm_w)
+; rdi = attn_q_norm weights f32[head_dim], rsi = attn_k_norm weights f32[head_dim]
+; In place on CTX_BUF_Q (n_heads heads) and CTX_BUF_K (n_kv_heads heads): RMSNorm of
+; every head with eps = CTX_RMS_EPS, then NeoX RoPE with CTX_BUF_COS / CTX_BUF_SIN
+; (compute_rope_cs must have run for this position).
+; ----------------------------------------------------------------------------
+qk_norm_rope:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15                         ; 5 pushes + ret = 48: aligned
+    lea     rbx, [rel g_ctx]
+    mov     r14, rdi
+    mov     r15, rsi
+
+    mov     r12, [rbx + CTX_BUF_Q]
+    mov     r13, [rbx + CTX_N_HEADS]
+.q_lp:
+    mov     rdi, r12
+    mov     rsi, r12
+    mov     rdx, r14
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+    mov     rax, [rbx + CTX_HEAD_DIM]
+    lea     r12, [r12 + rax * 4]
+    dec     r13
+    jnz     .q_lp
+
+    mov     r12, [rbx + CTX_BUF_K]
+    mov     r13, [rbx + CTX_N_KV_HEADS]
+.k_lp:
+    mov     rdi, r12
+    mov     rsi, r12
+    mov     rdx, r15
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+    mov     rax, [rbx + CTX_HEAD_DIM]
+    lea     r12, [r12 + rax * 4]
+    dec     r13
+    jnz     .k_lp
+
+    mov     rdi, [rbx + CTX_BUF_Q]
+    mov     rsi, [rbx + CTX_BUF_COS]
+    mov     rdx, [rbx + CTX_BUF_SIN]
+    mov     rcx, [rbx + CTX_N_HEADS]
+    mov     r8, [rbx + CTX_HEAD_DIM]
+    call    rope_apply_avx2
+    mov     rdi, [rbx + CTX_BUF_K]
+    mov     rsi, [rbx + CTX_BUF_COS]
+    mov     rdx, [rbx + CTX_BUF_SIN]
+    mov     rcx, [rbx + CTX_N_KV_HEADS]
+    mov     r8, [rbx + CTX_HEAD_DIM]
+    call    rope_apply_avx2
+
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    vzeroupper
+    ret
+
+; ----------------------------------------------------------------------------
+; void kv_store(uint64 layer, uint64 pos)
+; Copies CTX_BUF_K / CTX_BUF_V (n_kv_heads x head_dim) to
+; cache + layer * CTX3_KV_LAYER_STRIDE + kv_head * CTX3_KV_HEAD_STRIDE + pos * head_dim * 4.
+; ----------------------------------------------------------------------------
+kv_store:
+    lea     rax, [rel g_ctx]
+    mov     r8, rdi
+    imul    r8, [rax + CTX3_KV_LAYER_STRIDE]
+    mov     rcx, [rax + CTX_HEAD_DIM]
+    shl     rcx, 2                      ; head_bytes
+    imul    rsi, rcx
+    add     r8, rsi                     ; layer base + pos * head_bytes
+    mov     rdi, [rax + CTX_BUF_K_CACHE]
+    add     rdi, r8
+    mov     rdx, [rax + CTX_BUF_V_CACHE]
+    add     rdx, r8
+    mov     rsi, [rax + CTX_BUF_K]
+    mov     r9, [rax + CTX_BUF_V]
+    mov     r10, [rax + CTX_N_KV_HEADS]
+    mov     r11, [rax + CTX3_KV_HEAD_STRIDE]
+.head_lp:
+    xor     r8d, r8d
+.copy_lp:
+    vmovups ymm0, [rsi + r8]
+    vmovups ymm1, [r9 + r8]
+    vmovups [rdi + r8], ymm0
+    vmovups [rdx + r8], ymm1
+    add     r8, 32
+    cmp     r8, rcx
+    jb      .copy_lp
+    add     rsi, rcx
+    add     r9, rcx
+    add     rdi, r11
+    add     rdx, r11
+    dec     r10
+    jnz     .head_lp
+    vzeroupper
     ret
