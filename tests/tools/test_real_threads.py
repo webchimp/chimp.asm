@@ -15,7 +15,7 @@ def test_real_threads_bit_identical(tmp_path):
     for t in (1, 8, 12):
         dump = tmp_path / f"t{t}.dump"
         p = subprocess.run([BIN, "-m", ASMBIN, "-p", "Hola, ¿cómo estás?", "-n", "6", "--ctx", "32",
-                            "-t", str(t), "--dump", str(dump)], capture_output=True, timeout=1200)
+                            "-t", str(t), "--raw", "--dump", str(dump)], capture_output=True, timeout=1200)
         assert p.returncode == 0, p.stderr.decode()
         outs[t] = (p.stdout, dump.read_bytes())
     assert outs[1][0] == outs[8][0] == outs[12][0]

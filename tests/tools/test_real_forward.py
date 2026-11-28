@@ -29,7 +29,7 @@ def test_real_level2(tmp_path):
     P = len(tokenize(ASMBIN, PROMPT))
     dump = tmp_path / "real.dump"
     p = subprocess.run([BIN, "-m", ASMBIN, "-p", PROMPT, "-n", str(N_FORWARD - P + 1), "--ctx", "64",
-                        "-t", "1", "--dump", str(dump)], capture_output=True, timeout=1200)
+                        "-t", "1", "--raw", "--dump", str(dump)], capture_output=True, timeout=1200)
     assert p.returncode == 0, p.stderr.decode()
     d = moe_dump.read(str(dump))
     assert d["n_layers"] == 48
@@ -50,7 +50,7 @@ def test_real_level2(tmp_path):
 def test_real_generates_paris():
     heavy()
     ASMBIN = real_path("ASMBIN")
-    p = subprocess.run([BIN, "-m", ASMBIN, "-p", PROMPT, "-n", "8", "--ctx", "64", "-t", "1"],
+    p = subprocess.run([BIN, "-m", ASMBIN, "-p", PROMPT, "-n", "8", "--ctx", "64", "-t", "1", "--raw"],
                        capture_output=True, timeout=1200)
     assert p.returncode == 0, p.stderr.decode()
     assert b"Paris" in p.stdout

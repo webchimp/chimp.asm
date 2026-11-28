@@ -19,8 +19,9 @@ FWD_DIMS = dict(dim=256, n_layers=3, n_heads=4, n_kv_heads=2, head_dim=64,
 FWD_DIMS2 = dict(dim=256, n_layers=3, n_heads=8, n_kv_heads=2, head_dim=64,
                  n_experts=12, n_experts_used=3, expert_ff=768)
 MERGES = [("h", "e"), ("l", "l"), ("he", "ll"), ("hell", "o")]
-SPECIAL = ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]   # ids 260, 261, 262
-VOCAB_SIZE = 264                                            # 256 bytes + 4 merges + 3 special + 1 pad
+SPECIAL = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"]   # ids 260-264
+VOCAB_SIZE = 266                            # 256 bytes + 4 merges + 5 special + 1 pad
+PLAN2_VOCAB = 264                           # rows drawn as in Plan 2 (make_forward_model)
 EOS_ID = 262
 BLOCK = {QT.Q4_K: 144, QT.Q6_K: 210}
 
@@ -126,6 +127,7 @@ def make_forward_model(dirpath, seed=11, dims=FWD_DIMS):
     Returns dict(gguf=path, tokenizer=path, dims=dims)."""
     d = dims
     rng = np.random.default_rng(seed)
+    rng_extra = np.random.default_rng(seed + 1000)
     D, L, H, KV, hd = d["dim"], d["n_layers"], d["n_heads"], d["n_kv_heads"], d["head_dim"]
     E, F = d["n_experts"], d["expert_ff"]
     tok_path = os.path.join(dirpath, "tokenizer.json")
@@ -135,7 +137,13 @@ def make_forward_model(dirpath, seed=11, dims=FWD_DIMS):
     def add_q(name, qtype, k, lead_shape, sigma):
         gen = centered_q4_k_rows if qtype == QT.Q4_K else centered_q6_k_rows
         nrows = int(np.prod(lead_shape))
-        arr = np.frombuffer(gen(rng, nrows, k, sigma), dtype=np.uint8).reshape(*lead_shape, -1)
+        if name in ("token_embd.weight", "output.weight"):
+            # rows of <think> / </think> come from their own generator, so every other
+            # weight keeps the draws of Plan 2 (whose free-mode level 2 passes strictly)
+            raw = gen(rng, PLAN2_VOCAB, k, sigma) + gen(rng_extra, nrows - PLAN2_VOCAB, k, sigma)
+        else:
+            raw = gen(rng, nrows, k, sigma)
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape(*lead_shape, -1)
         w.add_tensor(name, arr, raw_dtype=qtype)
 
     def add_f32(name, shape, mean, std):

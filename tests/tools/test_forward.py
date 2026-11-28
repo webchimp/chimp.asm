@@ -17,7 +17,6 @@ from export_gguf import export
 BIN = os.path.join(REPO, "build", "asm-moe")
 PROMPT = "hello hell"                     # tokens 259, 32, 258
 PROMPT_TOKENS = [259, 32, 258]
-MODE = dict(attn=True, moe=True)        # blocks the engine implements so far
 
 
 # "square": dim = q_dim = expert_ff = 256. "wide": q_dim 512 > dim, GQA 4, expert_ff 768
@@ -35,8 +34,9 @@ def fwd(request, tmp_path_factory):
     return s, path, R.Model(s["gguf"]), token_byte_table(s["tokenizer"], synth.VOCAB_SIZE)
 
 
-def gen(path, prompt=PROMPT, n=6, ctx=64, threads=1, dump=None):
-    args = [BIN, "-m", path, "-p", prompt, "-n", str(n), "--ctx", str(ctx), "-t", str(threads)]
+def gen(path, prompt=PROMPT, n=6, ctx=64, threads=1, dump=None, extra=("--raw",)):
+    """-p run; raw (no chat template) unless `extra` says otherwise."""
+    args = [BIN, "-m", path, "-p", prompt, "-n", str(n), "--ctx", str(ctx), "-t", str(threads), *extra]
     if dump:
         args += ["--dump", str(dump)]
     return subprocess.run(args, capture_output=True, timeout=120)
@@ -82,12 +82,11 @@ def test_level2_synthetic(fwd, run6):
     s, path, m, table = fwd
     p, d, _ = run6
     tokens = [r["token"] for r in d["records"]]
-    ref = R.forward(m, tokens, engine=d, **MODE)
-    fails, warns, stats = R.compare(d, ref, check_moe=MODE["moe"], strict=("forced", "free"))
+    ref = R.forward(m, tokens, engine=d)
+    fails, warns, stats = R.compare(d, ref, strict=("forced", "free"))
     print(stats, warns)
     assert fails == [], "\n".join(fails[:20])
-    if MODE["moe"]:
-        assert stats["free"]["max_expert"] == s["dims"]["n_experts"] - 1   # last expert used
+    assert stats["free"]["max_expert"] == s["dims"]["n_experts"] - 1   # last expert used
 
 
 def test_stdout_is_greedy_text(fwd, run6):
@@ -178,7 +177,7 @@ def test_threads_bit_identical(fwd, run6, tmp_path, threads):
 
 def bench(path, dump=None):
     """--bench -n 9 -t 2 -> (process, {key: value} of the single "bench: " line)."""
-    args = [BIN, "-m", path, "-p", PROMPT, "-n", "9", "--ctx", "64", "-t", "2", "--bench"]
+    args = [BIN, "-m", path, "-p", PROMPT, "-n", "9", "--ctx", "64", "-t", "2", "--bench", "--raw"]
     if dump:
         args += ["--dump", str(dump)]
     q = subprocess.run(args, capture_output=True, timeout=120)

@@ -16,7 +16,7 @@ BIN = os.path.join(REPO, "build", "asm-moe")
 
 def tok_s(model, threads, n):
     p = subprocess.run([BIN, "-m", model, "-p", "Hola", "-n", str(n + 1), "--ctx", str(n + 16),
-                        "-t", str(threads), "--bench"], capture_output=True, text=True, timeout=1800)
+                        "-t", str(threads), "--bench", "--raw"], capture_output=True, text=True, timeout=1800)
     if p.returncode != 0:
         sys.exit(f"error: asm-moe falló con -t {threads} (código {p.returncode}): {p.stderr}")
     line = next((l for l in p.stderr.splitlines() if l.startswith("bench: ")), None)

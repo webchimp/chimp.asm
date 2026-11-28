@@ -155,6 +155,18 @@
 %define CTX3_KV_LAYER_STRIDE (CTX_SIZE + 184)   ; n_kv_heads * CTX3_KV_HEAD_STRIDE
 %define CTX3_DUMP_FD        (CTX_SIZE + 192)    ; --dump file descriptor, -1 = off
 
+; --- Generation session (moe/session.asm) and sampling (moe/sample.asm) ---
+%define CTX3_POS            (CTX_SIZE + 200)    ; u64 tokens already in the KV cache
+%define CTX3_PENDING        (CTX_SIZE + 208)    ; u64 last sampled token, not forwarded; -1 = none
+%define CTX3_RNG            (CTX_SIZE + 216)    ; u64 xorshift64* state (sample_logits)
+%define CTX3_TEMP           (CTX_SIZE + 224)    ; f32 temperature; 0 = greedy
+%define CTX3_TOP_P          (CTX_SIZE + 228)    ; f32 top-p in (0, 1]
+%define GEN_EOS             0                   ; session_generate: sampled EOS (not printed)
+%define GEN_LIMIT           1                   ; printed the requested number of tokens
+%define GEN_CTX             2                   ; the context is full
+%define MAX_TOK_TEXT        65536               ; bytes of a prompt / chat message / --tokenize text
+%define TURN_EXTRA          64                  ; template tokens around a message (chat_build)
+
 ; --- --dump file (format in tools/moe_dump.py) ---
 %define DUMP_MAGIC          0x44454F4D  ; "MOED"
 %define DUMP_VERSION        1

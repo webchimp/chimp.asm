@@ -96,6 +96,8 @@ MOE_OBJS := \
 	$(MOE_CORE_OBJS) \
 	$(MOE_BUILD)/dump.o \
 	$(MOE_BUILD)/forward.o \
+	$(MOE_BUILD)/session.o \
+	$(MOE_BUILD)/chat.o \
 	$(MOE_BUILD)/main.o
 
 moe: $(MOE_TARGET)
