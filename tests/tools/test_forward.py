@@ -1,0 +1,140 @@
+"""Forward pass of build/asm-moe on the synthetic model (validation level 2) and the -p CLI."""
+import os
+import shutil
+import struct
+import subprocess
+
+import numpy as np
+import pytest
+
+from conftest import REPO
+import moe_dump
+import ref_numpy as R
+import synth
+from asmbin_tokenizer import token_byte_table
+from export_gguf import export
+
+BIN = os.path.join(REPO, "build", "asm-moe")
+PROMPT = "hello hell"                     # tokens 259, 32, 258
+PROMPT_TOKENS = [259, 32, 258]
+MODE = dict(attn=False, moe=False)        # blocks the engine implements so far
+
+
+@pytest.fixture(scope="module")
+def fwd(tmp_path_factory):
+    subprocess.run(["make", "-s", "moe"], cwd=REPO, check=True)
+    d = tmp_path_factory.mktemp("fwdeng")
+    s = synth.make_forward_model(str(d))
+    path = str(d / "forward.asmbin")
+    export(s["gguf"], s["tokenizer"], path, expect="none")
+    return s, path, R.Model(s["gguf"]), token_byte_table(s["tokenizer"], synth.VOCAB_SIZE)
+
+
+def gen(path, prompt=PROMPT, n=6, ctx=64, threads=1, dump=None):
+    args = [BIN, "-m", path, "-p", prompt, "-n", str(n), "--ctx", str(ctx), "-t", str(threads)]
+    if dump:
+        args += ["--dump", str(dump)]
+    return subprocess.run(args, capture_output=True, timeout=120)
+
+
+def printed_tokens(d, n):
+    """Tokens the engine must print: argmax of every logits record, up to EOS or n."""
+    out = []
+    for r in d["records"]:
+        if r["logits"] is not None:
+            t = int(np.argmax(r["logits"]))
+            if t in (262, 260) or len(out) == n:
+                break
+            out.append(t)
+    return out
+
+
+@pytest.fixture(scope="module")
+def run6(fwd, tmp_path_factory):
+    s, path, m, table = fwd
+    dump = tmp_path_factory.mktemp("dump") / "run6.dump"
+    p = gen(path, n=6, dump=dump)
+    assert p.returncode == 0, p.stderr.decode()
+    return p, moe_dump.read(str(dump))
+
+
+def test_dump_layout(fwd, run6):
+    s, path, m, table = fwd
+    p, d = run6
+    assert (d["dim"], d["n_layers"], d["n_used"], d["vocab"], d["n_experts"]) == (256, 3, 4, 264, 16)
+    recs = d["records"]
+    assert [r["token"] for r in recs[:3]] == PROMPT_TOKENS
+    assert [r["pos"] for r in recs] == list(range(len(recs)))
+    assert [r["logits"] is not None for r in recs[:3]] == [False, False, True]
+    assert all(r["logits"] is not None for r in recs[3:])
+    for t in range(3, len(recs)):          # each generated token is the previous argmax
+        assert recs[t]["token"] == int(np.argmax(recs[t - 1]["logits"]))
+
+
+def test_level2_synthetic(fwd, run6):
+    s, path, m, table = fwd
+    p, d = run6
+    tokens = [r["token"] for r in d["records"]]
+    ref = R.forward(m, tokens, engine=d, **MODE)
+    fails, warns, stats = R.compare(d, ref, check_moe=MODE["moe"], strict=("forced", "free"))
+    print(stats, warns)
+    assert fails == [], "\n".join(fails[:20])
+    if MODE["moe"]:
+        assert stats["free"]["max_expert"] == synth.FWD_DIMS["n_experts"] - 1   # last expert used
+
+
+def test_stdout_is_greedy_text(fwd, run6):
+    s, path, m, table = fwd
+    p, d = run6
+    toks = printed_tokens(d, 6)
+    assert p.stdout == b"".join(table[t] for t in toks) + b"\n"
+
+
+def patched(src, dst, off, value):
+    shutil.copy(src, dst)
+    with open(dst, "r+b") as f:
+        f.seek(off)
+        f.write(struct.pack("<I", value))
+    return str(dst)
+
+
+def test_stops_at_eos(fwd, run6, tmp_path):
+    s, path, m, table = fwd
+    p, d = run6
+    toks = printed_tokens(d, 6)
+    assert toks, "el modelo sintético generó EOS de inmediato"
+    for off in (56, 60):                   # H3_EOS_1, H3_EOS_2
+        q = gen(patched(path, tmp_path / f"eos{off}.asmbin", off, toks[0]), n=6)
+        assert q.returncode == 0 and q.stdout == b"\n"
+    new = next((i for i in range(1, len(toks)) if toks[i] not in toks[:i]), None)
+    if new is not None:
+        q = gen(patched(path, tmp_path / "eos_mid.asmbin", 56, toks[new]), n=6)
+        assert q.stdout == b"".join(table[t] for t in toks[:new]) + b"\n"
+
+
+def test_context_full(fwd, run6):
+    s, path, m, table = fwd
+    p, d = run6
+    toks = printed_tokens(d, 6)
+    q = gen(path, n=10, ctx=4)             # 3 prompt tokens + 1 generated fill 4 positions
+    assert q.returncode == 0
+    assert q.stdout == b"".join(table[t] for t in toks[:2]) + b"\n"
+    assert "se llenó el contexto" in q.stderr.decode()
+
+
+def test_prompt_errors(fwd, tmp_path):
+    s, path, m, table = fwd
+    q = gen(path, ctx=2)
+    assert q.returncode == 1 and "no cabe" in q.stderr.decode()
+    q = gen(path, prompt="")
+    assert q.returncode == 1 and "vacío" in q.stderr.decode()
+    q = gen(path, dump=tmp_path / "no" / "existe" / "x.dump")
+    assert q.returncode == 3 and "--dump" in q.stderr.decode()
+
+
+@pytest.mark.parametrize("flag,value", [("-n", "0"), ("--ctx", "0"), ("-t", "0"), ("-t", "65"),
+                                        ("-n", "12x"), ("--ctx", "abc")])
+def test_bad_numbers(fwd, flag, value):
+    s, path, m, table = fwd
+    q = subprocess.run([BIN, "-m", path, "-p", PROMPT, flag, value], capture_output=True)
+    assert q.returncode == 1 and "uso:" in q.stderr.decode()

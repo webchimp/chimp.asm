@@ -73,10 +73,27 @@ MOE_AFLAGS := -f elf64 -I$(SHARED_DIR)/ -I$(MOE_DIR)/
 MOE_INC    := $(SHARED_DIR)/constants.inc $(MOE_DIR)/moe_constants.inc
 MOE_TARGET := $(BUILD)/asm-moe
 
-MOE_OBJS := \
+# shared/ modules without g_ctx or Q8_0 dependencies (transformer.o and threads.o
+# belong to the reference engine only: they define their own g_ctx / Q8_0 pool)
+MOE_SHARED_OBJS := \
 	$(BUILD)/syscalls.o \
+	$(BUILD)/math.o \
+	$(BUILD)/matmul.o
+
+MOE_CORE_OBJS := \
+	$(MOE_BUILD)/kquants.o \
+	$(MOE_BUILD)/router.o \
+	$(MOE_BUILD)/attn.o \
+	$(MOE_BUILD)/jobs.o \
+	$(MOE_BUILD)/pool.o \
+	$(MOE_BUILD)/model.o
+
+MOE_OBJS := \
+	$(MOE_SHARED_OBJS) \
 	$(BUILD)/tokenizer.o \
-	$(MOE_BUILD)/model.o \
+	$(MOE_CORE_OBJS) \
+	$(MOE_BUILD)/dump.o \
+	$(MOE_BUILD)/forward.o \
 	$(MOE_BUILD)/main.o
 
 moe: $(MOE_TARGET)
@@ -92,15 +109,8 @@ $(MOE_TARGET): $(MOE_OBJS)
 
 KTEST      := $(BUILD)/test_kernels
 KTEST_OBJS := \
-	$(BUILD)/syscalls.o \
-	$(BUILD)/math.o \
-	$(BUILD)/matmul.o \
-	$(MOE_BUILD)/kquants.o \
-	$(MOE_BUILD)/router.o \
-	$(MOE_BUILD)/attn.o \
-	$(MOE_BUILD)/jobs.o \
-	$(MOE_BUILD)/pool.o \
-	$(MOE_BUILD)/model.o \
+	$(MOE_SHARED_OBJS) \
+	$(MOE_CORE_OBJS) \
 	$(MOE_BUILD)/test_kernels.o
 
 test-kernels: $(KTEST)

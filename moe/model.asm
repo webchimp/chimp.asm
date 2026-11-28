@@ -1,9 +1,10 @@
 ; ============================================================================
-; model.asm — .asmbin v3 loader for the Qwen3-MoE engine
+; model.asm — .asmbin v3 loader and arena for the Qwen3-MoE engine
 ;   model3_init : maps the file and validates all of it before anything walks a
 ;                 tensor: dims and limits, tokenizer sub-arrays and the 2^19-slot
 ;                 merge table, and for every tensor its alignment, type, row_bytes
 ;                 and full extent (rows x row_bytes, all experts) inside the file.
+;   model3_alloc: one anonymous arena with the activations and the KV cache.
 ; ============================================================================
 
 bits 64
@@ -15,11 +16,14 @@ extern sys_openat_ro
 extern sys_close
 extern sys_fstat
 extern sys_munmap
+extern sys_mmap_anon
+extern init_rope_freqs
 
 section .text
 
 global g_ctx
 global model3_init
+global model3_alloc
 
 %define SLOT_TAB    (STAT_SIZE + 8)     ; 12 x {u64 K, u64 rows} on the stack
 %define INIT_FRAME  (STAT_SIZE + 8 + TT_N_PER_LAYER * 16)
@@ -384,10 +388,158 @@ model3_init:
     pop     rbx
     ret
 
+; Reserve %2 bytes (register or immediate) for the g_ctx pointer field %1 at the
+; 64-byte aligned running offset rbp (relative until relocated).
+%macro ALLOC 2
+    add     rbp, 63
+    and     rbp, -64
+    mov     [rbx + %1], rbp
+    add     rbp, %2
+%endmacro
+
+; ----------------------------------------------------------------------------
+; int64 model3_alloc(uint64 ctx)
+; rdi = context length in tokens (0 = max_seq_len of the header). Call after a
+; successful model3_init. Sets CTX_MAX_SEQ, maps one anonymous arena with every
+; activation buffer and the KV cache (f32 [layer][kv_head][pos][head_dim]), fills
+; the CTX_BUF_* / CTX3_BUF_* pointers, the strides, CTX3_ATT_PACK and the RoPE
+; inverse frequencies, and sets CTX3_DUMP_FD = -1. Returns 0 or ERR_MMAP.
+; ----------------------------------------------------------------------------
+model3_alloc:
+    push    rbx
+    push    rbp
+    push    r12                         ; 3 pushes + ret = 32: aligned
+    lea     rbx, [rel g_ctx]
+    test    rdi, rdi
+    jnz     .have_ctx
+    mov     rdi, [rbx + CTX_MAX_SEQ]
+.have_ctx:
+    mov     [rbx + CTX_MAX_SEQ], rdi
+    xor     ebp, ebp
+
+    mov     rax, [rbx + CTX_DIM]
+    shl     rax, 2
+    ALLOC   CTX_BUF_X, rax
+    ALLOC   CTX_BUF_XB, rax
+    mov     rax, [rbx + CTX_Q_DIM]
+    shl     rax, 2
+    ALLOC   CTX_BUF_Q, rax
+    ALLOC   CTX_BUF_ATT_OUT, rax
+    mov     rax, [rbx + CTX_KV_DIM]
+    shl     rax, 2
+    ALLOC   CTX_BUF_K, rax
+    ALLOC   CTX_BUF_V, rax
+    mov     rax, [rbx + CTX_N_HEADS]
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    shl     rax, 2
+    ALLOC   CTX_BUF_ATT_SCR, rax        ; private scores per head
+    mov     rax, [rbx + CTX_VOCAB_SIZE]
+    shl     rax, 2
+    ALLOC   CTX_BUF_LOGITS, rax
+    mov     rax, [rbx + CTX_HEAD_DIM]
+    shl     rax, 2                      ; head_dim / 2 doubles
+    ALLOC   CTX_BUF_INV_FREQ, rax
+    shr     rax, 1                      ; head_dim / 2 floats
+    ALLOC   CTX_BUF_COS, rax
+    ALLOC   CTX_BUF_SIN, rax
+    mov     rax, [rbx + CTX_DIM]
+    cmp     rax, [rbx + CTX_Q_DIM]
+    jae     .kmax
+    mov     rax, [rbx + CTX_Q_DIM]
+.kmax:
+    shr     rax, 8
+    imul    rax, rax, Q8K_BLOCK_BYTES
+    ALLOC   CTX3_BUF_XQ8, rax
+    mov     rax, [rbx + CTX3_N_EXPERTS]
+    shl     rax, 2
+    ALLOC   CTX3_BUF_ROUTER, rax
+    mov     rax, [rbx + CTX3_N_EXP_USED]
+    shl     rax, 3                      ; u32 idx + f32 w
+    ALLOC   CTX3_BUF_SEL, rax
+    mov     rax, [rbx + CTX3_N_EXP_USED]
+    imul    rax, [rbx + CTX3_EXPERT_FF]
+    shl     rax, 3                      ; gate + up, f32
+    ALLOC   CTX3_BUF_GU, rax
+    mov     rax, [rbx + CTX3_EXPERT_FF]
+    shr     rax, 8
+    imul    rax, rax, Q8K_BLOCK_BYTES
+    mov     [rbx + CTX3_HQ_STRIDE], rax
+    imul    rax, [rbx + CTX3_N_EXP_USED]
+    ALLOC   CTX3_BUF_HQ, rax
+    mov     rax, [rbx + CTX3_N_EXP_USED]
+    imul    rax, [rbx + CTX_DIM]
+    shl     rax, 2
+    ALLOC   CTX3_BUF_Y, rax
+    ALLOC   CTX3_BUF_JOB, JOB_SIZE
+    mov     rax, [rbx + CTX_HEAD_DIM]
+    shl     rax, 2
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    mov     [rbx + CTX3_KV_HEAD_STRIDE], rax
+    imul    rax, [rbx + CTX_N_KV_HEADS]
+    mov     [rbx + CTX3_KV_LAYER_STRIDE], rax
+    imul    rax, [rbx + CTX_N_LAYERS]
+    ALLOC   CTX_BUF_K_CACHE, rax
+    ALLOC   CTX_BUF_V_CACHE, rax
+    add     rbp, 4095
+    and     rbp, -4096
+    mov     [rbx + CTX_ARENA_SIZE], rbp
+
+    mov     rdi, rbp
+    call    sys_mmap_anon               ; zero-filled
+    test    rax, rax
+    js      .err
+    mov     [rbx + CTX_ARENA_BASE], rax
+    lea     rcx, [rel alloc_fields]
+.rel_lp:
+    movzx   edx, word [rcx]
+    test    edx, edx
+    jz      .rel_done
+    add     [rbx + rdx], rax
+    add     rcx, 2
+    jmp     .rel_lp
+.rel_done:
+    mov     rax, [rbx + CTX_HEAD_DIM]
+    vcvtsi2ss xmm0, xmm0, rax
+    vsqrtss xmm0, xmm0, xmm0
+    vmovss  xmm1, [rel f_one]
+    vdivss  xmm1, xmm1, xmm0            ; 1 / sqrt(head_dim)
+    mov     rax, [rbx + CTX_N_HEADS]
+    xor     edx, edx
+    div     qword [rbx + CTX_N_KV_HEADS]
+    shl     rax, 32
+    vmovd   ecx, xmm1
+    or      rax, rcx
+    mov     [rbx + CTX3_ATT_PACK], rax
+    mov     qword [rbx + CTX3_DUMP_FD], -1
+
+    mov     rdi, [rbx + CTX_BUF_INV_FREQ]
+    mov     rsi, [rbx + CTX_HEAD_DIM]
+    vmovss  xmm0, [rbx + CTX_ROPE_THETA]
+    call    init_rope_freqs
+    xor     eax, eax
+    jmp     .ret
+.err:
+    mov     rax, ERR_MMAP
+.ret:
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
 section .rodata
 ; Allowed types per tensor-table slot (bit 1 = F32, 2 = Q4_K, 4 = Q6_K), spec section 2:
 ; norms and router F32; attn_v and ffn_down_exps Q4_K or Q6_K; other matrices Q4_K.
 slot_types:   db 1, 2, 2, 6, 1, 1, 2, 1, 1, 2, 2, 6
+align 2
+; g_ctx fields that model3_alloc fills with arena offsets (relocated to pointers)
+alloc_fields:
+    dw CTX_BUF_X, CTX_BUF_XB, CTX_BUF_Q, CTX_BUF_ATT_OUT, CTX_BUF_K, CTX_BUF_V
+    dw CTX_BUF_ATT_SCR, CTX_BUF_LOGITS, CTX_BUF_INV_FREQ, CTX_BUF_COS, CTX_BUF_SIN
+    dw CTX3_BUF_XQ8, CTX3_BUF_ROUTER, CTX3_BUF_SEL, CTX3_BUF_GU, CTX3_BUF_HQ
+    dw CTX3_BUF_Y, CTX3_BUF_JOB, CTX_BUF_K_CACHE, CTX_BUF_V_CACHE
+    dw 0
+align 4
+f_one:        dd 1.0
 
 section .bss
 alignb 64

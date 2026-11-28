@@ -1,6 +1,7 @@
 ; ============================================================================
 ; main.asm — llm-asm-moe CLI entry point (_start)
-; M1 commands: -m FILE --info | --tokenize TEXT
+;   -m FILE [--info] [--tokenize TEXT]
+;   -m FILE -p TEXT [-n N] [--ctx N] [-t N] [--dump FILE]   greedy generation
 ; ============================================================================
 
 bits 64
@@ -10,14 +11,28 @@ default rel
 
 extern g_ctx
 extern model3_init
+extern model3_alloc
+extern moe_forward
+extern pool_init
+extern pool_shutdown
+extern dump_open
 extern sys_exit_group
 extern str_len
 extern str_eq
+extern parse_u64
 extern write_cstr
 extern write_u64
 extern tok_encode_bpe
+extern tok_write_stdout
+extern argmax_f32
 
-%define MAX_TOK_TEXT 65536
+%define MAX_TOK_TEXT     65536
+%define DEFAULT_N_GEN    256
+%define DEFAULT_THREADS  8
+
+%define OPT_BOOL 0
+%define OPT_STR  1
+%define OPT_NUM  2
 
 section .text
 
@@ -42,50 +57,62 @@ _start:
 .arg_lp:
     cmp     rbx, r12
     jae     .args_done
-    mov     r14, [r13 + rbx*8]
-
+    mov     r14, [r13 + rbx * 8]
+    lea     r15, [rel opt_tab]
+.tab_lp:
+    mov     rsi, [r15]
+    test    rsi, rsi
+    jz      .usage                      ; unknown argument
     mov     rdi, r14
-    lea     rsi, [rel flg_m]
     call    str_eq
     test    eax, eax
-    jz      .chk_info
+    jnz     .match
+    add     r15, 24
+    jmp     .tab_lp
+.match:
+    mov     rbp, [r15 + 16]             ; destination
+    mov     rax, [r15 + 8]              ; kind
+    cmp     rax, OPT_BOOL
+    jne     .has_value
+    mov     qword [rbp], 1
+    jmp     .arg_next
+.has_value:
     inc     rbx
     cmp     rbx, r12
-    jae     .usage
-    mov     rax, [r13 + rbx*8]
-    mov     [rel opt_model], rax
+    jae     .usage                      ; flag without its value
+    mov     rdi, [r13 + rbx * 8]
+    cmp     rax, OPT_STR
+    jne     .number
+    mov     [rbp], rdi
     jmp     .arg_next
-
-.chk_info:
-    mov     rdi, r14
-    lea     rsi, [rel flg_info]
-    call    str_eq
-    test    eax, eax
-    jz      .chk_tok
-    mov     dword [rel opt_info], 1
-    jmp     .arg_next
-
-.chk_tok:
-    mov     rdi, r14
-    lea     rsi, [rel flg_tok]
-    call    str_eq
-    test    eax, eax
-    jz      .usage
-    inc     rbx
-    cmp     rbx, r12
-    jae     .usage
-    mov     rax, [r13 + rbx*8]
-    mov     [rel opt_tok_text], rax
-
+.number:
+    movzx   eax, byte [rdi]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .usage                      ; must start with a digit
+    call    parse_u64                   ; leaves rdi at the first non-digit
+    cmp     byte [rdi], 0
+    jne     .usage
+    test    rax, rax
+    jz      .usage                      ; -n / --ctx / -t must be >= 1
+    mov     [rbp], rax
 .arg_next:
     inc     rbx
     jmp     .arg_lp
 
 .args_done:
+    cmp     qword [rel opt_threads], MAX_THREADS
+    ja      .usage
+    cmp     qword [rel opt_ctx], MAX_CTX
+    ja      .usage
     mov     rdi, [rel opt_model]
     test    rdi, rdi
     jz      .usage
-    xor     esi, esi                    ; --info / --tokenize do not need MAP_POPULATE
+    xor     esi, esi                    ; --info / --tokenize: no MAP_POPULATE
+    cmp     qword [rel opt_prompt], 0
+    je      .load
+    mov     esi, 1                      ; generation: MAP_POPULATE (spec section 8)
+.load:
     call    model3_init
     test    rax, rax
     jz      .loaded
@@ -93,13 +120,17 @@ _start:
     call    report_load_error           ; does not return
 
 .loaded:
-    cmp     dword [rel opt_info], 0
+    cmp     qword [rel opt_info], 0
     je      .no_info
     call    print_info
 .no_info:
     cmp     qword [rel opt_tok_text], 0
-    je      .exit_ok
+    je      .no_tok
     call    print_tokens
+.no_tok:
+    cmp     qword [rel opt_prompt], 0
+    je      .exit_ok
+    call    generate
 .exit_ok:
     xor     edi, edi
     call    sys_exit_group
@@ -146,6 +177,7 @@ cpu_check:
 
 ; ----------------------------------------------------------------------------
 ; void report_load_error(int64 code) — prints a message and exits; never returns
+; (clobbers r12, r14, r15: fine because it does not return)
 ; ----------------------------------------------------------------------------
 report_load_error:
     sub     rsp, 8
@@ -173,6 +205,167 @@ report_load_error:
     call    write_cstr
     mov     edi, r15d
     call    sys_exit_group
+
+; ----------------------------------------------------------------------------
+; void fail(const char *msg, const char *arg, int code) — "msg" + arg + "\n" on stderr,
+; exit(code). arg may be 0. Never returns.
+; ----------------------------------------------------------------------------
+fail:
+    and     rsp, -16
+    mov     rbx, rsi
+    mov     r12d, edx
+    mov     rsi, rdi
+    mov     edi, 2
+    call    write_cstr
+    test    rbx, rbx
+    jz      .nl
+    mov     edi, 2
+    mov     rsi, rbx
+    call    write_cstr
+.nl:
+    mov     edi, 2
+    lea     rsi, [rel s_nl]
+    call    write_cstr
+    mov     edi, r12d
+    call    sys_exit_group
+
+; ----------------------------------------------------------------------------
+; void generate(void) — -p: tokenizes the prompt (raw, no chat template), runs it
+; through moe_forward one token at a time, then greedy decoding: prints each token
+; to stdout until EOS (CTX_EOS_1 / CTX_EOS_2), -n tokens or a full context.
+; ----------------------------------------------------------------------------
+generate:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8                      ; 48 + 8 + 8 (ret) = 64: aligned
+    lea     rbx, [rel g_ctx]
+
+    mov     rdi, [rel opt_ctx]
+    call    model3_alloc
+    test    rax, rax
+    jz      .alloc_ok
+    lea     rdi, [rel msg_err_arena]
+    xor     esi, esi
+    mov     edx, EXIT_MMAP
+    call    fail
+.alloc_ok:
+    mov     rdi, [rel opt_threads]
+    call    pool_init
+    mov     rdi, [rel opt_dump]
+    test    rdi, rdi
+    jz      .no_dump
+    call    dump_open
+    test    rax, rax
+    jns     .no_dump
+    lea     rdi, [rel msg_err_dump]
+    mov     rsi, [rel opt_dump]
+    mov     edx, EXIT_OPEN
+    call    fail
+.no_dump:
+    mov     rdi, [rel opt_prompt]
+    call    str_len
+    cmp     rax, MAX_TOK_TEXT
+    jbe     .len_ok
+    lea     rdi, [rel msg_err_long]
+    xor     esi, esi
+    mov     edx, EXIT_USAGE
+    call    fail
+.len_ok:
+    mov     rsi, rax
+    mov     rdi, [rel opt_prompt]
+    lea     rdx, [rel tok_buf]
+    mov     rcx, MAX_TOK_TEXT
+    call    tok_encode_bpe
+    mov     r12, rax                    ; prompt tokens
+    test    r12, r12
+    jnz     .not_empty
+    lea     rdi, [rel msg_err_empty]
+    xor     esi, esi
+    mov     edx, EXIT_USAGE
+    call    fail
+.not_empty:
+    cmp     r12, [rbx + CTX_MAX_SEQ]
+    jbe     .fits
+    lea     rdi, [rel msg_err_fit]
+    xor     esi, esi
+    mov     edx, EXIT_USAGE
+    call    fail
+.fits:
+    xor     r13d, r13d                  ; pos
+.prefill:
+    lea     rax, [rel tok_buf]
+    mov     edi, [rax + r13 * 4]
+    mov     rsi, r13
+    lea     rax, [r12 - 1]
+    xor     edx, edx
+    cmp     r13, rax
+    sete    dl                          ; logits only for the last prompt token
+    call    moe_forward
+    inc     r13
+    cmp     r13, r12
+    jb      .prefill
+    call    next_token
+    mov     r14, rax                    ; next token
+    xor     r15d, r15d                  ; tokens printed
+.gen_lp:
+    cmp     r15, [rel opt_n]
+    jae     .gen_done
+    cmp     r14, [rbx + CTX_EOS_1]
+    je      .gen_done
+    cmp     r14, [rbx + CTX_EOS_2]
+    je      .gen_done
+    mov     rdi, r14
+    call    tok_write_stdout
+    inc     r15
+    cmp     r15, [rel opt_n]
+    jae     .gen_done                   ; the last token needs no forward pass
+    cmp     r13, [rbx + CTX_MAX_SEQ]
+    jae     .ctx_full
+    mov     rdi, r14
+    mov     rsi, r13
+    mov     edx, 1
+    call    moe_forward
+    inc     r13
+    call    next_token
+    mov     r14, rax
+    jmp     .gen_lp
+.ctx_full:
+    mov     edi, 2
+    lea     rsi, [rel msg_ctx_full]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, [rbx + CTX_MAX_SEQ]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel msg_ctx_full2]
+    call    write_cstr
+.gen_done:
+    mov     edi, 1
+    lea     rsi, [rel s_nl]
+    call    write_cstr
+    call    pool_shutdown
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; uint64 next_token(void) -> greedy argmax of CTX_BUF_LOGITS
+next_token:
+    sub     rsp, 8
+    lea     rax, [rel g_ctx]
+    mov     rdi, [rax + CTX_BUF_LOGITS]
+    mov     rsi, [rax + CTX_VOCAB_SIZE]
+    call    argmax_f32
+    add     rsp, 8
+    ret
 
 ; ----------------------------------------------------------------------------
 ; void print_info(void) — key=value lines, then one line per layer with tensor types
@@ -283,7 +476,7 @@ print_tokens:
     call    write_cstr
 .no_comma:
     mov     edi, 1
-    mov     esi, [r14 + r13*4]
+    mov     esi, [r14 + r13 * 4]
     call    write_u64
     inc     r13
     jmp     .lp
@@ -300,6 +493,20 @@ print_tokens:
 
 section .data
 align 8
+; {flag, kind, destination}
+opt_tab:
+    dq flg_m,    OPT_STR,  opt_model
+    dq flg_info, OPT_BOOL, opt_info
+    dq flg_tok,  OPT_STR,  opt_tok_text
+    dq flg_p,    OPT_STR,  opt_prompt
+    dq flg_n,    OPT_NUM,  opt_n
+    dq flg_ctx,  OPT_NUM,  opt_ctx
+    dq flg_t,    OPT_NUM,  opt_threads
+    dq flg_dump, OPT_STR,  opt_dump
+    dq 0, 0, 0
+opt_n:        dq DEFAULT_N_GEN
+opt_threads:  dq DEFAULT_THREADS
+
 info_tab:
     dq s_version,     CTX3_FILE_VER
     dq s_dim,         CTX_DIM
@@ -324,6 +531,11 @@ section .rodata
 flg_m:        db "-m", 0
 flg_info:     db "--info", 0
 flg_tok:      db "--tokenize", 0
+flg_p:        db "-p", 0
+flg_n:        db "-n", 0
+flg_ctx:      db "--ctx", 0
+flg_t:        db "-t", 0
+flg_dump:     db "--dump", 0
 s_version:    db "version=", 0
 s_dim:        db "dim=", 0
 s_n_layers:   db "n_layers=", 0
@@ -346,16 +558,28 @@ s_types:      db " types=", 0
 s_tokens:     db "tokens=", 0
 s_comma:      db ",", 0
 s_nl:         db 10, 0
-msg_usage:    db "uso: asm-moe -m MODELO.asmbin [--info] [--tokenize TEXTO]", 10, 0
+msg_usage:    db "uso: asm-moe -m MODELO.asmbin [--info] [--tokenize TEXTO]", 10
+              db "     asm-moe -m MODELO.asmbin -p TEXTO [-n N] [--ctx N] [-t N] [--dump ARCHIVO]", 10
+              db "     -n: tokens a generar (256)  --ctx: contexto (el del modelo)  -t: hilos (8)", 10, 0
 msg_cpu:      db "error: este CPU no tiene AVX2 + FMA + F16C", 10, 0
 msg_err_open: db "error: no se pudo abrir ", 0
 msg_err_hdr:  db "error: no es un .asmbin v3 válido o está truncado: ", 0
 msg_err_mmap: db "error: falló mmap (¿falta memoria? revisa .wslconfig): ", 0
+msg_err_arena: db "error: no hay memoria para el contexto pedido; prueba con un --ctx menor", 0
+msg_err_dump: db "error: no se pudo crear el archivo de --dump: ", 0
+msg_err_long: db "error: el prompt es demasiado largo (máximo 65536 bytes)", 0
+msg_err_empty: db "error: el prompt está vacío", 0
+msg_err_fit:  db "error: el prompt no cabe en el contexto; usa un --ctx mayor", 0
+msg_ctx_full: db 10, "aviso: se llenó el contexto (", 0
+msg_ctx_full2: db " tokens); se detiene la generación", 10, 0
 
 section .bss
 alignb 8
 opt_model:    resq 1
 opt_tok_text: resq 1
-opt_info:     resd 1
+opt_info:     resq 1
+opt_prompt:   resq 1
+opt_ctx:      resq 1
+opt_dump:     resq 1
 alignb 64
 tok_buf:      resd MAX_TOK_TEXT

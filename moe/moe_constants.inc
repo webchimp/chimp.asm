@@ -137,3 +137,20 @@
 %define JOB_SIZE            (JOB_SEGS + JOB_MAX_SEGS * SEG_SIZE)
 ; SEG_X of the attention segments (job_add_attn); model3_alloc fills it
 %define CTX3_ATT_PACK       (CTX_SIZE + 160)    ; (n_heads / n_kv_heads) << 32 | f32 1/sqrt(head_dim)
+
+; --- Forward-pass buffers and state (model3_alloc) ---
+%define CTX3_BUF_XQ8        (CTX_SIZE + 104)    ; Q8_K activations, max(dim, q_dim) values
+%define CTX3_BUF_ROUTER     (CTX_SIZE + 112)    ; f32[n_experts] router logits / probs
+%define CTX3_BUF_SEL        (CTX_SIZE + 120)    ; u32 idx[n_used], then f32 w[n_used]
+%define CTX3_BUF_GU         (CTX_SIZE + 128)    ; f32[n_used][2][expert_ff]: gate, up
+%define CTX3_BUF_HQ         (CTX_SIZE + 136)    ; Q8_K h of each chosen expert
+%define CTX3_BUF_Y          (CTX_SIZE + 144)    ; f32[n_used][dim] expert outputs
+%define CTX3_BUF_JOB        (CTX_SIZE + 152)    ; one job descriptor (JOB_SIZE)
+%define CTX3_HQ_STRIDE      (CTX_SIZE + 168)    ; bytes per expert in CTX3_BUF_HQ
+%define CTX3_KV_HEAD_STRIDE (CTX_SIZE + 176)    ; max_seq * head_dim * 4
+%define CTX3_KV_LAYER_STRIDE (CTX_SIZE + 184)   ; n_kv_heads * CTX3_KV_HEAD_STRIDE
+%define CTX3_DUMP_FD        (CTX_SIZE + 192)    ; --dump file descriptor, -1 = off
+
+; --- --dump file (format in tools/moe_dump.py) ---
+%define DUMP_MAGIC          0x44454F4D  ; "MOED"
+%define DUMP_VERSION        1
