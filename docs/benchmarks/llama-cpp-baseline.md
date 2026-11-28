@@ -55,3 +55,32 @@ tokens=30182,65706,389,3235,30,1683,239,437,6654,379,51950,25125,243
 ```
 
 Resultado: los tres textos coinciden exactamente con llama.cpp. Aun así, el BPE del repo no separa el texto con la regex de Qwen antes de aplicar las merges, así que pueden aparecer diferencias en otros textos; el plan 3 compara pasándole a llama.cpp los mismos IDs.
+
+## Re-medición con memory=40GB processors=12 (2026-11-28)
+
+Comando exacto:
+
+```
+timeout 3600 "$LLAMA_BIN/llama-bench" -m "$GGUF" -p 0 -n 64 -t 4,6,8,12 -r 3 -o md | tee /tmp/llama-bench-40g.md
+```
+
+Entorno (`nproc` y `free -g`):
+
+```
+12
+               total        used        free      shared  buff/cache   available
+Mem:              39           2           1           0          35          36
+```
+
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen3moe 30B.A3B Q4_K - Medium |  17.28 GiB |    30.53 B | CPU        |       4 |            tg64 |          9.11 ± 2.35 |
+| qwen3moe 30B.A3B Q4_K - Medium |  17.28 GiB |    30.53 B | CPU        |       6 |            tg64 |         12.28 ± 0.32 |
+| qwen3moe 30B.A3B Q4_K - Medium |  17.28 GiB |    30.53 B | CPU        |       8 |            tg64 |         12.52 ± 0.20 |
+| qwen3moe 30B.A3B Q4_K - Medium |  17.28 GiB |    30.53 B | CPU        |      12 |            tg64 |          8.97 ± 0.54 |
+
+build: a38695013 (12818)
+
+Cifra a superar: 12.52 tok/s con t=8
+
+La mejor cambió respecto a la medición de 48 GB / 16 CPUs (11.37 con t=4): ahora es 12.52 con t=8, y t=4 bajó a 9.11 (con desviación alta, ±2.35) mientras t=12 cae a 8.97.
