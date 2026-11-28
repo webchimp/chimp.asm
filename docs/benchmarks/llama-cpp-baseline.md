@@ -1,0 +1,31 @@
+# Línea base de llama.cpp — Qwen3-30B-A3B Q4_K_M
+
+- Fecha: 2026-11-27
+- CPU: AMD Ryzen 7 5700G
+- RAM que ve WSL (`free -g`, con `memory=48GB` en `.wslconfig`):
+
+```
+               total        used        free      shared  buff/cache   available
+Mem:              47           3          16           0          27          43
+```
+
+- llama.cpp: b12818 (commit a38695013), binario precompilado `llama-b12818-bin-ubuntu-x64`, solo CPU
+- Modelo: `Qwen3-30B-A3B-Q4_K_M.gguf` (unsloth, 18556686912 bytes)
+
+## Benchmark (`llama-bench -p 0 -n 64 -t 4,8,16 -r 3 -o md`)
+
+```
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen3moe 30B.A3B Q4_K - Medium |  17.28 GiB |    30.53 B | CPU        |       4 |            tg64 |         11.37 ± 0.34 |
+| qwen3moe 30B.A3B Q4_K - Medium |  17.28 GiB |    30.53 B | CPU        |       8 |            tg64 |          9.72 ± 1.36 |
+| qwen3moe 30B.A3B Q4_K - Medium |  17.28 GiB |    30.53 B | CPU        |      16 |            tg64 |          2.86 ± 0.83 |
+
+build: a38695013 (12818)
+```
+
+## Prueba de cordura (llama-server, temperatura 0, 128 tokens máx.)
+
+Prompt: `Explain how a CPU cache works in 3 concise sentences.` (sin thinking)
+
+> A CPU cache is a small, fast memory located close to the processor to reduce access time to frequently used data. It stores copies of data from the main memory, allowing the CPU to retrieve it more quickly. The cache operates on the principle of locality, keeping recently or frequently accessed data for faster processing.
