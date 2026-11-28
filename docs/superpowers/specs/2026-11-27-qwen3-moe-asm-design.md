@@ -1,7 +1,7 @@
 # llm-asm-moe — Qwen3-30B-A3B en ensamblador x86-64 puro
 
 **Fecha:** 2026-11-27
-**Estado:** diseño aprobado, pendiente de plan de implementación
+**Estado:** implementado (planes 1–3, M0–M5)
 **Base:** fork de [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (MIT)
 
 ## 1. Objetivo
@@ -15,8 +15,16 @@ máquina de desarrollo (AMD Ryzen 7 5700G, 8 núcleos / 16 hilos, AVX2+FMA+F16C,
 
 ### Incluye
 - Modo de respuesta única (`-p`) y modo chat multi-turno (`--chat`) con caché KV persistente.
+  En `--chat` cada línea es un mensaje; `/clear`, `/think`, `/no_think` y `/exit` (o EOF). Los
+  bloques `<think>` de los turnos anteriores se quedan en la caché (la plantilla oficial los quita
+  al volver a renderizar, pero eso obligaría a procesar de nuevo toda la conversación).
 - Modo de pensamiento de Qwen3 (`<think>…</think>`), activable/desactivable.
-- Muestreo greedy, temperatura y top-p (reusados del repo).
+- Muestreo greedy, temperatura y top-p exacto con semilla (`moe/sample.asm`; `argmax_f32` y
+  `softmax_avx2` del repo). `-p` y `--chat` muestrean por omisión con los valores que recomienda
+  Qwen3 para cada modo (con pensamiento: temperatura 0.6 y top-p 0.95; sin él: 0.7 y 0.8) y una
+  semilla del reloj que se imprime en stderr (`semilla=N`; `--seed N` la repite); `--temp 0` da
+  greedy y `--raw -p` es greedy salvo que se pase `--temp`. En `--chat`, `/think` y `/no_think`
+  pasan a los valores del modo los que no se dieron con `--temp` / `--top-p`.
 
 ### No incluye
 Otros modelos o arquitecturas, otros tipos de cuantización GGUF (solo Q4_K, Q6_K y F32),
@@ -89,7 +97,7 @@ llm-asm-moe/
 │   ├── sample.asm          # greedy, temperatura + top-p, xorshift64*
 │   ├── session.asm         # sesión sobre la caché KV: alimentar tokens y generar
 │   ├── chat.asm            # plantilla de chat de Qwen3 y el ciclo de --chat
-│   └── main.asm            # CLI: validación, -p, --info, --tokenize
+│   └── main.asm            # CLI: validación, -p, --chat, --info, --tokenize
 ├── tests/
 │   ├── test_kernels.asm    # binario de prueba de kernels, enrutador y trabajos
 │   └── tools/              # pruebas pytest (niveles 1 y 2, CLI, determinismo)
@@ -164,7 +172,15 @@ Códigos de tipo: los mismos de GGUF (`F32` = 0, `Q4_K` = 12, `Q6_K` = 14).
 Mismo formato de sección que `.asmbin` v1/v2 del repo (encabezado de 64 B, byte→token, offsets,
 bytes y tabla hash de merges de 2^19 entradas), generado a partir de `tokenizer.json` con el
 código de tokenizador de `scripts/export_weights.py`, que se mueve a `tools/export_gguf.py`. El conversor verifica que los 151,936 tokens coincidan con
-`tokenizer.ggml.tokens` del GGUF y que las merges coincidan con `tokenizer.ggml.merges`.
+`tokenizer.ggml.tokens` del GGUF (los ids que `tokenizer.json` no define deben ser el relleno
+`[PAD<id>]`) y que las merges coincidan con `tokenizer.ggml.merges`. El motor no aplica las
+merges a todo el texto: primero lo parte con el pre-tokenizador `qwen2` de llama.cpp (la regex
+de Qwen2, en `moe/pretok.asm`, con las clases Unicode de `moe/unicode_ranges.inc`) y aplica el
+BPE a cada fragmento; así los ids son los de `llama-tokenize`. Como en llama.cpp, cada byte de
+UTF-8 inválido se vuelve un U+FFFD antes de pre-tokenizar. El BPE es cuadrático en el largo de
+cada fragmento (64 KB de una sola palabra tardan unos segundos; 64 KB de UTF-8 inválido, decenas
+de segundos). El cargador revisa que los ids del tokenizador (byte→token, tabla de merges) sean
+< vocabulario y que los offsets no bajen.
 
 ### 4.3 Tabla de tensores
 
@@ -216,7 +232,9 @@ Estado: `x` (f32[2048]), caché KV f32 con layout `[capa][kv_head][pos][head_dim
    11. `x += Σ w_i · y_i`.
 3. `xb = RMSNorm(x, output_norm)`; `xq = quantize_q8_k(xb)`; `logits = Wout·xq` (Q6_K,
    151,936 filas).
-4. Muestreo: argmax, o temperatura + top-p.
+4. Muestreo (`moe/sample.asm`): argmax con temperatura 0; si no, `softmax(logits / T)` y top-p
+   exacto (el núcleo es el menor conjunto de los tokens más probables con masa ≥ p), sorteado
+   con xorshift64* sembrado con `--seed` (o con el reloj).
 
 Lectura de memoria por token: ~1.9 GB (≈33 MB por capa + 255 MB de `output`).
 
@@ -259,7 +277,8 @@ físicos del 5700G. Se puede cambiar con `-t`.
 
 ## 8. Memoria y entorno
 
-- El modelo se carga con `mmap(PROT_READ, MAP_PRIVATE | MAP_POPULATE)`.
+- El modelo se mapea con `mmap(PROT_READ, MAP_PRIVATE)` y, ya validados los argumentos y el
+  prompt, se pre-carga con `madvise(MADV_POPULATE_READ)` (lo mismo que `MAP_POPULATE`).
 - Caché KV: 48 · 2 · 512 · 4 B = 196,608 B por token. Con 8,192 por defecto son 1.5 GiB;
   se cambia con `--ctx N`.
 - Buffers de trabajo en una arena con `mmap` anónimo, como en el repo.
@@ -271,12 +290,18 @@ físicos del 5700G. Se puede cambiar con `-t`.
 
 | Condición | Comportamiento |
 |---|---|
-| CPU sin AVX2/FMA/F16C (`cpuid`) | Mensaje y salida con código 2 |
+| CPU sin AVX2/FMA/F16C/POPCNT (`cpuid`) | Mensaje y salida con código 2 |
 | Archivo inexistente o ilegible | Mensaje con la ruta, código 3 |
 | Magic o versión incorrectos | Mensaje "no es .asmbin v3", código 4 |
 | `file_size` del encabezado ≠ tamaño real | Mensaje "archivo truncado", código 4 |
 | Falla `mmap` (memoria) | Mensaje sugiriendo revisar `.wslconfig`, código 5 |
 | Se llena el contexto | Deja de generar, avisa en stderr y en chat sugiere `/clear` |
+| En `--chat`, el mensaje no cabe en lo que queda del contexto | Aviso que sugiere `/clear`; no sale |
+| En `--chat`, una línea de más de 65,536 bytes | Aviso; se ignora la línea |
+| Opciones sin sentido juntas (p. ej. `--chat` con `-p`, `--top-p` con temperatura 0) | Mensaje, código 1, antes de abrir el modelo |
+| `-t` mayor que los CPUs del proceso (`sched_getaffinity`) | Aviso; se usan los CPUs disponibles |
+| El vocabulario no tiene los tokens de la plantilla de chat | Mensaje (sugiere `--raw`), código 1 |
+| No se puede escribir la salida estándar | Mensaje, código 3 |
 | Prompt vacío, de más de 65,536 bytes o que no cabe en el contexto | Mensaje, código 1 |
 | No se puede crear o escribir el archivo de `--dump` | Mensaje (con la ruta si no se pudo crear), código 3 |
 | No hay memoria para la arena del contexto pedido | Mensaje sugiriendo un `--ctx` menor, código 5 |
@@ -307,7 +332,8 @@ en float32 que replica `quantize_row_q8_K_ref` de llama.cpp.
 
 ### Nivel 3 — contra llama.cpp (`tools/compare.py`)
 - Binario precompilado de llama.cpp para Linux x64 (CPU), sin sudo.
-- 5 prompts fijos con la plantilla de chat (3 sin pensamiento, 2 con), greedy, con el mismo GGUF;
+- 5 prompts fijos con la plantilla de chat (3 sin pensamiento, 2 con), greedy (`compare.py` pasa
+  `--temp 0` a `asm-moe`, porque `-p` muestrea por omisión), con el mismo GGUF;
   llama-server genera a partir de los mismos ids que `asm-moe -p` (leídos de su `--dump`), y la
   tokenización de cada prompt, cruda y con plantilla, se compara con `llama-tokenize`.
 - **Criterio:** los primeros 32 tokens generados (o hasta EOS) son idénticos en los 5. La primera
@@ -333,9 +359,10 @@ Con la misma semilla y cualquier número de hilos, la salida es idéntica byte a
 | M2 Kernels | `kquants.asm` + pruebas | Pasa el nivel 1 |
 | M3 Forward, 1 hilo | El motor genera texto | Pasa el nivel 2 en las 48 capas |
 | M4 Multihilo | Pool con trabajos por segmentos y afinación | Misma salida con 1 y 8 hilos; 8–12 tok/s |
-| M5 Producto | `-p`, `--chat`, modo de pensamiento, README con benchmarks | Pasa el nivel 3 |
+| M5 Producto | `-p`, `--chat`, modo de pensamiento, muestreo, README con benchmarks | Pasa el nivel 3 |
 
 ## 12. Para después (fuera de este alcance)
 
 Prefill por lotes agrupando tokens por experto, pesos en huge pages anónimas, caché KV en
-f16 y otros tipos de cuantización (Q5_K, IQ4).
+f16 y otros tipos de cuantización (Q5_K, IQ4). También un BPE sin costo cuadrático por fragmento,
+mensaje de sistema (`--system`), top-k y mensajes de varias líneas en `--chat`.
