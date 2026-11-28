@@ -12,7 +12,7 @@ from kquants_ref import (dequant_q8_k, quantize_q8_k_ref, random_q4_k_rows,
                          random_q6_k_rows, row_bytes)
 
 BIN = os.path.join(REPO, "build", "test_kernels")
-OP_QUANT, OP_DQ4, OP_MATMUL, OP_GEMV, OP_RANGE = 1, 2, 3, 4, 5
+OP_QUANT, OP_DQ4, OP_MATMUL, OP_GEMV, OP_RANGE, OP_ROUTER = 1, 2, 3, 4, 5, 6
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -144,3 +144,69 @@ def test_real_gguf_rows():
             dq = np.frombuffer(run_op(OP_DQ4, QT.Q4_K, k, 1, row), dtype=np.float32)
             dref = dequantize(np.frombuffer(row, np.uint8).reshape(1, -1), QT.Q4_K).reshape(k)
             assert np.max(np.abs(dq - dref)) <= 1e-6 * np.max(np.abs(dref)), name
+
+
+def test_quantize_q8_k_ties_and_signs():
+    """x.5 ties after scaling (round half to even) and +a / -a with the same |x| (the first
+    one sets the sign of d)."""
+    x = np.zeros(512, dtype=np.float32)
+    x[0], x[1] = -127.0, 127.0                       # same |x|: the first (-127) wins
+    x[2:12] = np.arange(10, dtype=np.float32) + 0.5  # exact .5 ties at scale 1
+    x[256], x[300] = 3.0, -3.0
+    x[257:267] = -(np.arange(10, dtype=np.float32) * 0.3 + 0.15)
+    assert run_op(OP_QUANT, 0, 512, 1, x.tobytes()) == quantize_q8_k_ref(x)
+
+
+def test_k_zero():
+    assert run_op(OP_QUANT, 0, 0, 1, b"") == b""
+    out = np.frombuffer(run_op(OP_MATMUL, QT.Q4_K, 0, 3, b""), dtype=np.float32)
+    assert out.tolist() == [0.0, 0.0, 0.0]
+
+
+@pytest.mark.parametrize("qt,gen,d_off", [(QT.Q4_K, random_q4_k_rows, 0), (QT.Q6_K, random_q6_k_rows, 208)])
+def test_matmul_negative_d(qt, gen, d_off):
+    k, nrows = 512, 9
+    rng = np.random.default_rng(1000 + d_off)
+    x = rng.normal(0, 1, size=k).astype(np.float32)
+    w = bytearray(gen(rng, nrows, k))
+    blk = 144 if qt == QT.Q4_K else 210
+    for b in range(0, len(w), blk):
+        w[b + d_off + 1] |= 0x80                     # sign bit of the f16 d
+    w = bytes(w)
+    out = np.frombuffer(run_op(OP_MATMUL, qt, k, nrows, x.tobytes() + w), dtype=np.float32)
+    ref, scale = ref_matmul(w, qt, k, nrows, x)
+    assert np.any(ref != 0)
+    assert_close(out, ref, scale)
+
+
+def ref_router(logits, k, normalize):
+    p = np.exp(logits.astype(np.float64) - logits.max())
+    p /= p.sum()
+    idx = np.argsort(-p, kind="stable")[:k]
+    w = p[idx] / p[idx].sum() if normalize else p[idx]
+    return idx, w
+
+
+def run_router(logits, k, normalize):
+    out = run_op(OP_ROUTER, normalize, logits.size, k, logits.astype(np.float32).tobytes())
+    assert len(out) == 8 * k
+    return np.frombuffer(out[:4 * k], np.uint32), np.frombuffer(out[4 * k:], np.float32)
+
+
+@pytest.mark.parametrize("n,k,norm", [(128, 8, 1), (128, 8, 0), (16, 4, 1), (5, 5, 1)])
+def test_router_topk(n, k, norm):
+    rng = np.random.default_rng(900 + n + k + norm)
+    logits = rng.normal(0, 2, size=n).astype(np.float32)
+    idx, w = run_router(logits, k, norm)
+    ridx, rw = ref_router(logits, k, norm)
+    assert idx.tolist() == ridx.tolist()
+    np.testing.assert_allclose(w, rw, rtol=1e-5, atol=1e-7)
+
+
+def test_router_ties_go_to_lower_index():
+    idx, w = run_router(np.array([1, 3, 3, 2, 3, 0, 3, 1], np.float32), 3, 1)
+    assert idx.tolist() == [1, 2, 4]
+    np.testing.assert_allclose(w, [1 / 3] * 3, rtol=1e-6)
+    idx, w = run_router(np.zeros(16, np.float32), 4, 1)
+    assert idx.tolist() == [0, 1, 2, 3]
+    np.testing.assert_allclose(w, [0.25] * 4, rtol=1e-6)

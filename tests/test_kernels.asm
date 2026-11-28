@@ -1,6 +1,8 @@
 ; ============================================================================
 ; test_kernels.asm — stdin/stdout harness for moe/kquants.asm (driven by
 ; tests/tools/test_kernels.py). Input: u32 op, u32 type, u32 K, u32 nrows, payload.
+; Exit codes: 0 ok, 1 unknown op, 2 input shorter than the 16-byte header,
+; 3 failed write of the result.
 ; ============================================================================
 
 bits 64
@@ -14,6 +16,7 @@ extern quantize_q8_k
 extern dequant_row_q4_k
 extern matmul_kq_range
 extern gemv_f32_range
+extern router_topk
 
 %define IN_MAX  (96 * 1024 * 1024)
 %define OUT_MAX (16 * 1024 * 1024)
@@ -57,7 +60,11 @@ _start:
     lea     rdi, [rel inbuf]
     mov     rsi, IN_MAX
     call    read_all
-
+    cmp     rax, 16
+    jae     .have_hdr
+    mov     edi, 2
+    call    sys_exit_group
+.have_hdr:
     lea     r15, [rel inbuf]
     mov     eax, [r15]                  ; op
     mov     r12d, [r15 + 4]             ; type
@@ -75,6 +82,8 @@ _start:
     je      .op_gemv
     cmp     eax, 5
     je      .op_range
+    cmp     eax, 6
+    je      .op_router
     mov     edi, 1
     call    sys_exit_group
 
@@ -171,12 +180,30 @@ _start:
     mov     r9, r14
     call    gemv_f32_range
     lea     rdx, [r14*4]
+    jmp     .write
+
+; op 6: router_topk. type = normalize flag, K = n_experts, nrows = k.
+; Payload: f32 logits[n]. Output: u32 idx[k], f32 w[k].
+.op_router:
+    mov     rdi, rbx
+    mov     rsi, r13
+    mov     rdx, r14
+    lea     rcx, [rel outbuf]
+    lea     r8, [rcx + r14 * 4]
+    mov     r9, r12
+    call    router_topk
+    lea     rdx, [r14 * 8]
+    jmp     .write
 
 .write:
     mov     edi, 1
     lea     rsi, [rel outbuf]
     call    sys_write_all
     xor     edi, edi
+    test    rax, rax
+    jns     .exit
+    mov     edi, 3
+.exit:
     call    sys_exit_group
 
 section .bss

@@ -91,7 +91,13 @@ $(MOE_TARGET): $(MOE_OBJS)
 	$(LD) $(LDFLAGS) $(MOE_OBJS) -o $@
 
 KTEST      := $(BUILD)/test_kernels
-KTEST_OBJS := 	$(BUILD)/syscalls.o 	$(BUILD)/matmul.o 	$(MOE_BUILD)/kquants.o 	$(MOE_BUILD)/test_kernels.o
+KTEST_OBJS := \
+	$(BUILD)/syscalls.o \
+	$(BUILD)/math.o \
+	$(BUILD)/matmul.o \
+	$(MOE_BUILD)/kquants.o \
+	$(MOE_BUILD)/router.o \
+	$(MOE_BUILD)/test_kernels.o
 
 test-kernels: $(KTEST)
 
