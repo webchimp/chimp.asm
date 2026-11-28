@@ -49,8 +49,14 @@ def _qbytes(rng, qtype, k, lead_shape):
     return rng.integers(0, 256, size=(*lead_shape, k // 256 * BLOCK[qtype]), dtype=np.uint8)
 
 
-def _writer(gguf_path, d, tokens):
+def _writer(gguf_path, d, tokens, llama_keys=False):
     w = GGUFWriter(gguf_path, "qwen3moe")
+    if llama_keys:                          # what llama.cpp also needs to load the file
+        w.add_uint32("qwen3moe.context_length", 4096)
+        w.add_uint32("qwen3moe.feed_forward_length", d["expert_ff"])
+        w.add_uint32("qwen3moe.attention.value_length", d["head_dim"])
+        w.add_string("tokenizer.ggml.model", "gpt2")
+        w.add_string("tokenizer.ggml.pre", "qwen2")
     w.add_uint32("qwen3moe.block_count", d["n_layers"])
     w.add_uint32("qwen3moe.embedding_length", d["dim"])
     w.add_uint32("qwen3moe.attention.head_count", d["n_heads"])
@@ -120,7 +126,7 @@ def make_synthetic(dirpath, bad_type=False, bad_token=False):
     return {"gguf": gguf_path, "tokenizer": tok_path, "raw": raw, "types": types}
 
 
-def make_forward_model(dirpath, seed=11, dims=FWD_DIMS):
+def make_forward_model(dirpath, seed=11, dims=FWD_DIMS, llama_keys=False):
     """Well-conditioned tiny Qwen3-MoE for forward-pass tests: real Q4_K / Q6_K / F32 tensors
     with ~zero-mean weights of std ~1/sqrt(K), so every block keeps activations O(1).
     attn_v and ffn_down_exps alternate Q6_K / Q4_K between layers.
@@ -132,7 +138,7 @@ def make_forward_model(dirpath, seed=11, dims=FWD_DIMS):
     E, F = d["n_experts"], d["expert_ff"]
     tok_path = os.path.join(dirpath, "tokenizer.json")
     gguf_path = os.path.join(dirpath, "forward.gguf")
-    w = _writer(gguf_path, d, _tokenizer(tok_path, False))
+    w = _writer(gguf_path, d, _tokenizer(tok_path, False), llama_keys)
 
     def add_q(name, qtype, k, lead_shape, sigma):
         gen = centered_q4_k_rows if qtype == QT.Q4_K else centered_q6_k_rows

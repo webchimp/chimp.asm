@@ -13,6 +13,7 @@ Uso: python tools/compare.py --model $ASMBIN --gguf $GGUF [--llama-bin $LLAMA_BI
                              [-n 32] [--tie 1.0] [--bench [-r 5]]
 Corridas pesadas (~18.6 GB cada motor): nada más pesado en paralelo."""
 import argparse
+import json
 import os
 import statistics
 import subprocess
@@ -38,6 +39,10 @@ PROMPTS = [  # (texto, pensamiento)
 ]
 
 
+class CompareError(Exception):
+    pass
+
+
 def asm_tokenize(model, text):
     p = subprocess.run([BIN, "-m", model, "--tokenize", text], capture_output=True, text=True, timeout=300)
     if p.returncode != 0:
@@ -57,12 +62,26 @@ def asm_generate(model, text, think, n, threads):
         if p.returncode != 0:
             sys.exit(f"error: asm-moe -p falló (código {p.returncode}): {p.stderr.decode()}")
         recs = moe_dump.read(dump)["records"]
-    first = next(i for i, r in enumerate(recs) if r["logits"] is not None)
+    return from_dump(recs, n)
+
+
+def from_dump(recs, n):
+    """Records of a greedy --dump -> (prompt ids, generated ids cut at n / EOS, margins, top-2 ids).
+    Checks that greedy was really used: every generated token fed back is the argmax of the
+    logits of the record before it."""
+    first = next((i for i, r in enumerate(recs) if r["logits"] is not None), None)
+    if first is None:
+        raise CompareError("el --dump de asm-moe no tiene registros con logits (no generó ningún token)")
     prompt = [r["token"] for r in recs[:first + 1]]
     gen, margins, top2 = [], [], []
-    for r in recs[first:]:
-        lg = r["logits"]
+    for i in range(first, len(recs)):
+        lg = recs[i]["logits"]
+        if lg is None:
+            raise CompareError(f"el registro {i} del --dump (después del prompt) no tiene logits")
         order = np.argsort(-lg, kind="stable")[:2]
+        if i + 1 < len(recs) and recs[i + 1]["token"] != int(order[0]):
+            raise CompareError(f"asm-moe no generó en greedy: el token {i + 1} del --dump es "
+                               f"{recs[i + 1]['token']}, pero el argmax de los logits anteriores es {int(order[0])}")
         gen.append(int(order[0]))
         margins.append(float(lg[order[0]] - lg[order[1]]))
         top2.append(int(order[1]))
@@ -129,7 +148,6 @@ def level3(a):
 
 
 def llama_bench(a, n, reps):
-    import json
     exe = llama_cpp.check_bin(a.llama_bin, "llama-bench")
     p = subprocess.run([exe, "-m", a.gguf, "-p", "0", "-n", str(n), "-t", str(a.threads), "-r", str(reps),
                         "-o", "json"], capture_output=True, text=True, timeout=3600)
@@ -166,13 +184,17 @@ def main():
     ap.add_argument("--bench", action="store_true", help="además, tg64 de los dos motores")
     ap.add_argument("-r", type=int, default=5, help="corridas por motor en --bench")
     a = ap.parse_args()
+    if a.n < 1:
+        ap.error("-n tiene que ser al menos 1")
+    if a.r < 1:
+        ap.error("-r tiene que ser al menos 1")
     sys.stdout.reconfigure(line_buffering=True)     # progreso visible en corridas largas
     try:
         llama_cpp.check_bin(a.llama_bin, "llama-server")
         fails = level3(a)
         if a.bench:
             bench(a)
-    except llama_cpp.LlamaError as e:
+    except (llama_cpp.LlamaError, CompareError, moe_dump.DumpError) as e:
         sys.exit(f"error: {e}")
     print(f"\n{fails} fallas")
     sys.exit(1 if fails else 0)
