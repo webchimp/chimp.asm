@@ -31,7 +31,7 @@ extern write_f64_2dp
 
 %define MAX_TOK_TEXT     65536
 %define DEFAULT_N_GEN    256
-%define DEFAULT_THREADS  6
+%define DEFAULT_THREADS  8
 
 %define OPT_BOOL 0
 %define OPT_STR  1
@@ -622,7 +622,7 @@ s_comma:      db ",", 0
 s_nl:         db 10, 0
 msg_usage:    db "uso: asm-moe -m MODELO.asmbin [--info] [--tokenize TEXTO]", 10
               db "     asm-moe -m MODELO.asmbin -p TEXTO [-n N] [--ctx N] [-t N] [--dump ARCHIVO] [--bench]", 10
-              db "     -n: tokens a generar (256)  --ctx: contexto (el del modelo)  -t: hilos (6)", 10, 0
+              db "     -n: tokens a generar (256)  --ctx: contexto (el del modelo)  -t: hilos (8)", 10, 0
 msg_cpu:      db "error: este CPU no tiene AVX2 + FMA + F16C", 10, 0
 msg_err_open: db "error: no se pudo abrir ", 0
 msg_err_hdr:  db "error: no es un .asmbin v3 válido o está truncado: ", 0

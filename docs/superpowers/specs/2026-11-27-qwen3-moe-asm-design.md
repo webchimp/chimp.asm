@@ -249,7 +249,9 @@ cuantización de `h` y la suma ponderada corren en el hilo principal entre traba
 Resultado: ~5 barreras por capa. Cada fila la calcula un solo hilo, con el mismo orden de suma
 sin importar cuántos hilos haya, así que la salida es idéntica con 1 o con N hilos.
 
-Hilos por defecto: 6, medido en M4 (ver `docs/benchmarks/llama-cpp-baseline.md`). Se puede cambiar con `-t`.
+Hilos por defecto: 8, medido en M4 (ver `docs/benchmarks/llama-cpp-baseline.md`): la mejor media
+(13.09 ± 0.04 tok/s) y la más estable, igual que la mejor fila de llama.cpp y que los 8 núcleos
+físicos del 5700G. Se puede cambiar con `-t`.
 
 ## 8. Memoria y entorno
 
@@ -257,9 +259,9 @@ Hilos por defecto: 6, medido en M4 (ver `docs/benchmarks/llama-cpp-baseline.md`)
 - Caché KV: 48 · 2 · 512 · 4 B = 196,608 B por token. Con 8,192 por defecto son 1.5 GiB;
   se cambia con `--ctx N`.
 - Buffers de trabajo en una arena con `mmap` anónimo, como en el repo.
-- **`.wslconfig`:** crear `C:\Users\TechTailor\.wslconfig` con `[wsl2]` / `memory=48GB`. Hay
-  que aplicarlo con `wsl --shutdown`, que también detiene Docker Desktop. Requiere
-  confirmación de Rodrigo antes de hacerlo (fase M0).
+- **`.wslconfig`:** `C:\Users\TechTailor\.wslconfig` con `[wsl2]` / `memory=40GB` /
+  `processors=12` (así se midieron M3 y M4). Cambiarlo requiere `wsl --shutdown`, que también
+  detiene Docker Desktop, y confirmación de Rodrigo.
 
 ## 9. Manejo de errores
 
@@ -271,10 +273,13 @@ Hilos por defecto: 6, medido en M4 (ver `docs/benchmarks/llama-cpp-baseline.md`)
 | `file_size` del encabezado ≠ tamaño real | Mensaje "archivo truncado", código 4 |
 | Falla `mmap` (memoria) | Mensaje sugiriendo revisar `.wslconfig`, código 5 |
 | Se llena el contexto | Deja de generar, avisa en stderr y en chat sugiere `/clear` |
+| Prompt vacío, de más de 65,536 bytes o que no cabe en el contexto | Mensaje, código 1 |
+| No se puede crear o escribir el archivo de `--dump` | Mensaje (con la ruta si no se pudo crear), código 3 |
+| No hay memoria para la arena del contexto pedido | Mensaje sugiriendo un `--ctx` menor, código 5 |
 
 ## 10. Validación
 
-### Nivel 1 — kernels (`tests/test_kernels.asm` + `tools/test_kernels.py`)
+### Nivel 1 — kernels (`tests/test_kernels.asm` + `tests/tools/test_kernels.py`)
 Python extrae bloques reales Q4_K y Q6_K del GGUF y genera vectores f32 de entrada. El
 binario de prueba corre los kernels y escribe sus salidas. Python calcula la referencia
 con `gguf.quants.dequantize` (productos punto acumulados en float64) y una implementación NumPy

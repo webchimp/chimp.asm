@@ -87,7 +87,7 @@ La mejor cambió respecto a la medición de 48 GB / 16 CPUs (11.37 con t=4): aho
 
 ## asm-moe M4 (2026-11-28)
 
-Commit medido: 415a132 + `--bench` sin confirmar (el binario se compiló con los cambios de este task; no afectan el hot path). Entorno igual que arriba (WSL 40 GB / 12 CPUs).
+Commit medido: árbol de 5354de5 (el binario se compiló con ese código; `--bench` no toca el hot path). Entorno igual que arriba (WSL 40 GB / 12 CPUs).
 
 Comando:
 
@@ -109,9 +109,9 @@ timeout 3600 python tools/bench_moe.py --model "$ASMBIN" -t 4,6,8,12 -r 3 -n 64 
 | 8 | 12.52 ± 0.20 | 13.09 ± 0.04 |
 | 12 | 8.97 ± 0.54 | 9.83 ± 0.25 |
 
-Hilos por omisión elegido: 6. La mejor media es t=8 (13.09), pero difiere de t=6 (12.70) en 0.39, menos que la mayor desviación (0.43), así que por la regla de M4 se toma el menor `t`.
+Hilos por omisión elegido: 8 (decisión de Rodrigo). t=8 tiene la mejor media (13.09 ± 0.04) y es la más estable de las cuatro; coincide con la mejor fila de llama.cpp (t=8) y con los 8 núcleos físicos del 5700G. La regla de empate literal del plan (si la mejor media difiere de la de un `t` menor en menos que la mayor desviación, se toma el menor) elegiría t=4, pero solo por la desviación enorme de t=4 (±4.47), no porque t=4 sea igual de rápido; por eso se descartó y se eligió 8.
 
-La mejor cifra de llama.cpp es 12.52 tok/s (t=8) y la de asm-moe es 13.09 tok/s (t=8), un 4.6 % más; asm-moe supera a llama.cpp con cada número de hilos medido.
+La mejor cifra de llama.cpp es 12.52 tok/s (t=8) y la de asm-moe es 13.09 tok/s (t=8), un 4.6 % más. La ventaja es clara con t=8 y t=12; con t=4 y t=6 la diferencia queda dentro del ruido de la medición.
 
 ## Kernels (un hilo)
 
