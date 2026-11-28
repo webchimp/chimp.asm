@@ -112,3 +112,16 @@ timeout 3600 python tools/bench_moe.py --model "$ASMBIN" -t 4,6,8,12 -r 3 -n 64 
 Hilos por omisión elegido: 6. La mejor media es t=8 (13.09), pero difiere de t=6 (12.70) en 0.39, menos que la mayor desviación (0.43), así que por la regla de M4 se toma el menor `t`.
 
 La mejor cifra de llama.cpp es 12.52 tok/s (t=8) y la de asm-moe es 13.09 tok/s (t=8), un 4.6 % más; asm-moe supera a llama.cpp con cada número de hilos medido.
+
+## Kernels (un hilo)
+
+`python tools/bench_kernels.py` (op 9 de `build/test_kernels`; K = 2048, 64 filas en caché, 3000 repeticiones, mejor de 3):
+
+```
+Q4_K:  11.87 GB/s de pesos,  21.10 Gpesos/s
+Q6_K:  19.48 GB/s de pesos,  23.75 Gpesos/s
+```
+
+Regla de Task 12: (a) la mejor media de Task 11 es 13.09 tok/s, no < 12; (b) Q6_K procesa 23.75 Gpesos/s, más que Q4_K (21.10), así que no es el kernel lento por peso. No se cumple ninguna de las dos.
+
+No se optimiza Q6K_SCALE_PAIR: no es cuello de botella (regla de Task 12 del plan 2).

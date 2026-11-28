@@ -24,6 +24,7 @@ extern pool_init
 extern pool_run
 extern pool_shutdown
 extern pool_size
+extern sys_clock_ns
 
 %define IN_MAX  (96 * 1024 * 1024)
 %define OUT_MAX (16 * 1024 * 1024)
@@ -95,6 +96,8 @@ _start:
     je      .op_job
     cmp     eax, 8
     je      .op_pool
+    cmp     eax, 9
+    je      .op_bench
     mov     edi, 1
     call    sys_exit_group
 
@@ -296,6 +299,45 @@ _start:
     call    pool_size
     mov     [rel outbuf], rax
     call    pool_shutdown
+    mov     edx, 8
+    jmp     .write
+
+; op 9: kernel timing. type, K, nrows as in op 3; payload: u32 reps, f32 x[K], rows.
+; Runs matmul_kq_range over all rows `reps` times; output: u64 elapsed ns.
+.op_bench:
+    mov     ebp, [rbx]                  ; reps
+    add     rbx, 4
+    mov     rdi, rbx
+    lea     rsi, [rel xqbuf]
+    mov     rdx, r13
+    call    quantize_q8_k
+    mov     rax, r13
+    shr     rax, 8
+    mov     ecx, Q4K_BLOCK_BYTES
+    cmp     r12d, GT_Q6_K
+    jne     .bn_rb
+    mov     ecx, Q6K_BLOCK_BYTES
+.bn_rb:
+    imul    eax, ecx
+    mov     r15d, eax                   ; row_bytes
+    call    sys_clock_ns
+    mov     [rel j_g0], rax
+.bn_lp:
+    lea     rdi, [rbx + r13 * 4]
+    mov     esi, r12d
+    mov     edx, r15d
+    lea     rcx, [rel xqbuf]
+    lea     r8, [rel outbuf]
+    mov     r9, r13
+    push    r14
+    push    0
+    call    matmul_kq_range
+    add     rsp, 16
+    dec     ebp
+    jnz     .bn_lp
+    call    sys_clock_ns
+    sub     rax, [rel j_g0]
+    mov     [rel outbuf], rax
     mov     edx, 8
     jmp     .write
 
