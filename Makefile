@@ -86,7 +86,8 @@ MOE_CORE_OBJS := \
 	$(MOE_BUILD)/attn.o \
 	$(MOE_BUILD)/jobs.o \
 	$(MOE_BUILD)/pool.o \
-	$(MOE_BUILD)/model.o
+	$(MOE_BUILD)/model.o \
+	$(MOE_BUILD)/pretok.o
 
 MOE_OBJS := \
 	$(MOE_SHARED_OBJS) \
@@ -97,6 +98,8 @@ MOE_OBJS := \
 	$(MOE_BUILD)/main.o
 
 moe: $(MOE_TARGET)
+
+$(MOE_BUILD)/pretok.o: $(MOE_DIR)/unicode_ranges.inc
 
 $(MOE_BUILD):
 	mkdir -p $(MOE_BUILD)
@@ -111,6 +114,7 @@ KTEST      := $(BUILD)/test_kernels
 KTEST_OBJS := \
 	$(MOE_SHARED_OBJS) \
 	$(MOE_CORE_OBJS) \
+	$(BUILD)/tokenizer.o \
 	$(MOE_BUILD)/test_kernels.o
 
 test-kernels: $(KTEST)

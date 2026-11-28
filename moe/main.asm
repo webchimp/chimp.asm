@@ -24,7 +24,7 @@ extern str_eq
 extern parse_u64
 extern write_cstr
 extern write_u64
-extern tok_encode_bpe
+extern tok_encode
 extern tok_write_stdout
 extern argmax_f32
 extern sys_clock_ns
@@ -287,7 +287,7 @@ generate:
     mov     rdi, [rel opt_prompt]
     lea     rdx, [rel tok_buf]
     mov     rcx, MAX_TOK_TEXT
-    call    tok_encode_bpe
+    call    tok_encode
     mov     r12, rax                    ; prompt tokens
     test    r12, r12
     jnz     .not_empty
@@ -510,7 +510,8 @@ print_info:
     ret
 
 ; ----------------------------------------------------------------------------
-; void print_tokens(void) — "tokens=" + comma-separated BPE ids of opt_tok_text
+; void print_tokens(void) — "tokens=" + comma-separated ids of opt_tok_text
+; (tok_encode: Qwen2 pre-tokenizer + BPE, no chat template)
 ; ----------------------------------------------------------------------------
 print_tokens:
     push    rbx
@@ -526,7 +527,7 @@ print_tokens:
     mov     rdi, rbx
     lea     rdx, [rel tok_buf]
     mov     rcx, MAX_TOK_TEXT
-    call    tok_encode_bpe
+    call    tok_encode
     mov     r12, rax                    ; n tokens
 
     mov     edi, 1

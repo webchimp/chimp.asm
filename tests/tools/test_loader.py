@@ -8,7 +8,7 @@ import pytest
 from conftest import REPO
 import asmbin
 import synth
-from asmbin_tokenizer import encode_like_asm
+from asmbin_tokenizer import encode_qwen
 from export_gguf import export
 
 BIN = os.path.join(REPO, "build", "asm-moe")
@@ -61,11 +61,12 @@ def test_info_matches_file(model):
 
 def test_tokenize_matches_reference(model):
     s, path = model
-    for text in ["hello hell", "hhello", "xyz", "héllo"]:
+    for text in ["hello hell", "hhello", "xyz", "héllo", "hello  hello", "  hell\n\nhello", "it's hello",
+                 "x=hello;1234", "hello\r\n  hello"]:
         p = run("-m", path, "--tokenize", text)
         assert p.returncode == 0, p.stderr
         got = [int(x) for x in p.stdout.strip()[len("tokens="):].split(",")]
-        assert got == encode_like_asm(s["tokenizer"], text), text
+        assert got == encode_qwen(s["tokenizer"], text), text
     assert run("-m", path, "--tokenize", "hello hell").stdout.strip() == "tokens=259,32,258"
 
 

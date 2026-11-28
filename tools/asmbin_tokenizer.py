@@ -1,7 +1,10 @@
-"""Tokenizer blob for .asmbin files (copied from scripts/export_weights.py) plus a Python
-re-implementation of shared/tokenizer.asm's greedy lowest-rank BPE, used as a test oracle."""
+"""Tokenizer blob for .asmbin files (copied from scripts/export_weights.py) plus Python
+re-implementations of the engine tokenizer used as test oracles: the greedy lowest-rank BPE of
+shared/tokenizer.asm (encode_like_asm) and the Qwen2 pre-tokenizer of moe/pretok.asm (encode_qwen)."""
 import json
 import struct
+import unicodedata
+from functools import lru_cache
 
 import numpy as np
 
@@ -147,9 +150,8 @@ def load_tokenizer_json(path: str) -> dict:
     return {"id_to_piece": id_to_piece, "merges": merges, "special": special}
 
 
-def encode_like_asm(tok_json_path: str, text: str) -> list:
-    """Same algorithm as tok_encode_bpe: map bytes to base tokens, then repeatedly merge the
-    adjacent pair with the lowest rank (leftmost wins ties) until no pair is mergeable."""
+@lru_cache(maxsize=4)
+def _bpe_tables(tok_json_path: str):
     with open(tok_json_path, "r", encoding="utf-8") as f:
         tj = json.load(f)
     vocab = tj["model"]["vocab"]
@@ -158,7 +160,15 @@ def encode_like_asm(tok_json_path: str, text: str) -> list:
     for rank, m in enumerate(tj["model"]["merges"]):
         a, b = m if isinstance(m, list) else m.split(" ")
         ranks.setdefault((vocab[a], vocab[b]), (rank, vocab[a + b]))
-    toks = [vocab[b2u[b]] for b in text.encode("utf-8")]
+    return [vocab[b2u[b]] for b in range(256)], ranks
+
+
+def encode_like_asm(tok_json_path: str, text: str) -> list:
+    """Same algorithm as tok_encode_bpe on the whole text (no pre-tokenizer): map bytes to
+    base tokens, then repeatedly merge the adjacent pair with the lowest rank (leftmost wins
+    ties) until no pair is mergeable."""
+    byte_tok, ranks = _bpe_tables(tok_json_path)
+    toks = [byte_tok[b] for b in text.encode("utf-8")]
     while len(toks) >= 2:
         best = None
         for i in range(len(toks) - 1):
@@ -170,3 +180,72 @@ def encode_like_asm(tok_json_path: str, text: str) -> list:
         _, i, merged = best
         toks[i : i + 2] = [merged]
     return toks
+
+
+# White_Space property of Unicode (the \s of the Qwen2 regex)
+_WS = {chr(c) for c in (9, 10, 11, 12, 13, 32, 0x85, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F,
+                        0x3000, *range(0x2000, 0x200B))}
+
+
+def _is_l(c):
+    return unicodedata.category(c)[0] == "L"
+
+
+def _is_n(c):
+    return unicodedata.category(c)[0] == "N"
+
+
+def _is_other(c):
+    return not (c in _WS or _is_l(c) or _is_n(c))
+
+
+def _chunk_end(t, i):
+    r"""End of the regex match at i, alternatives in order:
+    (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*
+    |\s*[\r\n]+|\s+(?!\S)|\s+"""
+    n, c = len(t), t[i]
+    if c == "'":
+        for suf in ("s", "t", "re", "ve", "m", "ll", "d"):
+            got = t[i + 1 : i + 1 + len(suf)]
+            if got.isascii() and got.lower() == suf:
+                return i + 1 + len(suf)
+    j = i
+    if c not in "\r\n" and not _is_l(c) and not _is_n(c) and i + 1 < n and _is_l(t[i + 1]):
+        j = i + 1
+    if _is_l(t[j]):
+        while j < n and _is_l(t[j]):
+            j += 1
+        return j
+    if _is_n(c):
+        return i + 1
+    j = i + 1 if c == " " and i + 1 < n and _is_other(t[i + 1]) else i
+    if _is_other(t[j]):
+        while j < n and _is_other(t[j]):
+            j += 1
+        while j < n and t[j] in "\r\n":
+            j += 1
+        return j
+    j = i
+    while j < n and t[j] in _WS:
+        j += 1
+    k = max(t.rfind("\r", i, j), t.rfind("\n", i, j))
+    if k >= 0:
+        return k + 1                    # \s*[\r\n]+
+    if j == n or j - i == 1:
+        return j                        # \s+(?!\S) at the end, or \s+
+    return j - 1                        # \s+(?!\S): the last space goes with the next chunk
+
+
+def qwen_pretokenize(text: str) -> list:
+    """Chunks of the Qwen2 pre-tokenizer (llama.cpp tokenizer.ggml.pre = "qwen2")."""
+    out, i = [], 0
+    while i < len(text):
+        j = _chunk_end(text, i)
+        out.append(text[i:j])
+        i = j
+    return out
+
+
+def encode_qwen(tok_json_path: str, text: str) -> list:
+    """What tok_encode (moe/pretok.asm) returns: BPE of every pre-tokenizer chunk."""
+    return [t for chunk in qwen_pretokenize(text) for t in encode_like_asm(tok_json_path, chunk)]

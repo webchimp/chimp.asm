@@ -5,7 +5,8 @@ import pytest
 
 from conftest import REPO, real_path
 import asmbin
-from asmbin_tokenizer import encode_like_asm
+import llama_cpp
+from asmbin_tokenizer import encode_qwen
 from test_loader import parse_info
 
 BIN = os.path.join(REPO, "build", "asm-moe")
@@ -30,13 +31,23 @@ def test_real_info():
         for slot in ("attn_norm", "attn_q_norm", "attn_k_norm", "ffn_norm", "ffn_gate_inp"):
             assert l[asmbin.LAYER_TENSORS.index(slot)] == 0
 
+TEXTS = [
+    "Hello world", "Explain how a CPU cache works.", "¿Qué onda? Ñandú y café ☕",
+    "def f(x):\n    return x * 2\n\n\nprint(f(21))", "hello  world   with    spaces", "  leading spaces",
+    "The year 2024 has 365 days and pi is 3.14159.", "It's I'LL we've they'd", "中文测试，你好世界。",
+    "a\n\nb\r\nc\t\td", "x=1;y=22;z=333;w=4444", "!!!??? ... ---",
+]
 
-@pytest.mark.parametrize("text", ["Hello world", "Explain how a CPU cache works.",
-                                  "¿Qué onda? Ñandú y café ☕", "def f(x):\n    return x * 2"])
+
+@pytest.mark.parametrize("text", TEXTS)
 def test_real_tokenize(text):
+    """--tokenize = llama-tokenize (same GGUF, pre-tokenizer qwen2) = the Python oracle."""
     ASMBIN = real_path("ASMBIN")
     TOKJSON = real_path("TOKJSON")
-    p = subprocess.run([BIN, "-m", ASMBIN, "--tokenize", text], capture_output=True, text=True)
+    GGUF = real_path("GGUF")
+    LLAMA_BIN = real_path("LLAMA_BIN")
+    p = subprocess.run([BIN, "-m", ASMBIN, "--tokenize", text], capture_output=True, text=True, timeout=120)
     assert p.returncode == 0, p.stderr
     got = [int(x) for x in p.stdout.strip()[len("tokens="):].split(",")]
-    assert got == encode_like_asm(TOKJSON, text)
+    assert got == llama_cpp.tokenize(LLAMA_BIN, GGUF, text)
+    assert got == encode_qwen(TOKJSON, text)

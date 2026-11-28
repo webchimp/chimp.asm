@@ -25,6 +25,7 @@ extern pool_run
 extern pool_shutdown
 extern pool_size
 extern sys_clock_ns
+extern pretok_end
 extern g_ctx
 
 %define IN_MAX  (96 * 1024 * 1024)
@@ -102,6 +103,8 @@ _start:
     je      .op_pool
     cmp     eax, 9
     je      .op_bench
+    cmp     eax, 11
+    je      .op_pretok
     mov     edi, 1
     call    sys_exit_group
 
@@ -343,6 +346,27 @@ _start:
     sub     rax, [rel j_g0]
     mov     [rel outbuf], rax
     mov     edx, 8
+    jmp     .write
+
+; op 11: pre-tokenizer. K = text bytes, payload = text. Output: u32 end of every
+; chunk (pretok_end from 0 until K).
+.op_pretok:
+    xor     ebp, ebp                    ; position
+    xor     r12d, r12d                  ; chunks
+.pt_lp:
+    cmp     rbp, r13
+    jae     .pt_done
+    mov     rdi, rbx
+    mov     rsi, r13
+    mov     rdx, rbp
+    call    pretok_end
+    mov     rbp, rax
+    lea     rcx, [rel outbuf]
+    mov     [rcx + r12 * 4], eax
+    inc     r12
+    jmp     .pt_lp
+.pt_done:
+    lea     rdx, [r12 * 4]
     jmp     .write
 
 .write:

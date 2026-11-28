@@ -1,0 +1,71 @@
+"""Qwen2 pre-tokenizer (moe/pretok.asm) through op 11 of build/test_kernels: chunk ends must be
+those of qwen_pretokenize (tools/asmbin_tokenizer.py), and moe/unicode_ranges.inc must be what
+tools/gen_unicode_ranges.py generates."""
+import os
+import struct
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from conftest import REPO
+from asmbin_tokenizer import qwen_pretokenize
+
+BIN = os.path.join(REPO, "build", "test_kernels")
+OP_PRETOK = 11
+
+
+@pytest.fixture(scope="module", autouse=True)
+def build():
+    subprocess.run(["make", "-s", "test-kernels"], cwd=REPO, check=True)
+
+
+def chunk_ends(data: bytes):
+    p = subprocess.run([BIN], input=struct.pack("<4I", OP_PRETOK, 0, len(data), 0) + data,
+                       capture_output=True, check=True, timeout=60)
+    return np.frombuffer(p.stdout, np.uint32).tolist()
+
+
+def oracle_ends(text: str):
+    ends, pos = [], 0
+    for chunk in qwen_pretokenize(text):
+        pos += len(chunk.encode("utf-8"))
+        ends.append(pos)
+    return ends
+
+
+CASES = [
+    "Hello world", "hello  world   with    spaces", "  leading", "trailing   ", " ",
+    "def f(x):\n    return x * 2\n\n\nprint(f(21))", "It's I'LL we've they'd 'x 'Re",
+    "¿Qué onda? ¡Hola! Ñandú y café ☕ — “comillas”", "中文测试，你好世界。", "a\n\nb\r\nc\t\td",
+    "x=1;y=22;z=333", "!!!??? ... ---\n\n", "tab\there", "x" + chr(0x2009) + "y",
+    "nbsp" + chr(0xA0) + "word" + chr(0x3000) + "ideo", "line" + chr(0x2028) + "sep",
+    "é combining", "² ½ Ⅻ ٣", "😀 emoji😀x", "'", "'s", "\n", "\r\n\r\n  \n", "a ,b", " .\n",
+]
+
+
+@pytest.mark.parametrize("text", CASES)
+def test_chunks_match_oracle(text):
+    assert chunk_ends(text.encode("utf-8")) == oracle_ends(text), qwen_pretokenize(text)
+
+
+def test_random_strings_match_oracle():
+    alphabet = list("abcXYZ019 \t\n\r'.,!-_(){}") + ["é", "ñ", "Ω", "中", "²", "😀", "—", "¿", "٣"]
+    alphabet += [chr(c) for c in (0xA0, 0x3000, 0x2003, 0x2028, 0x301)]   # spaces, combining mark
+    rng = np.random.default_rng(2026)
+    for _ in range(300):
+        text = "".join(rng.choice(alphabet, size=int(rng.integers(1, 40))))
+        assert chunk_ends(text.encode("utf-8")) == oracle_ends(text), repr(text)
+
+
+def test_invalid_utf8_is_one_byte_other():
+    assert chunk_ends(b"\xff\xfeabc") == [2, 5]           # two "other" bytes, then letters
+    assert chunk_ends(b"a\xc3") == [1, 2]                 # truncated sequence at the end
+    assert chunk_ends(b"\xe4\xb8x") == [2, 3]             # bad continuation: 2 others, then 'x'
+
+
+def test_unicode_table_is_current():
+    p = subprocess.run([sys.executable, os.path.join(REPO, "tools", "gen_unicode_ranges.py"), "--check"],
+                       capture_output=True, text=True, timeout=120)
+    assert p.returncode == 0, p.stderr
