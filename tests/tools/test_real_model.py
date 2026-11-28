@@ -3,18 +3,16 @@ import subprocess
 
 import pytest
 
-from conftest import REPO
+from conftest import REPO, real_path
 import asmbin
 from asmbin_tokenizer import encode_like_asm
 from test_loader import parse_info
 
-ASMBIN = os.environ.get("ASMBIN", "")
-TOKJSON = os.environ.get("TOKJSON", "")
 BIN = os.path.join(REPO, "build", "asm-moe")
-pytestmark = pytest.mark.skipif(not os.path.exists(ASMBIN), reason="no existe $ASMBIN")
 
 
 def test_real_info():
+    ASMBIN = real_path("ASMBIN")
     p = subprocess.run([BIN, "-m", ASMBIN, "--info"], capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
     kv, layers = parse_info(p.stdout)
@@ -36,6 +34,8 @@ def test_real_info():
 @pytest.mark.parametrize("text", ["Hello world", "Explain how a CPU cache works.",
                                   "¿Qué onda? Ñandú y café ☕", "def f(x):\n    return x * 2"])
 def test_real_tokenize(text):
+    ASMBIN = real_path("ASMBIN")
+    TOKJSON = real_path("TOKJSON")
     p = subprocess.run([BIN, "-m", ASMBIN, "--tokenize", text], capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
     got = [int(x) for x in p.stdout.strip()[len("tokens="):].split(",")]

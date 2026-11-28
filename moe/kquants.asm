@@ -417,8 +417,13 @@ dot_q6_k_q8_k:
 ; void matmul_kq_range(const void *W, uint32 type, uint32 row_bytes, const void *xq,
 ;                      float *out, uint64 K, uint64 r0, uint64 r1)
 ; rdi = W, esi = type, edx = row_bytes, rcx = xq, r8 = out, r9 = K,
-; [rsp+8] = r0, [rsp+16] = r1 (at entry). out[r] = dot(W + r*row_bytes, xq, K).
-; Unknown types write NaN.
+; [rsp+8] = r0, [rsp+16] = r1 (at entry; 7th/8th args on the stack).
+; Computes rows r in [r0, r1): out[r] = dot(W + r*row_bytes, xq, K).
+;   - W is the base of the WHOLE matrix (row 0), not of row r0.
+;   - out is absolute: results go to out[r], not out[r - r0].
+;   - rows outside [r0, r1) are never touched; r0 == r1 writes nothing.
+;   - unknown type: out[r] = NaN for r in [r0, r1).
+; Contract used to split rows among threads.
 ; ----------------------------------------------------------------------------
 matmul_kq_range:
     push    rbx

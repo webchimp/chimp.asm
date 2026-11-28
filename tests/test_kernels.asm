@@ -73,6 +73,8 @@ _start:
     je      .op_matmul
     cmp     eax, 4
     je      .op_gemv
+    cmp     eax, 5
+    je      .op_range
     mov     edi, 1
     call    sys_exit_group
 
@@ -115,6 +117,46 @@ _start:
     mov     r9, r13                     ; K
     push    r14                         ; r1 = nrows (8th arg)
     push    0                           ; r0 = 0     (7th arg)
+    call    matmul_kq_range
+    add     rsp, 16
+    lea     rdx, [r14*4]
+    jmp     .write
+
+; op 5: matmul over [r0, r1). Payload: u32 r0, u32 r1, f32 x[K], rows of `type`.
+; The whole out buffer (nrows floats) is pre-filled with 0x7FC0DEAD and written
+; back in full, so the caller can check rows outside [r0, r1) stay untouched.
+.op_range:
+    lea     rdi, [rel outbuf]
+    mov     ecx, r14d
+    mov     eax, 0x7FC0DEAD
+    rep stosd
+    mov     r10d, [rbx]                 ; r0
+    mov     r11d, [rbx + 4]             ; r1
+    add     rbx, 8                      ; x
+    mov     rdi, rbx
+    lea     rsi, [rel xqbuf]
+    mov     rdx, r13
+    push    r10                         ; caller-saved: keep across the call
+    push    r11
+    call    quantize_q8_k
+    pop     r11
+    pop     r10
+    mov     rax, r13
+    shr     rax, 8
+    mov     ecx, Q4K_BLOCK_BYTES
+    cmp     r12d, GT_Q6_K
+    jne     .rb2
+    mov     ecx, Q6K_BLOCK_BYTES
+.rb2:
+    imul    eax, ecx
+    mov     edx, eax                    ; row_bytes
+    lea     rdi, [rbx + r13*4]          ; W follows x
+    mov     esi, r12d
+    lea     rcx, [rel xqbuf]
+    lea     r8, [rel outbuf]
+    mov     r9, r13
+    push    r11                         ; r1 (8th arg)
+    push    r10                         ; r0 (7th arg)
     call    matmul_kq_range
     add     rsp, 16
     lea     rdx, [r14*4]
