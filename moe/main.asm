@@ -15,6 +15,7 @@ extern model3_alloc
 extern moe_forward
 extern pool_init
 extern pool_shutdown
+extern pool_size
 extern dump_open
 extern sys_exit_group
 extern str_len
@@ -25,10 +26,12 @@ extern write_u64
 extern tok_encode_bpe
 extern tok_write_stdout
 extern argmax_f32
+extern sys_clock_ns
+extern write_f64_2dp
 
 %define MAX_TOK_TEXT     65536
 %define DEFAULT_N_GEN    256
-%define DEFAULT_THREADS  8
+%define DEFAULT_THREADS  6
 
 %define OPT_BOOL 0
 %define OPT_STR  1
@@ -233,6 +236,9 @@ fail:
 ; void generate(void) — -p: tokenizes the prompt (raw, no chat template), runs it
 ; through moe_forward one token at a time, then greedy decoding: prints each token
 ; to stdout until EOS (CTX_EOS_1 / CTX_EOS_2), -n tokens or a full context.
+; --bench: EOS does not stop the loop, and the time of the generation forward passes
+; (prefill excluded) goes to stderr as
+; "bench: prompt=P forwards=F threads=T ms=M tok_s=X.XX".
 ; ----------------------------------------------------------------------------
 generate:
     push    rbx
@@ -311,13 +317,19 @@ generate:
     call    next_token
     mov     r14, rax                    ; next token
     xor     r15d, r15d                  ; tokens printed
+    xor     ebp, ebp                    ; generation forward passes
+    call    sys_clock_ns
+    mov     [rel t_gen0], rax
 .gen_lp:
     cmp     r15, [rel opt_n]
     jae     .gen_done
+    cmp     qword [rel opt_bench], 0
+    jne     .emit                       ; --bench: fixed length
     cmp     r14, [rbx + CTX_EOS_1]
     je      .gen_done
     cmp     r14, [rbx + CTX_EOS_2]
     je      .gen_done
+.emit:
     mov     rdi, r14
     call    tok_write_stdout
     inc     r15
@@ -330,6 +342,7 @@ generate:
     mov     edx, 1
     call    moe_forward
     inc     r13
+    inc     rbp
     call    next_token
     mov     r14, rax
     jmp     .gen_lp
@@ -344,9 +357,56 @@ generate:
     lea     rsi, [rel msg_ctx_full2]
     call    write_cstr
 .gen_done:
+    call    sys_clock_ns
+    sub     rax, [rel t_gen0]
+    mov     r14, rax                    ; ns of the generation forward passes
     mov     edi, 1
     lea     rsi, [rel s_nl]
     call    write_cstr
+    cmp     qword [rel opt_bench], 0
+    je      .no_bench
+    mov     edi, 2
+    lea     rsi, [rel s_bench_p]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, r12
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel s_bench_f]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, rbp
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel s_bench_t]
+    call    write_cstr
+    call    pool_size
+    mov     edi, 2
+    mov     rsi, rax
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel s_bench_ms]
+    call    write_cstr
+    mov     rax, r14
+    xor     edx, edx
+    mov     ecx, 1000000
+    div     rcx
+    mov     edi, 2
+    mov     rsi, rax
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel s_bench_ts]
+    call    write_cstr
+    vcvtsi2sd xmm0, xmm0, rbp
+    vmulsd  xmm0, xmm0, [rel d_1e9]
+    vcvtsi2sd xmm1, xmm1, r14
+    vdivsd  xmm0, xmm0, xmm1            ; forwards per second
+    mov     edi, 2
+    call    write_f64_2dp
+    mov     edi, 2
+    lea     rsi, [rel s_nl]
+    call    write_cstr
+.no_bench:
     call    pool_shutdown
     add     rsp, 8
     pop     r15
@@ -503,6 +563,7 @@ opt_tab:
     dq flg_ctx,  OPT_NUM,  opt_ctx
     dq flg_t,    OPT_NUM,  opt_threads
     dq flg_dump, OPT_STR,  opt_dump
+    dq flg_bench, OPT_BOOL, opt_bench
     dq 0, 0, 0
 opt_n:        dq DEFAULT_N_GEN
 opt_threads:  dq DEFAULT_THREADS
@@ -536,6 +597,7 @@ flg_n:        db "-n", 0
 flg_ctx:      db "--ctx", 0
 flg_t:        db "-t", 0
 flg_dump:     db "--dump", 0
+flg_bench:    db "--bench", 0
 s_version:    db "version=", 0
 s_dim:        db "dim=", 0
 s_n_layers:   db "n_layers=", 0
@@ -559,8 +621,8 @@ s_tokens:     db "tokens=", 0
 s_comma:      db ",", 0
 s_nl:         db 10, 0
 msg_usage:    db "uso: asm-moe -m MODELO.asmbin [--info] [--tokenize TEXTO]", 10
-              db "     asm-moe -m MODELO.asmbin -p TEXTO [-n N] [--ctx N] [-t N] [--dump ARCHIVO]", 10
-              db "     -n: tokens a generar (256)  --ctx: contexto (el del modelo)  -t: hilos (8)", 10, 0
+              db "     asm-moe -m MODELO.asmbin -p TEXTO [-n N] [--ctx N] [-t N] [--dump ARCHIVO] [--bench]", 10
+              db "     -n: tokens a generar (256)  --ctx: contexto (el del modelo)  -t: hilos (6)", 10, 0
 msg_cpu:      db "error: este CPU no tiene AVX2 + FMA + F16C", 10, 0
 msg_err_open: db "error: no se pudo abrir ", 0
 msg_err_hdr:  db "error: no es un .asmbin v3 válido o está truncado: ", 0
@@ -572,6 +634,13 @@ msg_err_empty: db "error: el prompt está vacío", 0
 msg_err_fit:  db "error: el prompt no cabe en el contexto; usa un --ctx mayor", 0
 msg_ctx_full: db 10, "aviso: se llenó el contexto (", 0
 msg_ctx_full2: db " tokens); se detiene la generación", 10, 0
+s_bench_p:    db "bench: prompt=", 0
+s_bench_f:    db " forwards=", 0
+s_bench_t:    db " threads=", 0
+s_bench_ms:   db " ms=", 0
+s_bench_ts:   db " tok_s=", 0
+align 8
+d_1e9:        dq 1.0e9
 
 section .bss
 alignb 8
@@ -581,5 +650,7 @@ opt_info:     resq 1
 opt_prompt:   resq 1
 opt_ctx:      resq 1
 opt_dump:     resq 1
+opt_bench:    resq 1
+t_gen0:       resq 1
 alignb 64
 tok_buf:      resd MAX_TOK_TEXT

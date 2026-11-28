@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Generation speed of build/asm-moe (M4) with --bench, same thread counts as llama-bench.
+Each run: prompt "Hola", then N generation forward passes (EOS ignored), prefill excluded.
+Uso: python tools/bench_moe.py --model $ASMBIN [-t 4,6,8,12] [-r 3] [-n 64]
+Imprime una tabla markdown: hilos | tok/s (media ± desviación estándar de r corridas)."""
+import argparse
+import os
+import statistics
+import subprocess
+import sys
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(REPO, "build", "asm-moe")
+
+
+def tok_s(model, threads, n):
+    p = subprocess.run([BIN, "-m", model, "-p", "Hola", "-n", str(n + 1), "--ctx", str(n + 16),
+                        "-t", str(threads), "--bench"], capture_output=True, text=True, timeout=1800)
+    if p.returncode != 0:
+        sys.exit(f"asm-moe falló con -t {threads}: {p.stderr}")
+    line = next(l for l in p.stderr.splitlines() if l.startswith("bench: "))
+    kv = dict(f.split("=") for f in line[len("bench: "):].split())
+    assert int(kv["forwards"]) == n, line
+    return float(kv["tok_s"])
+
+
+def main():
+    ap = argparse.ArgumentParser(description="tok/s de asm-moe con --bench")
+    ap.add_argument("--model", required=True)
+    ap.add_argument("-t", default="4,6,8,12", help="hilos, separados por comas")
+    ap.add_argument("-r", type=int, default=3, help="repeticiones por número de hilos")
+    ap.add_argument("-n", type=int, default=64, help="forward passes de generación por corrida")
+    a = ap.parse_args()
+    threads = [int(x) for x in a.t.split(",")]
+    tok_s(a.model, threads[0], 8)                    # calentamiento: page cache del modelo
+    print(f"| hilos | tok/s (tg{a.n}, {a.r} corridas) |")
+    print("| ---: | ---: |")
+    for t in threads:
+        v = [tok_s(a.model, t, a.n) for _ in range(a.r)]
+        sd = statistics.stdev(v) if len(v) > 1 else 0.0
+        print(f"| {t} | {statistics.mean(v):.2f} ± {sd:.2f} |", flush=True)
+
+
+if __name__ == "__main__":
+    main()

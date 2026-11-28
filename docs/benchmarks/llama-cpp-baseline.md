@@ -84,3 +84,31 @@ build: a38695013 (12818)
 Cifra a superar: 12.52 tok/s con t=8
 
 La mejor cambió respecto a la medición de 48 GB / 16 CPUs (11.37 con t=4): ahora es 12.52 con t=8, y t=4 bajó a 9.11 (con desviación alta, ±2.35) mientras t=12 cae a 8.97.
+
+## asm-moe M4 (2026-11-28)
+
+Commit medido: 415a132 + `--bench` sin confirmar (el binario se compiló con los cambios de este task; no afectan el hot path). Entorno igual que arriba (WSL 40 GB / 12 CPUs).
+
+Comando:
+
+```
+timeout 3600 python tools/bench_moe.py --model "$ASMBIN" -t 4,6,8,12 -r 3 -n 64 | tee /tmp/asm-moe-bench.md
+```
+
+| hilos | tok/s (tg64, 3 corridas) |
+| ---: | ---: |
+| 4 | 10.43 ± 4.47 |
+| 6 | 12.70 ± 0.43 |
+| 8 | 13.09 ± 0.04 |
+| 12 | 9.83 ± 0.25 |
+
+| hilos | llama.cpp tg64 | asm-moe tg64 |
+| ---: | ---: | ---: |
+| 4 | 9.11 ± 2.35 | 10.43 ± 4.47 |
+| 6 | 12.28 ± 0.32 | 12.70 ± 0.43 |
+| 8 | 12.52 ± 0.20 | 13.09 ± 0.04 |
+| 12 | 8.97 ± 0.54 | 9.83 ± 0.25 |
+
+Hilos por omisión elegido: 6. La mejor media es t=8 (13.09), pero difiere de t=6 (12.70) en 0.39, menos que la mayor desviación (0.43), así que por la regla de M4 se toma el menor `t`.
+
+La mejor cifra de llama.cpp es 12.52 tok/s (t=8) y la de asm-moe es 13.09 tok/s (t=8), un 4.6 % más; asm-moe supera a llama.cpp con cada número de hilos medido.

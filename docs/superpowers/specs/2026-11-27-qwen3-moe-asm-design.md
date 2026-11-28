@@ -249,7 +249,7 @@ cuantización de `h` y la suma ponderada corren en el hilo principal entre traba
 Resultado: ~5 barreras por capa. Cada fila la calcula un solo hilo, con el mismo orden de suma
 sin importar cuántos hilos haya, así que la salida es idéntica con 1 o con N hilos.
 
-Hilos por defecto: 8. Se puede cambiar con `-t`; el valor por defecto final se fija midiendo en M4.
+Hilos por defecto: 6, medido en M4 (ver `docs/benchmarks/llama-cpp-baseline.md`). Se puede cambiar con `-t`.
 
 ## 8. Memoria y entorno
 

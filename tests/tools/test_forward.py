@@ -152,3 +152,16 @@ def test_threads_bit_identical(fwd, run6, tmp_path, threads):
     one = tmp_path / "t1.dump"
     assert gen(path, n=6, threads=1, dump=one).returncode == 0
     assert dump.read_bytes() == one.read_bytes()
+
+
+def test_bench_line(fwd):
+    s, path, m, table = fwd
+    q = subprocess.run([BIN, "-m", path, "-p", PROMPT, "-n", "9", "--ctx", "64", "-t", "2", "--bench"],
+                       capture_output=True, timeout=120)
+    assert q.returncode == 0, q.stderr.decode()
+    line = [l for l in q.stderr.decode().splitlines() if l.startswith("bench: ")]
+    assert len(line) == 1, q.stderr.decode()
+    kv = dict(f.split("=") for f in line[0][len("bench: "):].split())
+    assert kv["prompt"] == "3" and kv["forwards"] == "8"     # EOS ignored: -n 9 -> 8 forwards
+    assert kv["threads"] == "2"
+    assert float(kv["tok_s"]) > 0 and int(kv["ms"]) >= 0
