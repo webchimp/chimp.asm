@@ -59,3 +59,40 @@ def random_q6_k_rows(rng, nrows, k):
     blk[..., 192:208] = rng.integers(-128, 128, size=(nrows, nb, 16)).astype(np.int8).view(np.uint8)
     blk[..., 208:210] = _f16_bytes(rng.uniform(1e-4, 5e-3, size=(nrows, nb)))      # d
     return blk.tobytes()
+
+
+def _pack_q4_k_scales(sc, mn):
+    """sc, mn: (..., 8) 6-bit scales and mins -> (..., 12) packed bytes (inverse of
+    get_scale_min_k4 in ggml-quants.c)."""
+    sc = np.asarray(sc, dtype=np.uint8)
+    mn = np.asarray(mn, dtype=np.uint8)
+    out = np.zeros((*sc.shape[:-1], 12), dtype=np.uint8)
+    out[..., 0:4] = sc[..., 0:4] | ((sc[..., 4:8] >> 4) << 6)
+    out[..., 4:8] = mn[..., 0:4] | ((mn[..., 4:8] >> 4) << 6)
+    out[..., 8:12] = (sc[..., 4:8] & 0x0F) | ((mn[..., 4:8] & 0x0F) << 4)
+    return out
+
+
+def centered_q4_k_rows(rng, nrows, k, sigma):
+    """Q4_K rows whose weights are ~zero-mean with std ~sigma: scales in 1..8,
+    min = rint(7.5 * scale), d = dmin = sigma / 23.3, so w = d * (sc * q - min), q in 0..15."""
+    nb = k // QK_K
+    blk = np.zeros((nrows, nb, 144), dtype=np.uint8)
+    d = np.full((nrows, nb), sigma / 23.3)
+    blk[..., 0:2] = _f16_bytes(d)
+    blk[..., 2:4] = _f16_bytes(d)
+    sc = rng.integers(1, 9, size=(nrows, nb, 8))
+    blk[..., 4:16] = _pack_q4_k_scales(sc, np.rint(7.5 * sc))
+    blk[..., 16:144] = rng.integers(0, 256, size=(nrows, nb, 128), dtype=np.uint8)
+    return blk.tobytes()
+
+
+def centered_q6_k_rows(rng, nrows, k, sigma):
+    """Q6_K rows with w = d * sc * (q - 32), q uniform in 0..63, sc uniform in -127..127 and
+    d = sigma / 1354, so the weights are ~zero-mean with std ~sigma."""
+    nb = k // QK_K
+    blk = np.zeros((nrows, nb, 210), dtype=np.uint8)
+    blk[..., 0:192] = rng.integers(0, 256, size=(nrows, nb, 192), dtype=np.uint8)
+    blk[..., 192:208] = rng.integers(-127, 128, size=(nrows, nb, 16)).astype(np.int8).view(np.uint8)
+    blk[..., 208:210] = _f16_bytes(np.full((nrows, nb), sigma / 1354.0))
+    return blk.tobytes()

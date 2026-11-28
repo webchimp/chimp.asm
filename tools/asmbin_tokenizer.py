@@ -32,27 +32,37 @@ def bytes_to_unicode():
     return dict(zip(bs, [chr(c) for c in cs]))
 
 
+def _token_raw(tj, vocab_size: int) -> list:
+    """Raw bytes of every token id of a parsed tokenizer.json (b"" for unused ids)."""
+    u2b = {v: k for k, v in bytes_to_unicode().items()}
+    tok_raw = [b""] * vocab_size
+    for piece, tid in tj["model"]["vocab"].items():
+        if tid < vocab_size:
+            tok_raw[tid] = bytes(u2b[ch] for ch in piece)
+    for at in tj.get("added_tokens", []):
+        if at["id"] < vocab_size:
+            tok_raw[at["id"]] = at["content"].encode("utf-8")
+    return tok_raw
+
+
+def token_byte_table(tok_json_path: str, vocab_size: int) -> list:
+    """What tok_write_stdout prints for each token id."""
+    with open(tok_json_path, "r", encoding="utf-8") as f:
+        return _token_raw(json.load(f), vocab_size)
+
+
 def build_tokenizer_blob(tok_json_path: str, vocab_size: int) -> bytes:
     with open(tok_json_path, "r", encoding="utf-8") as f:
         tj = json.load(f)
 
     vocab = tj["model"]["vocab"]
     merges = tj["model"]["merges"]
-    added_tokens = tj.get("added_tokens", [])
 
     b2u = bytes_to_unicode()
-    u2b = {v: k for k, v in b2u.items()}
 
     byte_to_tok = np.array([vocab[b2u[b]] for b in range(256)], dtype=np.uint32)
 
-    tok_raw = [b""] * vocab_size
-    for piece, tid in vocab.items():
-        if tid < vocab_size:
-            tok_raw[tid] = bytes(u2b[ch] for ch in piece)
-    for at in added_tokens:
-        tid = at["id"]
-        if tid < vocab_size:
-            tok_raw[tid] = at["content"].encode("utf-8")
+    tok_raw = _token_raw(tj, vocab_size)
 
     tok_offsets = np.zeros(vocab_size + 1, dtype=np.uint32)
     chunks = []
