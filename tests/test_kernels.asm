@@ -25,6 +25,8 @@ extern pool_run
 extern pool_shutdown
 extern pool_size
 extern sys_clock_ns
+extern sample_logits
+extern rng_seed
 extern pretok_end
 extern g_ctx
 
@@ -103,6 +105,8 @@ _start:
     je      .op_pool
     cmp     eax, 9
     je      .op_bench
+    cmp     eax, 10
+    je      .op_sample
     cmp     eax, 11
     je      .op_pretok
     mov     edi, 1
@@ -346,6 +350,34 @@ _start:
     sub     rax, [rel j_g0]
     mov     [rel outbuf], rax
     mov     edx, 8
+    jmp     .write
+
+; op 10: sample_logits. K = n (vocabulary), nrows = draws. Payload: f32 temp,
+; f32 top_p, u64 seed, f32 logits[K]. Output: u32 token[draws], then the f32 probs[K]
+; that sample_logits left (softmax of logits / temp; untouched when temp = 0).
+.op_sample:
+    lea     rdi, [rel j_g0]             ; rng state
+    mov     rsi, [rbx + 8]
+    call    rng_seed
+    xor     ebp, ebp
+.smp_lp:
+    cmp     rbp, r14
+    jae     .smp_done
+    lea     rdi, [rbx + 16]
+    lea     rsi, [rel outbuf]
+    lea     rsi, [rsi + r14 * 4]        ; probs (+ candidate ids) after the tokens
+    mov     rdx, r13
+    vmovss  xmm0, [rbx]
+    vmovss  xmm1, [rbx + 4]
+    lea     rcx, [rel j_g0]
+    call    sample_logits
+    lea     rcx, [rel outbuf]
+    mov     [rcx + rbp * 4], eax
+    inc     rbp
+    jmp     .smp_lp
+.smp_done:
+    lea     rdx, [r13 + r14]
+    shl     rdx, 2
     jmp     .write
 
 ; op 11: pre-tokenizer. K = text bytes, payload = text. Output: u32 end of every
