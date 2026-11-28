@@ -1,6 +1,7 @@
 ; ============================================================================
 ; attn.asm — attention pieces of the forward pass (design spec section 5, steps 2.3-2.5)
-;   gqa_attn_range : copied from shared/transformer.asm (llm.asm, MIT), unchanged
+;   gqa_attn_range : copied unchanged from shared/transformer.asm of llm.asm (alesha-pro,
+;                    MIT; that file left this repo with the old engine)
 ;   qk_norm_rope   : per-head RMSNorm of q and k, then NeoX RoPE
 ;   kv_store       : k, v of this token into the f32 cache [layer][kv_head][pos][head_dim]
 ; All read the model dims and buffers from g_ctx (CTX_* of constants.inc).

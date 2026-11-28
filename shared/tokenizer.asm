@@ -1,5 +1,6 @@
 ; ============================================================================
-; tokenizer.asm — Pure x86-64 BPE Encoder, UTF-8 Decoder & Qwen3 Chat Template
+; tokenizer.asm — Pure x86-64 BPE Encoder and token output (the Qwen2 pre-tokenizer is
+; moe/pretok.asm, the chat template moe/chat.asm)
 ;
 ; Uses the pre-built Fibonacci-hashed open-addressing merge table directly
 ; from the mmap'd .asmbin file (zero heap allocations, zero libc).
@@ -17,7 +18,6 @@ extern str_len
 section .text
 
 global tok_encode_bpe
-global tok_build_chat_prompt
 global tok_write_stdout
 
 ; ----------------------------------------------------------------------------
@@ -137,80 +137,6 @@ tok_encode_bpe:
     pop     r13
     pop     r12
     pop     rbp
-    pop     rbx
-    ret
-
-; ----------------------------------------------------------------------------
-; uint64 tok_build_chat_prompt(const char *prompt, uint32 *out_toks,
-;                              uint64 max_toks, int raw_mode, int think_mode)
-; rdi = prompt, rsi = out_toks, rdx = max_toks, rcx = raw_mode, r8 = think_mode
-; Returns total number of tokens written to out_toks.
-; ----------------------------------------------------------------------------
-tok_build_chat_prompt:
-    push    rbx
-    push    r12
-    push    r13
-    push    r14
-    push    r15                         ; 5 pushes -> 16B aligned
-
-    mov     r12, rdi                    ; prompt
-    mov     r13, rsi                    ; out_toks
-    mov     r14, rdx                    ; max_toks
-    mov     r15, rcx                    ; raw_mode
-    mov     rbx, r8                     ; think_mode
-
-    mov     rdi, r12
-    call    str_len                     ; rax = prompt byte length
-
-    test    r15, r15
-    jz      .chat_mode
-
-    ; Raw mode: encode prompt directly without chat tags
-    mov     rdi, r12
-    mov     rsi, rax
-    mov     rdx, r13
-    mov     rcx, r14
-    call    tok_encode_bpe
-    jmp     .done
-
-.chat_mode:
-    ; Prefix: <|im_start|> user \n  (3 tokens)
-    mov     dword [r13 + 0], TOK_IM_START
-    mov     dword [r13 + 4], TOK_USER
-    mov     dword [r13 + 8], TOK_NL
-
-    ; Encode user message into out_toks + 3
-    mov     rdi, r12
-    mov     rsi, rax
-    lea     rdx, [r13 + 12]
-    lea     rcx, [r14 - 16]
-    call    tok_encode_bpe
-    lea     rcx, [rax + 3]              ; current count
-
-    ; Suffix: <|im_end|> \n <|im_start|> assistant \n (5 tokens)
-    mov     dword [r13 + rcx*4 + 0],  TOK_IM_END
-    mov     dword [r13 + rcx*4 + 4],  TOK_NL
-    mov     dword [r13 + rcx*4 + 8],  TOK_IM_START
-    mov     dword [r13 + rcx*4 + 12], TOK_ASSISTANT
-    mov     dword [r13 + rcx*4 + 16], TOK_NL
-    add     rcx, 5
-
-    ; If think_mode == 0, append empty think block: <think>\n\n</think>\n\n (4 tokens)
-    test    rbx, rbx
-    jnz     .ret_cnt
-    mov     dword [r13 + rcx*4 + 0],  TOK_THINK_START
-    mov     dword [r13 + rcx*4 + 4],  TOK_NL2
-    mov     dword [r13 + rcx*4 + 8],  TOK_THINK_END
-    mov     dword [r13 + rcx*4 + 12], TOK_NL2
-    add     rcx, 4
-
-.ret_cnt:
-    mov     rax, rcx
-.done:
-    pop     r15
-    pop     r14
-    pop     r13
-    pop     r12
     pop     rbx
     ret
 

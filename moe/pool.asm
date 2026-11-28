@@ -1,6 +1,7 @@
 ; ============================================================================
 ; pool.asm — clone() + futex() thread pool for segment jobs (design spec section 7)
-; Adapted from shared/threads.asm (llm.asm, MIT): same spawn / spin-then-futex wake /
+; Adapted from shared/threads.asm of llm.asm (alesha-pro, MIT; removed with the old
+; engine): same spawn / spin-then-futex wake /
 ; per-worker 64-byte completion slots, but a worker runs job_run_range on its slice
 ; of any job instead of a fixed Q8_0 matmul.
 ;

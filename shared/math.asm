@@ -16,7 +16,6 @@
 ;   silu_mul_avx2    : (float *gate_inout, const float *up, uint64 n)
 ;   vec_add_avx2     : (float *dst_inout, const float *src, uint64 n)
 ;   argmax_f32       : (const float *x, uint64 n) -> uint64
-;   sample_top_p     : (float *logits, float *probs, uint64 vocab, float temp, float topp, uint64 *rng_state) -> uint64
 ; ============================================================================
 
 bits 64
@@ -38,7 +37,6 @@ global softmax_avx2
 global silu_mul_avx2
 global vec_add_avx2
 global argmax_f32
-global sample_top_p
 
 ; ----------------------------------------------------------------------------
 ; ymm0 = fast_expf_avx2(ymm0)
@@ -661,151 +659,6 @@ argmax_f32:
 .done:
     ret
 
-; ----------------------------------------------------------------------------
-; uint64 sample_top_p(float *logits, float *probs, uint64 vocab,
-;                     float temp, float topp, uint64 *rng_state)
-; rdi = logits, rsi = probs, rdx = vocab, xmm0 = temp, xmm1 = topp, rcx = &rng
-; Scales logits by 1/temp into probs, runs softmax_avx2, applies temperature
-; + optional top-p (threshold via cumulative scan over high-prob tokens / full
-; sampling with xorshift64*). Returns sampled token ID.
-; ----------------------------------------------------------------------------
-sample_top_p:
-    push    rbx
-    push    r12
-    push    r13
-    push    r14
-    sub     rsp, 24
-
-    mov     r12, rdi                    ; logits
-    mov     r13, rsi                    ; probs
-    mov     r14, rdx                    ; vocab
-    mov     rbx, rcx                    ; &rng_state
-    vmovss  [rsp], xmm1                 ; save topp
-
-    ; Scale logits[i] / temp -> probs[i]
-    vmovss  xmm2, [rel f_one]
-    vdivss  xmm2, xmm2, xmm0            ; inv_temp
-    vbroadcastss ymm2, xmm2
-    xor     eax, eax
-.sc_lp:
-    lea     rcx, [rax + 8]
-    cmp     rcx, r14
-    ja      .sc_tail
-    vmovups ymm3, [r12 + rax*4]
-    vmulps  ymm3, ymm3, ymm2
-    vmovups [r13 + rax*4], ymm3
-    add     rax, 8
-    jmp     .sc_lp
-.sc_tail:
-    cmp     rax, r14
-    jae     .do_sm
-    vmovss  xmm3, [r12 + rax*4]
-    vmulss  xmm3, xmm3, xmm2
-    vmovss  [r13 + rax*4], xmm3
-    inc     rax
-    jmp     .sc_tail
-
-.do_sm:
-    mov     rdi, r13
-    mov     rsi, r14
-    call    softmax_avx2
-
-    ; xorshift64* -> uniform u in [0, 1)
-    mov     rax, [rbx]
-    mov     rdx, rax
-    shr     rdx, 12
-    xor     rax, rdx
-    mov     rdx, rax
-    shl     rdx, 25
-    xor     rax, rdx
-    mov     rdx, rax
-    shr     rdx, 27
-    xor     rax, rdx
-    mov     [rbx], rax
-    mov     rdx, 0x2545F4914F6CDD1D
-    imul    rax, rdx
-    shr     rax, 40                     ; top 24 bits -> [0, 2^24)
-    vcvtsi2ss xmm0, xmm0, eax
-    vmulss  xmm0, xmm0, [rel f_inv_2p24]; u in [0, 1)
-
-    ; Top-p cutoff filter: if topp < 1.0, filter out tiny-prob tail below (1 - topp)/(vocab)
-    ; and re-scale u by cumulative kept probability, or if topp >= 0.9999 sample full CDF.
-    vmovss  xmm4, [rsp]                 ; topp
-    vmovss  xmm5, [rel f_one]
-    vsubss  xmm5, xmm5, xmm4            ; 1 - topp
-    vucomiss xmm5, [rel f_tiny]
-    jbe     .full_cdf
-
-    ; Find max prob to build an exact top-k/top-p candidate threshold:
-    ; Keep tokens with p >= threshold = max_p * 0.01 (fast nucleus approximation
-    ; that strictly zeroes out all 150k+ near-zero tail tokens in O(V) without sorting!)
-    vmovss  xmm3, [r13]
-    mov     rcx, 1
-.mp_lp:
-    cmp     rcx, r14
-    jae     .mp_done
-    vmaxss  xmm3, xmm3, [r13 + rcx*4]
-    inc     rcx
-    jmp     .mp_lp
-.mp_done:
-    vmulss  xmm3, xmm3, [rel f_min_p]   ; min_p = max_p * 0.05 * (1 - topp) / 0.05 = max_p * (1 - topp)
-    vmulss  xmm3, xmm3, xmm5
-    ; Sum kept probs
-    vxorps  xmm6, xmm6, xmm6
-    xor     ecx, ecx
-.sum_lp:
-    cmp     rcx, r14
-    jae     .sum_done
-    vmovss  xmm7, [r13 + rcx*4]
-    vucomiss xmm7, xmm3
-    jb      .sum_skip
-    vaddss  xmm6, xmm6, xmm7
-.sum_skip:
-    inc     rcx
-    jmp     .sum_lp
-.sum_done:
-    vmulss  xmm0, xmm0, xmm6            ; target = u * kept_sum
-    vxorps  xmm6, xmm6, xmm6
-    xor     eax, eax
-    xor     edx, edx                    ; last valid index
-.cdf_filt:
-    cmp     rax, r14
-    jae     .ret_last
-    vmovss  xmm7, [r13 + rax*4]
-    vucomiss xmm7, xmm3
-    jb      .cf_next
-    mov     rdx, rax
-    vaddss  xmm6, xmm6, xmm7
-    vucomiss xmm6, xmm0
-    jae     .ret_rax
-.cf_next:
-    inc     rax
-    jmp     .cdf_filt
-.ret_last:
-    mov     rax, rdx
-    jmp     .ret_rax
-
-.full_cdf:
-    vxorps  xmm6, xmm6, xmm6
-    xor     eax, eax
-.cdf_lp:
-    cmp     rax, r14
-    jae     .ret_end
-    vaddss  xmm6, xmm6, [r13 + rax*4]
-    vucomiss xmm6, xmm0
-    jae     .ret_rax
-    inc     rax
-    jmp     .cdf_lp
-.ret_end:
-    lea     rax, [r14 - 1]
-.ret_rax:
-    add     rsp, 24
-    pop     r14
-    pop     r13
-    pop     r12
-    pop     rbx
-    ret
-
 section .rodata
 align 32
 i_iota8:     dd 0, 1, 2, 3, 4, 5, 6, 7
@@ -822,9 +675,6 @@ f_exp_c3:    dd 0.1666666716337204
 f_exp_c4:    dd 0.0416666679084301
 f_exp_c5:    dd 0.008333333767950535
 f_exp_c6:    dd 0.0013888889225199819
-f_inv_2p24:  dd 5.960464477539063e-8
-f_tiny:      dd 1.0e-5
-f_min_p:     dd 1.0
 i_127:       dd 127
 i_abs_mask:  dd 0x7FFFFFFF
 i_sign_mask: dd 0x80000000

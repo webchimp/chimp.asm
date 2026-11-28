@@ -1,6 +1,8 @@
 ; ============================================================================
-; constants.inc — Linux x86-64 syscalls, .asmbin header layout, Runtime struct
-; Pure x86-64 NASM assembly (zero libc, zero external dependencies)
+; constants.inc — Linux x86-64 syscalls, tokenizer section layout and the shared
+; g_ctx fields (CTX_*). From llm.asm (alesha-pro, MIT); the .asmbin v1/v2 header and
+; the fixed Qwen3-0.6B chat-token ids of the old engine were removed with it. The
+; .asmbin v3 layout and the CTX3_* fields live in moe/moe_constants.inc.
 ; ============================================================================
 
 ; --- Linux x86-64 syscall numbers ---
@@ -38,36 +40,8 @@
 %define STAT_SIZE           144
 %define STAT_ST_SIZE        48
 
-; --- .asmbin Header Offsets (128 bytes) ---
+; --- .asmbin magic (all versions) ---
 %define ASMBIN_MAGIC        0x4C4D5341  ; "ASML"
-%define ASMBIN_VERSION      1
-%define ASMBIN_VERSION_V2   2
-%define HDR_FLAG_TIED_EMB   1
-%define HDR_FLAG_QK_NORM    2
-%define HDR_FLAG_FP16_SCALES 4
-
-%define HDR_MAGIC           0
-%define HDR_VERSION         4
-%define HDR_DIM             8
-%define HDR_HIDDEN_DIM      12
-%define HDR_N_LAYERS        16
-%define HDR_N_HEADS         20
-%define HDR_N_KV_HEADS      24
-%define HDR_HEAD_DIM        28
-%define HDR_VOCAB_SIZE      32
-%define HDR_MAX_SEQ_LEN     36
-%define HDR_RMS_EPS         40
-%define HDR_ROPE_THETA      44
-%define HDR_EOS_1           48
-%define HDR_EOS_2           52
-%define HDR_HT_MASK         56
-%define HDR_FLAGS           60
-%define HDR_OFF_TOKENIZER   64
-%define HDR_OFF_EMBED       72
-%define HDR_OFF_LAYERS      80
-%define HDR_LAYER_STRIDE    88
-%define HDR_OFF_FINAL_NORM  96
-%define HDR_FILE_SIZE       104
 
 ; --- Tokenizer Section Header Offsets (relative to base + off_tokenizer) ---
 %define TOKH_OFF_B2T        0
@@ -83,24 +57,11 @@
 %define HT_SHIFT            45          ; 64 - 19 (524,288 slots)
 %define FIB_MULT_64         0x9E3779B97F4A7C15
 
-; --- Qwen3 Chat Template Special Token IDs ---
-%define TOK_ENDOFTEXT       151643
-%define TOK_IM_START        151644
-%define TOK_IM_END          151645
-%define TOK_THINK_START     151667
-%define TOK_THINK_END       151668
-%define TOK_USER            872
-%define TOK_ASSISTANT       77091
-%define TOK_NL              198
-%define TOK_NL2             271
-
 ; --- Limits ---
 %define MAX_THREADS         64
 %define WORKER_STACK_SIZE   65536
-%define MAX_PROMPT_TOKENS   8192
-%define MAX_GEN_TOKENS      8192
 
-; --- Runtime Context Struct (g_ctx, 256 bytes in .bss) ---
+; --- Runtime Context Struct (g_ctx; moe/moe_constants.inc adds CTX3_* after CTX_SIZE) ---
 %define CTX_MMAP_BASE       0
 %define CTX_MMAP_SIZE       8
 %define CTX_ARENA_BASE      16
@@ -151,7 +112,7 @@
 %define CTX_BUF_V_CACHE     336
 %define CTX_BUF_PROMPT      344
 %define CTX_BUF_GEN         352
-%define CTX_BUF_PROBS       360
-%define CTX_FP16_SCALES     368         ; uint32: 0 = v1 fp32 scales, 1 = v2 fp16 scales
-%define CTX_SCALE_SHIFT     372         ; uint32: 3 = fp32 (K>>3), 4 = fp16 (K>>4)
+%define CTX_BUF_PROBS       360         ; f32 probs + u32 ids (sample_logits)
+%define CTX_FP16_SCALES     368         ; unused (old Q8_0 engine), kept for the layout
+%define CTX_SCALE_SHIFT     372         ; unused (old Q8_0 engine), kept for the layout
 %define CTX_SIZE            384

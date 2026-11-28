@@ -1,4 +1,4 @@
-"""Tokenizer blob for .asmbin files (copied from scripts/export_weights.py) plus Python
+"""Tokenizer blob for .asmbin files (from scripts/export_weights.py of llm.asm) plus Python
 re-implementations of the engine tokenizer used as test oracles: the greedy lowest-rank BPE of
 shared/tokenizer.asm (encode_like_asm) and the Qwen2 pre-tokenizer of moe/pretok.asm (encode_qwen)."""
 import json

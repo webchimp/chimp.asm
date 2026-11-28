@@ -68,14 +68,12 @@ Todas las dimensiones K (2048, 4096, 768) son múltiplos de 256, el tamaño de s
 
 ```
 llm-asm-moe/
-├── shared/                 # del repo original, sin cambios (también los usa el motor de referencia)
-│   ├── syscalls.asm        # se enlaza en asm-moe
-│   ├── tokenizer.asm       # se enlaza (mismo BPE de Qwen3)
-│   ├── math.asm            # se enlaza: RMSNorm, softmax, SiLU, RoPE, argmax
-│   ├── matmul.asm          # se enlaza: dot_f32_avx2, saxpy_f32_avx2
-│   ├── transformer.asm     # solo motor de referencia (define su propio g_ctx)
-│   ├── threads.asm         # solo motor de referencia (pool para Q8_0)
-│   └── constants.inc       # sin cambios (lo v3 va en moe/moe_constants.inc)
+├── shared/                 # del repo original (llm.asm), sin el código del motor Q8_0
+│   ├── syscalls.asm        # syscalls, cadenas, números
+│   ├── tokenizer.asm       # BPE de merges (por fragmento) y salida de tokens
+│   ├── math.asm            # RMSNorm, softmax, SiLU, RoPE, argmax
+│   ├── matmul.asm          # dot_f32_avx2, saxpy_f32_avx2
+│   └── constants.inc       # syscalls, tokenizador, campos CTX_* de g_ctx
 ├── moe/                    # nuevo
 │   ├── moe_constants.inc   # encabezado v3, descriptores, g_ctx extra, trabajos, dump
 │   ├── kquants.asm         # Q8_K, Q4_K, Q6_K (AVX2)
@@ -85,8 +83,13 @@ llm-asm-moe/
 │   ├── pool.asm            # pool clone + futex para trabajos (adaptado de threads.asm)
 │   ├── forward.asm         # forward de un token
 │   ├── dump.asm            # --dump (nivel 2)
-│   ├── model.asm           # cargador .asmbin v3 + arena
-│   └── main.asm            # CLI y chat
+│   ├── model.asm           # cargador .asmbin v3 + arena + pre-carga (madvise)
+│   ├── pretok.asm          # pre-tokenizador qwen2 + BPE por fragmento (tok_encode)
+│   ├── unicode_ranges.inc  # clases Unicode (generado por tools/gen_unicode_ranges.py)
+│   ├── sample.asm          # greedy, temperatura + top-p, xorshift64*
+│   ├── session.asm         # sesión sobre la caché KV: alimentar tokens y generar
+│   ├── chat.asm            # plantilla de chat de Qwen3 y el ciclo de --chat
+│   └── main.asm            # CLI: validación, -p, --info, --tokenize
 ├── tests/
 │   ├── test_kernels.asm    # binario de prueba de kernels, enrutador y trabajos
 │   └── tools/              # pruebas pytest (niveles 1 y 2, CLI, determinismo)
@@ -97,17 +100,18 @@ llm-asm-moe/
 │   ├── moe_dump.py         # formato de --dump
 │   ├── bench_moe.py        # tok/s de asm-moe
 │   ├── bench_kernels.py    # Gpesos/s por kernel
-│   └── compare.py          # nivel 3 contra llama.cpp (plan 3)
+│   ├── gen_unicode_ranges.py # genera moe/unicode_ranges.inc
+│   ├── llama_cpp.py        # llama-tokenize y llama-server (nivel 3)
+│   └── compare.py          # nivel 3 y benchmark contra llama.cpp
 ├── Makefile
 └── docs/superpowers/specs/ # este documento
 ```
 
-Se eliminaron del fork `02-baremetal-os/`, `03-minigpt-train/` y `04-ring1-kernel-surgeon/`. El
-motor de referencia (`01-qwen3-inference/`, con `FAST_Q8` y los kernels Q8_0) se conserva y sigue
-compilando hasta el plan 3. `asm-moe` enlaza de `shared/` solo `syscalls`, `tokenizer`, `math` y
-`matmul`; la atención (`gqa_attn_range`) se copió a `moe/attn.asm` y el pool se reescribió en
-`moe/pool.asm`, porque `transformer.asm` define su propio `g_ctx` y `threads.asm` depende de los
-kernels Q8_0.
+Se eliminaron del fork `02-baremetal-os/`, `03-minigpt-train/` y `04-ring1-kernel-surgeon/`, y en
+el plan 3 el motor de referencia (`01-qwen3-inference/`, `FAST_Q8`, los kernels Q8_0,
+`shared/transformer.asm`, `shared/threads.asm`, `scripts/` y `assets/`). La atención
+(`gqa_attn_range`) se había copiado a `moe/attn.asm` y el pool se reescribió en `moe/pool.asm`;
+de `shared/` quedan `syscalls`, `tokenizer`, `math` y `matmul`, que `asm-moe` enlaza.
 
 **Ubicación:**
 - El código vive en `D:\Work\llm-asm-moe` (Windows) y se compila desde WSL vía `/mnt/d/...`.
