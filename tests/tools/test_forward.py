@@ -138,3 +138,17 @@ def test_bad_numbers(fwd, flag, value):
     s, path, m, table = fwd
     q = subprocess.run([BIN, "-m", path, "-p", PROMPT, flag, value], capture_output=True)
     assert q.returncode == 1 and "uso:" in q.stderr.decode()
+
+
+@pytest.mark.parametrize("threads", [2, 3, 5, 8, 12])
+def test_threads_bit_identical(fwd, run6, tmp_path, threads):
+    """Spec 10, determinism: same stdout and byte-identical dump for any thread count."""
+    s, path, m, table = fwd
+    p1, d1 = run6
+    dump = tmp_path / f"t{threads}.dump"
+    q = gen(path, n=6, threads=threads, dump=dump)
+    assert q.returncode == 0, q.stderr.decode()
+    assert q.stdout == p1.stdout
+    one = tmp_path / "t1.dump"
+    assert gen(path, n=6, threads=1, dump=one).returncode == 0
+    assert dump.read_bytes() == one.read_bytes()

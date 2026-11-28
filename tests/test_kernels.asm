@@ -23,6 +23,7 @@ extern job_run_range
 extern pool_init
 extern pool_run
 extern pool_shutdown
+extern pool_size
 
 %define IN_MAX  (96 * 1024 * 1024)
 %define OUT_MAX (16 * 1024 * 1024)
@@ -92,6 +93,8 @@ _start:
     je      .op_router
     cmp     eax, 7
     je      .op_job
+    cmp     eax, 8
+    je      .op_pool
     mov     edi, 1
     call    sys_exit_group
 
@@ -284,6 +287,16 @@ _start:
     call    pool_shutdown
 .js_out:
     lea     rdx, [r12 * 4]
+    jmp     .write
+
+; op 8: pool size. type = threads requested; output: u64 threads the pool runs with.
+.op_pool:
+    mov     rdi, r12
+    call    pool_init
+    call    pool_size
+    mov     [rel outbuf], rax
+    call    pool_shutdown
+    mov     edx, 8
     jmp     .write
 
 .write:

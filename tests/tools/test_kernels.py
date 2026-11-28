@@ -12,7 +12,7 @@ from kquants_ref import (dequant_q8_k, quantize_q8_k_ref, random_q4_k_rows,
                          random_q6_k_rows, row_bytes)
 
 BIN = os.path.join(REPO, "build", "test_kernels")
-OP_QUANT, OP_DQ4, OP_MATMUL, OP_GEMV, OP_RANGE, OP_ROUTER, OP_JOB = 1, 2, 3, 4, 5, 6, 7
+OP_QUANT, OP_DQ4, OP_MATMUL, OP_GEMV, OP_RANGE, OP_ROUTER, OP_JOB, OP_POOL = 1, 2, 3, 4, 5, 6, 7, 8
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -245,8 +245,14 @@ def test_job_run_range(g0, g1):
         assert_close(out[g0:g1], ref[g0:g1], scale[g0:g1])
 
 
-@pytest.mark.parametrize("threads", [1])
+@pytest.mark.parametrize("threads", [1, 2, 3, 8, 13, 64])
 def test_job_pool_matches_serial(threads):
     payload, _, _ = job_payload(0, JOB_TOTAL)
     serial = run_op(OP_JOB, 0, 0, len(JOB_SEGS), payload)
     assert run_op(OP_JOB, threads, 0, len(JOB_SEGS), payload) == serial
+
+
+@pytest.mark.parametrize("n,expect", [(1, 1), (2, 2), (8, 8), (64, 64), (65, 64), (0, 1)])
+def test_pool_size(n, expect):
+    out = run_op(OP_POOL, n, 0, 0, b"")
+    assert struct.unpack("<Q", out)[0] == expect
