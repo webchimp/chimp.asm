@@ -17,7 +17,7 @@ from export_gguf import export
 BIN = os.path.join(REPO, "build", "asm-moe")
 PROMPT = "hello hell"                     # tokens 259, 32, 258
 PROMPT_TOKENS = [259, 32, 258]
-MODE = dict(attn=True, moe=False)         # blocks the engine implements so far
+MODE = dict(attn=True, moe=True)        # blocks the engine implements so far
 
 
 @pytest.fixture(scope="module")

@@ -21,6 +21,10 @@ extern vec_add_avx2
 extern qk_norm_rope
 extern kv_store
 extern job_add_attn
+extern silu_mul_avx2
+extern saxpy_f32_avx2
+extern gemv_f32_range
+extern router_topk
 extern dump_token_begin
 extern dump_write
 
@@ -149,7 +153,117 @@ moe_forward:
     shl     rsi, 2
     call    dump_write                  ; x_att
 
-    ; ---- MoE: identity until Task 7 (CTX3_BUF_SEL stays zero) ----
+    ; ---- MoE ----
+    mov     rdi, [rbx + CTX_BUF_XB]
+    mov     rsi, [rbx + CTX_BUF_X]
+    TENSOR_PTR T_FFN_NORM, rdx
+    mov     rcx, [rbx + CTX_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+
+    TENSOR_PTR T_FFN_GATE_INP, rdi
+    mov     rsi, [rbx + CTX_BUF_XB]
+    mov     rdx, [rbx + CTX3_BUF_ROUTER]
+    mov     rcx, [rbx + CTX_DIM]
+    xor     r8d, r8d
+    mov     r9, [rbx + CTX3_N_EXPERTS]
+    call    gemv_f32_range              ; router logits (F32 weights, f32 xb)
+    mov     rdi, [rbx + CTX3_BUF_ROUTER]
+    mov     rsi, [rbx + CTX3_N_EXPERTS]
+    mov     rdx, [rbx + CTX3_N_EXP_USED]
+    mov     rcx, [rbx + CTX3_BUF_SEL]
+    lea     r8, [rcx + rdx * 4]         ; w right after idx
+    mov     r9, [rbx + CTX3_FLAGS]
+    and     r9, H3_FLAG_NORM_TOPK_PROB
+    call    router_topk
+
+    mov     rdi, [rbx + CTX_BUF_XB]
+    mov     rsi, [rbx + CTX3_BUF_XQ8]
+    mov     rdx, [rbx + CTX_DIM]
+    call    quantize_q8_k
+
+    ; job 4: gate and up of every chosen expert; slot i writes
+    ; GU[i][0][0..ff) = gate, GU[i][1][0..ff) = up
+    mov     rdi, r12
+    call    job_reset
+    xor     r13d, r13d                  ; slot i
+.gu_lp:
+    mov     rax, [rbx + CTX3_BUF_SEL]
+    mov     ebp, [rax + r13 * 4]        ; expert e
+    mov     r14, r13
+    imul    r14, [rbx + CTX3_EXPERT_FF]
+    shl     r14, 3
+    add     r14, [rbx + CTX3_BUF_GU]    ; &GU[i][0]
+    ADD_KQ  T_FFN_GATE_EXPS, rbp, [rbx + CTX3_EXPERT_FF], [rbx + CTX3_BUF_XQ8], r14
+    mov     r9, [rbx + CTX3_EXPERT_FF]
+    lea     r9, [r14 + r9 * 4]          ; &GU[i][1]
+    ADD_KQ  T_FFN_UP_EXPS, rbp, [rbx + CTX3_EXPERT_FF], [rbx + CTX3_BUF_XQ8], r9
+    inc     r13
+    cmp     r13, [rbx + CTX3_N_EXP_USED]
+    jb      .gu_lp
+    mov     rdi, r12
+    call    pool_run                    ; 2 * n_used * ff rows
+
+    ; h_i = SiLU(gate_i) * up_i, then Q8_K into its own HQ slot
+    xor     r13d, r13d
+.h_lp:
+    mov     r14, r13
+    imul    r14, [rbx + CTX3_EXPERT_FF]
+    shl     r14, 3
+    add     r14, [rbx + CTX3_BUF_GU]
+    mov     rdi, r14
+    mov     rsi, [rbx + CTX3_EXPERT_FF]
+    lea     rsi, [r14 + rsi * 4]
+    mov     rdx, [rbx + CTX3_EXPERT_FF]
+    call    silu_mul_avx2
+    mov     rdi, r14
+    mov     rsi, r13
+    imul    rsi, [rbx + CTX3_HQ_STRIDE]
+    add     rsi, [rbx + CTX3_BUF_HQ]
+    mov     rdx, [rbx + CTX3_EXPERT_FF]
+    call    quantize_q8_k
+    inc     r13
+    cmp     r13, [rbx + CTX3_N_EXP_USED]
+    jb      .h_lp
+
+    ; job 5: down of every chosen expert, y_i = Y[i][0..dim)
+    mov     rdi, r12
+    call    job_reset
+    xor     r13d, r13d
+.down_lp:
+    mov     rax, [rbx + CTX3_BUF_SEL]
+    mov     ebp, [rax + r13 * 4]
+    mov     r14, r13
+    imul    r14, [rbx + CTX3_HQ_STRIDE]
+    add     r14, [rbx + CTX3_BUF_HQ]    ; hq_i
+    mov     r9, r13
+    imul    r9, [rbx + CTX_DIM]
+    shl     r9, 2
+    add     r9, [rbx + CTX3_BUF_Y]      ; y_i
+    ADD_KQ  T_FFN_DOWN_EXPS, rbp, [rbx + CTX_DIM], r14, r9
+    inc     r13
+    cmp     r13, [rbx + CTX3_N_EXP_USED]
+    jb      .down_lp
+    mov     rdi, r12
+    call    pool_run                    ; n_used * dim rows
+
+    ; x += sum_i w_i * y_i, in slot order
+    xor     r13d, r13d
+.acc_lp:
+    mov     rdi, [rbx + CTX_BUF_X]
+    mov     rsi, r13
+    imul    rsi, [rbx + CTX_DIM]
+    shl     rsi, 2
+    add     rsi, [rbx + CTX3_BUF_Y]
+    mov     rdx, [rbx + CTX_DIM]
+    mov     rax, [rbx + CTX3_BUF_SEL]
+    mov     rcx, [rbx + CTX3_N_EXP_USED]
+    lea     rax, [rax + rcx * 4]        ; w
+    vmovss  xmm0, [rax + r13 * 4]
+    call    saxpy_f32_avx2
+    inc     r13
+    cmp     r13, [rbx + CTX3_N_EXP_USED]
+    jb      .acc_lp
 
     mov     rdi, [rbx + CTX3_BUF_SEL]
     mov     rsi, [rbx + CTX3_N_EXP_USED]
