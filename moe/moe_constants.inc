@@ -112,7 +112,11 @@
 %define EXIT_HEADER         4
 %define EXIT_MMAP           5
 
-%define MAP_POPULATE        0x8000
+%define SYS_madvise         28
+%define SYS_sched_getaffinity 204
+%define MADV_WILLNEED       3
+%define MADV_POPULATE_READ  22          ; Linux >= 5.14: pre-fault like MAP_POPULATE
+%define EINVAL              22
 
 ; --- Segment jobs (moe/jobs.asm, moe/pool.asm; spec section 7) ---
 ; A job is a list of segments; its rows are numbered globally in segment order and

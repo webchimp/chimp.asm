@@ -5,6 +5,8 @@
 ;                 merge table, and for every tensor its alignment, type, row_bytes
 ;                 and full extent (rows x row_bytes, all experts) inside the file.
 ;   model3_alloc: one anonymous arena with the activations and the KV cache.
+;   model3_populate: pre-faults the mapped weights once the CLI has validated
+;                 everything (madvise MADV_POPULATE_READ).
 ; ============================================================================
 
 bits 64
@@ -24,6 +26,7 @@ section .text
 global g_ctx
 global model3_init
 global model3_alloc
+global model3_populate
 
 %define SLOT_TAB    (STAT_SIZE + 8)     ; 12 x {u64 K, u64 rows} on the stack
 %define INIT_FRAME  (STAT_SIZE + 8 + TT_N_PER_LAYER * 16)
@@ -110,8 +113,9 @@ global model3_alloc
 %endmacro
 
 ; ----------------------------------------------------------------------------
-; int64 model3_init(const char *path, uint64 flags)
-; rdi = path, rsi = flags (bit 0: MAP_POPULATE)
+; int64 model3_init(const char *path)
+; rdi = path. Maps the file without MAP_POPULATE (cheap: the CLI validates its
+; arguments and the prompt first; model3_populate pre-faults the weights later).
 ; Returns 0, ERR_OPEN, ERR_HEADER or ERR_MMAP. On ERR_HEADER the file is unmapped
 ; and g_ctx is all zeros.
 ; ----------------------------------------------------------------------------
@@ -125,7 +129,6 @@ model3_init:
     sub     rsp, INIT_FRAME             ; 48 + 344 + 8 (ret) = 400 = 16 * 25
 
     lea     rbx, [rel g_ctx]
-    mov     r12, rsi                    ; flags
 
     call    sys_openat_ro               ; rdi = path
     test    rax, rax
@@ -141,15 +144,11 @@ model3_init:
     cmp     r14, H3_SIZE
     jb      .err_hdr_close
 
-    ; mmap(NULL, size, PROT_READ, MAP_PRIVATE [| MAP_POPULATE], fd, 0)
+    ; mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0)
     xor     edi, edi
     mov     rsi, r14
     mov     edx, PROT_READ
     mov     r10d, MAP_PRIVATE
-    test    r12, 1
-    jz      .map
-    or      r10d, MAP_POPULATE
-.map:
     mov     r8, r13
     xor     r9d, r9d
     mov     eax, SYS_mmap
@@ -169,6 +168,9 @@ model3_init:
     jne     .bad
     mov     [rbx + CTX3_FILE_VER], rax
     cmp     [r15 + H3_FILE_SIZE], r14
+    jne     .bad
+    ; the engine always applies QK-Norm and renormalizes the top-k router weights
+    cmp     dword [r15 + H3_FLAGS], H3_FLAG_QK_NORM | H3_FLAG_NORM_TOPK_PROB
     jne     .bad
 
     mov     [rbx + CTX_MMAP_BASE], r15
@@ -250,6 +252,43 @@ model3_init:
     TOK_SUB TOKH_OFF_BYTES, r10, CTX_TOK_BYTES_PTR
     mov     r10d, TOK_HT_SLOTS * TOK_HT_ENTRY
     TOK_SUB TOKH_OFF_HT, r10, CTX_HT_PTR
+
+    ; --- tokenizer contents: every id < vocab, offsets start at 0 and never decrease ---
+    mov     r10, [rbx + CTX_VOCAB_SIZE]
+    mov     rsi, [rbx + CTX_B2T_PTR]
+    xor     ecx, ecx
+.b2t_lp:
+    cmp     [rsi + rcx * 4], r10d
+    jae     .bad
+    inc     ecx
+    cmp     ecx, 256
+    jb      .b2t_lp
+    mov     rsi, [rbx + CTX_TOK_OFFS_PTR]
+    cmp     dword [rsi], 0
+    jne     .bad
+    xor     ecx, ecx
+.off_lp:
+    mov     eax, [rsi + rcx * 4]
+    cmp     eax, [rsi + rcx * 4 + 4]
+    ja      .bad
+    inc     rcx
+    cmp     rcx, r10
+    jb      .off_lp
+    mov     rsi, [rbx + CTX_HT_PTR]
+    mov     ecx, TOK_HT_SLOTS
+.ht_lp:
+    cmp     dword [rsi + HT_RANK], HT_EMPTY_RANK
+    je      .ht_next
+    cmp     [rsi + HT_MERGED], r10d
+    jae     .bad
+    cmp     [rsi + HT_KEY], r10d        ; low half: right token of the pair
+    jae     .bad
+    cmp     [rsi + HT_KEY + 4], r10d    ; high half: left token
+    jae     .bad
+.ht_next:
+    add     rsi, TOK_HT_ENTRY
+    dec     ecx
+    jnz     .ht_lp
 
     ; --- global tensors: token_embd Q4_K and output Q6_K (vocab x dim), output_norm F32 ---
     mov     r10, [rbx + CTX_DIM]
@@ -403,7 +442,8 @@ model3_init:
 ; successful model3_init. Sets CTX_MAX_SEQ, maps one anonymous arena with every
 ; activation buffer and the KV cache (f32 [layer][kv_head][pos][head_dim]), fills
 ; the CTX_BUF_* / CTX3_BUF_* pointers, the strides, CTX3_ATT_PACK and the RoPE
-; inverse frequencies, and sets CTX3_DUMP_FD = -1. Returns 0 or ERR_MMAP.
+; inverse frequencies, and sets CTX3_DUMP_FD = -1. CTX_BUF_PROBS gets 2 * vocab
+; floats (probabilities + candidate ids of sample_logits). Returns 0 or ERR_MMAP.
 ; ----------------------------------------------------------------------------
 model3_alloc:
     push    rbx
@@ -436,6 +476,8 @@ model3_alloc:
     mov     rax, [rbx + CTX_VOCAB_SIZE]
     shl     rax, 2
     ALLOC   CTX_BUF_LOGITS, rax
+    shl     rax, 1                      ; sample_logits: f32 probs[vocab] + u32 idx[vocab]
+    ALLOC   CTX_BUF_PROBS, rax
     mov     rax, [rbx + CTX_HEAD_DIM]
     shl     rax, 2                      ; head_dim / 2 doubles
     ALLOC   CTX_BUF_INV_FREQ, rax
@@ -526,6 +568,34 @@ model3_alloc:
     pop     rbx
     ret
 
+; ----------------------------------------------------------------------------
+; int64 model3_populate(void)
+; Pre-faults the whole model mapping with madvise(MADV_POPULATE_READ), the madvise
+; form of MAP_POPULATE (spec section 8), so generation does not page-fault on cold
+; experts. Kernels without it (EINVAL, Linux < 5.14) fall back to MADV_WILLNEED.
+; Call after a successful model3_init. Returns 0 or ERR_MMAP.
+; ----------------------------------------------------------------------------
+model3_populate:
+    lea     rax, [rel g_ctx]
+    mov     rdi, [rax + CTX_MMAP_BASE]
+    mov     rsi, [rax + CTX_MMAP_SIZE]
+    mov     edx, MADV_POPULATE_READ
+    mov     eax, SYS_madvise
+    syscall                             ; keeps rdi, rsi
+    cmp     rax, -EINVAL
+    jne     .chk
+    mov     edx, MADV_WILLNEED
+    mov     eax, SYS_madvise
+    syscall
+    xor     eax, eax
+    ret
+.chk:
+    test    rax, rax
+    jz      .ret
+    mov     rax, ERR_MMAP
+.ret:
+    ret
+
 section .rodata
 ; Allowed types per tensor-table slot (bit 1 = F32, 2 = Q4_K, 4 = Q6_K), spec section 2:
 ; norms and router F32; attn_v and ffn_down_exps Q4_K or Q6_K; other matrices Q4_K.
@@ -534,7 +604,7 @@ align 2
 ; g_ctx fields that model3_alloc fills with arena offsets (relocated to pointers)
 alloc_fields:
     dw CTX_BUF_X, CTX_BUF_XB, CTX_BUF_Q, CTX_BUF_ATT_OUT, CTX_BUF_K, CTX_BUF_V
-    dw CTX_BUF_ATT_SCR, CTX_BUF_LOGITS, CTX_BUF_INV_FREQ, CTX_BUF_COS, CTX_BUF_SIN
+    dw CTX_BUF_ATT_SCR, CTX_BUF_LOGITS, CTX_BUF_PROBS, CTX_BUF_INV_FREQ, CTX_BUF_COS, CTX_BUF_SIN
     dw CTX3_BUF_XQ8, CTX3_BUF_ROUTER, CTX3_BUF_SEL, CTX3_BUF_GU, CTX3_BUF_HQ
     dw CTX3_BUF_Y, CTX3_BUF_JOB, CTX_BUF_K_CACHE, CTX_BUF_V_CACHE
     dw 0

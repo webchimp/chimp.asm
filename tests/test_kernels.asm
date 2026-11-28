@@ -25,6 +25,7 @@ extern pool_run
 extern pool_shutdown
 extern pool_size
 extern sys_clock_ns
+extern g_ctx
 
 %define IN_MAX  (96 * 1024 * 1024)
 %define OUT_MAX (16 * 1024 * 1024)
@@ -65,6 +66,9 @@ read_all:
 
 _start:
     and     rsp, -16
+    ; op 7 builds descriptors with absolute addresses: job_add_kq adds CTX_MMAP_BASE
+    lea     rax, [rel g_ctx]
+    mov     qword [rax + CTX_MMAP_BASE], 0
     lea     rdi, [rel inbuf]
     mov     rsi, IN_MAX
     call    read_all
@@ -235,7 +239,7 @@ _start:
     mov     rsi, [rel j_xq]
     mov     rdx, r13
     call    quantize_q8_k
-    ; descriptor with an absolute offset: CTX_MMAP_BASE is 0 in this binary
+    ; descriptor with an absolute offset: _start set CTX_MMAP_BASE = 0
     lea     rax, [rbx + 16 + r13 * 4]
     mov     [rel j_desc + TD_OFFSET], rax
     mov     eax, [rbx]

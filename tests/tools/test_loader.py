@@ -134,7 +134,19 @@ def bad_cases(path):
     k_off, k_type, k_rb = table[0][asmbin.LAYER_TENSORS.index("attn_k")]
     last_off = table[L - 1][asmbin.LAYER_TENSORS.index("ffn_down_exps")][0]
     tok = h["off_tokenizer"]
+    rel_b2t, rel_offs, _, rel_ht = struct.unpack_from("<4Q", buf, tok)
+    b2t, offs, ht = tok + rel_b2t, tok + rel_offs, tok + rel_ht
+    slot = next(i for i in range(1 << 19)
+                if struct.unpack_from("<I", buf, ht + 16 * i + 12)[0] != 0xFFFFFFFF)   # first merge
+    off2 = struct.unpack_from("<I", buf, offs + 8)[0]
     return {
+        "flags_qk_only": [(68, "I", 1)],
+        "b2t_out_of_vocab": [(b2t + 4 * 65, "I", h["vocab_size"])],
+        "offsets_not_0": [(offs, "I", 1)],
+        "offsets_decrease": [(offs + 4, "I", off2 + 1)],
+        "ht_merged_out_of_vocab": [(ht + 16 * slot + 8, "I", h["vocab_size"])],
+        "ht_left_out_of_vocab": [(ht + 16 * slot + 4, "I", h["vocab_size"])],
+        "ht_right_out_of_vocab": [(ht + 16 * slot, "I", h["vocab_size"])],
         "ht_mask": [(64, "I", 1023)],
         "n_heads_0": [(16, "I", 0)],
         "n_kv_heads_0": [(20, "I", 0)],
@@ -163,7 +175,8 @@ def bad_cases(path):
     }
 
 
-CASES = ["ht_mask", "n_heads_0", "n_kv_heads_0", "head_dim_0", "kv_gt_heads", "expert_ff_0",
+CASES = ["flags_qk_only", "b2t_out_of_vocab", "offsets_not_0", "offsets_decrease",
+         "ht_merged_out_of_vocab", "ht_left_out_of_vocab", "ht_right_out_of_vocab", "ht_mask", "n_heads_0", "n_kv_heads_0", "head_dim_0", "kv_gt_heads", "expert_ff_0",
          "used_gt_experts", "eos_out_of_vocab", "embd_type_q6k", "output_type_q4k",
          "f32_slot_quant", "q_slot_q6k", "row_bytes", "misaligned", "extent", "ht_outside",
          "dim_not_256", "head_dim_48", "max_seq_0", "eos2_out_of_vocab", "vocab_0"]

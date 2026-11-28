@@ -12,6 +12,7 @@ default rel
 extern g_ctx
 extern model3_init
 extern model3_alloc
+extern model3_populate
 extern moe_forward
 extern pool_init
 extern pool_shutdown
@@ -117,12 +118,7 @@ _start:
     mov     rdi, [rel opt_model]
     test    rdi, rdi
     jz      .usage
-    xor     esi, esi                    ; --info / --tokenize: no MAP_POPULATE
-    cmp     qword [rel opt_prompt], 0
-    je      .load
-    mov     esi, 1                      ; generation: MAP_POPULATE (spec section 8)
-.load:
-    call    model3_init
+    call    model3_init                 ; no MAP_POPULATE: generate pre-faults later
     test    rax, rax
     jz      .loaded
     mov     rdi, rax
@@ -307,6 +303,12 @@ generate:
     mov     edx, EXIT_USAGE
     call    fail
 .fits:
+    call    model3_populate             ; all validated: now read the 18.6 GB
+    test    rax, rax
+    jz      .populated
+    mov     rdi, rax
+    call    report_load_error
+.populated:
     xor     r13d, r13d                  ; pos
 .prefill:
     lea     rax, [rel tok_buf]
