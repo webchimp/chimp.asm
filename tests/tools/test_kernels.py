@@ -67,6 +67,16 @@ def test_matmul_q4_k(k, nrows):
     assert_close(out, ref, scale)
 
 
+@pytest.mark.parametrize("k,nrows", [(256, 1), (768, 37), (2048, 64), (4096, 5)])
+def test_matmul_q6_k(k, nrows):
+    rng = np.random.default_rng(300 + k)
+    x = rng.normal(0, 1, size=k).astype(np.float32)
+    w = random_q6_k_rows(rng, nrows, k)
+    out = np.frombuffer(run_op(OP_MATMUL, QT.Q6_K, k, nrows, x.tobytes() + w), dtype=np.float32)
+    ref, scale = ref_matmul(w, QT.Q6_K, k, nrows, x)
+    assert_close(out, ref, scale)
+
+
 def test_matmul_unknown_type_is_nan():
     k, nrows = 256, 3
     x = np.ones(k, dtype=np.float32)

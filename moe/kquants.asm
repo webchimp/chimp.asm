@@ -302,8 +302,115 @@ dot_q4_k_q8_k:
     vzeroupper
     ret
 
+; Build ymm%1 = [8 x int16 scales[%3]] (low lane) | [8 x int16 scales[%3+1]] (high lane)
+; from the signed int8 scales at r11. Clobbers eax and xmm%2.
+%macro Q6K_SCALE_PAIR 3
+    movsx   eax, byte [r11 + %3]
+    vmovd   xmm%1, eax
+    vpbroadcastw xmm%1, xmm%1
+    movsx   eax, byte [r11 + %3 + 1]
+    vmovd   xmm%2, eax
+    vpbroadcastw xmm%2, xmm%2
+    vinserti128 ymm%1, ymm%1, xmm%2, 1
+%endmacro
+
+; ----------------------------------------------------------------------------
+; float dot_q6_k_q8_k(const void *w, const void *xq, uint64 K) -> xmm0
+; rdi = Q6_K row, rsi = Q8_K activations, rdx = K
+; q6 in 0..63; the "-32" offset is applied as 32 * sum_k sc[k] * bsums[k].
+; Sub-block k (16 values) uses scales[k]; each ymm of 32 values spans two of them.
+; ----------------------------------------------------------------------------
 dot_q6_k_q8_k:
-    vmovss  xmm0, [rel f_nan]
+    shr     rdx, 8
+    vxorps  ymm14, ymm14, ymm14         ; acc
+    test    rdx, rdx
+    jz      .fin
+    vpbroadcastb ymm15, [rel b_0f]
+    vpbroadcastb ymm13, [rel b_03]
+    vpbroadcastb ymm12, [rel b_0c]
+    vpbroadcastb ymm11, [rel b_30]
+    vpbroadcastb ymm10, [rel b_c0]
+.blk:
+    movzx   eax, word [rdi + 208]
+    vmovd   xmm0, eax
+    vcvtph2ps xmm0, xmm0
+    vmulss  xmm0, xmm0, [rsi]           ; d = f16(x.d) * dy
+    vbroadcastss ymm0, xmm0
+
+    ; sumi = -32 * sum_k sc[k] * bsums[k]
+    vpmovsxbw ymm1, [rdi + 192]         ; 16 scales -> int16
+    vpmaddwd ymm1, ymm1, [rsi + Q8K_BSUMS]
+    vpslld  ymm1, ymm1, 5
+    vpxor   ymm9, ymm9, ymm9
+    vpsubd  ymm9, ymm9, ymm1
+
+    mov     r8, rdi                     ; ql
+    lea     r10, [rdi + 128]            ; qh
+    lea     r11, [rdi + 192]            ; scales
+    lea     r9, [rsi + Q8K_QS]          ; q8
+    xor     ecx, ecx                    ; half n = 0, 1 (128 values each)
+.half:
+    vmovdqu ymm3, [r8]                  ; ql[0..31]
+    vmovdqu ymm4, [r8 + 32]             ; ql[32..63]
+    vmovdqu ymm5, [r10]                 ; qh[0..31]
+
+    vpand   ymm6, ymm5, ymm13           ; q6_0 = (ql0 & 15) | ((qh & 0x03) << 4)
+    vpsllw  ymm6, ymm6, 4
+    vpand   ymm7, ymm3, ymm15
+    vpor    ymm6, ymm6, ymm7
+
+    vpand   ymm7, ymm5, ymm12           ; q6_1 = (ql1 & 15) | ((qh & 0x0C) << 2)
+    vpsllw  ymm7, ymm7, 2
+    vpand   ymm8, ymm4, ymm15
+    vpor    ymm7, ymm7, ymm8
+
+    vpsrlw  ymm8, ymm3, 4               ; q6_2 = ((ql0 >> 4) & 15) | (qh & 0x30)
+    vpand   ymm8, ymm8, ymm15
+    vpand   ymm3, ymm5, ymm11
+    vpor    ymm8, ymm8, ymm3
+
+    vpsrlw  ymm4, ymm4, 4               ; q6_3 = ((ql1 >> 4) & 15) | ((qh & 0xC0) >> 2)
+    vpand   ymm4, ymm4, ymm15
+    vpand   ymm5, ymm5, ymm10
+    vpsrlw  ymm5, ymm5, 2
+    vpor    ymm4, ymm4, ymm5
+
+    vpmaddubsw ymm6, ymm6, [r9]         ; values   0..31  of this half
+    vpmaddubsw ymm7, ymm7, [r9 + 32]    ; values  32..63
+    vpmaddubsw ymm8, ymm8, [r9 + 64]    ; values  64..95
+    vpmaddubsw ymm4, ymm4, [r9 + 96]    ; values  96..127
+
+    Q6K_SCALE_PAIR 1, 2, 0
+    vpmaddwd ymm6, ymm6, ymm1
+    vpaddd  ymm9, ymm9, ymm6
+    Q6K_SCALE_PAIR 1, 2, 2
+    vpmaddwd ymm7, ymm7, ymm1
+    vpaddd  ymm9, ymm9, ymm7
+    Q6K_SCALE_PAIR 1, 2, 4
+    vpmaddwd ymm8, ymm8, ymm1
+    vpaddd  ymm9, ymm9, ymm8
+    Q6K_SCALE_PAIR 1, 2, 6
+    vpmaddwd ymm4, ymm4, ymm1
+    vpaddd  ymm9, ymm9, ymm4
+
+    add     r8, 64
+    add     r10, 32
+    add     r11, 8
+    add     r9, 128
+    inc     ecx
+    cmp     ecx, 2
+    jb      .half
+
+    vcvtdq2ps ymm9, ymm9
+    vfmadd231ps ymm14, ymm0, ymm9
+    add     rdi, Q6K_BLOCK_BYTES
+    add     rsi, Q8K_BLOCK_BYTES
+    dec     rdx
+    jnz     .blk
+.fin:
+    HSUM_PS 14, 1
+    vmovaps xmm0, xmm14
+    vzeroupper
     ret
 
 ; ----------------------------------------------------------------------------
