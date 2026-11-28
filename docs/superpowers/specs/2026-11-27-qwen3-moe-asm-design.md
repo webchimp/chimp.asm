@@ -73,8 +73,9 @@ llm-asm-moe/
 │   ├── tokenizer.asm       # sin cambios (mismo BPE de Qwen3)
 │   ├── math.asm            # + top-k para el enrutador
 │   ├── threads.asm         # + trabajos paralelos para K-quants y expertos
-│   └── constants.inc       # + encabezado v3 y tabla de tensores
+│   └── constants.inc       # sin cambios (lo v3 va en moe/moe_constants.inc)
 ├── moe/                    # nuevo
+│   ├── moe_constants.inc   # encabezado v3, descriptores, campos extra de g_ctx
 │   ├── kquants.asm         # Q8_K, Q4_K, Q6_K (AVX2)
 │   ├── router.asm          # enrutador MoE
 │   ├── model.asm           # cargador .asmbin v3 + forward de 48 capas
