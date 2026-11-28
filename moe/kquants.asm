@@ -159,7 +159,8 @@ quantize_q8_k:
     vzeroupper
     ret
 
-; ---- K-quant kernels: dequant_row_q4_k, dot_q4_k_q8_k, dot_q6_k_q8_k, matmul_kq_range, gemv_f32_range ----
+; ---- K-quant kernels: dequant_row_q4_k, dot_q4_k_q8_k, dot_q6_k_q8_k,
+;      matmul_kq_range, gemv_f32_range ----
 dequant_row_q4_k:
     sub     rsp, 24                     ; scales/mins scratch
     shr     rdx, 8
@@ -234,8 +235,7 @@ dot_q4_k_q8_k:
     shr     rdx, 8
     vxorps  ymm14, ymm14, ymm14         ; acc (scale part)
     vxorps  ymm13, ymm13, ymm13         ; acc (min part)
-    test    rdx, rdx
-    jz      .fin
+    jz      .fin                        ; K = 0 (ZF from shr; vxorps keeps flags)
     vpbroadcastb ymm15, [rel b_0f]
     vpbroadcastw ymm12, [rel w_one]
 .blk:
@@ -323,8 +323,7 @@ dot_q4_k_q8_k:
 dot_q6_k_q8_k:
     shr     rdx, 8
     vxorps  ymm14, ymm14, ymm14         ; acc
-    test    rdx, rdx
-    jz      .fin
+    jz      .fin                        ; K = 0 (ZF from shr; vxorps keeps flags)
     vpbroadcastb ymm15, [rel b_0f]
     vpbroadcastb ymm13, [rel b_03]
     vpbroadcastb ymm12, [rel b_0c]

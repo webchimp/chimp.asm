@@ -367,6 +367,9 @@ def main():
     except (ValueError, moe_dump.DumpError) as e:
         print(f"error: {e}", file=sys.stderr)
         sys.exit(EXIT_INPUT)
+    except OSError as e:
+        print(f"error: no se pudo leer {e.filename}: {e.strerror}", file=sys.stderr)
+        sys.exit(EXIT_INPUT)
     print(f"tokens={len(tokens)} capas={dump['n_layers']} estrictos={','.join(strict)}")
     for md, st in stats.items():
         print(f"  {md:6s} cos_min x_att={st['cos_att']:.7f} x_moe={st['cos_moe']:.7f} "

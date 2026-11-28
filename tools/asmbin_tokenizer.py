@@ -8,15 +8,13 @@ from functools import lru_cache
 
 import numpy as np
 
+from asmbin import align64
+
 TOK_HEADER_SIZE = 64
 HT_BITS = 19
 HT_SIZE = 1 << HT_BITS
 HT_MASK = HT_SIZE - 1
 FIB_MULT = 0x9E3779B97F4A7C15
-
-
-def align64(n: int) -> int:
-    return (n + 63) & ~63
 
 
 def bytes_to_unicode():

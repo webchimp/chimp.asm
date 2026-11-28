@@ -140,10 +140,11 @@ def test_real_gguf_rows():
         ref, scale = ref_matmul(w, t.tensor_type, k, 16, x)
         assert_close(out, ref, scale)
         if t.tensor_type == QT.Q4_K:
-            row = w[:rb]
-            dq = np.frombuffer(run_op(OP_DQ4, QT.Q4_K, k, 1, row), dtype=np.float32)
-            dref = dequantize(np.frombuffer(row, np.uint8).reshape(1, -1), QT.Q4_K).reshape(k)
-            assert np.max(np.abs(dq - dref)) <= 1e-6 * np.max(np.abs(dref)), name
+            for i in range(16):                  # every row read, not only the first
+                row = w[i * rb:(i + 1) * rb]
+                dq = np.frombuffer(run_op(OP_DQ4, QT.Q4_K, k, 1, row), dtype=np.float32)
+                dref = dequantize(np.frombuffer(row, np.uint8).reshape(1, -1), QT.Q4_K).reshape(k)
+                assert np.max(np.abs(dq - dref)) <= 1e-6 * np.max(np.abs(dref)), (name, i)
 
 
 def test_quantize_q8_k_ties_and_signs():

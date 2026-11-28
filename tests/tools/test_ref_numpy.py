@@ -339,7 +339,8 @@ def test_main_reports_bad_input(fwd, tmp_path):
     mismatch = str(tmp_path / "mismatch.dump")
     moe_dump.write(mismatch, dump)
     for path, msg in ((str(garbage), "dump demasiado corto"),
-                      (mismatch, "el dump no corresponde al modelo: n_experts")):
+                      (mismatch, "el dump no corresponde al modelo: n_experts"),
+                      (str(tmp_path / "no-existe.dump"), "no se pudo leer")):
         p = subprocess.run([sys.executable, R.__file__, "--gguf", s["gguf"], "--dump", path],
                            capture_output=True, text=True, timeout=120)
         assert p.returncode == R.EXIT_INPUT == 2, p.stderr

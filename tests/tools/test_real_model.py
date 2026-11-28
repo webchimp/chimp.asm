@@ -73,3 +73,11 @@ def test_real_chat_template_matches_gguf():
         extra = {} if think else {"enable_thinking": False}
         got = tmpl.render(messages=[{"role": "user", "content": "Hola"}], add_generation_prompt=True, **extra)
         assert got == llama_cpp.chat_prompt("Hola", think)
+
+
+def test_real_tokenizer_json_matches_gguf():
+    """The converter check (verify_tokenizer, padding ids included) holds for the real files."""
+    from gguf import GGUFReader
+    from asmbin_tokenizer import load_tokenizer_json
+    from export_gguf import verify_tokenizer
+    verify_tokenizer(load_tokenizer_json(real_path("TOKJSON")), GGUFReader(real_path("GGUF")))

@@ -105,3 +105,46 @@ def test_expect_30b_rejects_small_model(tmp_path):
     p = run_export(s["gguf"], s["tokenizer"], str(tmp_path / "x.asmbin"))
     assert p.returncode == 1
     assert "dim=256, se esperaba 2048" in p.stderr
+
+
+class _Field:
+    def __init__(self, value):
+        self.value = value
+
+    def contents(self):
+        return self.value
+
+
+class _Reader:
+    """Just enough of GGUFReader for verify_tokenizer."""
+
+    def __init__(self, tokens, merges):
+        self.f = {"tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": merges}
+
+    def get_field(self, key):
+        return _Field(self.f[key]) if key in self.f else None
+
+
+def test_verify_tokenizer_padding_and_extra_ids():
+    from export_gguf import ExportError, verify_tokenizer
+    tok = {"id_to_piece": {0: "a", 1: "b"}, "merges": ["a b"]}
+    verify_tokenizer(tok, _Reader(["a", "b", "[PAD2]"], ["a b"]))
+    with pytest.raises(ExportError, match="token 2"):
+        verify_tokenizer(tok, _Reader(["a", "b", "c"], ["a b"]))          # id 2 is not padding
+    with pytest.raises(ExportError, match="fuera del vocabulario"):
+        verify_tokenizer({"id_to_piece": {0: "a", 1: "b", 5: "x"}, "merges": ["a b"]},
+                         _Reader(["a", "b"], ["a b"]))
+
+
+def test_failed_export_leaves_no_tmp(tmp_path, monkeypatch):
+    import export_gguf
+    s = synth.make_synthetic(str(tmp_path))
+    out = str(tmp_path / "x.asmbin")
+
+    def boom(*a, **k):
+        raise OSError("disco lleno (simulado)")
+
+    monkeypatch.setattr(export_gguf, "pack_tensor_table", boom)
+    with pytest.raises(OSError, match="simulado"):
+        export_gguf.export(s["gguf"], s["tokenizer"], out, expect="none")
+    assert not os.path.exists(out) and not os.path.exists(out + ".tmp")

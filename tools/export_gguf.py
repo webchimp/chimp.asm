@@ -94,12 +94,17 @@ def check_tensor(t, shape, short_name):
 
 
 def verify_tokenizer(tok, reader):
+    """Every GGUF token equals tokenizer.json; ids that tokenizer.json does not define must be the
+    GGUF padding "[PAD<id>]", and tokenizer.json may not define ids beyond the GGUF vocabulary."""
     gg_tokens = meta(reader, "tokenizer.ggml.tokens")
-    for tid in sorted(tok["id_to_piece"]):
-        piece = tok["id_to_piece"][tid]
-        got = gg_tokens[tid] if tid < len(gg_tokens) else None
+    for tid, got in enumerate(gg_tokens):
+        piece = tok["id_to_piece"].get(tid, f"[PAD{tid}]")
         if got != piece:
             raise ExportError(f"tokenizer.json no coincide con el GGUF en el token {tid}: {piece!r} vs {got!r}")
+    extra = [tid for tid in tok["id_to_piece"] if tid >= len(gg_tokens)]
+    if extra:
+        raise ExportError(f"tokenizer.json define el token {min(extra)}, fuera del vocabulario del GGUF "
+                          f"({len(gg_tokens)} tokens)")
     if list(meta(reader, "tokenizer.ggml.merges")) != tok["merges"]:
         raise ExportError("las merges de tokenizer.json no coinciden con tokenizer.ggml.merges")
 
