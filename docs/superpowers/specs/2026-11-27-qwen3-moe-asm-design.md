@@ -68,34 +68,46 @@ Todas las dimensiones K (2048, 4096, 768) son múltiplos de 256, el tamaño de s
 
 ```
 llm-asm-moe/
-├── shared/                 # del repo original
-│   ├── syscalls.asm        # sin cambios
-│   ├── tokenizer.asm       # sin cambios (mismo BPE de Qwen3)
-│   ├── math.asm            # + top-k para el enrutador
-│   ├── threads.asm         # + trabajos paralelos para K-quants y expertos
+├── shared/                 # del repo original, sin cambios (también los usa el motor de referencia)
+│   ├── syscalls.asm        # se enlaza en asm-moe
+│   ├── tokenizer.asm       # se enlaza (mismo BPE de Qwen3)
+│   ├── math.asm            # se enlaza: RMSNorm, softmax, SiLU, RoPE, argmax
+│   ├── matmul.asm          # se enlaza: dot_f32_avx2, saxpy_f32_avx2
+│   ├── transformer.asm     # solo motor de referencia (define su propio g_ctx)
+│   ├── threads.asm         # solo motor de referencia (pool para Q8_0)
 │   └── constants.inc       # sin cambios (lo v3 va en moe/moe_constants.inc)
 ├── moe/                    # nuevo
-│   ├── moe_constants.inc   # encabezado v3, descriptores, campos extra de g_ctx
+│   ├── moe_constants.inc   # encabezado v3, descriptores, g_ctx extra, trabajos, dump
 │   ├── kquants.asm         # Q8_K, Q4_K, Q6_K (AVX2)
 │   ├── router.asm          # enrutador MoE
-│   ├── model.asm           # cargador .asmbin v3 + forward de 48 capas
+│   ├── attn.asm            # atención GQA (copiada de transformer.asm), QK-Norm + RoPE, caché KV
+│   ├── jobs.asm            # trabajos por segmentos
+│   ├── pool.asm            # pool clone + futex para trabajos (adaptado de threads.asm)
+│   ├── forward.asm         # forward de un token
+│   ├── dump.asm            # --dump (nivel 2)
+│   ├── model.asm           # cargador .asmbin v3 + arena
 │   └── main.asm            # CLI y chat
 ├── tests/
-│   └── test_kernels.asm    # binario de prueba de kernels
+│   ├── test_kernels.asm    # binario de prueba de kernels, enrutador y trabajos
+│   └── tools/              # pruebas pytest (niveles 1 y 2, CLI, determinismo)
 ├── tools/
 │   ├── export_gguf.py      # GGUF Q4_K_M → .asmbin v3
-│   ├── test_kernels.py     # genera vectores de prueba y verifica el nivel 1
-│   ├── ref_numpy.py        # forward de referencia en NumPy
-│   └── compare.py          # niveles 2 y 3 (capa por capa y contra llama.cpp)
+│   ├── kquants_ref.py      # referencias NumPy de los kernels (nivel 1)
+│   ├── ref_numpy.py        # forward de referencia en NumPy (nivel 2)
+│   ├── moe_dump.py         # formato de --dump
+│   ├── bench_moe.py        # tok/s de asm-moe
+│   ├── bench_kernels.py    # Gpesos/s por kernel
+│   └── compare.py          # nivel 3 contra llama.cpp (plan 3)
 ├── Makefile
 └── docs/superpowers/specs/ # este documento
 ```
 
-Se eliminan del fork: `02-baremetal-os/`, `03-minigpt-train/`, `04-ring1-kernel-surgeon/`,
-el modo `FAST_Q8=0` y los kernels Q8_0 de `matmul.asm` (este modelo no trae pesos Q8_0). Las
-funciones de `matmul.asm` que sí se usan (`dot_f32_avx2`, `saxpy_f32_avx2`) se conservan.
-La atención (`gqa_attn_range`), QK-Norm, RoPE, RMSNorm, SiLU y el muestreo se reusan de
-`transformer.asm` / `math.asm`, ajustando solo lo que dependa de constantes del modelo 0.6B.
+Se eliminaron del fork `02-baremetal-os/`, `03-minigpt-train/` y `04-ring1-kernel-surgeon/`. El
+motor de referencia (`01-qwen3-inference/`, con `FAST_Q8` y los kernels Q8_0) se conserva y sigue
+compilando hasta el plan 3. `asm-moe` enlaza de `shared/` solo `syscalls`, `tokenizer`, `math` y
+`matmul`; la atención (`gqa_attn_range`) se copió a `moe/attn.asm` y el pool se reescribió en
+`moe/pool.asm`, porque `transformer.asm` define su propio `g_ctx` y `threads.asm` depende de los
+kernels Q8_0.
 
 **Ubicación:**
 - El código vive en `D:\Work\llm-asm-moe` (Windows) y se compila desde WSL vía `/mnt/d/...`.
@@ -220,7 +232,8 @@ misma aritmética para que los resultados coincidan con llama.cpp hasta el redon
 
 ## 7. Hilos
 
-Se reusa el pool de `threads.asm` (`clone` + `futex`). Trabajos paralelos por capa:
+El pool de `moe/pool.asm` (`clone` + `futex`, adaptado de `threads.asm`) ejecuta trabajos por
+segmentos (`moe/jobs.asm`). Trabajos paralelos por capa:
 
 | Trabajo | Reparto |
 |---|---|
@@ -270,12 +283,18 @@ en float32 que replica `quantize_row_q8_K_ref` de llama.cpp.
 
 ### Nivel 2 — capa por capa (`--dump` + `tools/ref_numpy.py`)
 - `--dump FILE` escribe por token y por capa: `x` después de la atención, los 8 índices y
-  pesos del enrutador, y `x` después del MoE.
-- `ref_numpy.py` hace el mismo forward en NumPy, descomprimiendo solo los tensores y expertos
-  que se usan.
-- **Criterio:** coseno > 0.9999 en todos los vectores y los mismos 8 expertos en cada capa
-  durante 16 tokens. Si el margen entre el 8.º y el 9.º puntaje es < 1e-4, una diferencia en
-  la selección cuenta como aviso y no como falla.
+  pesos del enrutador y `x` después del MoE, más los logits de los tokens que los calculan
+  (formato en `tools/moe_dump.py`).
+- `ref_numpy.py` lee los pesos del GGUF (no del `.asmbin`), cuantiza las activaciones a Q8_K
+  igual que el motor y calcula lo demás en float64, descomprimiendo solo los tensores y
+  expertos que se usan. Corre dos modos: *forced* (cada capa parte de la entrada que escribió
+  el motor) y *free* (la referencia corre sola desde los embeddings).
+- **Criterio:** en modo forced, coseno > 0.9999 en todos los vectores y en los logits y los
+  mismos 8 expertos en cada capa durante 16 tokens; si el margen entre el 8.º y el 9.º puntaje
+  es < 1e-4, una diferencia en la selección cuenta como aviso y no como falla. En modo free, en
+  el modelo real: coseno de logits > 0.9 y el mismo primer token generado (el redondeo Q8_K se
+  amplifica a lo largo de 48 capas; con un motor correcto se midió 0.98). En el modelo
+  sintético de las pruebas se exige el criterio completo también en modo free.
 
 ### Nivel 3 — contra llama.cpp (`tools/compare.py`)
 - Binario precompilado de llama.cpp para Linux x64 (CPU), sin sudo.
