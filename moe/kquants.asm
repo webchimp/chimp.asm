@@ -159,7 +159,7 @@ quantize_q8_k:
     vzeroupper
     ret
 
-; ---- Stubs: replaced by Tasks 7–10 ------------------------------------------
+; ---- K-quant kernels: dequant_row_q4_k, dot_q4_k_q8_k, dot_q6_k_q8_k, matmul_kq_range, gemv_f32_range ----
 dequant_row_q4_k:
     sub     rsp, 24                     ; scales/mins scratch
     shr     rdx, 8
@@ -243,11 +243,11 @@ dot_q4_k_q8_k:
     movzx   eax, word [rdi]
     vmovd   xmm0, eax
     vcvtph2ps xmm0, xmm0
-    vmulss  xmm0, xmm0, xmm11           ; d = f16(x.d) * dy
+    vmulss  xmm0, xmm0, xmm11           ; d = f16(w.d) * x.d
     movzx   eax, word [rdi + 2]
     vmovd   xmm1, eax
     vcvtph2ps xmm1, xmm1
-    vmulss  xmm1, xmm1, xmm11           ; dmin = f16(x.dmin) * dy
+    vmulss  xmm1, xmm1, xmm11           ; dmin = f16(w.dmin) * x.d
     vbroadcastss ymm0, xmm0
     vbroadcastss ymm1, xmm1
     Q4K_UNPACK_SCALES rdi
@@ -334,7 +334,7 @@ dot_q6_k_q8_k:
     movzx   eax, word [rdi + 208]
     vmovd   xmm0, eax
     vcvtph2ps xmm0, xmm0
-    vmulss  xmm0, xmm0, [rsi]           ; d = f16(x.d) * dy
+    vmulss  xmm0, xmm0, [rsi]           ; d = f16(w.d) * x.d
     vbroadcastss ymm0, xmm0
 
     ; sumi = -32 * sum_k sc[k] * bsums[k]
@@ -478,7 +478,47 @@ matmul_kq_range:
     pop     rbx
     ret
 
+; ----------------------------------------------------------------------------
+; void gemv_f32_range(const float *W, const float *x, float *out, uint64 K,
+;                     uint64 r0, uint64 r1)
+; rdi = W, rsi = x, rdx = out, rcx = K (multiple of 32), r8 = r0, r9 = r1
+; out[r] = dot(W + r*K, x) -- used for the F32 MoE router.
+; ----------------------------------------------------------------------------
 gemv_f32_range:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     r14, rdi
+    mov     r15, rsi
+    mov     rbx, rdx
+    mov     rbp, rcx
+    mov     r12, r8
+    mov     r13, r9
+.lp:
+    cmp     r12, r13
+    jae     .done
+    mov     rdi, r12
+    imul    rdi, rbp
+    lea     rdi, [r14 + rdi*4]
+    mov     rsi, r15
+    mov     rdx, rbp
+    call    dot_f32_avx2
+    vmovss  [rbx + r12*4], xmm0
+    inc     r12
+    jmp     .lp
+.done:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    vzeroupper
     ret
 
 section .rodata

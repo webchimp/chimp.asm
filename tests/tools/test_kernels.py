@@ -82,3 +82,42 @@ def test_matmul_unknown_type_is_nan():
     x = np.ones(k, dtype=np.float32)
     out = np.frombuffer(run_op(OP_MATMUL, 2, k, nrows, x.tobytes() + bytes(nrows * 144)), dtype=np.float32)
     assert np.all(np.isnan(out))
+
+
+def test_gemv_f32():
+    rng = np.random.default_rng(400)
+    k, nrows = 2048, 128                     # router shape
+    x = rng.normal(0, 1, size=k).astype(np.float32)
+    w = rng.normal(0, 0.05, size=(nrows, k)).astype(np.float32)
+    out = np.frombuffer(run_op(OP_GEMV, 0, k, nrows, x.tobytes() + w.tobytes()), dtype=np.float32)
+    ref = w.astype(np.float64) @ x.astype(np.float64)
+    assert_close(out, ref, np.abs(w).astype(np.float64) @ np.abs(x).astype(np.float64))
+
+
+GGUF = os.environ.get("GGUF", "")
+
+
+@pytest.mark.skipif(not os.path.exists(GGUF), reason="no existe $GGUF")
+def test_real_gguf_rows():
+    from gguf import GGUFReader
+    r = GGUFReader(GGUF)
+    by = {t.name: t for t in r.tensors}
+    names = ["blk.0.attn_q.weight", "blk.0.attn_output.weight", "output.weight", "token_embd.weight"]
+    for kind in ("attn_v", "ffn_down_exps"):
+        for qt in (QT.Q4_K, QT.Q6_K):
+            names.append(next(n for n, t in by.items() if n.endswith(f".{kind}.weight") and t.tensor_type == qt))
+    rng = np.random.default_rng(500)
+    for name in names:
+        t = by[name]
+        k = int(t.shape[0])
+        rb = row_bytes(t.tensor_type, k)
+        w = np.asarray(t.data).reshape(-1)[: 16 * rb].tobytes()
+        x = rng.normal(0, 1, size=k).astype(np.float32)
+        out = np.frombuffer(run_op(OP_MATMUL, t.tensor_type, k, 16, x.tobytes() + w), dtype=np.float32)
+        ref, scale = ref_matmul(w, t.tensor_type, k, 16, x)
+        assert_close(out, ref, scale)
+        if t.tensor_type == QT.Q4_K:
+            row = w[:rb]
+            dq = np.frombuffer(run_op(OP_DQ4, QT.Q4_K, k, 1, row), dtype=np.float32)
+            dref = dequantize(np.frombuffer(row, np.uint8).reshape(1, -1), QT.Q4_K).reshape(k)
+            assert np.max(np.abs(dq - dref)) <= 1e-6 * np.max(np.abs(dref)), name
