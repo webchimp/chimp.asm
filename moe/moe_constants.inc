@@ -166,6 +166,9 @@
 %define GEN_CTX             2                   ; the context is full
 %define MAX_TOK_TEXT        65536               ; bytes of a prompt / chat message / --tokenize text
 %define TURN_EXTRA          64                  ; template tokens around a message (chat_build)
+; token slots tok_encode may need for MAX_TOK_TEXT bytes of text plus a turn's template:
+; an invalid UTF-8 byte becomes EF BF BD (U+FFFD), 3 bytes before the BPE merges
+%define MAX_TOK_IDS         (3 * MAX_TOK_TEXT + TURN_EXTRA)
 
 ; --- --dump file (format in tools/moe_dump.py) ---
 %define DUMP_MAGIC          0x44454F4D  ; "MOED"

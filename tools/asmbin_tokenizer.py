@@ -166,7 +166,8 @@ def encode_like_asm(tok_json_path: str, text: str) -> list:
     base tokens, then repeatedly merge the adjacent pair with the lowest rank (leftmost wins
     ties) until no pair is mergeable."""
     byte_tok, ranks = _bpe_tables(tok_json_path)
-    toks = [byte_tok[b] for b in text.encode("utf-8")]
+    data = text if isinstance(text, bytes) else text.encode("utf-8", "surrogatepass")
+    toks = [byte_tok[b] for b in data]
     while len(toks) >= 2:
         best = None
         for i in range(len(toks) - 1):
@@ -244,6 +245,42 @@ def qwen_pretokenize(text: str) -> list:
     return out
 
 
-def encode_qwen(tok_json_path: str, text: str) -> list:
-    """What tok_encode (moe/pretok.asm) returns: BPE of every pre-tokenizer chunk."""
+def utf8_code_points(data: bytes) -> list:
+    """(code point, bytes it takes in `data`) per code point, decoded as llama.cpp's
+    unicode_cpts_from_utf8 does (b12818, checked with llama-tokenize): a lead byte C0-DF / E0-EF /
+    F0-F7 followed by 1 / 2 / 3 continuation bytes is one code point if the value is not overlong
+    (>= 0x80 / 0x800 / 0x10000) and is <= 0x10FFFF (surrogates D800-DFFF are accepted). Anything
+    else (stray continuation byte, F8-FF, truncated or overlong sequence, > 0x10FFFF) is an
+    invalid sequence of exactly one byte, replaced by U+FFFD; decoding resumes at the next byte."""
+    out, i, n = [], 0, len(data)
+    while i < n:
+        b = data[i]
+        if b < 0x80:
+            out.append((chr(b), 1))
+            i += 1
+            continue
+        k, cp, low = ((2, b & 0x1F, 0x80) if 0xC0 <= b < 0xE0 else (3, b & 0x0F, 0x800) if 0xE0 <= b < 0xF0
+                      else (4, b & 0x07, 0x10000) if 0xF0 <= b < 0xF8 else (0, 0, 0))
+        if k and i + k <= n and all(data[i + j] & 0xC0 == 0x80 for j in range(1, k)):
+            for j in range(1, k):
+                cp = cp << 6 | data[i + j] & 0x3F
+            if low <= cp <= 0x10FFFF:
+                out.append((chr(cp), k))
+                i += k
+                continue
+        out.append((chr(0xFFFD), 1))
+        i += 1
+    return out
+
+
+def utf8_decode_llama(data: bytes) -> str:
+    """`data` as text, each invalid UTF-8 sequence (one byte) replaced by U+FFFD (as llama.cpp)."""
+    return "".join(c for c, _ in utf8_code_points(data))
+
+
+def encode_qwen(tok_json_path: str, text) -> list:
+    """What tok_encode (moe/pretok.asm) returns: BPE of every pre-tokenizer chunk. `text` may be
+    bytes: then invalid UTF-8 becomes U+FFFD first (utf8_decode_llama), as in llama.cpp."""
+    if isinstance(text, bytes):
+        text = utf8_decode_llama(text)
     return [t for chunk in qwen_pretokenize(text) for t in encode_like_asm(tok_json_path, chunk)]

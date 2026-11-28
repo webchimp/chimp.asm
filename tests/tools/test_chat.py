@@ -120,6 +120,25 @@ def test_chat_long_line_is_skipped(chatm):
     assert "pasa de 65536 bytes" in p.stderr.decode()
 
 
+def test_chat_invalid_utf8_message(chatm, tmp_path):
+    """A message with invalid UTF-8 gets U+FFFD in its tokens (as llama.cpp); one of 65536 invalid
+    bytes (196608 bytes for the BPE) is tokenized without overflowing and reported as too long
+    for the context."""
+    s, path = chatm
+    dump = tmp_path / "bad.dump"
+    msg = b"he\xffllo \xe0\x83\xa9"
+    p = run(path, "--chat", "--temp", "0", "-n", "1", "-t", "1", "--ctx", "128", "--dump", str(dump),
+            stdin=msg + b"\n")
+    assert p.returncode == 0, p.stderr.decode()
+    toks = [r["token"] for r in moe_dump.read(str(dump))["records"]]
+    assert toks == turn_tokens(s["tokenizer"], msg)
+    q = run(path, "--chat", "--temp", "0", "-n", "1", "-t", "1", "--ctx", "128",
+            stdin=b"\xff" * 65536 + b"\nhello\n")
+    assert q.returncode == 0, q.stderr.decode()
+    assert "no cabe en el contexto (0 de 128" in q.stderr.decode()
+    assert q.stdout == run(path, "-p", "hello", "-n", "1", "-t", "1", "--ctx", "128", "--temp", "0").stdout
+
+
 def test_chat_needs_special_tokens(chatm, tmp_path):
     s, path = chatm
     buf = bytearray(open(path, "rb").read())

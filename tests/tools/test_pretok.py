@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from conftest import REPO
-from asmbin_tokenizer import qwen_pretokenize
+from asmbin_tokenizer import qwen_pretokenize, utf8_code_points
 
 BIN = os.path.join(REPO, "build", "test_kernels")
 OP_PRETOK = 11
@@ -63,6 +63,41 @@ def test_invalid_utf8_is_one_byte_other():
     assert chunk_ends(b"\xff\xfeabc") == [2, 5]           # two "other" bytes, then letters
     assert chunk_ends(b"a\xc3") == [1, 2]                 # truncated sequence at the end
     assert chunk_ends(b"\xe4\xb8x") == [2, 3]             # bad continuation: 2 others, then 'x'
+    assert chunk_ends(b"\xe0\x83\xa9abc") == [3, 6]       # overlong letter: 3 others, not 1 letter
+    assert chunk_ends(b"\xf0\x80\x83\xa9z") == [4, 5]     # the same in 4 bytes
+    assert chunk_ends(b"\xf4\x90\x80\x80") == [4]         # > U+10FFFF: 4 others
+
+
+def oracle_ends_bytes(data: bytes):
+    """Chunk ends in bytes of `data` for the oracle: llama.cpp's decoding (an invalid sequence is
+    one byte -> U+FFFD), qwen_pretokenize of that text, then back to byte offsets."""
+    cps = utf8_code_points(data)
+    ends, i, pos = [], 0, 0
+    for chunk in qwen_pretokenize("".join(c for c, _ in cps)):
+        pos += sum(n for _, n in cps[i:i + len(chunk)])
+        i += len(chunk)
+        ends.append(pos)
+    return ends
+
+
+INVALID = [b"\xe0\x83\xa9abc", b"\xf0\x80\x83\xa9z", b"\xed\xa0\x80abc", b" \xed\xbf\xbf!", b"\xc0\xafx",
+           b"\xc2\xa0\xff\xff word", b"'\xffs", b"\xff's", b"1\xff2", b"\xff\r\n\r\n", b"  \xf5\x80  x",
+           b"\xf0\x9f\x98\x80\xf0\x9f\x98", b"\xe2\x80\xa8\xe2\x80"]
+
+
+@pytest.mark.parametrize("data", INVALID, ids=lambda d: d.hex())
+def test_invalid_utf8_matches_oracle(data):
+    assert chunk_ends(data) == oracle_ends_bytes(data)
+
+
+def test_random_bytes_match_oracle():
+    pieces = [b"a", b"Z", b"1", b" ", b"\t", b"\n", b"\r", b"'", b"s", b".", b"\xc3\xa9", b"\xe4\xb8\xad",
+              b"\xf0\x9f\x98\x80", b"\xc2\xa0", b"\xe3\x80\x80", b"\x80", b"\xbf", b"\xc0", b"\xc1", b"\xc3",
+              b"\xe0", b"\xe0\x80", b"\xed\xa0", b"\xf0", b"\xf0\x8f", b"\xf4\x90", b"\xf5", b"\xf8", b"\xff"]
+    rng = np.random.default_rng(2027)
+    for _ in range(300):
+        data = b"".join(pieces[i] for i in rng.integers(0, len(pieces), size=int(rng.integers(1, 30))))
+        assert chunk_ends(data) == oracle_ends_bytes(data), data.hex()
 
 
 def test_unicode_table_is_current():

@@ -103,7 +103,7 @@ find_token:
 ; ----------------------------------------------------------------------------
 ; uint64 chat_build(const char *text, uint64 len, uint32 *out, uint64 think)
 ; rdi = user message, rsi = its bytes (<= MAX_TOK_TEXT), rdx = out (room for
-; len + TURN_EXTRA tokens), rcx = 0 to append the empty thinking block.
+; MAX_TOK_IDS tokens), rcx = 0 to append the empty thinking block.
 ; Reads CTX3_PENDING (closes the previous answer if it is not -1); call chat_init
 ; first. Returns the number of tokens of the turn.
 ; ----------------------------------------------------------------------------
@@ -188,7 +188,8 @@ chat_build:
 .piece:
     sub     rsp, 8
     lea     rdx, [r14 + rbx * 4]
-    mov     rcx, MAX_TOK_TEXT + TURN_EXTRA
+    mov     ecx, MAX_TOK_IDS
+    sub     rcx, rbx                    ; room left in out
     call    tok_encode
     add     rbx, rax
     add     rsp, 8
@@ -498,4 +499,4 @@ rd_buf:       resb RD_BUF_SIZE
 line_buf:     resb MAX_TOK_TEXT + 8
 text_buf:     resb MAX_TOK_TEXT + 8
 alignb 64
-turn_buf:     resd MAX_TOK_TEXT + TURN_EXTRA
+turn_buf:     resd MAX_TOK_IDS

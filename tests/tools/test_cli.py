@@ -39,7 +39,8 @@ def turn_tokens(tok, text, think=True, pending=None):
         if pending not in EOS:
             t.append(pending)
         t += [IM_END] + enc("\n")
-    t += [IM_START] + enc("user\n" + text) + [IM_END] + enc("\n") + [IM_START] + enc("assistant\n")
+    user = (b"user\n" if isinstance(text, bytes) else "user\n") + text
+    t += [IM_START] + enc(user) + [IM_END] + enc("\n") + [IM_START] + enc("assistant\n")
     if not think:
         t += [THINK] + enc("\n\n") + [THINK_END] + enc("\n\n")
     return t
@@ -53,6 +54,29 @@ def test_template_tokens(chatm, tmp_path):
         assert p.returncode == 0, p.stderr.decode()
         toks = [r["token"] for r in moe_dump.read(str(dump))["records"]]
         assert toks == turn_tokens(s["tokenizer"], "hello", think)
+
+
+def tokenize(path, data: bytes):
+    p = subprocess.run([BIN.encode(), b"-m", path.encode(), b"--tokenize", data], capture_output=True,
+                       timeout=120)
+    assert p.returncode == 0, p.stderr.decode()
+    return [int(x) for x in p.stdout.decode().strip()[len("tokens="):].split(",") if x]
+
+
+@pytest.mark.parametrize("data", [b"a\xffb", b"x\xc0\x80y", b"\xe4\xb8x", b"\xe0\x83\xa9hello", b"\xed\xa0\x80",
+                                  b"\xf4\x90\x80\x80", b"\xf0\x9f\x98\x80", b"hel\xfflo", b"\xef\xbf\xbd\xff",
+                                  b" \xff\xfe\n\n\xc3"], ids=lambda d: d.hex())
+def test_tokenize_invalid_utf8(chatm, data):
+    """Every invalid UTF-8 byte reaches the BPE as EF BF BD (U+FFFD), as in llama.cpp; byte tokens
+    of the synthetic vocabulary are the byte values."""
+    s, path = chatm
+    assert tokenize(path, data) == encode_qwen(s["tokenizer"], data)
+
+
+def test_tokenize_all_invalid_max_length(chatm):
+    """65536 invalid bytes = one chunk of 196608 bytes after the replacement: it fits."""
+    s, path = chatm
+    assert tokenize(path, b"\xff" * 65536) == [0xEF, 0xBF, 0xBD] * 65536
 
 
 def test_template_needs_special_tokens(chatm, tmp_path):

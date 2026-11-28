@@ -31,14 +31,23 @@ def chat_prompt(text, think=True):
 
 
 def tokenize(llama_bin, gguf, text, special=False):
-    """Token ids of `text` with llama-tokenize. special=True parses <|im_start|> etc."""
-    args = [check_bin(llama_bin, "llama-tokenize"), "-m", gguf, "-p", text, "--ids", "--log-disable"]
+    """Token ids of `text` with llama-tokenize. special=True parses <|im_start|> etc. `text` may be
+    bytes (any bytes, invalid UTF-8 included): then it goes through --stdin, unchanged."""
+    args = [check_bin(llama_bin, "llama-tokenize"), "-m", gguf, "--ids", "--log-disable"]
+    if isinstance(text, bytes):
+        args.append("--stdin")
+        data = text
+    else:
+        args += ["-p", text]
+        data = None
     if not special:
         args.append("--no-parse-special")
-    p = subprocess.run(args, capture_output=True, text=True, timeout=600)
-    lines = [ln for ln in p.stdout.splitlines() if ln.startswith("[")]
+    p = subprocess.run(args, input=data, capture_output=True, timeout=600)
+    out = p.stdout.decode("utf-8", "replace")
+    lines = [ln for ln in out.splitlines() if ln.startswith("[")]
     if p.returncode != 0 or not lines:
-        raise LlamaError(f"llama-tokenize falló (código {p.returncode}): {p.stderr[-1000:]}")
+        raise LlamaError(f"llama-tokenize falló (código {p.returncode}): "
+                         f"{p.stderr.decode('utf-8', 'replace')[-1000:]}")
     return list(ast.literal_eval(lines[-1]))
 
 

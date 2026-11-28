@@ -5,8 +5,14 @@
 ;   | ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
 ; and each chunk goes through tok_encode_bpe (shared/tokenizer.asm) on its own, so no
 ; merge crosses a chunk boundary. Classes of code points >= 0x80 come from
-; unicode_ranges.inc (tools/gen_unicode_ranges.py). Invalid UTF-8 bytes are one
-; code point of class "other" each.
+; unicode_ranges.inc (tools/gen_unicode_ranges.py).
+; Invalid UTF-8 is handled as llama.cpp's unicode_cpts_from_utf8 (b12818, checked
+; against llama-tokenize): every invalid sequence is exactly one byte (a stray
+; continuation byte, F8-FF, or the lead byte of a truncated, overlong or > U+10FFFF
+; sequence; surrogates are accepted) and becomes U+FFFD before pre-tokenization and
+; BPE. U+FFFD is class "other" (So), like the invalid byte, so the chunks are found
+; on the original bytes and only the chunks that contain an invalid sequence are
+; copied, with EF BF BD in its place, to a scratch buffer for the BPE.
 ; ============================================================================
 
 bits 64
@@ -21,6 +27,7 @@ extern tok_encode_bpe
 %define C_N     2
 %define C_WS    3                       ; whitespace other than CR / LF
 %define C_CRLF  4
+%define SAN_CAP (3 * MAX_TOK_TEXT + 64) ; bytes: the longest chunk tok_encode's callers pass, all bytes invalid
 
 section .rodata
 align 4
@@ -32,9 +39,69 @@ global tok_encode
 global pretok_end
 
 ; ----------------------------------------------------------------------------
+; cp_decode (internal): r12 = text, r13 = len, rdi = byte position (< len)
+; -> eax = code point and edx = its bytes (1..4), or eax = -1 and edx = 1 for an
+; invalid sequence (see the header: llama.cpp's rule). Clobbers rcx, rsi, r8; keeps
+; rdi and every other register. Uses no stack.
+; ----------------------------------------------------------------------------
+cp_decode:
+    movzx   eax, byte [r12 + rdi]
+    mov     edx, 1
+    cmp     eax, 0x80
+    jb      .ret                        ; ASCII
+    cmp     eax, 0xC0
+    jb      .invalid                    ; stray continuation byte
+    cmp     eax, 0xE0
+    jb      .two
+    cmp     eax, 0xF0
+    jb      .three
+    cmp     eax, 0xF8
+    jae     .invalid                    ; F8-FF
+    mov     edx, 4
+    and     eax, 0x07
+    mov     r8d, 0x10000                ; smallest value that is not overlong
+    jmp     .cont
+.two:
+    mov     edx, 2
+    and     eax, 0x1F
+    mov     r8d, 0x80
+    jmp     .cont
+.three:
+    mov     edx, 3
+    and     eax, 0x0F
+    mov     r8d, 0x800
+.cont:
+    lea     rcx, [rdi + rdx]
+    cmp     rcx, r13
+    ja      .invalid                    ; truncated sequence
+    mov     esi, 1
+.cont_lp:
+    lea     rcx, [rdi + rsi]
+    movzx   ecx, byte [r12 + rcx]
+    xor     ecx, 0x80                   ; continuation bytes 80-BF -> 00-3F
+    cmp     ecx, 0x3F
+    ja      .invalid
+    shl     eax, 6
+    or      eax, ecx
+    inc     esi
+    cmp     esi, edx
+    jb      .cont_lp
+    cmp     eax, r8d
+    jb      .invalid                    ; overlong (C0 / C1 leads, E0 80-9F, F0 80-8F)
+    cmp     eax, 0x10FFFF
+    ja      .invalid                    ; F4 90-BF, F5-F7
+.ret:
+    ret
+.invalid:
+    mov     eax, -1
+    mov     edx, 1
+    ret
+
+; ----------------------------------------------------------------------------
 ; cp_class (internal): r12 = text, r13 = len, rdi = byte position (< len)
-; -> eax = class (C_*), edx = bytes of the code point (1..4). Clobbers rcx, rsi,
-; r8-r10; keeps rdi and every callee-saved register.
+; -> eax = class (C_*), edx = bytes of the code point (1..4); an invalid sequence
+; is one byte of class "other", the class of the U+FFFD that replaces it. Clobbers
+; rcx, rsi, r8-r10; keeps rdi and every callee-saved register.
 ; ----------------------------------------------------------------------------
 cp_class:
     movzx   eax, byte [r12 + rdi]
@@ -45,43 +112,9 @@ cp_class:
     mov     edx, 1
     ret
 .multi:
-    mov     ecx, eax                    ; lead byte
-    cmp     ecx, 0xC2
-    jb      .invalid
-    cmp     ecx, 0xE0
-    jb      .two
-    cmp     ecx, 0xF0
-    jb      .three
-    cmp     ecx, 0xF4
-    ja      .invalid
-    mov     edx, 4
-    and     eax, 0x07
-    jmp     .cont
-.two:
-    mov     edx, 2
-    and     eax, 0x1F
-    jmp     .cont
-.three:
-    mov     edx, 3
-    and     eax, 0x0F
-.cont:
-    lea     rcx, [rdi + rdx]
-    cmp     rcx, r13
-    ja      .invalid                    ; truncated sequence
-    mov     esi, 1
-.cont_lp:
-    lea     r8, [rdi + rsi]
-    movzx   ecx, byte [r12 + r8]
-    mov     r8d, ecx
-    and     r8d, 0xC0
-    cmp     r8d, 0x80
-    jne     .invalid
-    shl     eax, 6
-    and     ecx, 0x3F
-    or      eax, ecx
-    inc     esi
-    cmp     esi, edx
-    jb      .cont_lp
+    call    cp_decode                   ; (no stack use: alignment does not matter)
+    cmp     eax, -1
+    je      .other
     ; binary search: number of ranges with start <= cp
     lea     rsi, [rel ucls_ranges]
     xor     ecx, ecx                    ; lo
@@ -110,10 +143,6 @@ cp_class:
     ret
 .other:
     mov     eax, C_OTHER
-    ret
-.invalid:
-    mov     eax, C_OTHER
-    mov     edx, 1
     ret
 
 ; ----------------------------------------------------------------------------
@@ -283,9 +312,10 @@ pretok_end:
 
 ; ----------------------------------------------------------------------------
 ; uint64 tok_encode(const uint8 *text, uint64 len, uint32 *out, uint64 max)
-; rdi = text, rsi = len, rdx = out, rcx = max (>= len: every chunk needs as many
-; slots as bytes before its merges) -> rax = tokens written. Stops at the first
-; chunk that does not fit.
+; rdi = text, rsi = len, rdx = out, rcx = max -> rax = tokens written. Every chunk
+; needs as many slots as bytes, after the U+FFFD replacement, before its merges:
+; max >= 3 * len always suffices (MAX_TOK_IDS for MAX_TOK_TEXT bytes). Stops at the
+; first chunk that does not fit (in out, or in the SAN_CAP scratch buffer).
 ; ----------------------------------------------------------------------------
 tok_encode:
     push    rbx
@@ -294,7 +324,7 @@ tok_encode:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 8                      ; 48 + 8 + 8 (ret) = 64: aligned
+    sub     rsp, 24                     ; 48 + 24 + 8 (ret) = 80: aligned
     mov     r12, rdi                    ; text
     mov     r13, rsi                    ; len
     mov     r14, rdx                    ; out
@@ -309,12 +339,61 @@ tok_encode:
     mov     rdx, rbx
     call    pretok_end
     mov     [rsp], rax                  ; chunk end
-    mov     rsi, rax
-    sub     rsi, rbx                    ; chunk bytes
+    ; bytes after the replacement: + 2 for every invalid sequence (1 byte -> EF BF BD)
+    xor     r9d, r9d
+    mov     rdi, rbx
+.scan:
+    cmp     rdi, [rsp]
+    jae     .scanned
+    call    cp_decode                   ; keeps r9
+    cmp     eax, -1
+    jne     .scan_next
+    add     r9, 2
+.scan_next:
+    add     rdi, rdx
+    jmp     .scan
+.scanned:
+    mov     rsi, [rsp]
+    sub     rsi, rbx
+    add     rsi, r9                     ; chunk bytes for the BPE
     lea     rcx, [rbp + rsi]
     cmp     rcx, r15
     ja      .done                       ; no room for this chunk
     lea     rdi, [r12 + rbx]
+    test    r9, r9
+    jz      .bpe                        ; valid UTF-8: BPE on the text itself
+    cmp     rsi, SAN_CAP
+    ja      .done
+    mov     [rsp + 8], rsi
+    lea     r10, [rel san_buf]          ; write pointer
+    mov     rdi, rbx
+.copy:
+    cmp     rdi, [rsp]
+    jae     .copied
+    call    cp_decode                   ; keeps r9-r11
+    cmp     eax, -1
+    je      .fffd
+    lea     r11, [r12 + rdi]
+    xor     ecx, ecx
+.copy_cp:
+    movzx   eax, byte [r11 + rcx]
+    mov     [r10 + rcx], al
+    inc     ecx
+    cmp     ecx, edx
+    jb      .copy_cp
+    add     r10, rdx
+    add     rdi, rdx
+    jmp     .copy
+.fffd:
+    mov     word [r10], 0xBFEF          ; EF BF BD = U+FFFD
+    mov     byte [r10 + 2], 0xBD
+    add     r10, 3
+    inc     rdi
+    jmp     .copy
+.copied:
+    lea     rdi, [rel san_buf]
+    mov     rsi, [rsp + 8]
+.bpe:
     lea     rdx, [r14 + rbp * 4]
     mov     rcx, r15
     sub     rcx, rbp
@@ -324,7 +403,7 @@ tok_encode:
     jmp     .lp
 .done:
     mov     rax, rbp
-    add     rsp, 8
+    add     rsp, 24
     pop     r15
     pop     r14
     pop     r13
@@ -344,3 +423,7 @@ ascii_cls:
     db 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0      ; 0x50 'P'-'Z'
     db 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1      ; 0x60 'a'-'o'
     db 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0      ; 0x70 'p'-'z'
+
+section .bss
+alignb 64
+san_buf:    resb SAN_CAP                ; one chunk with its invalid sequences replaced

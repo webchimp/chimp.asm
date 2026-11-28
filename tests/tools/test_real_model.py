@@ -53,6 +53,38 @@ def test_real_tokenize(text):
     assert got == encode_qwen(TOKJSON, text)
 
 
+# Invalid and edge UTF-8 (no NUL: it cannot go in argv). llama.cpp replaces every invalid
+# sequence, which is always one byte, with U+FFFD before pre-tokenization and BPE.
+INVALID_UTF8 = [
+    b"a\xffb", b"x\xc0\x80y", b"\xe4\xb8x", b"\xc0", b"\xc1\xbf", b"\x80", b"\xbf\xbf\xbf",
+    b"\xf5\x80\x80\x80", b"\xf7\xbf\xbf\xbf", b"\xf4\x90\x80\x80", b"\xf4\x8f\xbf\xbf", b"\xed\xa0\x80",
+    b"\xed\xbf\xbfz", b"\xe0\x80\x80", b"\xe0\x9f\xbf", b"\xe0\xa0\x80", b"\xe0\x83\xa9abc",
+    b"\xf0\x80\x80\x80", b"\xf0\x8f\xbf\xbf", b"\xf0\x90\x80\x80", b"\xf8\x88\x80\x80\x80",
+    b"\xfc\x84\x80\x80\x80\x80", b"\xfe\xff", b"\xe4\xb8", b"a\xe4", b"\xf0\x9f\x98", b"\xf0\x9f\x98x",
+    b"\xf0\x9f\x98\x80", b"\xe0\xe4\xb8\xad", b"\xc3\xc3\xa9", b"hola \xff mundo", b" \xff", b"\xff ",
+    b"\xff\n\n", b"\n\xff", b"1\xff2", b"\xff123", b"'\xffs", b"it\xff's", b"\xff\xfe\xfd\xfcabc",
+    b"caf\xe9 au lait", b"\xc2\x80\xc2\x9f", b"\xc2\x85x", b"\xef\xbf\xbd\xff", b"\xef\xbb\xbfhola",
+    b"\xef\xbf\xbe\xef\xbf\xbf", b"\x01\x1f\x7f", b"\t\xff\t", b"\xe2\x80\xa8\xff",
+    b"\xe3\x80\x80\xff\xe3\x80\x80", b"\xd0\x9f\xd1\x80\xd0\xb8\xff", b"\xce\xa9\xcf", b"\xf4\x8f\xbf\xbfZ",
+    b"x" + b"\xff" * 20 + b"y", b"  \xc0\xaf  ",
+]
+
+
+@pytest.mark.parametrize("data", INVALID_UTF8, ids=lambda d: d.hex())
+def test_real_tokenize_invalid_utf8(data):
+    """Invalid UTF-8: --tokenize = llama-tokenize (U+FFFD per invalid byte) = the Python oracle."""
+    ASMBIN = real_path("ASMBIN")
+    TOKJSON = real_path("TOKJSON")
+    GGUF = real_path("GGUF")
+    LLAMA_BIN = real_path("LLAMA_BIN")
+    p = subprocess.run([BIN.encode(), b"-m", ASMBIN.encode(), b"--tokenize", data], capture_output=True,
+                       timeout=120)
+    assert p.returncode == 0, p.stderr
+    got = [int(x) for x in p.stdout.decode().strip()[len("tokens="):].split(",")]
+    assert got == llama_cpp.tokenize(LLAMA_BIN, GGUF, data)
+    assert got == encode_qwen(TOKJSON, data)
+
+
 def test_real_chat_template_matches_gguf():
     """llama_cpp.chat_prompt (= chat_build of moe/chat.asm) follows tokenizer.chat_template: the
     pieces it uses are in the template, and if jinja2 is installed the rendering is identical."""

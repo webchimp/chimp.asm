@@ -405,7 +405,7 @@ run_generation:
     lea     rdx, [rel tok_buf]
     cmp     qword [rel opt_raw], 0
     je      .template
-    mov     rcx, MAX_TOK_TEXT + TURN_EXTRA
+    mov     rcx, MAX_TOK_IDS
     call    tok_encode
     jmp     .have_tokens
 .template:
@@ -749,7 +749,7 @@ print_tokens:
     mov     rsi, rax
     mov     rdi, rbx
     lea     rdx, [rel tok_buf]
-    mov     rcx, MAX_TOK_TEXT + TURN_EXTRA
+    mov     rcx, MAX_TOK_IDS
     call    tok_encode
     mov     r12, rax                    ; n tokens
 
@@ -932,4 +932,4 @@ n_gen:        resq 1
 think:        resq 1
 n_prompt:     resq 1
 alignb 64
-tok_buf:      resd MAX_TOK_TEXT + TURN_EXTRA
+tok_buf:      resd MAX_TOK_IDS
