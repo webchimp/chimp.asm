@@ -223,15 +223,152 @@ dequant_row_q4_k:
     vzeroupper
     ret
 
+; ----------------------------------------------------------------------------
+; float dot_q4_k_q8_k(const void *w, const void *xq, uint64 K) -> xmm0
+; rdi = Q4_K row, rsi = Q8_K activations, rdx = K
+; Per block: sum = d*dy * sum_j sc[j]*<q4_j, q8_j>  -  dmin*dy * sum_j m[j]*bsum32_j
+; The integer parts are exact; float accumulation is lane-wise (8 lanes).
+; ----------------------------------------------------------------------------
 dot_q4_k_q8_k:
-    vmovss  xmm0, [rel f_nan]
+    sub     rsp, 24
+    shr     rdx, 8
+    vxorps  ymm14, ymm14, ymm14         ; acc (scale part)
+    vxorps  ymm13, ymm13, ymm13         ; acc (min part)
+    test    rdx, rdx
+    jz      .fin
+    vpbroadcastb ymm15, [rel b_0f]
+    vpbroadcastw ymm12, [rel w_one]
+.blk:
+    vmovss  xmm11, [rsi]                ; dy
+    movzx   eax, word [rdi]
+    vmovd   xmm0, eax
+    vcvtph2ps xmm0, xmm0
+    vmulss  xmm0, xmm0, xmm11           ; d = f16(x.d) * dy
+    movzx   eax, word [rdi + 2]
+    vmovd   xmm1, eax
+    vcvtph2ps xmm1, xmm1
+    vmulss  xmm1, xmm1, xmm11           ; dmin = f16(x.dmin) * dy
+    vbroadcastss ymm0, xmm0
+    vbroadcastss ymm1, xmm1
+    Q4K_UNPACK_SCALES rdi
+
+    ; --- mins: (bsums[2j] + bsums[2j+1]) * m[j], j = 0..7 ---
+    vmovdqu ymm2, [rsi + Q8K_BSUMS]
+    vpmaddwd ymm2, ymm2, ymm12          ; 8 x int32 pair sums
+    vpmovzxbd ymm3, [rsp + 8]           ; mins[0..7]
+    vpmulld ymm2, ymm2, ymm3
+    vcvtdq2ps ymm2, ymm2
+    vfmadd231ps ymm13, ymm1, ymm2
+
+    ; --- scales: 4 chunks of 64 values (low nibbles -> sc[2c], high -> sc[2c+1]) ---
+    vpxor   ymm4, ymm4, ymm4            ; int32 sums
+    lea     r8, [rdi + 16]              ; qs
+    lea     r9, [rsi + Q8K_QS]          ; q8
+    xor     ecx, ecx
+.chunk:
+    movzx   eax, byte [rsp + rcx*2]
+    vmovd   xmm5, eax
+    vpbroadcastw ymm5, xmm5
+    movzx   eax, byte [rsp + 1 + rcx*2]
+    vmovd   xmm6, eax
+    vpbroadcastw ymm6, xmm6
+    vmovdqu ymm7, [r8]
+    vpsrlw  ymm8, ymm7, 4
+    vpand   ymm7, ymm7, ymm15
+    vpand   ymm8, ymm8, ymm15
+    vpmaddubsw ymm7, ymm7, [r9]         ; u8 nibble x s8 -> int16 pairs
+    vpmaddubsw ymm8, ymm8, [r9 + 32]
+    vpmaddwd ymm7, ymm7, ymm5           ; * sc, pair-summed -> int32
+    vpmaddwd ymm8, ymm8, ymm6
+    vpaddd  ymm4, ymm4, ymm7
+    vpaddd  ymm4, ymm4, ymm8
+    add     r8, 32
+    add     r9, 64
+    inc     ecx
+    cmp     ecx, 4
+    jb      .chunk
+    vcvtdq2ps ymm4, ymm4
+    vfmadd231ps ymm14, ymm0, ymm4
+
+    add     rdi, Q4K_BLOCK_BYTES
+    add     rsi, Q8K_BLOCK_BYTES
+    dec     rdx
+    jnz     .blk
+.fin:
+    vsubps  ymm14, ymm14, ymm13
+    HSUM_PS 14, 13
+    vmovaps xmm0, xmm14
+    add     rsp, 24
+    vzeroupper
     ret
 
 dot_q6_k_q8_k:
     vmovss  xmm0, [rel f_nan]
     ret
 
+; ----------------------------------------------------------------------------
+; void matmul_kq_range(const void *W, uint32 type, uint32 row_bytes, const void *xq,
+;                      float *out, uint64 K, uint64 r0, uint64 r1)
+; rdi = W, esi = type, edx = row_bytes, rcx = xq, r8 = out, r9 = K,
+; [rsp+8] = r0, [rsp+16] = r1 (at entry). out[r] = dot(W + r*row_bytes, xq, K).
+; Unknown types write NaN.
+; ----------------------------------------------------------------------------
 matmul_kq_range:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24                     ; [rsp] = K, [rsp+8] = dot fn; keeps 16B alignment
+    mov     r12, [rsp + 80]             ; r0  (24 + 48 + 8)
+    mov     r13, [rsp + 88]             ; r1
+    mov     r14, rdi                    ; W
+    mov     ebp, edx                    ; row_bytes
+    mov     r15, rcx                    ; xq
+    mov     rbx, r8                     ; out
+    mov     [rsp], r9                   ; K
+
+    lea     rax, [rel dot_q4_k_q8_k]
+    cmp     esi, GT_Q4_K
+    je      .have_fn
+    lea     rax, [rel dot_q6_k_q8_k]
+    cmp     esi, GT_Q6_K
+    je      .have_fn
+    ; unknown type: fill with NaN
+    mov     eax, [rel f_nan]
+.nan_lp:
+    cmp     r12, r13
+    jae     .done
+    mov     [rbx + r12*4], eax
+    inc     r12
+    jmp     .nan_lp
+
+.have_fn:
+    mov     [rsp + 8], rax
+.row_lp:
+    cmp     r12, r13
+    jae     .done
+    mov     rdi, r12
+    imul    rdi, rbp
+    add     rdi, r14                    ; row pointer
+    lea     rax, [rdi + rbp]
+    prefetcht0 [rax]                    ; next row (never faults)
+    prefetcht0 [rax + 64]
+    mov     rsi, r15
+    mov     rdx, [rsp]
+    call    [rsp + 8]
+    vmovss  [rbx + r12*4], xmm0
+    inc     r12
+    jmp     .row_lp
+.done:
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
     ret
 
 gemv_f32_range:

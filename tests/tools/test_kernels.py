@@ -55,3 +55,20 @@ def test_dequant_row_q4_k(k):
     out = np.frombuffer(run_op(OP_DQ4, QT.Q4_K, k, 1, row), dtype=np.float32)
     ref = dequantize(np.frombuffer(row, np.uint8).reshape(1, -1), QT.Q4_K).reshape(k)
     assert np.max(np.abs(out - ref)) <= 1e-6 * np.max(np.abs(ref))
+
+
+@pytest.mark.parametrize("k,nrows", [(256, 1), (768, 37), (2048, 64), (4096, 5)])
+def test_matmul_q4_k(k, nrows):
+    rng = np.random.default_rng(200 + k)
+    x = rng.normal(0, 1, size=k).astype(np.float32)
+    w = random_q4_k_rows(rng, nrows, k)
+    out = np.frombuffer(run_op(OP_MATMUL, QT.Q4_K, k, nrows, x.tobytes() + w), dtype=np.float32)
+    ref, scale = ref_matmul(w, QT.Q4_K, k, nrows, x)
+    assert_close(out, ref, scale)
+
+
+def test_matmul_unknown_type_is_nan():
+    k, nrows = 256, 3
+    x = np.ones(k, dtype=np.float32)
+    out = np.frombuffer(run_op(OP_MATMUL, 2, k, nrows, x.tobytes() + bytes(nrows * 144)), dtype=np.float32)
+    assert np.all(np.isnan(out))
