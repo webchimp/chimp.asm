@@ -125,3 +125,60 @@ Q6_K:  19.48 GB/s de pesos,  23.75 Gpesos/s
 Regla de Task 12: (a) la mejor media de Task 11 es 13.09 tok/s, no < 12; (b) Q6_K procesa 23.75 Gpesos/s, más que Q4_K (21.10), así que no es el kernel lento por peso. No se cumple ninguna de las dos.
 
 No se optimiza Q6K_SCALE_PAIR: no es cuello de botella (regla de Task 12 del plan 2).
+
+## M5: nivel 3 y benchmark contra llama.cpp (2026-11-28)
+
+Comandos (uno a la vez, nada más pesado en paralelo):
+
+```
+timeout 5400 python tools/compare.py --model "$ASMBIN" --gguf "$GGUF" -t 8 -n 32 | tee /tmp/nivel3.txt
+timeout 5400 python tools/compare.py --model "$ASMBIN" --gguf "$GGUF" -t 8 -n 32 --bench -r 5 | tee /tmp/nivel3-bench.txt
+```
+
+Salida del nivel 3 (llama-server con sus valores por omisión: caché KV f16, flash attention
+`auto`, repack de pesos):
+
+```
+## Tokenización
+- igual: 'Explain how a CPU cache works in 3 concise sentences.' (13 tokens)
+- igual: 'Escribe un haiku sobre el mar.' (9 tokens)
+- igual: 'Write a Python function that checks whether a number is prime.' (12 tokens)
+- igual: 'What is 17 * 23?' (10 tokens)
+- igual: '¿Cuál es la capital de Australia y por qué no es Sídney?' (17 tokens)
+- plantilla igual: 'Explain how a CPU cache works in 3 concise sentences.' pensamiento=no (25 tokens)
+- plantilla igual: 'Escribe un haiku sobre el mar.' pensamiento=no (21 tokens)
+- plantilla igual: 'Write a Python function that checks whether a number is prime.' pensamiento=no (24 tokens)
+- plantilla igual: 'What is 17 * 23?' pensamiento=sí (18 tokens)
+- plantilla igual: '¿Cuál es la capital de Australia y por qué no es Sídney?' pensamiento=sí (25 tokens)
+
+## Generación greedy (32 tokens, -t 8)
+- igual: 'Explain how a CPU cache works in 3 concise sentences.': 32 tokens idénticos, margen mínimo 0.6610
+- igual: 'Escribe un haiku sobre el mar.': 30 tokens idénticos, margen mínimo 0.1554
+- aviso: 'Write a Python function that checks whether a number is prime.': difieren en el token 0: asm=8420 llama=39814 margen asm=0.0074 llama=0.7784 (empate: cada uno es el top-2 del otro, 0.7858 < 1.0)
+- igual: 'What is 17 * 23?': 32 tokens idénticos, margen mínimo 0.9599
+- igual: '¿Cuál es la capital de Australia y por qué no es Sídney?': 32 tokens idénticos, margen mínimo 0.8974
+
+0 fallas
+```
+
+(Se omiten las líneas `asm :` / `llama:` con los ids.) El haiku termina en EOS en el token 30 en los
+dos motores. La divergencia del tercer prompt está en el primer token (8420 en asm-moe, 39814 en
+llama.cpp), con un margen de 0.0074 logits en asm-moe. Pruebas al escribir el plan 3 sobre ese
+prompt: con llama-server en `-ctk f32 -ctv f32 -fa off` su margen baja de 0.78 a 0.31 y sigue
+eligiendo 39814; con además `--no-repack -ub 1` (prefill token a token, como asm-moe) elige 8420
+igual que asm-moe y diverge después, en el token 3 (márgenes 0.12 y 0.28). Los logits de
+dos motores correctos difieren ~0.1–0.4 por el redondeo Q8_K amplificado en 48 capas (el mismo
+efecto que el modo free del nivel 2), de ahí la regla de empate (`--tie 1.0`).
+
+Benchmark tg64 con `-t 8`, cada motor calentado con dos corridas de 64 tokens que no se cuentan
+(los dos archivos, de 18.6 GB cada uno, no caben juntos en la page cache de 40 GB):
+
+| motor | tok/s por corrida | media ± desv. est. |
+| --- | --- | ---: |
+| llama.cpp b12818 | 11.39, 11.57, 11.15, 14.33, 11.48 | 11.98 ± 1.32 |
+| asm-moe | 11.18, 10.99, 11.30, 10.94, 11.27 | 11.14 ± 0.16 |
+
+La varianza de llama.cpp es alta (una corrida a 14.33); medianas: llama.cpp 11.48, asm-moe 11.18.
+El nivel 3 de la corrida con `--bench` dio el mismo resultado (0 fallas, mismo aviso). Los comandos
+fijan `--temp 0` en cada invocación de asm-moe, para que siga siendo greedy cuando `-p` use el
+muestreo por modo de `--chat`.

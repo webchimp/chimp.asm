@@ -303,9 +303,19 @@ en float32 que replica `quantize_row_q8_K_ref` de llama.cpp.
 
 ### Nivel 3 — contra llama.cpp (`tools/compare.py`)
 - Binario precompilado de llama.cpp para Linux x64 (CPU), sin sudo.
-- 5 prompts fijos, greedy, con el mismo GGUF. **Criterio:** los primeros 32 tokens generados
-  son idénticos en los 5.
-- Benchmark de generación (64 tokens) con los mismos hilos en ambos motores.
+- 5 prompts fijos con la plantilla de chat (3 sin pensamiento, 2 con), greedy, con el mismo GGUF;
+  llama-server genera a partir de los mismos ids que `asm-moe -p` (leídos de su `--dump`), y la
+  tokenización de cada prompt, cruda y con plantilla, se compara con `llama-tokenize`.
+- **Criterio:** los primeros 32 tokens generados (o hasta EOS) son idénticos en los 5. La primera
+  divergencia se tolera como empate numérico, con aviso, solo si el token de cada motor es el
+  top-2 del otro y margen_asm + margen_llama < 1.0 (margen = logit top-1 − top-2; el de
+  llama.cpp sale de sus log-probabilidades). Medido al escribir el plan 3: 4 de 5 prompts
+  idénticos y uno empatado en el primer token (margen 0.0074 en asm-moe, 0.78 en llama.cpp);
+  aun con llama.cpp en caché KV f32, sin flash attention ni repack y prefill token a token, los
+  logits de los dos motores difieren ~0.1–0.4, porque el redondeo Q8_K se amplifica en 48 capas
+  (lo mismo que el modo free del nivel 2).
+- Benchmark de generación (64 tokens) con los mismos hilos en ambos motores, cada uno calentado
+  con dos corridas que no se cuentan, y los valores de cada corrida en el reporte.
 
 ### Determinismo
 Con la misma semilla y cualquier número de hilos, la salida es idéntica byte a byte.

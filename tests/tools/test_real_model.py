@@ -51,3 +51,25 @@ def test_real_tokenize(text):
     got = [int(x) for x in p.stdout.strip()[len("tokens="):].split(",")]
     assert got == llama_cpp.tokenize(LLAMA_BIN, GGUF, text)
     assert got == encode_qwen(TOKJSON, text)
+
+
+def test_real_chat_template_matches_gguf():
+    """llama_cpp.chat_prompt (= chat_build of moe/chat.asm) follows tokenizer.chat_template: the
+    pieces it uses are in the template, and if jinja2 is installed the rendering is identical."""
+    from gguf import GGUFReader
+    field = GGUFReader(real_path("GGUF")).fields["tokenizer.chat_template"]
+    src = bytes(field.parts[field.data[0]]).decode("utf-8")
+    for piece in [r"{{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>' + '\n' }}",
+                  r"{{- '<|im_start|>assistant\n' }}",
+                  r"{%- if enable_thinking is defined and enable_thinking is false %}",
+                  r"{{- '<think>\n\n</think>\n\n' }}"]:
+        assert piece in src, piece
+    try:
+        import jinja2
+    except ImportError:
+        return                                  # jinja2 is optional (not in the venv)
+    tmpl = jinja2.Environment().from_string(src)
+    for think in (True, False):
+        extra = {} if think else {"enable_thinking": False}
+        got = tmpl.render(messages=[{"role": "user", "content": "Hola"}], add_generation_prompt=True, **extra)
+        assert got == llama_cpp.chat_prompt("Hola", think)
