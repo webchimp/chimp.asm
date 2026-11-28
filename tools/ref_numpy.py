@@ -175,7 +175,7 @@ def route(L, d, X, engine_idx=None):
     for t in range(T):
         sel, margin[t] = topk(probs[t], k)
         own[t] = sel
-        if engine_idx is not None and set(sel.tolist()) != set(engine_idx[t].tolist()) \
+        if engine_idx is not None and 0 <= engine_idx[t].min() and engine_idx[t].max() < probs.shape[1]                 and set(sel.tolist()) != set(engine_idx[t].tolist()) \
                 and margin[t] < SEL_MARGIN:
             sel, adopted[t] = np.asarray(engine_idx[t], dtype=np.int64), True
         idx[t] = sel
@@ -204,6 +204,14 @@ def moe_blocks(L, states):
         s["X_moe"] = X
 
 
+def check_dump_header(d, dump):
+    """Raise ValueError (Spanish) when the dump header does not match the model dimensions."""
+    for key, mk in (("dim", "dim"), ("n_layers", "n_layers"), ("n_used", "n_experts_used"),
+                    ("vocab", "vocab_size"), ("n_experts", "n_experts")):
+        if int(dump[key]) != int(d[mk]):
+            raise ValueError(f"el dump no corresponde al modelo: {mk} {dump[key]} != {d[mk]}")
+
+
 def forward(m, tokens, attn=True, moe=True, engine=None, logits_at=None):
     """Reference forward of `tokens` at positions 0..T-1.
     attn/moe=False turn the block into the identity (to validate a partial engine).
@@ -215,6 +223,7 @@ def forward(m, tokens, attn=True, moe=True, engine=None, logits_at=None):
     d = m.d
     T, Ln, D, k = len(tokens), d["n_layers"], d["dim"], d["n_experts_used"]
     if engine is not None:
+        check_dump_header(d, engine)
         recs = engine["records"]
         E_att = np.stack([r["x_att"] for r in recs]).astype(np.float64)
         E_moe = np.stack([r["x_moe"] for r in recs]).astype(np.float64)
@@ -261,6 +270,12 @@ def forward(m, tokens, attn=True, moe=True, engine=None, logits_at=None):
     return res
 
 
+def ref_shape(ref, axis, key="x_att"):
+    for r in ref.values():
+        return int(r[key].shape[axis])
+    return None
+
+
 def compare(dump, ref, check_moe=True, strict=None):
     """Level-2 criteria for every mode in `ref`. Returns (failures, warnings, stats):
     failures and warnings only list the modes in `strict` (default: "forced" when present,
@@ -270,6 +285,9 @@ def compare(dump, ref, check_moe=True, strict=None):
         strict = ("forced",) if "forced" in ref else ("free",)
     fails, warns, stats = [], [], {}
     recs = dump["records"]
+    for key, got in (("n_layers", ref_shape(ref, 1)), ("n_used", ref_shape(ref, 2, "idx"))):
+        if got is not None and int(dump[key]) != got:
+            raise ValueError(f"el dump no corresponde a la referencia: {key} {dump[key]} != {got}")
     for t, rec in enumerate(recs):
         if rec["pos"] != t:
             fails.append(f"registro {t}: pos={rec['pos']}, se esperaba {t}")
@@ -287,7 +305,10 @@ def compare(dump, ref, check_moe=True, strict=None):
                     e_idx = [int(e) for e in rec["idx"][l]]
                     st["max_expert"] = max(st["max_expert"], max(e_idx))
                     r_idx = [int(e) for e in r["idx"][t, l]]
-                    if r["adopted"][t, l]:
+                    if min(e_idx) < 0 or max(e_idx) >= dump["n_experts"]:
+                        f_md.append(f"{where}: experto del motor fuera de rango {sorted(e_idx)} "
+                                    f"(n_experts = {dump['n_experts']})")
+                    elif r["adopted"][t, l]:
                         w_md.append(f"{where}: expertos distintos con margen {r['margin'][t, l]:.2e} "
                                     f"(motor {sorted(e_idx)}, ref {sorted(int(e) for e in r['own'][t, l])})")
                     elif set(e_idx) != set(r_idx):
