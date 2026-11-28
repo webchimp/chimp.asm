@@ -33,7 +33,7 @@ TEST_OBJS := \
 	$(BUILD)/matmul.o \
 	$(BUILD)/test_math.o
 
-.PHONY: all inference test-math check moe clean
+.PHONY: all inference test-math check moe test-kernels clean
 
 all: inference $(TEST)
 
@@ -89,6 +89,17 @@ $(MOE_BUILD)/%.o: $(MOE_DIR)/%.asm $(MOE_INC) | $(MOE_BUILD)
 
 $(MOE_TARGET): $(MOE_OBJS)
 	$(LD) $(LDFLAGS) $(MOE_OBJS) -o $@
+
+KTEST      := $(BUILD)/test_kernels
+KTEST_OBJS := 	$(BUILD)/syscalls.o 	$(BUILD)/matmul.o 	$(MOE_BUILD)/kquants.o 	$(MOE_BUILD)/test_kernels.o
+
+test-kernels: $(KTEST)
+
+$(MOE_BUILD)/test_kernels.o: tests/test_kernels.asm $(MOE_INC) | $(MOE_BUILD)
+	$(NASM) $(MOE_AFLAGS) $< -o $@
+
+$(KTEST): $(KTEST_OBJS)
+	$(LD) $(LDFLAGS) $(KTEST_OBJS) -o $@
 
 clean:
 	rm -rf $(BUILD)

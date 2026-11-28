@@ -1,0 +1,144 @@
+; ============================================================================
+; test_kernels.asm — stdin/stdout harness for moe/kquants.asm (driven by
+; tests/tools/test_kernels.py). Input: u32 op, u32 type, u32 K, u32 nrows, payload.
+; ============================================================================
+
+bits 64
+default rel
+
+%include "moe_constants.inc"
+
+extern sys_write_all
+extern sys_exit_group
+extern quantize_q8_k
+extern dequant_row_q4_k
+extern matmul_kq_range
+extern gemv_f32_range
+
+%define IN_MAX  (96 * 1024 * 1024)
+%define OUT_MAX (16 * 1024 * 1024)
+%define XQ_MAX  (1024 * 1024)
+
+section .text
+global _start
+
+; uint64 read_all(void *buf, uint64 cap) — reads stdin until EOF, returns bytes read
+read_all:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+    mov     r12, rsi
+    xor     r13d, r13d
+.lp:
+    cmp     r13, r12
+    jae     .done
+    xor     edi, edi
+    lea     rsi, [rbx + r13]
+    mov     rdx, r12
+    sub     rdx, r13
+    mov     eax, SYS_read
+    syscall
+    cmp     rax, -4                     ; EINTR
+    je      .lp
+    test    rax, rax
+    jle     .done
+    add     r13, rax
+    jmp     .lp
+.done:
+    mov     rax, r13
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+_start:
+    and     rsp, -16
+    lea     rdi, [rel inbuf]
+    mov     rsi, IN_MAX
+    call    read_all
+
+    lea     r15, [rel inbuf]
+    mov     eax, [r15]                  ; op
+    mov     r12d, [r15 + 4]             ; type
+    mov     r13d, [r15 + 8]             ; K
+    mov     r14d, [r15 + 12]            ; nrows
+    lea     rbx, [r15 + 16]             ; payload
+
+    cmp     eax, 1
+    je      .op_quant
+    cmp     eax, 2
+    je      .op_dq4
+    cmp     eax, 3
+    je      .op_matmul
+    cmp     eax, 4
+    je      .op_gemv
+    mov     edi, 1
+    call    sys_exit_group
+
+.op_quant:
+    mov     rdi, rbx
+    lea     rsi, [rel outbuf]
+    mov     rdx, r13
+    call    quantize_q8_k
+    mov     rdx, r13
+    shr     rdx, 8
+    imul    rdx, rdx, Q8K_BLOCK_BYTES
+    jmp     .write
+
+.op_dq4:
+    mov     rdi, rbx
+    lea     rsi, [rel outbuf]
+    mov     rdx, r13
+    call    dequant_row_q4_k
+    lea     rdx, [r13*4]
+    jmp     .write
+
+.op_matmul:
+    mov     rdi, rbx                    ; x f32[K]
+    lea     rsi, [rel xqbuf]
+    mov     rdx, r13
+    call    quantize_q8_k
+    mov     rax, r13
+    shr     rax, 8
+    mov     ecx, Q4K_BLOCK_BYTES
+    cmp     r12d, GT_Q6_K
+    jne     .rb
+    mov     ecx, Q6K_BLOCK_BYTES
+.rb:
+    imul    eax, ecx
+    mov     edx, eax                    ; row_bytes
+    lea     rdi, [rbx + r13*4]          ; W follows x
+    mov     esi, r12d                   ; type
+    lea     rcx, [rel xqbuf]
+    lea     r8, [rel outbuf]
+    mov     r9, r13                     ; K
+    push    r14                         ; r1 = nrows (8th arg)
+    push    0                           ; r0 = 0     (7th arg)
+    call    matmul_kq_range
+    add     rsp, 16
+    lea     rdx, [r14*4]
+    jmp     .write
+
+.op_gemv:
+    lea     rdi, [rbx + r13*4]          ; W f32[nrows*K] follows x
+    mov     rsi, rbx                    ; x
+    lea     rdx, [rel outbuf]
+    mov     rcx, r13
+    xor     r8d, r8d
+    mov     r9, r14
+    call    gemv_f32_range
+    lea     rdx, [r14*4]
+
+.write:
+    mov     edi, 1
+    lea     rsi, [rel outbuf]
+    call    sys_write_all
+    xor     edi, edi
+    call    sys_exit_group
+
+section .bss
+alignb 64
+inbuf:  resb IN_MAX
+outbuf: resb OUT_MAX
+xqbuf:  resb XQ_MAX
