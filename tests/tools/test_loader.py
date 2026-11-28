@@ -145,7 +145,15 @@ def bad_cases(path):
         "eos_out_of_vocab": [(56, "I", h["vocab_size"])],
         "embd_type_q6k": [(96, "I", 14)],
         "output_type_q4k": [(112, "I", 12)],
-        "f32_slot_quant": [(desc(0, "attn_norm") + 8, "I", 12)],
+        # Q4_K in an F32 slot with the row_bytes Q4_K would have (K = dim): only the slot-type
+        # rule can reject it.
+        "f32_slot_quant": [(desc(0, "attn_norm") + 8, "I", 12),
+                           (desc(0, "attn_norm") + 12, "I", h["dim"] // 256 * 144)],
+        "dim_not_256": [(8, "I", h["dim"] + 128)],
+        "head_dim_48": [(24, "I", 48)],
+        "max_seq_0": [(44, "I", 0)],
+        "eos2_out_of_vocab": [(60, "I", h["vocab_size"])],
+        "vocab_0": [(28, "I", 0)],
         "q_slot_q6k": [(desc(0, "attn_q") + 8, "I", 14),
                        (desc(0, "attn_q") + 12, "I", h["dim"] // 256 * 210)],
         "row_bytes": [(desc(0, "attn_k") + 12, "I", k_rb + 144)],
@@ -157,7 +165,8 @@ def bad_cases(path):
 
 CASES = ["ht_mask", "n_heads_0", "n_kv_heads_0", "head_dim_0", "kv_gt_heads", "expert_ff_0",
          "used_gt_experts", "eos_out_of_vocab", "embd_type_q6k", "output_type_q4k",
-         "f32_slot_quant", "q_slot_q6k", "row_bytes", "misaligned", "extent", "ht_outside"]
+         "f32_slot_quant", "q_slot_q6k", "row_bytes", "misaligned", "extent", "ht_outside",
+         "dim_not_256", "head_dim_48", "max_seq_0", "eos2_out_of_vocab", "vocab_0"]
 
 
 @pytest.mark.parametrize("case", CASES)

@@ -157,10 +157,21 @@ def test_quantize_q8_k_ties_and_signs():
     assert run_op(OP_QUANT, 0, 512, 1, x.tobytes()) == quantize_q8_k_ref(x)
 
 
-def test_k_zero():
+@pytest.mark.parametrize("qt", [QT.Q4_K, QT.Q6_K])
+def test_k_zero(qt):
+    """K = 0: every row in [r0, r1) must be written as 0.0 (OP_RANGE pre-fills the output
+    with the sentinel, so a kernel that skips the store is caught)."""
     assert run_op(OP_QUANT, 0, 0, 1, b"") == b""
-    out = np.frombuffer(run_op(OP_MATMUL, QT.Q4_K, 0, 3, b""), dtype=np.float32)
-    assert out.tolist() == [0.0, 0.0, 0.0]
+    for r0, r1 in ((0, 3), (1, 2)):
+        bits = np.frombuffer(run_op(OP_RANGE, qt, 0, 3, struct.pack("<2I", r0, r1)), dtype=np.uint32)
+        expect = [0 if r0 <= i < r1 else SENTINEL for i in range(3)]      # 0 = bits of +0.0
+        assert bits.tolist() == expect, [hex(b) for b in bits]
+
+
+def test_harness_exit_codes():
+    assert subprocess.run([BIN], input=b"\0" * 8, capture_output=True).returncode == 2   # < 16 B
+    assert subprocess.run([BIN], input=struct.pack("<4I", 99, 0, 0, 0),
+                          capture_output=True).returncode == 1                          # unknown op
 
 
 @pytest.mark.parametrize("qt,gen,d_off", [(QT.Q4_K, random_q4_k_rows, 0), (QT.Q6_K, random_q6_k_rows, 208)])

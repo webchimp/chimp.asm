@@ -140,10 +140,27 @@ def test_prompt_errors(fwd, tmp_path):
 
 
 @pytest.mark.parametrize("flag,value", [("-n", "0"), ("--ctx", "0"), ("-t", "0"), ("-t", "65"),
-                                        ("-n", "12x"), ("--ctx", "abc")])
+                                        ("-n", "12x"), ("--ctx", "abc"), ("--ctx", "1048577"),
+                                        ("-n", "12345678"), ("-t", "00000008"),
+                                        ("--ctx", "18446744073709551617")])   # would wrap to 1
 def test_bad_numbers(fwd, flag, value):
+    """Numeric values: 1..7 digits only (no u64 wrap-around), then each option's range."""
     s, path, m, table = fwd
-    q = subprocess.run([BIN, "-m", path, "-p", PROMPT, flag, value], capture_output=True)
+    q = subprocess.run([BIN, "-m", path, "-p", PROMPT, flag, value], capture_output=True, timeout=60)
+    assert q.returncode == 1 and "uso:" in q.stderr.decode()
+
+
+def test_seven_digits_accepted(fwd):
+    s, path, m, table = fwd
+    q = gen(path, n=9999999, ctx=8)        # 7 digits are fine; stops when the context is full
+    assert q.returncode == 0 and "se llenó el contexto" in q.stderr.decode()
+
+
+@pytest.mark.parametrize("args", [["--bogus"], ["-p", PROMPT, "--bogus"], ["-p"], ["-p", PROMPT, "-n"]])
+def test_bad_args(fwd, args):
+    """Unknown option or an option missing its value (at the end of argv) -> usage, exit 1."""
+    s, path, m, table = fwd
+    q = subprocess.run([BIN, "-m", path, *args], capture_output=True, timeout=60)
     assert q.returncode == 1 and "uso:" in q.stderr.decode()
 
 

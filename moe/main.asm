@@ -32,6 +32,7 @@ extern write_f64_2dp
 %define MAX_TOK_TEXT     65536
 %define DEFAULT_N_GEN    256
 %define DEFAULT_THREADS  8
+%define MAX_NUM_DIGITS   7              ; -n / --ctx / -t: enough for MAX_CTX (1048576)
 
 %define OPT_BOOL 0
 %define OPT_STR  1
@@ -93,9 +94,14 @@ _start:
     sub     eax, '0'
     cmp     eax, 9
     ja      .usage                      ; must start with a digit
+    mov     r14, rdi                    ; (flag string no longer needed)
     call    parse_u64                   ; leaves rdi at the first non-digit
     cmp     byte [rdi], 0
     jne     .usage
+    mov     rcx, rdi
+    sub     rcx, r14                    ; digits
+    cmp     rcx, MAX_NUM_DIGITS
+    ja      .usage                      ; more than 7 digits: parse_u64 could wrap around
     test    rax, rax
     jz      .usage                      ; -n / --ctx / -t must be >= 1
     mov     [rbp], rax
