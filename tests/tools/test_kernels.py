@@ -46,3 +46,12 @@ def test_quantize_q8_k(k):
         x[300] = -abs(x[256:512]).max() * 3                  # negative max-abs in block 1
     out = run_op(OP_QUANT, 0, k, 1, x.tobytes())
     assert out == quantize_q8_k_ref(x)
+
+
+@pytest.mark.parametrize("k", [256, 2048])
+def test_dequant_row_q4_k(k):
+    rng = np.random.default_rng(100 + k)
+    row = random_q4_k_rows(rng, 1, k)
+    out = np.frombuffer(run_op(OP_DQ4, QT.Q4_K, k, 1, row), dtype=np.float32)
+    ref = dequantize(np.frombuffer(row, np.uint8).reshape(1, -1), QT.Q4_K).reshape(k)
+    assert np.max(np.abs(out - ref)) <= 1e-6 * np.max(np.abs(ref))

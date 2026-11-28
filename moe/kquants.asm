@@ -34,6 +34,39 @@ global gemv_f32_range
 %endmacro
 
 ; ----------------------------------------------------------------------------
+; Unpack the 12 packed scale bytes of a Q4_K block at %1 (register) into
+; [rsp+0..7] = scales[0..7] and [rsp+8..15] = mins[0..7] (llama.cpp utmp trick).
+; Clobbers eax, ecx, r8d, r9d, r10d, r11d.
+; ----------------------------------------------------------------------------
+%macro Q4K_UNPACK_SCALES 1
+    mov     eax, [%1 + 4]               ; u0
+    mov     ecx, [%1 + 8]               ; u1
+    mov     r8d, [%1 + 12]              ; u2
+    mov     r9d, r8d                    ; u3 = ((u2 >> 4) & 0x0f0f0f0f) | (((u1 >> 6) & 0x03030303) << 4)
+    shr     r9d, 4
+    and     r9d, 0x0F0F0F0F
+    mov     r10d, ecx
+    shr     r10d, 6
+    and     r10d, 0x03030303
+    shl     r10d, 4
+    or      r9d, r10d
+    mov     r11d, ecx                   ; uaux = u1 & 0x3f3f3f3f
+    and     r11d, 0x3F3F3F3F
+    mov     ecx, r8d                    ; u1 = (u2 & 0x0f0f0f0f) | (((u0 >> 6) & 0x03030303) << 4)
+    and     ecx, 0x0F0F0F0F
+    mov     r10d, eax
+    shr     r10d, 6
+    and     r10d, 0x03030303
+    shl     r10d, 4
+    or      ecx, r10d
+    and     eax, 0x3F3F3F3F             ; u0 &= 0x3f3f3f3f
+    mov     [rsp + 0], eax              ; scales[0..3]
+    mov     [rsp + 4], ecx              ; scales[4..7]
+    mov     [rsp + 8], r11d             ; mins[0..3]
+    mov     [rsp + 12], r9d             ; mins[4..7]
+%endmacro
+
+; ----------------------------------------------------------------------------
 ; void quantize_q8_k(const float *x, void *out, uint64 K)
 ; rdi = x, rsi = out, rdx = K (multiple of 256)
 ; Bit-exact with quantize_row_q8_K_ref: iscale = -127/max (max = first value with
@@ -128,6 +161,66 @@ quantize_q8_k:
 
 ; ---- Stubs: replaced by Tasks 7–10 ------------------------------------------
 dequant_row_q4_k:
+    sub     rsp, 24                     ; scales/mins scratch
+    shr     rdx, 8
+    jz      .done
+    vpbroadcastd ymm15, [rel i_15]
+.blk:
+    movzx   eax, word [rdi]
+    vmovd   xmm0, eax
+    vcvtph2ps xmm0, xmm0                ; d
+    movzx   eax, word [rdi + 2]
+    vmovd   xmm1, eax
+    vcvtph2ps xmm1, xmm1                ; dmin
+    Q4K_UNPACK_SCALES rdi
+
+    lea     r8, [rdi + 16]              ; qs
+    xor     ecx, ecx                    ; chunk c = 0..3 (64 values each)
+.chunk:
+    movzx   eax, byte [rsp + rcx*2]
+    vcvtsi2ss xmm2, xmm2, eax
+    vmulss  xmm2, xmm2, xmm0            ; d1 = d * sc[2c]
+    movzx   eax, byte [rsp + 8 + rcx*2]
+    vcvtsi2ss xmm3, xmm3, eax
+    vmulss  xmm3, xmm3, xmm1            ; m1 = dmin * m[2c]
+    movzx   eax, byte [rsp + 1 + rcx*2]
+    vcvtsi2ss xmm4, xmm4, eax
+    vmulss  xmm4, xmm4, xmm0            ; d2 = d * sc[2c+1]
+    movzx   eax, byte [rsp + 9 + rcx*2]
+    vcvtsi2ss xmm5, xmm5, eax
+    vmulss  xmm5, xmm5, xmm1            ; m2 = dmin * m[2c+1]
+    vbroadcastss ymm2, xmm2
+    vbroadcastss ymm3, xmm3
+    vbroadcastss ymm4, xmm4
+    vbroadcastss ymm5, xmm5
+    xor     r9d, r9d
+.l_lp:
+    vpmovzxbd ymm6, [r8 + r9]           ; 8 bytes -> 8 dwords
+    vpand   ymm7, ymm6, ymm15           ; low nibble
+    vpsrld  ymm6, ymm6, 4               ; high nibble
+    vcvtdq2ps ymm7, ymm7
+    vcvtdq2ps ymm6, ymm6
+    vmulps  ymm7, ymm7, ymm2
+    vsubps  ymm7, ymm7, ymm3
+    vmulps  ymm6, ymm6, ymm4
+    vsubps  ymm6, ymm6, ymm5
+    vmovups [rsi + r9*4], ymm7          ; out[64c + l]
+    vmovups [rsi + 128 + r9*4], ymm6    ; out[64c + 32 + l]
+    add     r9d, 8
+    cmp     r9d, 32
+    jb      .l_lp
+    add     r8, 32
+    add     rsi, 256                    ; 64 floats
+    inc     ecx
+    cmp     ecx, 4
+    jb      .chunk
+
+    add     rdi, Q4K_BLOCK_BYTES
+    dec     rdx
+    jnz     .blk
+.done:
+    add     rsp, 24
+    vzeroupper
     ret
 
 dot_q4_k_q8_k:
