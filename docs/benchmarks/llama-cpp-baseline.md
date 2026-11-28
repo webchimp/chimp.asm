@@ -37,3 +37,21 @@ La tabla registra 17.28 GiB de tamaño del modelo en llama-bench, que coincide c
 Prompt: `Explain how a CPU cache works in 3 concise sentences.` (sin thinking)
 
 > A CPU cache is a small, fast memory located close to the processor to reduce access time to frequently used data. It stores copies of data from the main memory, allowing the CPU to retrieve it more quickly. The cache operates on the principle of locality, keeping recently or frequently accessed data for faster processing.
+
+## Tokenización: asm-moe vs llama.cpp
+
+Comparación informativa (`asm-moe --tokenize` contra `llama-tokenize --ids`, mismo modelo Qwen3-30B-A3B Q4_K_M):
+
+```
+== Hello world
+tokens=9707,1879
+[9707, 1879]
+== Explain how a CPU cache works.
+tokens=840,20772,1246,264,13940,6500,4278,13
+[840, 20772, 1246, 264, 13940, 6500, 4278, 13]
+== ¿Qué onda? Ñandú y café ☕
+tokens=30182,65706,389,3235,30,1683,239,437,6654,379,51950,25125,243
+[30182, 65706, 389, 3235, 30, 1683, 239, 437, 6654, 379, 51950, 25125, 243]
+```
+
+Resultado: los tres textos coinciden exactamente con llama.cpp. Aun así, el BPE del repo no separa el texto con la regex de Qwen antes de aplicar las merges, así que pueden aparecer diferencias en otros textos; el plan 3 compara pasándole a llama.cpp los mismos IDs.
