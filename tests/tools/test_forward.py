@@ -20,11 +20,16 @@ PROMPT_TOKENS = [259, 32, 258]
 MODE = dict(attn=True, moe=True)        # blocks the engine implements so far
 
 
-@pytest.fixture(scope="module")
-def fwd(tmp_path_factory):
+# "square": dim = q_dim = expert_ff = 256. "wide": q_dim 512 > dim, GQA 4, expert_ff 768
+# (3 Q8_K blocks) and 3 of 12 experts, so dim / q_dim / expert_ff swaps show up.
+FWD_MODELS = {"square": synth.FWD_DIMS, "wide": synth.FWD_DIMS2}
+
+
+@pytest.fixture(scope="module", params=list(FWD_MODELS))
+def fwd(request, tmp_path_factory):
     subprocess.run(["make", "-s", "moe"], cwd=REPO, check=True)
-    d = tmp_path_factory.mktemp("fwdeng")
-    s = synth.make_forward_model(str(d))
+    d = tmp_path_factory.mktemp("fwdeng_" + request.param)
+    s = synth.make_forward_model(str(d), dims=FWD_MODELS[request.param])
     path = str(d / "forward.asmbin")
     export(s["gguf"], s["tokenizer"], path, expect="none")
     return s, path, R.Model(s["gguf"]), token_byte_table(s["tokenizer"], synth.VOCAB_SIZE)
@@ -61,7 +66,9 @@ def run6(fwd, tmp_path_factory):
 def test_dump_layout(fwd, run6):
     s, path, m, table = fwd
     p, d = run6
-    assert (d["dim"], d["n_layers"], d["n_used"], d["vocab"], d["n_experts"]) == (256, 3, 4, 264, 16)
+    dims = s["dims"]
+    assert (d["dim"], d["n_layers"], d["n_used"], d["vocab"], d["n_experts"]) == \
+        (dims["dim"], dims["n_layers"], dims["n_experts_used"], synth.VOCAB_SIZE, dims["n_experts"])
     recs = d["records"]
     assert [r["token"] for r in recs[:3]] == PROMPT_TOKENS
     assert [r["pos"] for r in recs] == list(range(len(recs)))
@@ -80,7 +87,7 @@ def test_level2_synthetic(fwd, run6):
     print(stats, warns)
     assert fails == [], "\n".join(fails[:20])
     if MODE["moe"]:
-        assert stats["free"]["max_expert"] == synth.FWD_DIMS["n_experts"] - 1   # last expert used
+        assert stats["free"]["max_expert"] == s["dims"]["n_experts"] - 1   # last expert used
 
 
 def test_stdout_is_greedy_text(fwd, run6):
@@ -107,9 +114,9 @@ def test_stops_at_eos(fwd, run6, tmp_path):
         q = gen(patched(path, tmp_path / f"eos{off}.asmbin", off, toks[0]), n=6)
         assert q.returncode == 0 and q.stdout == b"\n"
     new = next((i for i in range(1, len(toks)) if toks[i] not in toks[:i]), None)
-    if new is not None:
-        q = gen(patched(path, tmp_path / "eos_mid.asmbin", 56, toks[new]), n=6)
-        assert q.stdout == b"".join(table[t] for t in toks[:new]) + b"\n"
+    assert new is not None, f"el modelo debe permitir probar EOS a media generación: {toks}"
+    q = gen(patched(path, tmp_path / "eos_mid.asmbin", 56, toks[new]), n=6)
+    assert q.returncode == 0 and q.stdout == b"".join(table[t] for t in toks[:new]) + b"\n"
 
 
 def test_context_full(fwd, run6):

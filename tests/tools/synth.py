@@ -14,6 +14,10 @@ DIMS = dict(dim=256, n_layers=2, n_heads=2, n_kv_heads=1, head_dim=128,
 # Forward-pass model: K dims multiple of 256, GQA 4/2, 16 experts (4 used).
 FWD_DIMS = dict(dim=256, n_layers=3, n_heads=4, n_kv_heads=2, head_dim=64,
                 n_experts=16, n_experts_used=4, expert_ff=256)
+# Second forward model, non-square: q_dim = 512 > dim, GQA ratio 4, expert_ff = 3 Q8_K blocks,
+# odd n_experts_used. Swapping dim / q_dim / expert_ff anywhere breaks shapes or level 2.
+FWD_DIMS2 = dict(dim=256, n_layers=3, n_heads=8, n_kv_heads=2, head_dim=64,
+                 n_experts=12, n_experts_used=3, expert_ff=768)
 MERGES = [("h", "e"), ("l", "l"), ("he", "ll"), ("hell", "o")]
 SPECIAL = ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]   # ids 260, 261, 262
 VOCAB_SIZE = 264                                            # 256 bytes + 4 merges + 3 special + 1 pad
@@ -115,12 +119,12 @@ def make_synthetic(dirpath, bad_type=False, bad_token=False):
     return {"gguf": gguf_path, "tokenizer": tok_path, "raw": raw, "types": types}
 
 
-def make_forward_model(dirpath, seed=11):
+def make_forward_model(dirpath, seed=11, dims=FWD_DIMS):
     """Well-conditioned tiny Qwen3-MoE for forward-pass tests: real Q4_K / Q6_K / F32 tensors
     with ~zero-mean weights of std ~1/sqrt(K), so every block keeps activations O(1).
     attn_v and ffn_down_exps alternate Q6_K / Q4_K between layers.
-    Returns dict(gguf=path, tokenizer=path, dims=FWD_DIMS)."""
-    d = FWD_DIMS
+    Returns dict(gguf=path, tokenizer=path, dims=dims)."""
+    d = dims
     rng = np.random.default_rng(seed)
     D, L, H, KV, hd = d["dim"], d["n_layers"], d["n_heads"], d["n_kv_heads"], d["head_dim"]
     E, F = d["n_experts"], d["expert_ff"]
