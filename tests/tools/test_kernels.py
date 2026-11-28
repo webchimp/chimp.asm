@@ -12,7 +12,7 @@ from kquants_ref import (dequant_q8_k, quantize_q8_k_ref, random_q4_k_rows,
                          random_q6_k_rows, row_bytes)
 
 BIN = os.path.join(REPO, "build", "test_kernels")
-OP_QUANT, OP_DQ4, OP_MATMUL, OP_GEMV, OP_RANGE, OP_ROUTER = 1, 2, 3, 4, 5, 6
+OP_QUANT, OP_DQ4, OP_MATMUL, OP_GEMV, OP_RANGE, OP_ROUTER, OP_JOB = 1, 2, 3, 4, 5, 6, 7
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -210,3 +210,43 @@ def test_router_ties_go_to_lower_index():
     idx, w = run_router(np.zeros(16, np.float32), 4, 1)
     assert idx.tolist() == [0, 1, 2, 3]
     np.testing.assert_allclose(w, [0.25] * 4, rtol=1e-6)
+
+
+# (type, K, rows) of the segments of the job test: mixed types and K, 24 rows in total
+JOB_SEGS = [(QT.Q4_K, 256, 5), (QT.Q6_K, 768, 7), (QT.Q4_K, 512, 3), (QT.Q6_K, 256, 9)]
+JOB_TOTAL = sum(r for _, _, r in JOB_SEGS)
+
+
+def job_payload(g0, g1):
+    rng = np.random.default_rng(800)
+    body, refs, scales = b"", [], []
+    for qt, k, rows in JOB_SEGS:
+        x = rng.normal(0, 1, size=k).astype(np.float32)
+        w = (random_q4_k_rows if qt == QT.Q4_K else random_q6_k_rows)(rng, rows, k)
+        body += struct.pack("<4I", int(qt), k, rows, 0) + x.tobytes() + w
+        r, s = ref_matmul(w, qt, k, rows, x)
+        refs.append(r)
+        scales.append(s)
+    return struct.pack("<2I", g0, g1) + body, np.concatenate(refs), np.concatenate(scales)
+
+
+@pytest.mark.parametrize("g0,g1", [(0, 24), (0, 5), (5, 12), (3, 9), (11, 16), (2, 22),
+                                   (23, 24), (7, 7), (0, 0), (12, 15)])
+def test_job_run_range(g0, g1):
+    payload, ref, scale = job_payload(g0, g1)
+    raw = run_op(OP_JOB, 0, 0, len(JOB_SEGS), payload)
+    assert len(raw) == JOB_TOTAL * 4
+    bits = np.frombuffer(raw, dtype=np.uint32)
+    out = np.frombuffer(raw, dtype=np.float32)
+    outside = np.ones(JOB_TOTAL, dtype=bool)
+    outside[g0:g1] = False
+    assert np.all(bits[outside] == SENTINEL), "se escribieron filas fuera de [g0, g1)"
+    if g1 > g0:
+        assert_close(out[g0:g1], ref[g0:g1], scale[g0:g1])
+
+
+@pytest.mark.parametrize("threads", [1])
+def test_job_pool_matches_serial(threads):
+    payload, _, _ = job_payload(0, JOB_TOTAL)
+    serial = run_op(OP_JOB, 0, 0, len(JOB_SEGS), payload)
+    assert run_op(OP_JOB, threads, 0, len(JOB_SEGS), payload) == serial

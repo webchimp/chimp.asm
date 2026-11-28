@@ -113,3 +113,27 @@
 %define EXIT_MMAP           5
 
 %define MAP_POPULATE        0x8000
+
+; --- Segment jobs (moe/jobs.asm, moe/pool.asm; spec section 7) ---
+; A job is a list of segments; its rows are numbered globally in segment order and
+; the pool splits [0, JOB_TOTAL) among threads. Each row is computed by exactly one
+; kernel call, so results do not depend on the number of threads.
+%define SEG_KQ              1           ; rows of a Q4_K / Q6_K matrix (matmul_kq_range)
+%define SEG_ATTN            2           ; attention heads (gqa_attn_range)
+%define SEG_KIND            0           ; uint32 SEG_KQ / SEG_ATTN
+%define SEG_TYPE            4           ; uint32 GGML type (SEG_KQ)
+%define SEG_ROW_BYTES       8           ; uint32 (SEG_KQ)
+%define SEG_W               16          ; SEG_KQ: matrix base | SEG_ATTN: layer_kv_base (bytes)
+%define SEG_X               24          ; SEG_KQ: Q8_K input | SEG_ATTN: (gqa << 32) | f32 scale
+%define SEG_OUT             32          ; SEG_KQ: f32 out, indexed by local row
+%define SEG_K               40          ; SEG_KQ: K
+%define SEG_ROWS            48          ; rows (SEG_KQ) or heads (SEG_ATTN)
+%define SEG_ARG             56          ; SEG_ATTN: pos
+%define SEG_SIZE            64
+%define JOB_NSEG            0           ; uint64 number of segments
+%define JOB_TOTAL           8           ; uint64 sum of SEG_ROWS
+%define JOB_SEGS            64          ; first segment
+%define JOB_MAX_SEGS        (2 * MAX_EXPERTS_USED)
+%define JOB_SIZE            (JOB_SEGS + JOB_MAX_SEGS * SEG_SIZE)
+; SEG_X of the attention segments (job_add_attn); model3_alloc fills it
+%define CTX3_ATT_PACK       (CTX_SIZE + 160)    ; (n_heads / n_kv_heads) << 32 | f32 1/sqrt(head_dim)

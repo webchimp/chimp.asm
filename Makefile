@@ -97,6 +97,10 @@ KTEST_OBJS := \
 	$(BUILD)/matmul.o \
 	$(MOE_BUILD)/kquants.o \
 	$(MOE_BUILD)/router.o \
+	$(MOE_BUILD)/attn.o \
+	$(MOE_BUILD)/jobs.o \
+	$(MOE_BUILD)/pool.o \
+	$(MOE_BUILD)/model.o \
 	$(MOE_BUILD)/test_kernels.o
 
 test-kernels: $(KTEST)

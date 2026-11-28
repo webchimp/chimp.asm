@@ -17,6 +17,12 @@ extern dequant_row_q4_k
 extern matmul_kq_range
 extern gemv_f32_range
 extern router_topk
+extern job_reset
+extern job_add_kq
+extern job_run_range
+extern pool_init
+extern pool_run
+extern pool_shutdown
 
 %define IN_MAX  (96 * 1024 * 1024)
 %define OUT_MAX (16 * 1024 * 1024)
@@ -84,6 +90,8 @@ _start:
     je      .op_range
     cmp     eax, 6
     je      .op_router
+    cmp     eax, 7
+    je      .op_job
     mov     edi, 1
     call    sys_exit_group
 
@@ -195,6 +203,89 @@ _start:
     lea     rdx, [r14 * 8]
     jmp     .write
 
+; op 7: segment job. type = n_threads (0: job_run_range(g0, g1) without the pool),
+; nrows = number of segments. Payload: u32 g0, u32 g1, then per segment:
+; u32 type, u32 K, u32 rows, u32 0, f32 x[K], rows * row_bytes weight bytes.
+; Segment s writes global rows [base_s, base_s + rows_s) of the output, which is
+; pre-filled with 0x7FC0DEAD and written back in full (total rows floats).
+.op_job:
+    mov     [rel j_thr], r12
+    mov     eax, [rbx]
+    mov     [rel j_g0], rax
+    mov     eax, [rbx + 4]
+    mov     [rel j_g1], rax
+    add     rbx, 8
+    lea     rbp, [rel jobbuf]
+    mov     rdi, rbp
+    call    job_reset
+    lea     rax, [rel xqbuf]
+    mov     [rel j_xq], rax
+    xor     r12d, r12d                  ; global base of the next segment
+.js_lp:
+    test    r14, r14
+    jz      .js_done
+    mov     r13d, [rbx + 4]             ; K
+    lea     rdi, [rbx + 16]
+    mov     rsi, [rel j_xq]
+    mov     rdx, r13
+    call    quantize_q8_k
+    ; descriptor with an absolute offset: CTX_MMAP_BASE is 0 in this binary
+    lea     rax, [rbx + 16 + r13 * 4]
+    mov     [rel j_desc + TD_OFFSET], rax
+    mov     eax, [rbx]
+    mov     [rel j_desc + TD_TYPE], eax
+    mov     rcx, r13
+    shr     rcx, 8
+    mov     edx, Q4K_BLOCK_BYTES
+    cmp     eax, GT_Q6_K
+    jne     .js_rb
+    mov     edx, Q6K_BLOCK_BYTES
+.js_rb:
+    imul    ecx, edx
+    mov     [rel j_desc + TD_ROW_BYTES], ecx
+    mov     rdi, rbp
+    lea     rsi, [rel j_desc]
+    xor     edx, edx
+    mov     ecx, [rbx + 8]              ; rows
+    mov     r8, [rel j_xq]
+    lea     r9, [rel outbuf]
+    lea     r9, [r9 + r12 * 4]
+    call    job_add_kq
+    mov     eax, [rbx + 8]
+    add     r12, rax
+    mov     rax, r13
+    shr     rax, 8
+    imul    rax, rax, Q8K_BLOCK_BYTES
+    add     [rel j_xq], rax
+    mov     eax, [rbx + 8]
+    imul    eax, [rel j_desc + TD_ROW_BYTES]
+    lea     rbx, [rbx + 16 + r13 * 4]
+    add     rbx, rax
+    dec     r14
+    jmp     .js_lp
+.js_done:
+    lea     rdi, [rel outbuf]
+    mov     rcx, r12
+    mov     eax, 0x7FC0DEAD
+    rep stosd
+    mov     rax, [rel j_thr]
+    test    rax, rax
+    jnz     .js_pool
+    mov     rdi, rbp
+    mov     rsi, [rel j_g0]
+    mov     rdx, [rel j_g1]
+    call    job_run_range
+    jmp     .js_out
+.js_pool:
+    mov     rdi, rax
+    call    pool_init
+    mov     rdi, rbp
+    call    pool_run
+    call    pool_shutdown
+.js_out:
+    lea     rdx, [r12 * 4]
+    jmp     .write
+
 .write:
     mov     edi, 1
     lea     rsi, [rel outbuf]
@@ -211,3 +302,11 @@ alignb 64
 inbuf:  resb IN_MAX
 outbuf: resb OUT_MAX
 xqbuf:  resb XQ_MAX
+alignb 64
+jobbuf: resb JOB_SIZE
+alignb 8
+j_thr:  resq 1
+j_g0:   resq 1
+j_g1:   resq 1
+j_xq:   resq 1
+j_desc: resb TT_ENTRY
