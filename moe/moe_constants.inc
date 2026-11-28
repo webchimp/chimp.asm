@@ -1,0 +1,102 @@
+; ============================================================================
+; moe_constants.inc — .asmbin v3 layout, tensor descriptors, extra g_ctx fields
+; (design spec section 4). Builds on shared/constants.inc, whose CTX_* offsets
+; are kept so shared/tokenizer.asm works unchanged.
+; ============================================================================
+
+%include "constants.inc"
+
+%define ASMBIN_VERSION_V3   3
+
+; --- .asmbin v3 header (256 bytes) ---
+%define H3_MAGIC            0
+%define H3_VERSION          4
+%define H3_DIM              8
+%define H3_N_LAYERS         12
+%define H3_N_HEADS          16
+%define H3_N_KV_HEADS       20
+%define H3_HEAD_DIM         24
+%define H3_VOCAB_SIZE       28
+%define H3_N_EXPERTS        32
+%define H3_N_EXP_USED       36
+%define H3_EXPERT_FF        40
+%define H3_MAX_SEQ_LEN      44
+%define H3_RMS_EPS          48
+%define H3_ROPE_THETA       52
+%define H3_EOS_1            56
+%define H3_EOS_2            60
+%define H3_HT_MASK          64
+%define H3_FLAGS            68
+%define H3_OFF_TOKENIZER    72
+%define H3_OFF_TENSOR_TABLE 80
+%define H3_OFF_TOKEN_EMBD   88
+%define H3_TOKEN_EMBD_TYPE  96
+%define H3_OFF_OUTPUT       104
+%define H3_OUTPUT_TYPE      112
+%define H3_OFF_OUTPUT_NORM  120
+%define H3_FILE_SIZE        128
+%define H3_SIZE             256
+
+%define H3_FLAG_QK_NORM         1
+%define H3_FLAG_NORM_TOPK_PROB  2
+
+; --- Tensor table: n_layers x 12 descriptors of 16 bytes ---
+%define TT_N_PER_LAYER      12
+%define TT_ENTRY            16
+%define TT_LAYER_STRIDE     (TT_N_PER_LAYER * TT_ENTRY)
+%define TD_OFFSET           0           ; uint64 absolute file offset
+%define TD_TYPE             8           ; uint32 GGML type
+%define TD_ROW_BYTES        12          ; uint32 bytes per row of K elements
+
+%define T_ATTN_NORM         0
+%define T_ATTN_Q            1
+%define T_ATTN_K            2
+%define T_ATTN_V            3
+%define T_ATTN_Q_NORM       4
+%define T_ATTN_K_NORM       5
+%define T_ATTN_OUTPUT       6
+%define T_FFN_NORM          7
+%define T_FFN_GATE_INP      8
+%define T_FFN_GATE_EXPS     9
+%define T_FFN_UP_EXPS       10
+%define T_FFN_DOWN_EXPS     11
+
+; --- GGML tensor types and K-quant block sizes ---
+%define GT_F32              0
+%define GT_Q4_K             12
+%define GT_Q6_K             14
+%define QK_K                256
+%define Q4K_BLOCK_BYTES     144         ; d f16, dmin f16, scales[12], qs[128]
+%define Q6K_BLOCK_BYTES     210         ; ql[128], qh[64], scales[16] int8, d f16
+%define Q8K_BLOCK_BYTES     292         ; d f32, qs[256] int8, bsums[16] int16
+%define Q8K_QS              4
+%define Q8K_BSUMS           260
+
+; --- Sanity limits checked by model3_init ---
+%define MAX_LAYERS          256
+%define MAX_EXPERTS_USED    16
+
+; --- Extra g_ctx fields (after the shared CTX_* block) ---
+%define CTX3_TT_PTR         (CTX_SIZE + 0)
+%define CTX3_EMB_TYPE       (CTX_SIZE + 8)
+%define CTX3_OUT_PTR        (CTX_SIZE + 16)
+%define CTX3_OUT_TYPE       (CTX_SIZE + 24)
+%define CTX3_N_EXPERTS      (CTX_SIZE + 32)
+%define CTX3_N_EXP_USED     (CTX_SIZE + 40)
+%define CTX3_EXPERT_FF      (CTX_SIZE + 48)
+%define CTX3_FLAGS          (CTX_SIZE + 56)
+%define CTX3_FILE_VER       (CTX_SIZE + 64)
+%define CTX3_SIZE           (CTX_SIZE + 128)
+
+; --- model3_init error codes and process exit codes ---
+%define ERR_OPEN            -3
+%define ERR_HEADER          -4
+%define ERR_MMAP            -5
+
+%define EXIT_USAGE          1
+%define EXIT_CPU            2
+%define EXIT_OPEN           3
+%define EXIT_HEADER         4
+%define EXIT_MMAP           5
+
+%define MAP_POPULATE        0x8000

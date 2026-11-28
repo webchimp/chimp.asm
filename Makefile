@@ -33,7 +33,7 @@ TEST_OBJS := \
 	$(BUILD)/matmul.o \
 	$(BUILD)/test_math.o
 
-.PHONY: all inference test-math check clean
+.PHONY: all inference test-math check moe clean
 
 all: inference $(TEST)
 
@@ -65,6 +65,30 @@ $(TEST): $(TEST_OBJS)
 check: $(TARGET)
 	ls -la $(TARGET)
 	file $(TARGET)
+
+# --- llm-asm-moe: Qwen3-30B-A3B MoE engine ---
+MOE_DIR    := moe
+MOE_BUILD  := $(BUILD)/moe
+MOE_AFLAGS := -f elf64 -I$(SHARED_DIR)/ -I$(MOE_DIR)/
+MOE_INC    := $(SHARED_DIR)/constants.inc $(MOE_DIR)/moe_constants.inc
+MOE_TARGET := $(BUILD)/asm-moe
+
+MOE_OBJS := \
+	$(BUILD)/syscalls.o \
+	$(BUILD)/tokenizer.o \
+	$(MOE_BUILD)/model.o \
+	$(MOE_BUILD)/main.o
+
+moe: $(MOE_TARGET)
+
+$(MOE_BUILD):
+	mkdir -p $(MOE_BUILD)
+
+$(MOE_BUILD)/%.o: $(MOE_DIR)/%.asm $(MOE_INC) | $(MOE_BUILD)
+	$(NASM) $(MOE_AFLAGS) $< -o $@
+
+$(MOE_TARGET): $(MOE_OBJS)
+	$(LD) $(LDFLAGS) $(MOE_OBJS) -o $@
 
 clean:
 	rm -rf $(BUILD)
