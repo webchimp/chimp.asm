@@ -16,8 +16,13 @@ import argparse
 import json
 import os
 import struct
+import sys
 import time
 import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
+from asmbin_tokenizer import (FIB_MULT, HT_BITS, HT_MASK, HT_SIZE, TOK_HEADER_SIZE, align64,  # noqa: E402,F401
+                              build_tokenizer_blob, bytes_to_unicode)
 
 MAGIC = b"ASML"
 VERSION_V1 = 1
@@ -26,15 +31,6 @@ FLAG_TIED_EMB = 1
 FLAG_QK_NORM = 2
 FLAG_FP16_SCALES = 4
 HEADER_SIZE = 128
-TOK_HEADER_SIZE = 64
-HT_BITS = 19
-HT_SIZE = 1 << HT_BITS  # 524,288 slots for 151,387 merges (load factor ~0.289)
-HT_MASK = HT_SIZE - 1
-FIB_MULT = 0x9E3779B97F4A7C15
-
-
-def align64(n: int) -> int:
-    return (n + 63) & ~63
 
 
 def pad64(f) -> int:
@@ -43,22 +39,6 @@ def pad64(f) -> int:
     if aligned > pos:
         f.write(b"\x00" * (aligned - pos))
     return aligned
-
-
-def bytes_to_unicode():
-    bs = (
-        list(range(ord("!"), ord("~") + 1))
-        + list(range(ord("¡"), ord("¬") + 1))
-        + list(range(ord("®"), ord("ÿ") + 1))
-    )
-    cs = bs[:]
-    n = 0
-    for b in range(256):
-        if b not in bs:
-            bs.append(b)
-            cs.append(256 + n)
-            n += 1
-    return dict(zip(bs, [chr(c) for c in cs]))
 
 
 def load_safetensors_header(path: str):
@@ -116,108 +96,6 @@ def quantize_matrix_q8_0_row_split(w: np.ndarray, scale_dtype: str = "fp16") -> 
     row_packed = np.concatenate([q_flat.view(np.uint8), s_bytes], axis=1)
     assert row_packed.shape == (M, K + nb * scale_bytes_per_block)
     return row_packed.tobytes()
-
-
-def build_tokenizer_blob(tok_json_path: str, vocab_size: int) -> bytes:
-    with open(tok_json_path, "r", encoding="utf-8") as f:
-        tj = json.load(f)
-
-    vocab = tj["model"]["vocab"]
-    merges = tj["model"]["merges"]
-    added_tokens = tj.get("added_tokens", [])
-
-    b2u = bytes_to_unicode()
-    u2b = {v: k for k, v in b2u.items()}
-
-    # 1. byte_to_tok[256]
-    byte_to_tok = np.array([vocab[b2u[b]] for b in range(256)], dtype=np.uint32)
-
-    # 2. Raw decoded UTF-8 byte string for every token ID 0..vocab_size-1
-    tok_raw = [b""] * vocab_size
-    for piece, tid in vocab.items():
-        if tid < vocab_size:
-            tok_raw[tid] = bytes(u2b[ch] for ch in piece)
-    for at in added_tokens:
-        tid = at["id"]
-        if tid < vocab_size:
-            tok_raw[tid] = at["content"].encode("utf-8")
-
-    tok_offsets = np.zeros(vocab_size + 1, dtype=np.uint32)
-    chunks = []
-    cur = 0
-    for tid in range(vocab_size):
-        b = tok_raw[tid]
-        tok_offsets[tid] = cur
-        chunks.append(b)
-        cur += len(b)
-    tok_offsets[vocab_size] = cur
-    tok_bytes = b"".join(chunks)
-
-    # 3. Pre-built Fibonacci-hashed open-addressing merge table
-    # Entry layout (16 bytes): <Q key, <I merged_id, <I rank (0xFFFFFFFF = empty)
-    ht_keys = np.zeros(HT_SIZE, dtype=np.uint64)
-    ht_merged = np.zeros(HT_SIZE, dtype=np.uint32)
-    ht_rank = np.full(HT_SIZE, 0xFFFFFFFF, dtype=np.uint32)
-
-    max_probe = 0
-    total_probes = 0
-    for rank, m in enumerate(merges):
-        if isinstance(m, list):
-            a, b = m[0], m[1]
-        else:
-            a, b = m.split(" ")
-        ia = vocab[a]
-        ib = vocab[b]
-        ic = vocab[a + b]
-        key = (ia << 32) | ib
-        slot = ((key * FIB_MULT) & 0xFFFFFFFFFFFFFFFF) >> (64 - HT_BITS)
-        probes = 1
-        while ht_rank[slot] != 0xFFFFFFFF:
-            slot = (slot + 1) & HT_MASK
-            probes += 1
-        ht_keys[slot] = key
-        ht_merged[slot] = ic
-        ht_rank[slot] = rank
-        total_probes += probes
-        if probes > max_probe:
-            max_probe = probes
-
-    print(
-        f"Tokenizer: {len(merges)} merges in {HT_SIZE} slots "
-        f"(load={len(merges)/HT_SIZE:.3f}, avg_probe={total_probes/len(merges):.2f}, max_probe={max_probe}), "
-        f"tok_bytes={len(tok_bytes):,} B"
-    )
-
-    # Pack structured array for merge table
-    ht_dtype = np.dtype([("key", "<u8"), ("merged_id", "<u4"), ("rank", "<u4")])
-    ht_arr = np.empty(HT_SIZE, dtype=ht_dtype)
-    ht_arr["key"] = ht_keys
-    ht_arr["merged_id"] = ht_merged
-    ht_arr["rank"] = ht_rank
-    ht_bytes = ht_arr.tobytes()
-
-    # Lay out sub-sections inside tokenizer blob (all 64-byte aligned relative to blob start)
-    off_byte_to_tok = TOK_HEADER_SIZE
-    off_tok_offsets = align64(off_byte_to_tok + byte_to_tok.nbytes)
-    off_tok_bytes = align64(off_tok_offsets + tok_offsets.nbytes)
-    off_merge_ht = align64(off_tok_bytes + len(tok_bytes))
-    total_tok_size = align64(off_merge_ht + len(ht_bytes))
-
-    buf = bytearray(total_tok_size)
-    struct.pack_into(
-        "<QQQQ",
-        buf,
-        0,
-        off_byte_to_tok,
-        off_tok_offsets,
-        off_tok_bytes,
-        off_merge_ht,
-    )
-    buf[off_byte_to_tok : off_byte_to_tok + byte_to_tok.nbytes] = byte_to_tok.tobytes()
-    buf[off_tok_offsets : off_tok_offsets + tok_offsets.nbytes] = tok_offsets.tobytes()
-    buf[off_tok_bytes : off_tok_bytes + len(tok_bytes)] = tok_bytes
-    buf[off_merge_ht : off_merge_ht + len(ht_bytes)] = ht_bytes
-    return bytes(buf)
 
 
 def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_dtype: str = "fp16"):
