@@ -199,8 +199,9 @@ chat_build:
 
 ; ----------------------------------------------------------------------------
 ; int64 read_line(char *buf, uint64 cap) — next line of stdin without "\n" (and a
-; trailing "\r"), NUL-terminated. -> length, -1 at EOF with nothing read, or -2 if
-; the line had more than cap bytes (the whole line is consumed and dropped).
+; trailing "\r"), NUL-terminated (buf has room for cap + 2 bytes). -> length, -1 at
+; EOF with nothing read, or -2 if the line had more than cap bytes besides that "\r"
+; (the whole line is consumed and dropped).
 ; ----------------------------------------------------------------------------
 read_line:
     push    rbx
@@ -239,7 +240,7 @@ read_line:
     cmp     ecx, 10
     je      .eol
     cmp     r13, r12
-    jae     .overflow
+    ja      .overflow                   ; keeps cap + 1 bytes: the last may be a final "\r"
     mov     [rbx + r13], cl
     inc     r13
     jmp     .next
@@ -260,8 +261,11 @@ read_line:
     test    r13, r13
     jz      .term
     cmp     byte [rbx + r13 - 1], 13
-    jne     .term
-    dec     r13
+    jne     .cap
+    dec     r13                         ; the final "\r" does not count against cap
+.cap:
+    cmp     r13, r12
+    ja      .ret                        ; cap + 1 bytes without a final "\r": too long
 .term:
     mov     byte [rbx + r13], 0
     mov     rax, r13
@@ -317,7 +321,7 @@ chat_run:
     call    write_cstr
     jmp     .turn
 .got:
-    ; trim spaces and tabs at both ends: r12 = start, r13 = length
+    ; trim spaces and tabs at both ends, and CR at the end: r12 = start, r13 = length
     lea     r12, [rel line_buf]
     mov     r13, rax
 .trim_l:
@@ -335,6 +339,8 @@ chat_run:
 .trim_r:
     movzx   eax, byte [r12 + r13 - 1]
     cmp     eax, ' '
+    je      .trim_r1
+    cmp     eax, 13
     je      .trim_r1
     cmp     eax, 9
     jne     .trimmed

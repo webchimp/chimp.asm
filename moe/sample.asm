@@ -6,7 +6,7 @@
 ; Top-p is exact: the nucleus is {i : p_i >= T} with T the largest probability value
 ; whose tail mass sum(p_j >= T) is still >= top_p (bisection over the bit patterns of
 ; the non-negative floats, which sort like the values). Masses are summed in double,
-; in index order. Not the min-p shortcut of shared/math.asm:sample_top_p.
+; in index order (no min-p shortcut).
 ; ============================================================================
 
 bits 64
@@ -93,7 +93,9 @@ rng_next_f64:
 ; bisection runs on [bits(min candidate), bits(max candidate)] (mass is constant below
 ; the minimum, so the kept set and mass(T) do not change), and when every candidate is
 ; a finite float >= 2^-29 with total < 2, every subset sum is an exact multiple of 2^-52
-; below 2, so mass() is summed 16-wide in any order with no rounding at all; otherwise
+; below 2, so mass() is summed 16-wide in any order with no rounding at all (checking
+; the rounded sequential total is enough: the first partial sum >= 2 rounds to >= 2,
+; so a computed total < 2 implies the exact total < 2); otherwise
 ; mass() stays the sequential branchless sum and each pass of the search evaluates 8
 ; thresholds at once (one sequential double lane per threshold).
 ; Returns the token id. Uses only the main thread.

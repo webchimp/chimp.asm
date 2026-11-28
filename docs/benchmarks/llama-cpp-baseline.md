@@ -179,6 +179,9 @@ Benchmark tg64 con `-t 8`, cada motor calentado con dos corridas de 64 tokens qu
 | asm-moe | 11.18, 10.99, 11.30, 10.94, 11.27 | 11.14 ± 0.16 |
 
 La varianza de llama.cpp es alta (una corrida a 14.33); medianas: llama.cpp 11.48, asm-moe 11.18.
+A/B en la misma sesión (`-t 8`, 5 corridas alternadas de cada binario): el binario de M4 (88bd750)
+promedia 10.98 tok/s y el actual 11.20, así que no hay regresión; los números absolutos más bajos
+que los 13.09 de M4 son carga de la máquina (otras sesiones), no del código.
 El nivel 3 de la corrida con `--bench` dio el mismo resultado (0 fallas, mismo aviso). Los comandos
 fijan `--temp 0` en cada invocación de asm-moe, para que siga siendo greedy cuando `-p` use el
 muestreo por modo de `--chat`.

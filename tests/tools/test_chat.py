@@ -1,6 +1,7 @@
 """--chat of build/asm-moe on the synthetic forward model: turns over one KV cache, /clear,
 /think, /no_think, /exit, EOF, full context and long lines (fixture and helpers in test_cli.py)."""
 import subprocess
+import time
 
 import numpy as np
 import pytest
@@ -161,6 +162,68 @@ def test_chat_invalid_utf8_message(chatm, tmp_path):
     assert q.returncode == 0, q.stderr.decode()
     assert "no cabe en el contexto (0 de 128" in q.stderr.decode()
     assert q.stdout == run(path, "-p", "hello", "-n", "1", "-t", "1", "--ctx", "128", "--temp", "0").stdout
+
+
+def chat_dump(path, tmp_path, stdin, name, n="4", ctx="128"):
+    dump = tmp_path / f"{name}.dump"
+    p = run(path, "--chat", "--temp", "0", "-n", n, "-t", "1", "--ctx", ctx, "--dump", str(dump), stdin=stdin)
+    assert p.returncode == 0, p.stderr.decode()
+    return p, dump.read_bytes()
+
+
+def test_chat_crlf_and_trailing_cr(chatm, tmp_path):
+    """CRLF lines and a "\\r" among the trailing spaces are the same messages as plain LF lines."""
+    s, path = chatm
+    a, da = chat_dump(path, tmp_path, b"hello\nhell o\n", "lf")
+    b, db = chat_dump(path, tmp_path, b"hello\r\nhell o \r\r\n", "crlf")
+    assert a.stdout == b.stdout and da == db
+
+
+def test_chat_line_of_exactly_cap_bytes_before_crlf(chatm):
+    """65536 bytes + "\\r\\n" is a message of 65536 bytes (too big for this context), not a line
+    over the limit; 65537 bytes is over the limit."""
+    s, path = chatm
+    p = run(path, "--chat", "--temp", "0", "-n", "1", "-t", "1", "--ctx", "64", stdin=b"x" * 65536 + b"\r\n")
+    err = p.stderr.decode()
+    assert p.returncode == 0 and "no cabe en el contexto" in err and "pasa de 65536" not in err
+    p = run(path, "--chat", "--temp", "0", "-n", "1", "-t", "1", "--ctx", "64", stdin=b"x" * 65537 + b"\r\n")
+    assert p.returncode == 0 and "pasa de 65536" in p.stderr.decode()
+
+
+def test_chat_chunked_pipe_splits_a_utf8_character(chatm, tmp_path):
+    """Input arriving in pieces (one read() each), with "ñ" split between two writes, is the same
+    as all at once."""
+    s, path = chatm
+    a, da = chat_dump(path, tmp_path, "hñla\nhell\n".encode(), "whole")
+    dump = tmp_path / "chunks.dump"
+    proc = subprocess.Popen([BIN, "-m", path, "--chat", "--temp", "0", "-n", "4", "-t", "1", "--ctx", "128",
+                             "--dump", str(dump)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
+    for piece in (b"h\xc3", b"\xb1la\nhe", b"ll\n"):
+        proc.stdin.write(piece)
+        proc.stdin.flush()
+        time.sleep(0.3)
+    out, err = proc.communicate(timeout=120)
+    assert proc.returncode == 0, err.decode()
+    assert out == a.stdout and dump.read_bytes() == da
+
+
+def test_chat_command_with_arguments_is_a_message(chatm, tmp_path):
+    s, path = chatm
+    p, d = chat_dump(path, tmp_path, b"/clear algo\n", "cmd")
+    walk_turns(s["tokenizer"], moe_dump.read(str(tmp_path / "cmd.dump")), ["/clear algo"], 4)
+    assert "conversación reiniciada" not in p.stderr.decode() and p.stdout.count(b"\n") == 1
+
+
+def test_chat_pending_token_survives_a_message_that_does_not_fit(chatm, tmp_path):
+    """The answer cut at -n leaves its last token pending; a message that does not fit changes
+    nothing, so the next turn still closes the first answer with it."""
+    s, path = chatm
+    a, da = chat_dump(path, tmp_path, b"hello\nhell\n", "plain")
+    b, db = chat_dump(path, tmp_path, b"hello\n" + b"x" * 200 + b"\nhell\n", "big")
+    assert "no cabe en el contexto" in b.stderr.decode()
+    assert b.stdout == a.stdout and db == da
+    walk_turns(s["tokenizer"], moe_dump.read(str(tmp_path / "big.dump")), ["hello", "hell"], 4)
 
 
 def test_chat_needs_special_tokens(chatm, tmp_path):
