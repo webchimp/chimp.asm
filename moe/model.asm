@@ -443,7 +443,7 @@ model3_init:
 ; activation buffer and the KV cache (f32 [layer][kv_head][pos][head_dim]), fills
 ; the CTX_BUF_* / CTX3_BUF_* pointers, the strides, CTX3_ATT_PACK and the RoPE
 ; inverse frequencies, and sets CTX3_DUMP_FD = -1. CTX_BUF_PROBS gets 2 * vocab
-; floats (probabilities + candidate ids of sample_logits). Returns 0 or ERR_MMAP.
+; floats (probabilities + candidate scratch of sample_logits). Returns 0 or ERR_MMAP.
 ; ----------------------------------------------------------------------------
 model3_alloc:
     push    rbx
@@ -476,7 +476,7 @@ model3_alloc:
     mov     rax, [rbx + CTX_VOCAB_SIZE]
     shl     rax, 2
     ALLOC   CTX_BUF_LOGITS, rax
-    shl     rax, 1                      ; sample_logits: f32 probs[vocab] + u32 idx[vocab]
+    shl     rax, 1                      ; sample_logits: f32 probs[vocab] + u32 scratch[vocab]
     ALLOC   CTX_BUF_PROBS, rax
     mov     rax, [rbx + CTX_HEAD_DIM]
     shl     rax, 2                      ; head_dim / 2 doubles

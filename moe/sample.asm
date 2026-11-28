@@ -72,22 +72,35 @@ rng_next_f64:
 ; ----------------------------------------------------------------------------
 ; uint64 sample_logits(const float *logits, float *probs, uint64 n, float temp,
 ;                      float top_p, uint64 *rng)
-; rdi = logits, rsi = probs (room for 2n floats: probs, then u32 candidate ids),
-; rdx = n >= 1, xmm0 = temp, xmm1 = top_p in (0, 1], rcx = rng state.
-; temp <= 0 (or NaN): argmax of the logits, rng untouched. Otherwise:
+; rdi = logits, rsi = probs (room for 2n floats: probs, then a scratch copy of the
+; candidate probabilities), rdx = n >= 1, xmm0 = temp, xmm1 = top_p in (0, 1],
+; rcx = rng state.
+; temp < 1e-6 (or NaN): argmax of the logits, rng untouched. The cut keeps logits / temp
+; finite (overflow needs |logit| > 3.4e32); below it the draw is greedy in all but name.
+; Otherwise:
 ;   p = softmax(logits / temp)                         (softmax_avx2, in probs)
 ;   candidates = ids with p >= (1 - top_p) / (n - 1)   (all of them if top_p >= 1,
-;                n == 1, or their mass is < top_p): the nucleus is always inside
+;                n == 1, or their mass is < top_p): the nucleus is always inside.
+;                NaN p is never a candidate; no candidate at all (every p NaN, from
+;                +-inf / NaN logits, or top_p NaN): argmax of the logits, rng untouched.
 ;   T = 0 if top_p >= 1, else the largest bit pattern with mass(T) >= top_p, where
-;       mass(t) = sum of candidate p with bits(p) >= t
+;       mass(t) = sum of candidate p with bits(p) >= t (double, sequential, id order)
 ;   u = rng_next_f64; walking the candidates with bits(p) >= T in id order, return
 ;   the first one where the running sum > u * mass(T) (the last one if none).
+; Threshold semantics: every id tied with the smallest kept probability is kept, even
+; when a shorter prefix of a stable sort would already reach top_p.
+; Speed (same result, bit for bit): the candidate p are compacted into the scratch, the
+; bisection runs on [bits(min candidate), bits(max candidate)] (mass is constant below
+; the minimum, so the kept set and mass(T) do not change), and when every candidate is
+; a finite float >= 2^-29 with total < 2, every subset sum is an exact multiple of 2^-52
+; below 2, so mass() is summed 16-wide in any order with no rounding at all; otherwise
+; mass() stays the sequential branchless sum and each pass of the search evaluates 8
+; thresholds at once (one sequential double lane per threshold).
 ; Returns the token id. Uses only the main thread.
 ; ----------------------------------------------------------------------------
 sample_logits:
-    vxorps  xmm2, xmm2, xmm2
-    vucomiss xmm0, xmm2
-    ja      .sample
+    vucomiss xmm0, [rel f_temp_min]
+    jae     .sample
     mov     rsi, rdx
     jmp     argmax_f32                  ; greedy (tail call)
 .sample:
@@ -97,12 +110,12 @@ sample_logits:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 24                     ; 48 + 24 + 8 (ret) = 80: aligned
+    sub     rsp, 72                     ; 48 + 72 + 8 (ret) = 128: aligned
     mov     r12, rdi                    ; logits
     mov     r13, rsi                    ; probs
     mov     r14, rdx                    ; n
     mov     r15, rcx                    ; rng
-    lea     rbp, [r13 + r14 * 4]        ; u32 candidate ids
+    lea     rbp, [r13 + r14 * 4]        ; u32 bits of the candidate p, id order
     vcvtss2sd xmm1, xmm1, xmm1
     vmovsd  [rsp], xmm1                 ; top_p (double)
 
@@ -134,19 +147,21 @@ sample_logits:
     vdivsd  xmm4, xmm4, xmm5
 .have_c:
     vmovsd  [rsp + 8], xmm4
-.collect:
+.collect:                               ; branchless: adding +0.0 leaves the sum as is
     xor     ebx, ebx                    ; candidates
     vxorpd  xmm6, xmm6, xmm6            ; their mass
     vmovsd  xmm4, [rsp + 8]
     xor     eax, eax
 .col_lp:
-    vcvtss2sd xmm5, xmm5, [r13 + rax * 4]
-    vucomisd xmm5, xmm4
-    jb      .col_next
-    mov     [rbp + rbx * 4], eax
-    inc     rbx
-    vaddsd  xmm6, xmm6, xmm5
-.col_next:
+    mov     edx, [r13 + rax * 4]
+    vmovd   xmm5, edx
+    vcvtss2sd xmm5, xmm5, xmm5
+    vcmpsd  xmm3, xmm4, xmm5, 0x12      ; LE_OQ: c <= p (false for NaN)
+    vandpd  xmm3, xmm3, xmm5            ; p or +0.0
+    vaddsd  xmm6, xmm6, xmm3
+    mov     [rbp + rbx * 4], edx        ; overwritten next time unless p is a candidate
+    vucomisd xmm5, xmm4                 ; CF = 0 iff p >= c
+    sbb     rbx, -1
     inc     rax
     cmp     rax, r14
     jb      .col_lp
@@ -159,22 +174,94 @@ sample_logits:
     vmovsd  [rsp + 8], xmm4
     jmp     .collect
 .collected:
+    test    rbx, rbx
+    jz      .no_cand
 
-    ; T: bisection over [0, max bits] keeping mass(lo) >= top_p
-    xor     r8d, r8d                    ; lo
-    xor     r9d, r9d                    ; hi = max bits
-    vmovsd  xmm1, [rsp]
-    vucomisd xmm1, [rel d_one]
-    jae     .have_t                     ; top_p >= 1: T = 0
+    ; r8d = min, r9d = max candidate bits (unsigned)
+    mov     r8d, -1
+    xor     r9d, r9d
     xor     ecx, ecx
-.max_lp:
+.mm_lp:
     mov     eax, [rbp + rcx * 4]
-    mov     eax, [r13 + rax * 4]
+    cmp     eax, r8d
+    cmovb   r8d, eax
     cmp     eax, r9d
     cmova   r9d, eax
     inc     rcx
     cmp     rcx, rbx
-    jb      .max_lp
+    jb      .mm_lp
+    lea     rsi, [rel .mass_seq]        ; rsi = mass routine
+    cmp     r8d, 0x31000000             ; 2^-29
+    jb      .have_mass
+    cmp     r9d, 0x7F800000
+    jae     .have_mass
+    vucomisd xmm6, [rel d_two]
+    jae     .have_mass
+    lea     rsi, [rel .mass_vec]        ; exact case
+.have_mass:
+
+    ; T: search over [min bits, max bits] keeping mass(lo) >= top_p
+    vmovsd  xmm1, [rsp]
+    vucomisd xmm1, [rel d_one]
+    jae     .have_t                     ; top_p >= 1: T = min bits keeps every candidate
+    lea     rax, [rel .mass_vec]
+    cmp     rsi, rax
+    je      .bis_lp
+    cmp     r9d, 0x7F800000
+    jae     .bis_lp                     ; not every candidate finite and >= +0
+    ; sequential sums: 8 thresholds per pass, one double lane each (every lane is the
+    ; .mass_seq sum of its threshold: for p in [+0, inf) and t <= max bits,
+    ; bits(p) >= t is p >= float(t)); mass is monotone in t, so the lanes that reach
+    ; top_p are a prefix and the search lands on the same T as the bisection.
+.k_lp:
+    cmp     r8d, r9d
+    jae     .have_t
+    mov     r10d, r9d
+    sub     r10d, r8d                   ; d = hi - lo
+    xor     ecx, ecx
+.k_thr:
+    lea     rax, [rcx + 1]
+    imul    rax, r10
+    add     rax, 7
+    shr     rax, 3
+    add     eax, r8d                    ; t_j = lo + ceil(d * j / 8), in (lo, hi]
+    mov     [rsp + 32 + rcx * 4], eax
+    inc     ecx
+    cmp     ecx, 8
+    jb      .k_thr
+    vcvtps2pd ymm12, [rsp + 32]         ; float(t_1..t_4), finite
+    vcvtps2pd ymm13, [rsp + 48]         ; float(t_5..t_8)
+    vxorpd  ymm8, ymm8, ymm8
+    vxorpd  ymm9, ymm9, ymm9
+    xor     r11d, r11d
+.k_sum:
+    vbroadcastss xmm2, [rbp + r11 * 4]
+    vcvtps2pd ymm2, xmm2
+    vcmppd  ymm3, ymm2, ymm12, 0x1D     ; GE_OQ: p >= t_j
+    vcmppd  ymm4, ymm2, ymm13, 0x1D
+    vandpd  ymm3, ymm3, ymm2
+    vandpd  ymm4, ymm4, ymm2
+    vaddpd  ymm8, ymm8, ymm3
+    vaddpd  ymm9, ymm9, ymm4
+    inc     r11
+    cmp     r11, rbx
+    jb      .k_sum
+    vbroadcastsd ymm2, [rsp]
+    vcmppd  ymm8, ymm8, ymm2, 0x1D      ; GE_OQ: mass >= top_p
+    vcmppd  ymm9, ymm9, ymm2, 0x1D
+    vmovmskpd eax, ymm8
+    vmovmskpd edx, ymm9
+    shl     edx, 4
+    or      eax, edx
+    popcnt  ecx, eax                    ; m = thresholds that keep top_p
+    jrcxz   .k_hi
+    mov     r8d, [rsp + 28 + rcx * 4]   ; lo = t_m
+.k_hi:
+    cmp     ecx, 8
+    jae     .k_lp
+    mov     r9d, [rsp + 32 + rcx * 4]
+    dec     r9d                         ; hi = t_(m+1) - 1
+    jmp     .k_lp
 .bis_lp:
     cmp     r8d, r9d
     jae     .have_t
@@ -184,7 +271,7 @@ sample_logits:
     shr     r10d, 1
     add     r10d, r8d                   ; mid = lo + (hi - lo + 1) / 2
     mov     edi, r10d
-    call    .mass                       ; xmm0 = mass(mid)
+    call    rsi                         ; xmm0 = mass(mid)
     vucomisd xmm0, [rsp]
     jb      .bis_hi
     mov     r8d, r10d                   ; lo = mid
@@ -194,30 +281,45 @@ sample_logits:
     jmp     .bis_lp
 .have_t:
     mov     edi, r8d
-    call    .mass
+    call    rsi
     vmovsd  [rsp + 16], xmm0            ; mass(T)
     mov     rdi, r15
     call    rng_next_f64
-    vmulsd  xmm7, xmm0, [rsp + 16]      ; target
+    vmulsd  xmm7, xmm0, [rsp + 16]      ; target >= 0
     vxorpd  xmm6, xmm6, xmm6            ; running sum
-    xor     ecx, ecx
-    xor     eax, eax                    ; last kept id
-.pick_lp:
-    cmp     rcx, rbx
-    jae     .done
-    mov     edx, [rbp + rcx * 4]
-    mov     r9d, [r13 + rdx * 4]
-    inc     rcx
-    cmp     r9d, r8d
-    jb      .pick_lp
-    mov     eax, edx
-    vmovd   xmm5, r9d
+    xor     ecx, ecx                    ; candidate index
+    xor     r10d, r10d                  ; last kept index (T <= max: one is kept)
+.pick_lp:                               ; the sum only moves on kept ones, so it first
+    mov     edx, [rbp + rcx * 4]        ; passes the target on a kept candidate
+    xor     eax, eax
+    cmp     edx, r8d
+    cmovae  eax, edx
+    cmovae  r10, rcx
+    vmovd   xmm5, eax
     vcvtss2sd xmm5, xmm5, xmm5
     vaddsd  xmm6, xmm6, xmm5
     vucomisd xmm6, xmm7
-    jbe     .pick_lp
+    ja      .picked
+    inc     rcx
+    cmp     rcx, rbx
+    jb      .pick_lp
+    mov     rcx, r10
+.picked:
+    ; id of candidate number rcx: same test as .collect, counted in id order
+    vmovsd  xmm4, [rsp + 8]
+    xor     eax, eax                    ; id
+    xor     edx, edx                    ; candidates in [0, id]
+.map_lp:
+    vmovss  xmm5, [r13 + rax * 4]       ; full write: no chain through xmm5
+    vcvtss2sd xmm5, xmm5, xmm5
+    vucomisd xmm5, xmm4
+    sbb     rdx, -1
+    cmp     rdx, rcx
+    ja      .done
+    inc     rax
+    jmp     .map_lp
 .done:
-    add     rsp, 24
+    add     rsp, 72
     pop     r15
     pop     r14
     pop     r13
@@ -226,29 +328,98 @@ sample_logits:
     pop     rbx
     vzeroupper
     ret
+.no_cand:                               ; nothing to sample from: greedy
+    mov     rdi, r12
+    mov     rsi, r14
+    add     rsp, 72
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    vzeroupper
+    jmp     argmax_f32
 
-; local: xmm0 = sum of candidate p with bits(p) >= edi (double, id order).
-; Uses rbx (count), rbp (ids), r13 (probs); clobbers rax, rdx, r11, xmm5.
-.mass:
+; local: xmm0 = sum of candidate p with bits(p) >= edi (double, sequential, id order;
+; the others add +0.0). Uses rbx (count), rbp (bits); clobbers rax, rdx, r11, xmm5.
+.mass_seq:
     vxorpd  xmm0, xmm0, xmm0
     xor     r11d, r11d
-.m_lp:
-    cmp     r11, rbx
-    jae     .m_done
-    mov     eax, [rbp + r11 * 4]
-    mov     edx, [r13 + rax * 4]
-    inc     r11
+.ms_lp:
+    mov     edx, [rbp + r11 * 4]
+    xor     eax, eax
     cmp     edx, edi
-    jb      .m_lp
-    vmovd   xmm5, edx
+    cmovae  eax, edx
+    vmovd   xmm5, eax
     vcvtss2sd xmm5, xmm5, xmm5
     vaddsd  xmm0, xmm0, xmm5
-    jmp     .m_lp
-.m_done:
+    inc     r11
+    cmp     r11, rbx
+    jb      .ms_lp
+    ret
+
+; local: same sum when every candidate is in [2^-29, inf) and the total is < 2, so
+; each partial sum is exact and the order does not matter. edi >= 2^-29 bits, so the
+; signed compares are right. Clobbers rax, rdx, r11, ymm1-3, ymm5, ymm8-11.
+.mass_vec:
+    lea     eax, [rdi - 1]
+    vmovd   xmm1, eax
+    vpbroadcastd ymm1, xmm1             ; t - 1
+    vxorpd  ymm8, ymm8, ymm8
+    vxorpd  ymm9, ymm9, ymm9
+    vxorpd  ymm10, ymm10, ymm10
+    vxorpd  ymm11, ymm11, ymm11
+    xor     r11d, r11d
+.mv_lp:
+    lea     rax, [r11 + 16]
+    cmp     rax, rbx
+    ja      .mv_red
+    vmovdqu ymm2, [rbp + r11 * 4]
+    vpcmpgtd ymm3, ymm2, ymm1           ; bits >= t
+    vpand   ymm2, ymm2, ymm3
+    vcvtps2pd ymm3, xmm2
+    vaddpd  ymm8, ymm8, ymm3
+    vextracti128 xmm2, ymm2, 1
+    vcvtps2pd ymm2, xmm2
+    vaddpd  ymm9, ymm9, ymm2
+    vmovdqu ymm2, [rbp + r11 * 4 + 32]
+    vpcmpgtd ymm3, ymm2, ymm1
+    vpand   ymm2, ymm2, ymm3
+    vcvtps2pd ymm3, xmm2
+    vaddpd  ymm10, ymm10, ymm3
+    vextracti128 xmm2, ymm2, 1
+    vcvtps2pd ymm2, xmm2
+    vaddpd  ymm11, ymm11, ymm2
+    mov     r11, rax
+    jmp     .mv_lp
+.mv_red:
+    vaddpd  ymm8, ymm8, ymm9
+    vaddpd  ymm10, ymm10, ymm11
+    vaddpd  ymm8, ymm8, ymm10
+    vextractf128 xmm9, ymm8, 1
+    vaddpd  xmm8, xmm8, xmm9
+    vunpckhpd xmm9, xmm8, xmm8
+    vaddsd  xmm0, xmm8, xmm9
+.mv_tail:
+    cmp     r11, rbx
+    jae     .mv_done
+    mov     edx, [rbp + r11 * 4]
+    xor     eax, eax
+    cmp     edx, edi
+    cmovae  eax, edx
+    vmovd   xmm5, eax
+    vcvtss2sd xmm5, xmm5, xmm5
+    vaddsd  xmm0, xmm0, xmm5
+    inc     r11
+    jmp     .mv_tail
+.mv_done:
     ret
 
 section .rodata
 align 8
 d_one:      dq 1.0
+d_two:      dq 2.0
 d_2m53:     dq 0x3CA0000000000000           ; 2^-53
 f_one:      dd 1.0
+f_temp_min: dd 1.0e-6

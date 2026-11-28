@@ -84,6 +84,45 @@ def ref_pick(probs, top_p, u):
     return kept[-1]
 
 
+def ref_pick_np(probs, top_p, u):
+    """ref_pick with numpy: np.add.accumulate is a sequential double sum in index order,
+    and adding +0.0 for the ids left out leaves it unchanged. Fast enough for n = 151936."""
+    n = len(probs)
+    p64 = probs.astype(np.float64)
+    bits = probs.view(np.uint32)
+    top = float(np.float32(top_p))
+    c = 0.0 if top >= 1.0 or n == 1 else (1.0 - top) / (n - 1)
+    cand = p64 >= c
+    if c > 0.0 and np.add.accumulate(np.where(cand, p64, 0.0))[-1] < top:
+        cand = p64 >= 0.0
+    pc, bc, ids = p64[cand], bits[cand], np.flatnonzero(cand)
+
+    def mass(t):
+        return np.add.accumulate(np.where(bc >= t, pc, 0.0))[-1]
+
+    lo = 0
+    if top < 1.0:
+        hi = int(bc.max())
+        while lo < hi:
+            mid = lo + (hi - lo + 1) // 2
+            if mass(mid) >= top:
+                lo = mid
+            else:
+                hi = mid - 1
+    keep = bc >= lo
+    acc = np.add.accumulate(pc[keep])
+    over = np.flatnonzero(acc > u * mass(lo))
+    return int(ids[keep][over[0]] if len(over) else ids[keep][-1])
+
+
+def draws_of(seed, k):
+    state, us = splitmix64(seed), []
+    for _ in range(k):
+        state, u = next_u(state)
+        us.append(u)
+    return us
+
+
 def test_greedy_is_argmax_and_ignores_seed():
     rng = np.random.default_rng(1)
     logits = rng.normal(0, 3, 1000).astype(np.float32)
@@ -130,3 +169,65 @@ def test_seed_reproducible_and_seeds_differ():
 def test_single_token_vocabulary():
     toks, probs = run_sample(np.array([1.5], np.float32), 0.8, 0.9, 1, 3)
     assert toks == [0, 0, 0] and probs[0] == 1.0
+
+
+def test_numpy_replica_matches_the_loop_replica():
+    rng = np.random.default_rng(21)
+    for sd, top_p in [(2.5, 0.9), (0.0, 0.5), (8.0, 0.99999994), (1.0, 1.0)]:
+        logits = rng.normal(0, sd, 700).astype(np.float32) if sd else np.zeros(700, np.float32)
+        _, probs = run_sample(logits, 1.0, top_p, 1, 1)
+        for u in draws_of(int(sd * 1000) + 3, 16):
+            assert ref_pick_np(probs, top_p, u) == ref_pick(probs, top_p, u)
+
+
+@pytest.mark.parametrize("dist,temp,top_p", [("normal1", 1.0, 0.9), ("normal1", 0.7, 0.95),
+                                             ("flat", 1.0, 0.9), ("peaked4", 1.0, 0.9),
+                                             ("peaked4", 1.0, 0.99999994), ("wide8", 1.0, 0.9999),
+                                             ("normal1", 1.0, 1.0)])
+def test_full_vocabulary_matches_replica(dist, temp, top_p):
+    """n = 151936: the 16-wide exact sums and the 8-threshold search land on the replica."""
+    rng = np.random.default_rng(len(dist) * 7 + int(top_p * 100))
+    n = 151936
+    logits = {"normal1": lambda: rng.normal(0, 1, n), "flat": lambda: np.zeros(n),
+              "peaked4": lambda: rng.normal(0, 4, n), "wide8": lambda: rng.normal(0, 8, n)}[dist]()
+    logits = logits.astype(np.float32)
+    seed = 77 + int(temp * 10)
+    toks, probs = run_sample(logits, temp, top_p, seed, 8)
+    assert toks == [ref_pick_np(probs, top_p, u) for u in draws_of(seed, 8)]
+
+
+@pytest.mark.parametrize("n,top_p", [(5000, 0.9), (5000, 0.5), (151936, 0.95)])
+def test_draws_stay_in_stable_sorted_nucleus(n, top_p):
+    """Independent of the replica: with no ties, every draw is inside the smallest prefix
+    of a stable descending sort whose cumulative probability reaches top_p."""
+    rng = np.random.default_rng(n + int(top_p * 100))
+    logits = rng.permutation(np.linspace(-6.0, 6.0, n)).astype(np.float32)  # p ratios >= 1 + 7e-5
+    seen = set()
+    for seed in (1, 2, 3, 4):
+        toks, probs = run_sample(logits, 1.0, top_p, seed, 100)
+        assert len(np.unique(probs)) == n                       # tie-free
+        order = np.argsort(-probs.astype(np.float64), kind="stable")
+        cum = np.cumsum(probs[order].astype(np.float64))
+        k = int(np.searchsorted(cum, float(np.float32(top_p)))) + 1
+        assert set(toks) <= set(order[:k].tolist())
+        seen |= set(toks)
+    assert len(seen) > 20
+
+
+def test_tiny_temperature_is_greedy():
+    """temp < 1e-6 is greedy (logits / temp would overflow to inf and give NaN probs)."""
+    logits = np.random.default_rng(8).normal(0, 3, 4000).astype(np.float32)
+    for temp in (9e-7, 1e-20, 1e-37, 1e-45):
+        toks, _ = run_sample(logits, temp, 0.9, 3, 4)
+        assert toks == [int(np.argmax(logits))] * 4
+
+
+def test_no_candidate_falls_back_to_greedy():
+    """Every probability NaN (a +inf logit) or top_p NaN: argmax of the logits."""
+    logits = np.random.default_rng(9).normal(0, 1, 3000).astype(np.float32)
+    inf = logits.copy()
+    inf[1234] = np.inf
+    toks, probs = run_sample(inf, 1.0, 0.9, 5, 3)
+    assert np.isnan(probs).all() and toks == [1234] * 3
+    toks, _ = run_sample(logits, 1.0, float("nan"), 5, 3)
+    assert toks == [int(np.argmax(logits))] * 3

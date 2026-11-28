@@ -365,7 +365,7 @@ _start:
     jae     .smp_done
     lea     rdi, [rbx + 16]
     lea     rsi, [rel outbuf]
-    lea     rsi, [rsi + r14 * 4]        ; probs (+ candidate ids) after the tokens
+    lea     rsi, [rsi + r14 * 4]        ; probs (+ candidate scratch) after the tokens
     mov     rdx, r13
     vmovss  xmm0, [rbx]
     vmovss  xmm1, [rbx + 4]
