@@ -75,6 +75,16 @@
 ; --- Sanity limits checked by model3_init ---
 %define MAX_LAYERS          256
 %define MAX_EXPERTS_USED    16
+%define MAX_DIM             16384       ; multiple of 256
+%define MAX_HEADS           256
+%define MAX_HEAD_DIM        512         ; multiple of 32
+%define MAX_VOCAB           4194304
+%define MAX_EXPERTS         1024
+%define MAX_EXPERT_FF       65536       ; multiple of 256
+%define MAX_CTX             1048576     ; header max_seq_len and --ctx
+%define TOK_HT_SLOTS        524288      ; merge hash table of tokenizer.asm (2^19)
+%define TOK_HT_MASK         (TOK_HT_SLOTS - 1)
+%define TOK_HT_ENTRY        16
 
 ; --- Extra g_ctx fields (after the shared CTX_* block) ---
 %define CTX3_TT_PTR         (CTX_SIZE + 0)
@@ -86,7 +96,10 @@
 %define CTX3_EXPERT_FF      (CTX_SIZE + 48)
 %define CTX3_FLAGS          (CTX_SIZE + 56)
 %define CTX3_FILE_VER       (CTX_SIZE + 64)
-%define CTX3_SIZE           (CTX_SIZE + 128)
+%define CTX3_EMB_ROW_BYTES  (CTX_SIZE + 72)     ; bytes per token_embd row
+%define CTX3_OUT_ROW_BYTES  (CTX_SIZE + 80)     ; bytes per output row
+%define CTX3_OUT_DESC       (CTX_SIZE + 88)     ; 16 B, TD_* layout: output as a table entry
+%define CTX3_SIZE           (CTX_SIZE + 256)
 
 ; --- model3_init error codes and process exit codes ---
 %define ERR_OPEN            -3

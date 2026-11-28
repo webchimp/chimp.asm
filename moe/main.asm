@@ -116,6 +116,10 @@ _start:
 ; ----------------------------------------------------------------------------
 cpu_check:
     push    rbx
+    xor     eax, eax
+    cpuid                               ; eax = highest standard leaf
+    cmp     eax, 7
+    jb      .no
     mov     eax, 1
     cpuid
     mov     r8d, ecx

@@ -1,5 +1,6 @@
 import os
 import shutil
+import struct
 import subprocess
 
 import pytest
@@ -106,3 +107,82 @@ def test_truncated(model, tmp_path):
 def test_usage():
     assert run().returncode == 1
     assert run("--bogus").returncode == 1
+
+
+def patched(src, dst, edits):
+    """Copy src to dst and apply edits = [(offset, struct format, value)]."""
+    shutil.copy(src, dst)
+    with open(dst, "r+b") as f:
+        for off, fmt, val in edits:
+            f.seek(off)
+            f.write(struct.pack("<" + fmt, val))
+    return str(dst)
+
+
+def bad_cases(path):
+    """Crafted corruptions that model3_init must reject with exit code 4."""
+    with open(path, "rb") as f:
+        buf = f.read()
+    h = asmbin.read_header(buf)
+    L = h["n_layers"]
+    table = asmbin.read_tensor_table(buf, h["off_tensor_table"], L)
+
+    def desc(layer, slot):
+        i = layer * len(asmbin.LAYER_TENSORS) + asmbin.LAYER_TENSORS.index(slot)
+        return h["off_tensor_table"] + i * asmbin.TT_ENTRY_SIZE
+
+    k_off, k_type, k_rb = table[0][asmbin.LAYER_TENSORS.index("attn_k")]
+    last_off = table[L - 1][asmbin.LAYER_TENSORS.index("ffn_down_exps")][0]
+    tok = h["off_tokenizer"]
+    return {
+        "ht_mask": [(64, "I", 1023)],
+        "n_heads_0": [(16, "I", 0)],
+        "n_kv_heads_0": [(20, "I", 0)],
+        "head_dim_0": [(24, "I", 0)],
+        "kv_gt_heads": [(20, "I", h["n_heads"] + 1)],
+        "expert_ff_0": [(40, "I", 0)],
+        "used_gt_experts": [(36, "I", h["n_experts"] + 1)],
+        "eos_out_of_vocab": [(56, "I", h["vocab_size"])],
+        "embd_type_q6k": [(96, "I", 14)],
+        "output_type_q4k": [(112, "I", 12)],
+        "f32_slot_quant": [(desc(0, "attn_norm") + 8, "I", 12)],
+        "q_slot_q6k": [(desc(0, "attn_q") + 8, "I", 14),
+                       (desc(0, "attn_q") + 12, "I", h["dim"] // 256 * 210)],
+        "row_bytes": [(desc(0, "attn_k") + 12, "I", k_rb + 144)],
+        "misaligned": [(desc(0, "attn_k"), "Q", k_off + 8)],
+        "extent": [(desc(L - 1, "ffn_down_exps"), "Q", last_off + 64)],
+        "ht_outside": [(tok + 24, "Q", h["file_size"] - tok - 64)],
+    }
+
+
+CASES = ["ht_mask", "n_heads_0", "n_kv_heads_0", "head_dim_0", "kv_gt_heads", "expert_ff_0",
+         "used_gt_experts", "eos_out_of_vocab", "embd_type_q6k", "output_type_q4k",
+         "f32_slot_quant", "q_slot_q6k", "row_bytes", "misaligned", "extent", "ht_outside"]
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_rejects_crafted(model, tmp_path, case):
+    s, path = model
+    bad = patched(path, tmp_path / f"{case}.asmbin", bad_cases(path)[case])
+    p = run("-m", bad, "--info")
+    assert p.returncode == 4, (case, p.stdout[-200:], p.stderr)
+    assert "no es un .asmbin v3" in p.stderr
+
+
+def test_info_and_tokenize_together(model):
+    s, path = model
+    p = run("-m", path, "--info", "--tokenize", "hello hell")
+    assert p.returncode == 0, p.stderr
+    assert p.stdout.startswith("version=3\n")
+    assert p.stdout.rstrip().endswith("tokens=259,32,258")
+
+
+def test_missing_values(model):
+    s, path = model
+    assert run("-m").returncode == 1
+    assert run("-m", path, "--tokenize").returncode == 1
+
+
+def test_usage_text():
+    p = run()
+    assert p.returncode == 1 and "uso:" in p.stderr
