@@ -16,6 +16,7 @@ Two modes are computed in one pass over the layers:
            reported; on the synthetic model it must pass too.
 Uso: python tools/ref_numpy.py --gguf MODELO.gguf --dump salida.dump [--no-attn] [--no-moe]
      [--strict forced,free]
+Salida: 0 si pasa, 1 si hay fallas, 2 si el dump no se puede leer o no corresponde al modelo.
 """
 import argparse
 import os
@@ -36,6 +37,7 @@ SEL_MARGIN = 1e-4       # 8th-9th probability margin below which a different cho
 W_TOL = 1e-4            # router weights, absolute
 LOGIT_MARGIN = 1e-3     # top1-top2 logit margin below which a different argmax is a warning
 OUT_CHUNK = 16384       # rows of `output` dequantized at a time
+EXIT_INPUT = 2          # main(): dump unreadable or not matching the model (1 = level 2 failed)
 
 
 def q8k(x):
@@ -175,7 +177,8 @@ def route(L, d, X, engine_idx=None):
     for t in range(T):
         sel, margin[t] = topk(probs[t], k)
         own[t] = sel
-        if engine_idx is not None and 0 <= engine_idx[t].min() and engine_idx[t].max() < probs.shape[1]                 and set(sel.tolist()) != set(engine_idx[t].tolist()) \
+        if engine_idx is not None and 0 <= engine_idx[t].min() and engine_idx[t].max() < probs.shape[1] \
+                and set(sel.tolist()) != set(engine_idx[t].tolist()) \
                 and margin[t] < SEL_MARGIN:
             sel, adopted[t] = np.asarray(engine_idx[t], dtype=np.int64), True
         idx[t] = sel
@@ -354,12 +357,16 @@ def main():
     ap.add_argument("--no-moe", action="store_true", help="el bloque MoE es la identidad")
     ap.add_argument("--strict", default="forced", help="modos que deben pasar (forced,free)")
     a = ap.parse_args()
-    dump = moe_dump.read(a.dump)
-    m = Model(a.gguf)
-    tokens = [r["token"] for r in dump["records"]]
-    ref = forward(m, tokens, attn=not a.no_attn, moe=not a.no_moe, engine=dump)
     strict = tuple(x for x in a.strict.split(",") if x)
-    fails, warns, stats = compare(dump, ref, check_moe=not a.no_moe, strict=strict)
+    try:
+        dump = moe_dump.read(a.dump)
+        m = Model(a.gguf)
+        tokens = [r["token"] for r in dump["records"]]
+        ref = forward(m, tokens, attn=not a.no_attn, moe=not a.no_moe, engine=dump)
+        fails, warns, stats = compare(dump, ref, check_moe=not a.no_moe, strict=strict)
+    except (ValueError, moe_dump.DumpError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(EXIT_INPUT)
     print(f"tokens={len(tokens)} capas={dump['n_layers']} estrictos={','.join(strict)}")
     for md, st in stats.items():
         print(f"  {md:6s} cos_min x_att={st['cos_att']:.7f} x_moe={st['cos_moe']:.7f} "

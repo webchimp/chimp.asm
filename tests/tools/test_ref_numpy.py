@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 from gguf import GGMLQuantizationType as QT
@@ -167,7 +170,7 @@ def test_forced_mode_uses_engine_state(fwd, tmp_path):
     path = str(tmp_path / "pert.dump")
     moe_dump.write(path, dump)
     eng = moe_dump.read(path)
-    res = R.forward(m, TOKENS[:4], engine=eng)
+    res = R.forward(m, TOKENS[:4], engine=eng, logits_at=[2])
     E_att = np.stack([r["x_att"] for r in eng["records"]]).astype(np.float64)
     E_moe = np.stack([r["x_moe"] for r in eng["records"]]).astype(np.float64)
     E_idx = np.stack([r["idx"] for r in eng["records"]]).astype(np.int64)
@@ -186,6 +189,10 @@ def test_forced_mode_uses_engine_state(fwd, tmp_path):
     # the check has teeth: a wrong expectation (free state as input) is detected
     wrong = R.attn_block(R.Layer(m, 1), d, res["free"]["x_moe"][:, 0])
     assert not np.allclose(res["forced"]["x_att"][:, 1], wrong, rtol=0, atol=1e-12)
+    # forced logits come from the engine's last-layer residual, not from the reference's
+    assert list(res["forced"]["logits"]) == [2] and list(res["free"]["logits"]) == [2]
+    np.testing.assert_array_equal(res["forced"]["logits"][2], m.logits(E_moe[2, -1][None])[0])
+    assert not np.allclose(res["forced"]["logits"][2], res["free"]["logits"][2], atol=1e-6)
 
 
 # ---------------------------------------------------------------- independent primitives
@@ -319,3 +326,21 @@ def test_dump_header_mismatch_raises(fwd, tmp_path):
         d[key] += 1
         with pytest.raises(ValueError, match=f"el dump no corresponde al modelo: {mk} "):
             R.forward(m, TOKENS[:2], engine=d)
+
+
+def test_main_reports_bad_input(fwd, tmp_path):
+    """ref_numpy.py as a script: unreadable or mismatched dump -> Spanish message, exit 2."""
+    s, m = fwd
+    garbage = tmp_path / "garbage.dump"
+    garbage.write_bytes(b"no es un dump")
+    ref = R.forward(m, TOKENS[:2], logits_at=[1])["free"]
+    dump = fake_dump(m, TOKENS[:2], ref, [1])
+    dump["n_experts"] += 1
+    mismatch = str(tmp_path / "mismatch.dump")
+    moe_dump.write(mismatch, dump)
+    for path, msg in ((str(garbage), "dump demasiado corto"),
+                      (mismatch, "el dump no corresponde al modelo: n_experts")):
+        p = subprocess.run([sys.executable, R.__file__, "--gguf", s["gguf"], "--dump", path],
+                           capture_output=True, text=True, timeout=120)
+        assert p.returncode == R.EXIT_INPUT == 2, p.stderr
+        assert p.stderr.startswith("error: ") and msg in p.stderr and "Traceback" not in p.stderr
