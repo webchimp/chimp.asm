@@ -63,7 +63,7 @@ def test_chat_turns_keep_the_cache(chatm, tmp_path):
 def test_clear_restarts_conversation_and_dump(chatm, tmp_path):
     s, path = chatm
     one = tmp_path / "one.dump"
-    q = run(path, "-p", "hello", "-n", "4", "-t", "1", "--ctx", "128", "--dump", str(one))
+    q = run(path, "-p", "hello", "-n", "4", "-t", "1", "--ctx", "128", "--temp", "0", "--dump", str(one))
     assert q.returncode == 0, q.stderr.decode()
     dump = tmp_path / "clear.dump"
     p = run(path, "--chat", "--temp", "0", "-n", "4", "-t", "1", "--ctx", "128", "--dump", str(dump),
@@ -91,10 +91,34 @@ def test_think_switches_and_exit(chatm, tmp_path):
     assert "pensamiento desactivado" in err and "pensamiento activado" in err
 
 
+@pytest.mark.parametrize("start,cmd,given,prompt_args,notice", [
+    ([], "/no_think", [], ["--no-think"], "(pensamiento desactivado; temp 0.70, top-p 0.80)"),
+    (["--no-think"], "/think", [], [], "(pensamiento activado; temp 0.60, top-p 0.95)"),
+    ([], "/no_think", ["--temp", "0.9"], ["--no-think", "--top-p", "0.8"],
+     "(pensamiento desactivado; temp 0.90, top-p 0.80)"),
+    (["--no-think"], "/think", ["--top-p", "0.5"], ["--temp", "0.6"], "(pensamiento activado; temp 0.60, top-p 0.50)"),
+    ([], "/no_think", ["--temp", "0"], ["--no-think", "--temp", "0"], "(pensamiento desactivado; greedy)"),
+])
+def test_think_switch_sets_mode_sampling(chatm, start, cmd, given, prompt_args, notice):
+    """/think and /no_think also switch temperature and top-p to that mode's defaults, except the
+    ones given on the command line: the turn after the switch samples exactly like -p in that mode
+    with the same seed."""
+    s, path = chatm
+    seeds = ("3", "7", "11") if given[-1:] != ["0"] else ("1",)
+    for seed in seeds:
+        sd = [] if given[-1:] == ["0"] else ["--seed", seed]
+        c = run(path, "--chat", "-n", "12", "-t", "1", "--ctx", "128", *start, *given, *sd,
+                stdin=cmd.encode() + b"\nhello\n")
+        p = run(path, "-p", "hello", "-n", "12", "-t", "1", "--ctx", "128", *given, *prompt_args, *sd)
+        assert c.returncode == 0 and p.returncode == 0, c.stderr.decode() + p.stderr.decode()
+        assert c.stdout == p.stdout, seed
+        assert notice in c.stderr.decode()
+
+
 def test_chat_eof_without_newline_and_empty_lines(chatm):
     s, path = chatm
     p = run(path, "--chat", "--temp", "0", "-n", "3", "-t", "1", "--ctx", "64", stdin=b"\n   \nhello")
-    q = run(path, "-p", "hello", "-n", "3", "-t", "1", "--ctx", "64")
+    q = run(path, "-p", "hello", "-n", "3", "-t", "1", "--ctx", "64", "--temp", "0")
     assert p.returncode == 0 and p.stdout == q.stdout
 
 
@@ -115,7 +139,7 @@ def test_chat_long_line_is_skipped(chatm):
     s, path = chatm
     p = run(path, "--chat", "--temp", "0", "-n", "2", "-t", "1", "--ctx", "64",
             stdin=b"x" * 70000 + b"\nhello\n")
-    q = run(path, "-p", "hello", "-n", "2", "-t", "1", "--ctx", "64")
+    q = run(path, "-p", "hello", "-n", "2", "-t", "1", "--ctx", "64", "--temp", "0")
     assert p.returncode == 0 and p.stdout == q.stdout
     assert "pasa de 65536 bytes" in p.stderr.decode()
 

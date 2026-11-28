@@ -38,6 +38,7 @@ extern session_stats
 extern chat_init
 extern chat_build
 extern chat_run
+extern mode_sampling
 
 %define DEFAULT_N_GEN    256
 %define DEFAULT_THREADS  8
@@ -316,14 +317,13 @@ resolve_defaults:
     sete    cl
     mov     [rel think], rcx
 
-    ; defaults: -p greedy (temp 0, top-p 1); --chat 0.6 / 0.95, or 0.7 / 0.8 without thinking
+    ; defaults: -p and --chat 0.6 / 0.95, or 0.7 / 0.8 without thinking (Qwen3's
+    ; recommendation); --raw greedy (temp 0, top-p 1), for tests and level 2
     lea     rdx, [rel f_greedy]
-    cmp     qword [rel opt_chat], 0
-    je      .pick
-    lea     rdx, [rel f_chat_think]
-    test    rcx, rcx
-    jnz     .pick
-    lea     rdx, [rel f_chat_plain]
+    cmp     qword [rel opt_raw], 0
+    jne     .pick
+    lea     rdx, [rel mode_sampling]
+    lea     rdx, [rdx + rcx * 8]        ; [think]
 .pick:
     cmp     dword [rel opt_temp + 4], 0
     jne     .temp_given
@@ -457,14 +457,31 @@ run_generation:
     mov     [rbx + CTX3_TEMP], eax
     mov     eax, [rel opt_top_p]
     mov     [rbx + CTX3_TOP_P], eax
-    mov     rsi, [rel opt_seed]
-    test    rsi, rsi
+    mov     r13, [rel opt_seed]
+    test    r13, r13
     jnz     .seeded
-    call    sys_clock_ns                ; no --seed: a different sequence every run
-    mov     rsi, rax
+    call    sys_clock_ns                ; no --seed: a different sequence every run,
+    xor     edx, edx                    ; in 1..9999999 so that --seed can repeat it
+    mov     ecx, 9999999
+    div     rcx
+    lea     r13, [rdx + 1]
 .seeded:
     lea     rdi, [rbx + CTX3_RNG]
+    mov     rsi, r13
     call    rng_seed
+    vxorps  xmm0, xmm0, xmm0
+    vucomiss xmm0, [rbx + CTX3_TEMP]
+    jae     .no_seed_msg                ; greedy: the seed is not used
+    mov     edi, 2
+    lea     rsi, [rel s_seed]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, r13
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel s_nl]
+    call    write_cstr
+.no_seed_msg:
 
     test    r12, r12
     jz      .chat
@@ -474,6 +491,9 @@ run_generation:
     mov     rdi, [rel think]
     mov     rsi, [rel n_gen]
     mov     rdx, [rel opt_dump]
+    mov     ecx, [rel opt_temp + 4]     ; bit 0: --temp given, bit 1: --top-p given
+    mov     eax, [rel opt_top_p + 4]
+    lea     ecx, [rcx + rax * 2]
     call    chat_run
 .done:
     call    pool_shutdown
@@ -860,6 +880,7 @@ s_file_size:  db "file_size=", 0
 s_layer:      db "layer=", 0
 s_types:      db " types=", 0
 s_tokens:     db "tokens=", 0
+s_seed:       db "semilla=", 0
 s_comma:      db ",", 0
 s_nl:         db 10, 0
 msg_usage:    db "uso: asm-moe -m MODELO.asmbin [--info] [--tokenize TEXTO]", 10
@@ -868,9 +889,11 @@ msg_usage:    db "uso: asm-moe -m MODELO.asmbin [--info] [--tokenize TEXTO]", 10
               db "  -p usa la plantilla de chat de Qwen3 (--raw: el texto tal cual); el pensamiento", 10
               db "  está activado salvo con --no-think. En --chat: /clear, /think, /no_think, /exit.", 10
               db "opciones: -n N (tokens por respuesta; -p: 256, --chat: sin límite)", 10
-              db "  --ctx N (contexto; el del modelo)  -t N (hilos; 8)  --seed N", 10
-              db "  --temp X (-p: 0 = greedy; --chat: 0.6, o 0.7 con --no-think)", 10
-              db "  --top-p X (--chat: 0.95, o 0.8 con --no-think)  --dump ARCHIVO  --bench (solo -p)", 10, 0
+              db "  --ctx N (contexto; el del modelo)  -t N (hilos; 8)", 10
+              db "  --temp X (0 = greedy; 0.6, o 0.7 con --no-think; con --raw: 0)", 10
+              db "  --top-p X (0.95, o 0.8 con --no-think)  /think y /no_think cambian a los del", 10
+              db "  modo los que no se dieron  --seed N (sin ella, del reloj; se muestra semilla=N)", 10
+              db "  --dump ARCHIVO  --bench (solo -p)", 10, 0
 msg_cpu:      db "error: este CPU no tiene AVX2 + FMA + F16C + POPCNT", 10, 0
 msg_err_open: db "error: no se pudo abrir ", 0
 msg_err_hdr:  db "error: no es un .asmbin v3 válido o está truncado: ", 0
@@ -903,10 +926,8 @@ align 8
 d_1e9:        dq 1.0e9
 f_one:        dd 1.0
 f_max_temp:   dd 10.0
-; {temperature, top-p} defaults by mode
+; {temperature, top-p} of --raw (the other modes: mode_sampling in chat.asm)
 f_greedy:     dd 0.0, 1.0
-f_chat_think: dd 0.6, 0.95
-f_chat_plain: dd 0.7, 0.8
 
 section .bss
 alignb 8

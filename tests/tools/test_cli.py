@@ -103,11 +103,52 @@ def test_sampling_same_seed_any_threads(chatm):
         outs.add(p.stdout)
     assert len(outs) == 1
     other = run(path, "-p", "hello", "-n", "24", "--temp", "0.9", "--seed", "8", "--ctx", "64")
-    greedy = run(path, "-p", "hello", "-n", "24", "--ctx", "64")
+    greedy = run(path, "-p", "hello", "-n", "24", "--ctx", "64", "--temp", "0")
     assert other.stdout not in outs and greedy.stdout not in outs
     a = run(path, "-p", "hello", "-n", "24", "--temp", "0.9", "--ctx", "64")   # seed from the clock
     b = run(path, "-p", "hello", "-n", "24", "--temp", "0.9", "--ctx", "64")
     assert a.returncode == 0 and a.stdout != b.stdout
+
+
+def seed_of(p):
+    lines = [l for l in p.stderr.decode().splitlines() if l.startswith("semilla=")]
+    assert len(lines) <= 1, p.stderr.decode()
+    return int(lines[0][len("semilla="):]) if lines else None
+
+
+@pytest.mark.parametrize("extra,temp,top_p", [([], "0.6", "0.95"), (["--no-think"], "0.7", "0.8")])
+def test_prompt_uses_the_mode_sampling_defaults(chatm, extra, temp, top_p):
+    """-p samples like --chat: 0.6 / 0.95 with thinking, 0.7 / 0.8 with --no-think, unless --temp /
+    --top-p are given; the seed in use goes to stderr as semilla=N."""
+    s, path = chatm
+    outs = []
+    for seed in ("3", "7", "11"):
+        a = run(path, "-p", "hello", "-n", "24", "--ctx", "64", "--seed", seed, *extra)
+        b = run(path, "-p", "hello", "-n", "24", "--ctx", "64", "--seed", seed, "--temp", temp, "--top-p", top_p,
+                *extra)
+        assert a.returncode == 0 and a.stdout == b.stdout, a.stderr.decode()
+        assert seed_of(a) == int(seed) == seed_of(b)
+        outs.append(a.stdout)
+    greedy = run(path, "-p", "hello", "-n", "24", "--ctx", "64", "--temp", "0", *extra)
+    assert seed_of(greedy) is None and any(o != greedy.stdout for o in outs)
+
+
+def test_clock_seed_is_reported_and_repeatable(chatm):
+    s, path = chatm
+    a = run(path, "-p", "hello", "-n", "24", "--ctx", "64")
+    seed = seed_of(a)
+    assert a.returncode == 0 and 1 <= seed <= 9999999
+    b = run(path, "-p", "hello", "-n", "24", "--ctx", "64", "--seed", str(seed))
+    assert b.stdout == a.stdout and seed_of(b) == seed
+
+
+def test_raw_prompt_stays_greedy(chatm):
+    s, path = chatm
+    a = run(path, "-p", "hello", "-n", "24", "--ctx", "64", "--raw")
+    b = run(path, "-p", "hello", "-n", "24", "--ctx", "64", "--raw", "--temp", "0")
+    assert a.returncode == 0 and a.stdout == b.stdout and seed_of(a) is None
+    c = run(path, "-p", "hello", "-n", "24", "--ctx", "64", "--raw", "--temp", "0.9", "--seed", "5")
+    assert seed_of(c) == 5
 
 
 @pytest.mark.parametrize("args,msg", [
@@ -122,9 +163,10 @@ def test_sampling_same_seed_any_threads(chatm):
     (["--raw"], "requieren -p"),
     (["--no-think"], "requieren -p"),
     (["-p", "x", "--raw", "--no-think"], "--no-think no tiene efecto con --raw"),
-    (["-p", "x", "--top-p", "0.9"], "--temp mayor que 0"),
-    (["-p", "x", "--seed", "5"], "--temp mayor que 0"),
+    (["-p", "x", "--raw", "--top-p", "0.9"], "--temp mayor que 0"),
+    (["-p", "x", "--raw", "--seed", "5"], "--temp mayor que 0"),
     (["-p", "x", "--temp", "0", "--top-p", "0.5"], "--temp mayor que 0"),
+    (["-p", "x", "--temp", "0", "--seed", "5"], "--temp mayor que 0"),
     (["-p", ""], "el prompt está vacío"),
     (["-p", "a" * 65537], "demasiado largo"),
     (["--tokenize", "a" * 65537], "demasiado largo"),

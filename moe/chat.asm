@@ -20,6 +20,7 @@ extern str_len
 extern str_eq
 extern write_cstr
 extern write_u64
+extern write_f64_2dp
 extern tok_encode
 extern session_init
 extern session_feed
@@ -35,6 +36,7 @@ section .text
 global chat_init
 global chat_build
 global chat_run
+global mode_sampling
 
 ; ----------------------------------------------------------------------------
 ; int64 chat_init(void) -> 0, or -1 if one of <|im_start|>, <|im_end|>, <think>,
@@ -272,11 +274,14 @@ read_line:
     ret
 
 ; ----------------------------------------------------------------------------
-; void chat_run(uint64 think, uint64 max_tokens, const char *dump_path)
-; rdi = 1 for thinking on, rsi = tokens per answer at most, rdx = --dump path or 0.
+; void chat_run(uint64 think, uint64 max_tokens, const char *dump_path, uint64 given)
+; rdi = 1 for thinking on, rsi = tokens per answer at most, rdx = --dump path or 0,
+; rcx = bit 0 if --temp was given, bit 1 if --top-p was given.
 ; Reads one message per line from stdin (terminal or pipe) until EOF or /exit.
 ; /clear empties the cache (and restarts the --dump file), /think and /no_think
-; switch the thinking block of the next turns. "> " and notices go to stderr,
+; switch the thinking block of the next turns and set CTX3_TEMP / CTX3_TOP_P to
+; that mode's defaults (mode_sampling), except the ones given on the command line.
+; "> " and notices go to stderr,
 ; answers to stdout (one "\n" after each). Needs session_init, chat_init, the
 ; arena, the pool and the sampler state set up.
 ; ----------------------------------------------------------------------------
@@ -287,10 +292,11 @@ chat_run:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 8                      ; 48 + 8 + 8 (ret) = 64: aligned
+    sub     rsp, 24                     ; 48 + 24 + 8 (ret) = 80: aligned
     mov     r14, rdi                    ; think
     mov     r15, rsi                    ; max tokens per answer
     mov     [rsp], rdx                  ; dump path
+    mov     [rsp + 8], rcx              ; given flags
     lea     rbx, [rel g_ctx]
     mov     edi, 2
     lea     rsi, [rel msg_banner]
@@ -353,9 +359,7 @@ chat_run:
     test    eax, eax
     jz      .not_think
     mov     r14d, 1
-    mov     edi, 2
-    lea     rsi, [rel msg_think_on]
-    call    write_cstr
+    call    .set_mode
     jmp     .turn
 .not_think:
     mov     rdi, r12
@@ -364,9 +368,7 @@ chat_run:
     test    eax, eax
     jz      .message
     xor     r14d, r14d
-    mov     edi, 2
-    lea     rsi, [rel msg_think_off]
-    call    write_cstr
+    call    .set_mode
     jmp     .turn
 
 .message:
@@ -441,13 +443,64 @@ chat_run:
     jmp     .turn
 
 .quit:
-    add     rsp, 8
+    add     rsp, 24
     pop     r15
     pop     r14
     pop     r13
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+
+; local: sampling of thinking mode r14 (mode_sampling) for what the command line
+; did not fix, then "(pensamiento ...; temp X, top-p Y)" on stderr. After the call
+; and the realignment the caller's [rsp + 8] (given flags) is at [rsp + 24].
+.set_mode:
+    sub     rsp, 8
+    lea     rdx, [rel mode_sampling]
+    lea     rdx, [rdx + r14 * 8]
+    mov     ecx, [rsp + 24]
+    test    ecx, 1
+    jnz     .keep_temp
+    mov     eax, [rdx]
+    mov     [rbx + CTX3_TEMP], eax
+.keep_temp:
+    test    ecx, 2
+    jnz     .keep_top_p
+    mov     eax, [rdx + 4]
+    mov     [rbx + CTX3_TOP_P], eax
+.keep_top_p:
+    lea     rsi, [rel msg_think_off]
+    lea     rax, [rel msg_think_on]
+    test    r14, r14
+    cmovnz  rsi, rax
+    mov     edi, 2
+    call    write_cstr
+    vxorps  xmm0, xmm0, xmm0
+    vucomiss xmm0, [rbx + CTX3_TEMP]
+    jb      .sampled
+    mov     edi, 2
+    lea     rsi, [rel msg_greedy]
+    call    write_cstr
+    jmp     .mode_done
+.sampled:
+    mov     edi, 2
+    lea     rsi, [rel msg_temp]
+    call    write_cstr
+    vcvtss2sd xmm0, xmm0, [rbx + CTX3_TEMP]
+    mov     edi, 2
+    call    write_f64_2dp
+    mov     edi, 2
+    lea     rsi, [rel msg_top_p]
+    call    write_cstr
+    vcvtss2sd xmm0, xmm0, [rbx + CTX3_TOP_P]
+    mov     edi, 2
+    call    write_f64_2dp
+    mov     edi, 2
+    lea     rsi, [rel msg_paren]
+    call    write_cstr
+.mode_done:
+    add     rsp, 8
     ret
 
 section .data
@@ -462,6 +515,10 @@ rd_pos:       dq 0
 rd_len:       dq 0
 
 section .rodata
+align 4
+; {temperature, top-p} by thinking mode, [0] off and [1] on (Qwen3's recommended
+; values): the defaults of -p and --chat (main.asm) and of /think and /no_think
+mode_sampling: dd 0.7, 0.8, 0.6, 0.95
 s_im_start:   db "<|im_start|>", 0
 s_im_end:     db "<|im_end|>", 0
 s_think:      db "<think>", 0
@@ -478,8 +535,12 @@ cmd_no_think: db "/no_think", 0
 msg_banner:   db "asm-moe --chat: escribe un mensaje y presiona Enter. /clear reinicia la conversación,", 10
               db "/think y /no_think activan o desactivan el pensamiento, /exit o Ctrl-D salen.", 10, 0
 msg_cleared:  db "(conversación reiniciada)", 10, 0
-msg_think_on: db "(pensamiento activado)", 10, 0
-msg_think_off: db "(pensamiento desactivado)", 10, 0
+msg_think_on: db "(pensamiento activado", 0
+msg_think_off: db "(pensamiento desactivado", 0
+msg_greedy:   db "; greedy)", 10, 0
+msg_temp:     db "; temp ", 0
+msg_top_p:    db ", top-p ", 0
+msg_paren:    db ")", 10, 0
 msg_line_long: db "aviso: el mensaje pasa de 65536 bytes; se ignora", 10, 0
 msg_no_room:  db "aviso: el mensaje no cabe en el contexto (", 0
 msg_no_room2: db " de ", 0
