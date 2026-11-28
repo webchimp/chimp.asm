@@ -2,6 +2,7 @@
 ; main.asm — llm-asm-moe CLI entry point (_start)
 ;   -m FILE [--info] [--tokenize TEXT]
 ;   -m FILE -p TEXT [--raw] [--no-think] [options]   one answer (chat template)
+;   -m FILE --chat [--no-think] [options]             multi-turn chat on stdin
 ; Every argument and the prompt are validated before the weights are pre-faulted
 ; (model3_populate), so a usage error costs no 18.6 GB read.
 ; ============================================================================
@@ -36,6 +37,7 @@ extern session_generate
 extern session_stats
 extern chat_init
 extern chat_build
+extern chat_run
 
 %define DEFAULT_N_GEN    256
 %define DEFAULT_THREADS  8
@@ -185,6 +187,7 @@ _start:
 check_args:
     sub     rsp, 8
     mov     rax, [rel opt_prompt]
+    or      rax, [rel opt_chat]
     mov     [rel gen_mode], rax
     test    rax, rax
     jnz     .gen
@@ -204,6 +207,18 @@ check_args:
     jnz     .fail
     jmp     .text
 .gen:
+    cmp     qword [rel opt_chat], 0
+    je      .not_chat
+    lea     rdi, [rel msg_e_chat_p]
+    cmp     qword [rel opt_prompt], 0
+    jne     .fail
+    lea     rdi, [rel msg_e_bench]
+    cmp     qword [rel opt_bench], 0
+    jne     .fail
+    lea     rdi, [rel msg_e_raw_chat]
+    cmp     qword [rel opt_raw], 0
+    jne     .fail
+.not_chat:
     cmp     qword [rel opt_raw], 0
     je      .text
     lea     rdi, [rel msg_e_raw_think]
@@ -290,6 +305,9 @@ resolve_defaults:
     test    rax, rax
     jnz     .n_ok
     mov     eax, DEFAULT_N_GEN
+    cmp     qword [rel opt_chat], 0
+    je      .n_ok
+    mov     rax, -1                     ; --chat: no limit per answer
 .n_ok:
     mov     [rel n_gen], rax
 
@@ -298,8 +316,14 @@ resolve_defaults:
     sete    cl
     mov     [rel think], rcx
 
-    ; defaults: greedy (temp 0, top-p 1)
+    ; defaults: -p greedy (temp 0, top-p 1); --chat 0.6 / 0.95, or 0.7 / 0.8 without thinking
     lea     rdx, [rel f_greedy]
+    cmp     qword [rel opt_chat], 0
+    je      .pick
+    lea     rdx, [rel f_chat_think]
+    test    rcx, rcx
+    jnz     .pick
+    lea     rdx, [rel f_chat_plain]
 .pick:
     cmp     dword [rel opt_temp + 4], 0
     jne     .temp_given
@@ -353,8 +377,9 @@ cpu_count:
     ret
 
 ; ----------------------------------------------------------------------------
-; void run_generation(void) — -p after model3_init: prompt tokens, arena,
-; --dump, pre-fault of the weights, pool and sampler, then the answer.
+; void run_generation(void) — -p or --chat after model3_init: prompt tokens,
+; arena, --dump, pre-fault of the weights, pool and sampler, then the answer or
+; the chat loop.
 ; ----------------------------------------------------------------------------
 run_generation:
     push    rbx
@@ -441,7 +466,16 @@ run_generation:
     lea     rdi, [rbx + CTX3_RNG]
     call    rng_seed
 
+    test    r12, r12
+    jz      .chat
     call    run_prompt
+    jmp     .done
+.chat:
+    mov     rdi, [rel think]
+    mov     rsi, [rel n_gen]
+    mov     rdx, [rel opt_dump]
+    call    chat_run
+.done:
     call    pool_shutdown
     pop     r13
     pop     r12
@@ -757,6 +791,7 @@ opt_tab:
     dq flg_info,  OPT_BOOL, opt_info
     dq flg_tok,   OPT_STR,  opt_tok_text
     dq flg_p,     OPT_STR,  opt_prompt
+    dq flg_chat,  OPT_BOOL, opt_chat
     dq flg_raw,   OPT_BOOL, opt_raw
     dq flg_nothk, OPT_BOOL, opt_no_think
     dq flg_n,     OPT_NUM,  opt_n
@@ -794,6 +829,7 @@ flg_m:        db "-m", 0
 flg_info:     db "--info", 0
 flg_tok:      db "--tokenize", 0
 flg_p:        db "-p", 0
+flg_chat:     db "--chat", 0
 flg_raw:      db "--raw", 0
 flg_nothk:    db "--no-think", 0
 flg_n:        db "-n", 0
@@ -828,11 +864,13 @@ s_comma:      db ",", 0
 s_nl:         db 10, 0
 msg_usage:    db "uso: asm-moe -m MODELO.asmbin [--info] [--tokenize TEXTO]", 10
               db "     asm-moe -m MODELO.asmbin -p TEXTO [--raw] [--no-think] [opciones]", 10
+              db "     asm-moe -m MODELO.asmbin --chat [--no-think] [opciones]", 10
               db "  -p usa la plantilla de chat de Qwen3 (--raw: el texto tal cual); el pensamiento", 10
-              db "  está activado salvo con --no-think.", 10
-              db "opciones: -n N (tokens de la respuesta; 256)  --ctx N (contexto; el del modelo)", 10
-              db "  -t N (hilos; 8)  --seed N  --temp X (0 = greedy)  --top-p X (1)", 10
-              db "  --dump ARCHIVO  --bench", 10, 0
+              db "  está activado salvo con --no-think. En --chat: /clear, /think, /no_think, /exit.", 10
+              db "opciones: -n N (tokens por respuesta; -p: 256, --chat: sin límite)", 10
+              db "  --ctx N (contexto; el del modelo)  -t N (hilos; 8)  --seed N", 10
+              db "  --temp X (-p: 0 = greedy; --chat: 0.6, o 0.7 con --no-think)", 10
+              db "  --top-p X (--chat: 0.95, o 0.8 con --no-think)  --dump ARCHIVO  --bench (solo -p)", 10, 0
 msg_cpu:      db "error: este CPU no tiene AVX2 + FMA + F16C + POPCNT", 10, 0
 msg_err_open: db "error: no se pudo abrir ", 0
 msg_err_hdr:  db "error: no es un .asmbin v3 válido o está truncado: ", 0
@@ -843,7 +881,10 @@ msg_err_long: db "error: el prompt es demasiado largo (máximo 65536 bytes)", 0
 msg_err_empty: db "error: el prompt está vacío", 0
 msg_err_fit:  db "error: el prompt no cabe en el contexto; usa un --ctx mayor", 0
 msg_e_tok_long: db "error: el texto de --tokenize es demasiado largo (máximo 65536 bytes)", 0
-msg_e_gen_only: db "error: -n, --ctx, -t, --dump, --bench, --temp, --top-p, --seed, --raw y --no-think requieren -p", 0
+msg_e_gen_only: db "error: -n, --ctx, -t, --dump, --bench, --temp, --top-p, --seed, --raw y --no-think requieren -p o --chat", 0
+msg_e_chat_p: db "error: --chat no se combina con -p (en --chat los mensajes llegan por la entrada estándar)", 0
+msg_e_bench:  db "error: --bench solo se usa con -p", 0
+msg_e_raw_chat: db "error: --raw solo se usa con -p", 0
 msg_e_raw_think: db "error: --no-think no tiene efecto con --raw (no hay plantilla de chat)", 0
 msg_e_greedy: db "error: --top-p y --seed solo tienen efecto con --temp mayor que 0", 0
 msg_e_template: db "error: el vocabulario no tiene los tokens de la plantilla de chat de Qwen3 (<|im_start|>, <|im_end|>, <think>, </think>); con -p usa --raw", 0
@@ -864,6 +905,8 @@ f_one:        dd 1.0
 f_max_temp:   dd 10.0
 ; {temperature, top-p} defaults by mode
 f_greedy:     dd 0.0, 1.0
+f_chat_think: dd 0.6, 0.95
+f_chat_plain: dd 0.7, 0.8
 
 section .bss
 alignb 8
@@ -871,6 +914,7 @@ opt_model:    resq 1
 opt_tok_text: resq 1
 opt_info:     resq 1
 opt_prompt:   resq 1
+opt_chat:     resq 1
 opt_raw:      resq 1
 opt_no_think: resq 1
 opt_n:        resq 1
@@ -881,7 +925,7 @@ opt_top_p:    resq 1
 opt_seed:     resq 1
 opt_dump:     resq 1
 opt_bench:    resq 1
-gen_mode:     resq 1                    ; -p
+gen_mode:     resq 1                    ; -p or --chat
 prompt_len:   resq 1
 n_threads:    resq 1
 n_gen:        resq 1

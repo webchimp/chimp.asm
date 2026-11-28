@@ -11,12 +11,14 @@ default rel
 extern g_ctx
 extern sys_openat_wr
 extern sys_write_all
+extern sys_close
 extern write_cstr
 extern sys_exit_group
 
 section .text
 
 global dump_open
+global dump_close
 global dump_token_begin
 global dump_write
 
@@ -52,6 +54,22 @@ dump_open:
 .ret:
     add     rsp, 32
     pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void dump_close(void) — closes the --dump file (if open) and sets CTX3_DUMP_FD = -1.
+; /clear in --chat calls it and then dump_open again: the file restarts at pos 0.
+; ----------------------------------------------------------------------------
+dump_close:
+    lea     rax, [rel g_ctx]
+    mov     rdi, [rax + CTX3_DUMP_FD]
+    test    rdi, rdi
+    js      .ret
+    mov     qword [rax + CTX3_DUMP_FD], -1
+    sub     rsp, 8
+    call    sys_close
+    add     rsp, 8
+.ret:
     ret
 
 ; ----------------------------------------------------------------------------
