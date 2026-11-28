@@ -314,4 +314,5 @@ moe_forward:
     pop     r12
     pop     rbp
     pop     rbx
+    vzeroupper                          ; ymm used by the shared saxpy / silu calls
     ret

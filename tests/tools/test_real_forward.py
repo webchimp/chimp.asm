@@ -17,7 +17,8 @@ EOS = (151645, 151643)
 
 
 def tokenize(asmbin, text):
-    p = subprocess.run([BIN, "-m", asmbin, "--tokenize", text], capture_output=True, text=True, check=True)
+    p = subprocess.run([BIN, "-m", asmbin, "--tokenize", text], capture_output=True, text=True, check=True,
+                       timeout=120)
     return [int(x) for x in p.stdout.strip()[len("tokens="):].split(",")]
 
 
@@ -31,8 +32,10 @@ def test_real_level2(tmp_path):
                         "-t", "1", "--dump", str(dump)], capture_output=True, timeout=1200)
     assert p.returncode == 0, p.stderr.decode()
     d = moe_dump.read(str(dump))
+    assert d["n_layers"] == 48
     recs = d["records"]
-    assert len(recs) == N_FORWARD or int(np.argmax(recs[-1]["logits"])) in EOS
+    last = recs[-1]["logits"]                               # None only on a prompt token
+    assert len(recs) == N_FORWARD or (last is not None and int(np.argmax(last)) in EOS), len(recs)
     ref = R.forward(R.Model(GGUF), [r["token"] for r in recs], engine=d)
     fails, warns, stats = R.compare(d, ref)                 # strict: forced, layer by layer
     print(stats)

@@ -60,12 +60,12 @@ def run6(fwd, tmp_path_factory):
     dump = tmp_path_factory.mktemp("dump") / "run6.dump"
     p = gen(path, n=6, dump=dump)
     assert p.returncode == 0, p.stderr.decode()
-    return p, moe_dump.read(str(dump))
+    return p, moe_dump.read(str(dump)), dump.read_bytes()   # -t 1
 
 
 def test_dump_layout(fwd, run6):
     s, path, m, table = fwd
-    p, d = run6
+    p, d, _ = run6
     dims = s["dims"]
     assert (d["dim"], d["n_layers"], d["n_used"], d["vocab"], d["n_experts"]) == \
         (dims["dim"], dims["n_layers"], dims["n_experts_used"], synth.VOCAB_SIZE, dims["n_experts"])
@@ -80,7 +80,7 @@ def test_dump_layout(fwd, run6):
 
 def test_level2_synthetic(fwd, run6):
     s, path, m, table = fwd
-    p, d = run6
+    p, d, _ = run6
     tokens = [r["token"] for r in d["records"]]
     ref = R.forward(m, tokens, engine=d, **MODE)
     fails, warns, stats = R.compare(d, ref, check_moe=MODE["moe"], strict=("forced", "free"))
@@ -92,7 +92,7 @@ def test_level2_synthetic(fwd, run6):
 
 def test_stdout_is_greedy_text(fwd, run6):
     s, path, m, table = fwd
-    p, d = run6
+    p, d, _ = run6
     toks = printed_tokens(d, 6)
     assert p.stdout == b"".join(table[t] for t in toks) + b"\n"
 
@@ -107,7 +107,7 @@ def patched(src, dst, off, value):
 
 def test_stops_at_eos(fwd, run6, tmp_path):
     s, path, m, table = fwd
-    p, d = run6
+    p, d, _ = run6
     toks = printed_tokens(d, 6)
     assert toks, "el modelo sintético generó EOS de inmediato"
     for off in (56, 60):                   # H3_EOS_1, H3_EOS_2
@@ -121,7 +121,7 @@ def test_stops_at_eos(fwd, run6, tmp_path):
 
 def test_context_full(fwd, run6):
     s, path, m, table = fwd
-    p, d = run6
+    p, d, _ = run6
     toks = printed_tokens(d, 6)
     q = gen(path, n=10, ctx=4)             # 3 prompt tokens + 1 generated fill 4 positions
     assert q.returncode == 0
@@ -168,14 +168,12 @@ def test_bad_args(fwd, args):
 def test_threads_bit_identical(fwd, run6, tmp_path, threads):
     """Spec 10, determinism: same stdout and byte-identical dump for any thread count."""
     s, path, m, table = fwd
-    p1, d1 = run6
+    p1, d1, raw1 = run6                   # the -t 1 run of the fixture
     dump = tmp_path / f"t{threads}.dump"
     q = gen(path, n=6, threads=threads, dump=dump)
     assert q.returncode == 0, q.stderr.decode()
     assert q.stdout == p1.stdout
-    one = tmp_path / "t1.dump"
-    assert gen(path, n=6, threads=1, dump=one).returncode == 0
-    assert dump.read_bytes() == one.read_bytes()
+    assert dump.read_bytes() == raw1
 
 
 def bench(path, dump=None):
@@ -205,7 +203,7 @@ def test_bench_line(fwd):
 def test_bench_ignores_eos(fwd, run6, tmp_path):
     """--bench runs a fixed length: EOS_1 = the first generated token does not stop it."""
     s, path, m, table = fwd
-    p, d = run6
+    p, d, _ = run6
     toks = printed_tokens(d, 6)
     eos = patched(path, tmp_path / "eos_bench.asmbin", 56, toks[0])
     dump = tmp_path / "bench.dump"

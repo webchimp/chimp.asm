@@ -22,6 +22,9 @@ global router_topk
 ; r9 = non-zero to divide the k weights by their sum.
 ; idx[i] = i-th largest probability (strictly greater wins, so ties go to the lower
 ; index); w[i] = p[idx[i]] (/ sum_j p[idx[j]], summed in order i = 0..k-1).
+; Precondition: all n logits are finite. NaN / inf are not checked: a NaN probability
+; never compares greater, so with fewer than k non-NaN entries the scan re-picks index 0
+; (already set to -1.0) and returns duplicate indices and w = -1.0 / NaN.
 ; ----------------------------------------------------------------------------
 router_topk:
     push    rbx

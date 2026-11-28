@@ -8,6 +8,10 @@
 ;   [ceil(tid * T / N), ceil((tid + 1) * T / N))
 ; Every row is computed by exactly one job_run_range call with the same kernel, so the
 ; output is bit-identical for any N.
+;
+; Lifetime: pool_init is called once per process. pool_shutdown only tells the workers
+; to exit and does not wait for (join) them, so pool_init after pool_shutdown is not
+; supported (a new pool could race with workers of the old one that are still exiting).
 ; ============================================================================
 
 bits 64

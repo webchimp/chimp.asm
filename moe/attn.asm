@@ -30,6 +30,9 @@ global kv_store
 ; rdi = layer_kv_base, rsi = pos, rdx = (gqa_ratio << 32) | att_scale_bits,
 ; rcx = h0, r8 = h1
 ; Thread-safe parallel GQA attention over contiguous cache[l, kv_h, pos, hd].
+; The KV head stride is derived here from CTX_MAX_SEQ (max_seq * head_dim * 4), the same
+; value model3_alloc used to size the cache and CTX3_KV_HEAD_STRIDE (kv_store): CTX_MAX_SEQ
+; must not change after model3_alloc.
 ; ----------------------------------------------------------------------------
 gqa_attn_range:
     push    rbx
@@ -234,6 +237,8 @@ qk_norm_rope:
 ; void kv_store(uint64 layer, uint64 pos)
 ; Copies CTX_BUF_K / CTX_BUF_V (n_kv_heads x head_dim) to
 ; cache + layer * CTX3_KV_LAYER_STRIDE + kv_head * CTX3_KV_HEAD_STRIDE + pos * head_dim * 4.
+; Requires head_dim to be a multiple of 8 (copies in 32-byte ymm steps); model3_init
+; already enforces head_dim % 32 == 0.
 ; ----------------------------------------------------------------------------
 kv_store:
     lea     rax, [rel g_ctx]
