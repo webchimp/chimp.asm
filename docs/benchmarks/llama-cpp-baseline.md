@@ -2,15 +2,15 @@
 
 - Fecha: 2026-11-27
 - CPU: AMD Ryzen 7 5700G
-- RAM que ve WSL (`free -g`, con `memory=48GB` en `.wslconfig`):
+- RAM que ve WSL (`free -g` tomado justo antes del benchmark, con `memory=48GB` en `.wslconfig`, 2026-11-27):
 
 ```
                total        used        free      shared  buff/cache   available
 Mem:              47           3          16           0          27          43
 ```
 
-- llama.cpp: b12818 (commit a38695013), binario precompilado `llama-b12818-bin-ubuntu-x64`, solo CPU
-- Modelo: `Qwen3-30B-A3B-Q4_K_M.gguf` (unsloth, 18556686912 bytes)
+- llama.cpp: `1.1.0-dev (build 12818, commit a38695013)`, binario precompilado `llama-b12818-bin-ubuntu-x64`, solo CPU
+- Modelo: `Qwen3-30B-A3B-Q4_K_M.gguf` (unsloth, 18556686912 bytes ≈ 18.56 GB)
 
 ## Benchmark (`llama-bench -p 0 -n 64 -t 4,8,16 -r 3 -o md`)
 
@@ -23,6 +23,14 @@ Mem:              47           3          16           0          27          43
 
 build: a38695013 (12818)
 ```
+
+### Notas sobre los hilos
+
+El escalado de rendimiento es **invertido**: con 4 hilos se alcanza el mejor desempeño (11.37 ± 0.34 tok/s), mientras que con 8 hilos cae notablemente (9.72 ± 1.36 tok/s, con ruido) y con 16 hilos se degrada severa y ruidosamente (2.86 ± 0.83 tok/s). Esto ocurre porque el Ryzen 7 5700G tiene 8 núcleos físicos (16 hilos lógicos con SMT). Con 16 hilos, los hermanos SMT compiten por los mismos recursos (FPU, cachés) además del problema adicional del scheduler de WSL2. El número a superar para el motor MoE es el mejor: **11.37 tok/s con t=4**. Las mediciones son ruidosas porque la máquina estaba en uso normal de escritorio.
+
+Flags del servidor sanity-check: `-t 8 -c 4096`.
+
+La tabla registra 17.28 GiB de tamaño del modelo en llama-bench, que coincide con el tamaño de archivo de 18,556,686,912 bytes (≈18.56 GB).
 
 ## Prueba de cordura (llama-server, temperatura 0, 128 tokens máx.)
 
