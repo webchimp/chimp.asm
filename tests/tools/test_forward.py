@@ -161,14 +161,39 @@ def test_threads_bit_identical(fwd, run6, tmp_path, threads):
     assert dump.read_bytes() == one.read_bytes()
 
 
-def test_bench_line(fwd):
-    s, path, m, table = fwd
-    q = subprocess.run([BIN, "-m", path, "-p", PROMPT, "-n", "9", "--ctx", "64", "-t", "2", "--bench"],
-                       capture_output=True, timeout=120)
+def bench(path, dump=None):
+    """--bench -n 9 -t 2 -> (process, {key: value} of the single "bench: " line)."""
+    args = [BIN, "-m", path, "-p", PROMPT, "-n", "9", "--ctx", "64", "-t", "2", "--bench"]
+    if dump:
+        args += ["--dump", str(dump)]
+    q = subprocess.run(args, capture_output=True, timeout=120)
     assert q.returncode == 0, q.stderr.decode()
     line = [l for l in q.stderr.decode().splitlines() if l.startswith("bench: ")]
     assert len(line) == 1, q.stderr.decode()
     kv = dict(f.split("=") for f in line[0][len("bench: "):].split())
-    assert kv["prompt"] == "3" and kv["forwards"] == "8"     # EOS ignored: -n 9 -> 8 forwards
+    assert kv["prompt"] == "3" and kv["forwards"] == "8"     # -n 9 -> 8 forwards
     assert kv["threads"] == "2"
-    assert float(kv["tok_s"]) > 0 and int(kv["ms"]) >= 0
+    # ms is truncated: ms <= elapsed < ms + 1, and tok_s = forwards / elapsed with 2 decimals.
+    f, ms, ts = int(kv["forwards"]), int(kv["ms"]), float(kv["tok_s"])
+    assert ts > 0 and ts >= f * 1000.0 / (ms + 1) - 0.01, kv
+    assert ms == 0 or ts <= f * 1000.0 / ms + 0.01, kv
+    return q, kv
+
+
+def test_bench_line(fwd):
+    s, path, m, table = fwd
+    bench(path)
+
+
+def test_bench_ignores_eos(fwd, run6, tmp_path):
+    """--bench runs a fixed length: EOS_1 = the first generated token does not stop it."""
+    s, path, m, table = fwd
+    p, d = run6
+    toks = printed_tokens(d, 6)
+    eos = patched(path, tmp_path / "eos_bench.asmbin", 56, toks[0])
+    dump = tmp_path / "bench.dump"
+    q, kv = bench(eos, dump=dump)
+    greedy = [int(np.argmax(r["logits"])) for r in moe_dump.read(str(dump))["records"]
+              if r["logits"] is not None]
+    assert len(greedy) == 9 and greedy[:len(toks)] == toks
+    assert q.stdout == b"".join(table[t] for t in greedy) + b"\n"   # 9 tokens, EOS included

@@ -2,7 +2,8 @@
 """Generation speed of build/asm-moe (M4) with --bench, same thread counts as llama-bench.
 Each run: prompt "Hola", then N generation forward passes (EOS ignored), prefill excluded.
 Uso: python tools/bench_moe.py --model $ASMBIN [-t 4,6,8,12] [-r 3] [-n 64]
-Imprime una tabla markdown: hilos | tok/s (media ± desviación estándar de r corridas)."""
+Imprime una tabla markdown: hilos | tok/s (media ± desviación estándar de r corridas);
+el valor y la línea "bench:" de cada corrida van a stderr."""
 import argparse
 import os
 import statistics
@@ -17,11 +18,19 @@ def tok_s(model, threads, n):
     p = subprocess.run([BIN, "-m", model, "-p", "Hola", "-n", str(n + 1), "--ctx", str(n + 16),
                         "-t", str(threads), "--bench"], capture_output=True, text=True, timeout=1800)
     if p.returncode != 0:
-        sys.exit(f"asm-moe falló con -t {threads}: {p.stderr}")
-    line = next(l for l in p.stderr.splitlines() if l.startswith("bench: "))
-    kv = dict(f.split("=") for f in line[len("bench: "):].split())
-    assert int(kv["forwards"]) == n, line
-    return float(kv["tok_s"])
+        sys.exit(f"error: asm-moe falló con -t {threads} (código {p.returncode}): {p.stderr}")
+    line = next((l for l in p.stderr.splitlines() if l.startswith("bench: ")), None)
+    if line is None:
+        sys.exit(f"error: asm-moe con -t {threads} no imprimió la línea 'bench: ':\n{p.stderr}")
+    try:
+        kv = dict(f.split("=", 1) for f in line[len("bench: "):].split())
+        forwards, value = int(kv["forwards"]), float(kv["tok_s"])
+    except (KeyError, ValueError):
+        sys.exit(f"error: no se pudo leer la línea de --bench: {line!r}")
+    if forwards != n:
+        sys.exit(f"error: se esperaban {n} forward passes y asm-moe hizo {forwards}: {line!r}")
+    print(f"  -t {threads}: {value:.2f} tok/s ({line})", file=sys.stderr, flush=True)
+    return value
 
 
 def main():
