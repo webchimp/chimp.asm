@@ -36,6 +36,10 @@ TEXTS = [
     "def f(x):\n    return x * 2\n\n\nprint(f(21))", "hello  world   with    spaces", "  leading spaces",
     "The year 2024 has 365 days and pi is 3.14159.", "It's I'LL we've they'd", "中文测试，你好世界。",
     "a\n\nb\r\nc\t\td", "x=1;y=22;z=333;w=4444", "!!!??? ... ---",
+    "precio:\u00a0100\u00a0$ y\u00a0 más",        # NBSP (Unicode White_Space)
+    "日本\u3000語 \u3000fin\u3000",       # U+3000 ideographic space
+    "emoji \U0001F600\U0001F44D\U0001F3FD \U0001F680! \u2764\ufe0f\u200d\U0001F525",  # astral, ZWJ
+    "trailing spaces   ", "\t\tdos tabs\t\t", "\t\t",
 ]
 
 
