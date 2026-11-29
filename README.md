@@ -26,37 +26,94 @@ NumPy, comparación con llama.cpp, pruebas) son Python con `numpy` y `gguf`.
 - Unos 20 GB de RAM libres: 18.6 GB del modelo (mapeado con `mmap`, vive en la page cache) más la
   caché KV, de 1.5 GiB con el contexto de 8,192 tokens. En WSL, `memory=40GB` en `.wslconfig`.
 - `nasm` 2.16 y `ld` (binutils) para compilar.
-- Para convertir el modelo y correr las pruebas: Python 3.11 con `numpy`, `gguf==0.19.0` y `pytest`.
-- Para el nivel 3 y el benchmark: llama.cpp precompilado (b12818, CPU) en `$LLAMA_BIN`.
+- Para convertir el modelo y correr las pruebas: Python 3.11 (o más nuevo) con `numpy`,
+  `gguf==0.19.0` y `pytest` (`requirements.txt`).
+- Opcional, para el nivel 3 y el benchmark: llama.cpp b12818 precompilado para CPU.
+- Unos 37 GB de disco: el GGUF y el `.asmbin` (18.6 GB cada uno) más `tokenizer.json`.
 
-`tools/env.sh` define las rutas que usan las pruebas (`$GGUF`, `$TOKJSON`, `$ASMBIN`, `$NASM`,
-`$LLAMA_BIN`) y activa el venv: `source tools/env.sh`.
+## Instalación, paso a paso
 
-## Compilar
+Los comandos van en una terminal de Linux (en Windows, la de WSL), desde la carpeta del repo.
+
+**1. nasm y ld.** Con permisos de administrador:
 
 ```bash
-make            # build/asm-moe y build/test_kernels
-make moe        # solo el motor
-make clean
+sudo apt install nasm binutils make
 ```
 
-Si `nasm` no está en el `PATH`: `make NASM=/ruta/a/nasm`.
+Sin `sudo`, se puede extraer el `.deb` en `~/.local/nasm-pkg`, que es donde lo busca
+`tools/env.sh` (si no está ahí, `make` usa el `nasm` del `PATH`):
 
-## Preparar el modelo
+```bash
+mkdir -p ~/.local/nasm-pkg && cd ~/.local/nasm-pkg && apt-get download nasm && dpkg -x nasm_*.deb root
+cd -   # de vuelta al repo; ~/.local/nasm-pkg/root/usr/bin/nasm -v debe decir 2.16
+```
+
+**2. Entorno de Python.** El venv va en `~/venvs/llm-asm-moe` (otra ruta: `export VENV=...` antes
+del paso 5). En Ubuntu, `python3 -m venv` necesita el paquete `python3-venv`.
+
+```bash
+python3 -m venv ~/venvs/llm-asm-moe
+~/venvs/llm-asm-moe/bin/pip install -r requirements.txt   # numpy, gguf==0.19.0, pytest
+```
+
+**3. El modelo.** El GGUF Q4_K_M de
+[unsloth/Qwen3-30B-A3B-GGUF](https://huggingface.co/unsloth/Qwen3-30B-A3B-GGUF) y el
+`tokenizer.json` de [Qwen/Qwen3-30B-A3B](https://huggingface.co/Qwen/Qwen3-30B-A3B), con estos
+nombres y en esta carpeta (otra carpeta: `export MODELS=...` antes del paso 5):
+
+```bash
+mkdir -p ~/models/qwen3-30b-a3b && cd ~/models/qwen3-30b-a3b
+curl -fL -o Qwen3-30B-A3B-Q4_K_M.gguf \
+    https://huggingface.co/unsloth/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf
+curl -fL -o tokenizer.json https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/tokenizer.json
+cd -
+```
+
+(`hf download unsloth/Qwen3-30B-A3B-GGUF Qwen3-30B-A3B-Q4_K_M.gguf --local-dir ~/models/qwen3-30b-a3b`
+hace lo mismo si se instala `huggingface_hub`.) Conviene que el modelo quede en el disco de Linux
+(`~/models/` en WSL): `mmap` sobre `/mnt/c` o `/mnt/d` es lento.
+
+**4. llama.cpp (opcional, solo para el nivel 3 y el benchmark).** Los binarios precompilados de
+CPU de la versión b12818, en `~/opt/llama-b12818` (`tools/env.sh` busca ahí `llama-server`, a
+cualquier profundidad, y define `$LLAMA_BIN` con su carpeta):
+
+```bash
+mkdir -p ~/opt/llama-b12818 && cd ~/opt
+curl -fL -o llama-b12818.tar.gz \
+    https://github.com/ggml-org/llama.cpp/releases/download/b12818/llama-b12818-bin-ubuntu-x64.tar.gz
+tar -xzf llama-b12818.tar.gz -C llama-b12818
+cd -
+```
+
+**5. Variables, compilación y conversión.** `tools/env.sh` deduce la carpeta del repo de su propia
+ubicación, define `$MODELS`, `$GGUF`, `$TOKJSON`, `$ASMBIN`, `$NASM` (solo si existe el de
+`~/.local/nasm-pkg`) y `$LLAMA_BIN` (solo si encontró llama.cpp), y activa el venv. Cada una se
+puede fijar antes de cargarlo. Avisa si falta el venv o llama.cpp.
+
+```bash
+source tools/env.sh
+make            # build/asm-moe y build/test_kernels (make moe: solo el motor; make clean)
+python tools/export_gguf.py --gguf "$GGUF" --tokenizer "$TOKJSON" --out "$ASMBIN"
+build/asm-moe -m "$ASMBIN" --info
+```
 
 El motor lee un `.asmbin` v3: los mismos bloques Q4_K / Q6_K / F32 del GGUF, sin modificar, más el
-tokenizador y una tabla de tensores alineada para `mmap`.
+tokenizador y una tabla de tensores alineada para `mmap`. El conversor revisa dimensiones, tipos,
+tokens y merges contra el GGUF y aborta sin dejar un archivo a medias. `--max-seq-len N` cambia el
+contexto por omisión que se guarda (8,192). Para usar otro `nasm`: `make NASM=/ruta/a/nasm`.
+
+**6. Pruebas.** `MOE_SKIP_REAL=1` omite todo lo que usa el modelo real (sirve sin descargarlo) y
+`MOE_SKIP_HEAVY=1` solo las 3 pruebas pesadas. Sin `MOE_SKIP_REAL=1`, si falta una variable (por
+ejemplo `$LLAMA_BIN` cuando no está llama.cpp) las pruebas que la usan fallan, a propósito, para
+que no pasen en verde sin haber corrido; si la variable apunta a un archivo que no existe, se
+saltan.
 
 ```bash
-# unsloth/Qwen3-30B-A3B-GGUF: Qwen3-30B-A3B-Q4_K_M.gguf; Qwen/Qwen3-30B-A3B: tokenizer.json
-python tools/export_gguf.py --gguf Qwen3-30B-A3B-Q4_K_M.gguf --tokenizer tokenizer.json \
-    --out qwen3-30b-a3b-q4km.asmbin
+MOE_SKIP_REAL=1 python -m pytest -q tests/tools    # solo modelos sintéticos
+MOE_SKIP_HEAVY=1 python -m pytest -q tests/tools   # más los chequeos ligeros del modelo real
+python -m pytest -q tests/tools                    # todo, con las 3 pesadas (~5 min)
 ```
-
-El conversor revisa dimensiones, tipos, tokens y merges contra el GGUF y aborta sin dejar un
-archivo a medias. `--max-seq-len N` cambia el contexto por omisión que se guarda (8,192).
-Conviene guardar el modelo en el disco de Linux (`~/models/` en WSL): `mmap` sobre `/mnt/c` o
-`/mnt/d` es lento.
 
 ## Uso
 
@@ -144,7 +201,7 @@ asm-moe --chat: escribe un mensaje y presiona Enter. /clear reinicia la conversa
 source tools/env.sh
 make
 MOE_SKIP_HEAVY=1 python -m pytest -q tests/tools   # rápida: modelos sintéticos + chequeos ligeros del real
-python -m pytest -q tests/tools                    # además las 3 pesadas del modelo real (~10 min)
+python -m pytest -q tests/tools                    # además las 3 pesadas del modelo real (~5 min)
 python tools/compare.py --model $ASMBIN --gguf $GGUF -t 8 --bench   # nivel 3 y benchmark
 ```
 
