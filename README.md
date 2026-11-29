@@ -71,7 +71,10 @@ cd -
 ```
 
 (`hf download unsloth/Qwen3-30B-A3B-GGUF Qwen3-30B-A3B-Q4_K_M.gguf --local-dir ~/models/qwen3-30b-a3b`
-hace lo mismo si se instala `huggingface_hub`.) Conviene que el modelo quede en el disco de Linux
+hace lo mismo si se instala `huggingface_hub`.) El GGUF con el que se validó este motor pesa
+18,556,686,912 bytes (`stat -c %s Qwen3-30B-A3B-Q4_K_M.gguf`); unsloth ha vuelto a subir sus GGUF
+de Qwen3 en otras ocasiones, así que si el tamaño no coincide los números de este README pueden no
+aplicar. Conviene que el modelo quede en el disco de Linux
 (`~/models/` en WSL): `mmap` sobre `/mnt/c` o `/mnt/d` es lento.
 
 **4. llama.cpp (opcional, solo para el nivel 3 y el benchmark).** Los binarios precompilados de
@@ -107,7 +110,8 @@ contexto por omisión que se guarda (8,192). Para usar otro `nasm`: `make NASM=/
 `MOE_SKIP_HEAVY=1` solo las 3 pruebas pesadas. Sin `MOE_SKIP_REAL=1`, si falta una variable (por
 ejemplo `$LLAMA_BIN` cuando no está llama.cpp) las pruebas que la usan fallan, a propósito, para
 que no pasen en verde sin haber corrido; si la variable apunta a un archivo que no existe, se
-saltan.
+saltan. Para correr las del modelo real sin tener llama.cpp, exporta la variable *después* de
+cargar `tools/env.sh` (que la quita si no encuentra llama.cpp): `export LLAMA_BIN=/no/existe`.
 
 ```bash
 MOE_SKIP_REAL=1 python -m pytest -q tests/tools    # solo modelos sintéticos
@@ -263,7 +267,9 @@ Valores de cada corrida y el entorno de cada medición en `docs/benchmarks/llama
 - `<think>`, `</think>`, `<tool_call>` y los tokens de control (`<|im_start|>`, `<|im_end|>`…)
   escritos en el prompt o en un mensaje se tokenizan como texto. llama.cpp trata los definidos por
   el usuario (`<think>`, `<tool_call>`…) como un solo token, así que en esos textos la
-  tokenización difiere de la suya.
+  tokenización difiere de la suya. Además, `llama-tokenize` por omisión también junta los de
+  control (`<|im_start|>` → 151644); solo coincide con asm-moe usando `--no-parse-special`, que es
+  lo que usa `tools/compare.py`.
 - `--raw` no interpreta plantillas escritas a mano: un `<|im_start|>user …` en el texto son bytes,
   no la plantilla de chat.
 - Las clases Unicode del pre-tokenizador son las de Unicode 14.0 (las de Python 3.11): un code
