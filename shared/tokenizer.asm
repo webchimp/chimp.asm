@@ -141,8 +141,11 @@ tok_encode_bpe:
     ret
 
 ; ----------------------------------------------------------------------------
-; void tok_write_stdout(uint32 token_id)
+; int64 tok_write_stdout(uint32 token_id)
 ; rdi = token_id -> writes raw UTF-8 token bytes directly to stdout (fd=1).
+; Returns rax < 0 on a write error (from sys_write_all), rax >= 0 otherwise. The
+; early exits (id >= vocab, token with no bytes) write nothing and return a
+; positive value (the address of g_ctx), never an error.
 ; ----------------------------------------------------------------------------
 tok_write_stdout:
     lea     rax, [rel g_ctx]

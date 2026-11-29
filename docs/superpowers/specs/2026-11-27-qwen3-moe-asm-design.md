@@ -104,7 +104,10 @@ llm-asm-moe/
 │   ├── test_kernels.asm    # binario de prueba de kernels, enrutador y trabajos
 │   └── tools/              # pruebas pytest (niveles 1 y 2, CLI, determinismo)
 ├── tools/
+│   ├── env.sh              # rutas del modelo, nasm, llama.cpp y el venv (source tools/env.sh)
 │   ├── export_gguf.py      # GGUF Q4_K_M → .asmbin v3
+│   ├── asmbin.py           # constantes y empaquetado del contenedor .asmbin v3
+│   ├── asmbin_tokenizer.py # sección de tokenizador del .asmbin y oráculos Python (BPE, qwen2)
 │   ├── kquants_ref.py      # referencias NumPy de los kernels (nivel 1)
 │   ├── ref_numpy.py        # forward de referencia en NumPy (nivel 2)
 │   ├── moe_dump.py         # formato de --dump
@@ -113,8 +116,13 @@ llm-asm-moe/
 │   ├── gen_unicode_ranges.py # genera moe/unicode_ranges.inc
 │   ├── llama_cpp.py        # llama-tokenize y llama-server (nivel 3)
 │   └── compare.py          # nivel 3 y benchmark contra llama.cpp
+├── docs/
+│   ├── benchmarks/         # llama-cpp-baseline.md: mediciones y entorno de cada una
+│   └── superpowers/        # specs/ (este documento) y plans/
 ├── Makefile
-└── docs/superpowers/specs/ # este documento
+├── requirements.txt        # numpy, gguf==0.19.0, pytest
+├── README.md
+└── LICENSE                 # MIT (Alexey Fateev y Rodrigo Tejero)
 ```
 
 Se eliminaron del fork `02-baremetal-os/`, `03-minigpt-train/` y `04-ring1-kernel-surgeon/`, y en
@@ -126,7 +134,9 @@ de `shared/` quedan `syscalls`, `tokenizer`, `math` y `matmul`, que `asm-moe` en
 **Ubicación:**
 - El código vive en `D:\Work\llm-asm-moe` (Windows) y se compila desde WSL vía `/mnt/d/...`.
 - Los modelos viven en `~/models/` dentro del ext4 de WSL, porque `mmap` sobre `/mnt/d` es lento.
-- `nasm` está en `~/.local/nasm-pkg` (extraído sin sudo). El Makefile acepta `NASM=...`.
+- En la máquina de desarrollo `nasm` está en `~/.local/nasm-pkg` (extraído sin sudo);
+  `tools/env.sh` lo exporta como `NASM` solo si existe y, si no, `make` usa el `nasm` del `PATH`.
+  El Makefile acepta `NASM=...`.
 
 ## 4. Formato `.asmbin` v3
 
@@ -172,8 +182,9 @@ Códigos de tipo: los mismos de GGUF (`F32` = 0, `Q4_K` = 12, `Q6_K` = 14).
 ### 4.2 Tokenizador
 
 Mismo formato de sección que `.asmbin` v1/v2 del repo (encabezado de 64 B, byte→token, offsets,
-bytes y tabla hash de merges de 2^19 entradas), generado a partir de `tokenizer.json` con el
-código de tokenizador de `scripts/export_weights.py`, que se mueve a `tools/export_gguf.py`. El conversor verifica que los 151,936 tokens coincidan con
+bytes y tabla hash de merges de 2^19 entradas), generado a partir de `tokenizer.json` por
+`tools/export_gguf.py` con el código de `tools/asmbin_tokenizer.py` (el de tokenizador del repo
+original). El conversor verifica que los 151,936 tokens coincidan con
 `tokenizer.ggml.tokens` del GGUF (los ids que `tokenizer.json` no define deben ser el relleno
 `[PAD<id>]`) y que las merges coincidan con `tokenizer.ggml.merges`. El motor no aplica las
 merges a todo el texto: primero lo parte con el pre-tokenizador `qwen2` de llama.cpp (la regex

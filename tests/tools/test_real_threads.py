@@ -1,5 +1,6 @@
 """Determinism on the real model (spec 10): -t 1, 8 and 12 give the same text and a
-byte-identical --dump. Heavy (three MAP_POPULATE runs of ~18.6 GB): run it alone."""
+byte-identical --dump. Heavy (three runs with the pre-carga (madvise POPULATE_READ) of ~18.6 GB):
+run it alone."""
 import os
 import subprocess
 

@@ -54,7 +54,7 @@ tokens=30182,65706,389,3235,30,1683,239,437,6654,379,51950,25125,243
 [30182, 65706, 389, 3235, 30, 1683, 239, 437, 6654, 379, 51950, 25125, 243]
 ```
 
-Resultado: los tres textos coinciden exactamente con llama.cpp. Aun así, el BPE del repo no separa el texto con la regex de Qwen antes de aplicar las merges, así que pueden aparecer diferencias en otros textos; el plan 3 compara pasándole a llama.cpp los mismos IDs.
+Resultado: los tres textos coinciden exactamente con llama.cpp. Aun así, el BPE del repo no separa el texto con la regex de Qwen antes de aplicar las merges, así que pueden aparecer diferencias en otros textos; el plan 3 compara pasándole a llama.cpp los mismos IDs. (Nota de antes del plan 3, ya resuelto con el pre-tokenizador `qwen2` de `moe/pretok.asm`.)
 
 ## Re-medición con memory=40GB processors=12 (2026-11-28)
 

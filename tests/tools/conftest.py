@@ -25,8 +25,8 @@ def real_path(var):
 
 
 def heavy():
-    """Pruebas pesadas del modelo real (MAP_POPULATE de ~18.6 GB y minutos de NumPy):
-    corren por omisión; MOE_SKIP_HEAVY=1 las omite de forma explícita."""
+    """Pruebas pesadas del modelo real (pre-carga (madvise POPULATE_READ) de ~18.6 GB y minutos
+    de NumPy): corren por omisión; MOE_SKIP_HEAVY=1 las omite de forma explícita."""
     import pytest
     if os.environ.get("MOE_SKIP_HEAVY") == "1":
         pytest.skip("MOE_SKIP_HEAVY=1")

@@ -112,7 +112,8 @@
 %define CTX_BUF_V_CACHE     336
 %define CTX_BUF_PROMPT      344
 %define CTX_BUF_GEN         352
-%define CTX_BUF_PROBS       360         ; f32 probs + u32 ids (sample_logits)
+%define CTX_BUF_PROBS       360         ; f32 probs[vocab] + u32 scratch[vocab] (sample_logits:
+                                        ; the bit patterns of the candidate p, not token ids)
 %define CTX_FP16_SCALES     368         ; unused (old Q8_0 engine), kept for the layout
 %define CTX_SCALE_SHIFT     372         ; unused (old Q8_0 engine), kept for the layout
 %define CTX_SIZE            384

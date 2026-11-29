@@ -1,6 +1,6 @@
 """Validation level 2 on the real model (spec section 10): 16 forward passes, all 48
 layers, engine --dump against tools/ref_numpy.py (weights read from the GGUF).
-Heavy: MAP_POPULATE of ~18.6 GB plus a few minutes of NumPy. Run it alone."""
+Heavy: pre-carga (madvise POPULATE_READ) of ~18.6 GB plus a few minutes of NumPy. Run it alone."""
 import os
 import subprocess
 
