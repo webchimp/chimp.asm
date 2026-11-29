@@ -225,7 +225,9 @@ docs/      spec, planes y benchmarks
 
 ## Procedencia y licencia
 
-Licencia MIT (`LICENSE`). Este repositorio empezó como fork de
+Licencia MIT (`LICENSE`, con los dos avisos de copyright). El código nuevo del fork (el motor MoE
+de `moe/`, los kernels K-quant, el conversor, las herramientas y las pruebas) es de Rodrigo Tejero
+(© 2026), bajo la misma licencia MIT. Este repositorio empezó como fork de
 [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (MIT, © 2026 Alexey Fateev): de ahí
 vienen `shared/` (syscalls, BPE, RMSNorm, softmax, SiLU, RoPE, argmax, producto punto f32), la
 atención GQA de `moe/attn.asm`, el diseño del pool de hilos y el formato del tokenizador del
