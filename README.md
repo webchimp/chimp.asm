@@ -205,7 +205,7 @@ python -m pytest -q tests/tools                    # además las 3 pesadas del m
 python tools/compare.py --model $ASMBIN --gguf $GGUF -t 8 --bench   # nivel 3 y benchmark
 ```
 
-La suite completa da 418 pruebas (415 rápidas y 3 pesadas). Nivel 2 en el modelo real, modo
+La suite completa da 427 pruebas (424 rápidas y 3 pesadas). Nivel 2 en el modelo real, modo
 *forced* (cada capa parte de la entrada que escribió el motor): coseno mínimo 0.99999969 y los
 mismos 8 expertos en cada una de las 48 capas (con índices hasta el 127). En modo *free* (la
 referencia corre sola) el redondeo Q8_K se amplifica a lo largo de las capas y se exige coseno de
