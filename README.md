@@ -11,8 +11,8 @@ sus 128 expertos (8 activos por token) en todos los núcleos y conversa por la t
 - Muestreo con temperatura + top-p (por omisión, los valores que recomienda Qwen3 para cada
   modo) o greedy con `--temp 0`. La misma semilla da la misma salida byte a byte con cualquier
   número de hilos.
-- Tokenización idéntica a la de llama.cpp (pre-tokenizador `qwen2` + BPE, UTF-8 inválido →
-  U+FFFD) y la plantilla de chat de Qwen3 del GGUF.
+- Tokenización que coincide con la de llama.cpp en los textos probados (pre-tokenizador `qwen2`
+  + BPE, UTF-8 inválido → U+FFFD; ver las limitaciones) y la plantilla de chat de Qwen3 del GGUF.
 - Validado en tres niveles: kernels, capa por capa contra NumPy y token por token contra
   llama.cpp con el mismo GGUF.
 
@@ -233,14 +233,22 @@ M4 (2026-11-28; `llama-bench -p 0 -n 64 -r 3` y `tools/bench_moe.py -r 3`), tok/
 | 8 | 12.52 ± 0.20 | **13.09 ± 0.04** |
 | 12 | 8.97 ± 0.54 | 9.83 ± 0.25 |
 
-La ventaja es clara con 8 y 12 hilos; con 4 y 6 la diferencia queda dentro del ruido. De ahí el
+En esa sesión asm-moe quedó adelante con 8 y 12 hilos; con 4 y 6 la diferencia queda dentro del
+ruido. De ahí el
 valor por omisión de `-t` (8, uno por núcleo físico).
 
 Sesión de M5 (`compare.py --bench`, `-t 8`, 5 corridas, cada motor calentado con dos que no se
-cuentan, con la máquina más ocupada): llama.cpp 11.98 ± 1.32 tok/s (mediana 11.48) y asm-moe
-11.14 ± 0.16 (mediana 11.18). En la misma sesión, el binario de M4 dio 10.98 tok/s y el actual
-11.20: no hay regresión; la baja respecto a M4 es la carga de la máquina. La medición varía de un
-día a otro, así que lo comparable es cada tabla por separado.
+cuentan, con la máquina más ocupada): **en esa sesión llama.cpp quedó adelante en la media**,
+11.98 ± 1.32 tok/s contra 11.14 ± 0.16 de asm-moe. En la mediana (11.48 contra 11.18) es casi un
+empate; la media de llama.cpp la sube una corrida de 14.33. En la misma sesión, el binario de M4
+dio 10.98 tok/s y el actual 11.20: no hay regresión; la baja respecto a M4 es la carga de la
+máquina. La medición varía de un día a otro, así que lo comparable es cada tabla por separado, y
+ninguna de las dos permite decir que un motor sea más rápido que el otro en general.
+
+Las configuraciones no son iguales: llama.cpp corre con sus valores por omisión (caché KV en f16,
+flash attention `auto` y repack de los pesos Q4_K), y asm-moe con la caché KV en f32 y sin
+prefill por lotes. Las tablas miden solo la generación (tg64); en el prefill llama.cpp procesa el
+prompt por lotes y asm-moe token por token.
 
 Kernels en un hilo (`tools/bench_kernels.py`): Q4_K×Q8_K 21.10 Gpesos/s y Q6_K×Q8_K 23.75 Gpesos/s.
 
@@ -252,6 +260,21 @@ Valores de cada corrida y el entorno de cada medición en `docs/benchmarks/llama
   más que en llama.cpp.
 - El BPE es cuadrático en el largo de cada fragmento del pre-tokenizador: 64 KB de una sola palabra
   tardan unos segundos y 64 KB de bytes basura (UTF-8 inválido), decenas de segundos.
+- `<think>`, `</think>`, `<tool_call>` y los tokens de control (`<|im_start|>`, `<|im_end|>`…)
+  escritos en el prompt o en un mensaje se tokenizan como texto. llama.cpp trata los definidos por
+  el usuario (`<think>`, `<tool_call>`…) como un solo token, así que en esos textos la
+  tokenización difiere de la suya.
+- `--raw` no interpreta plantillas escritas a mano: un `<|im_start|>user …` en el texto son bytes,
+  no la plantilla de chat.
+- Las clases Unicode del pre-tokenizador son las de Unicode 14.0 (las de Python 3.11): un code
+  point asignado después cuenta como "otro" (ni letra, ni número, ni espacio).
+- Contexto máximo de 1,048,576 tokens y hasta 64 hilos.
+- Sin huge pages: el modelo (18.6 GB) tiene que caber en la RAM / page cache; si no cabe, cada
+  token vuelve a leer pesos del disco y la generación se vuelve muy lenta.
+- `--chat` no se combina con `-p`, `--raw` ni `--bench`; con `--raw`, `--seed` y `--top-p` piden
+  `--temp` mayor que 0 (`--raw` es greedy por omisión).
+- Ctrl-C termina el programa completo (no hay manejador de SIGINT): en el chat no corta solo la
+  respuesta en curso, se pierde la conversación.
 - Sin mensaje de sistema (`--system`) ni top-k; en el chat, un mensaje por línea.
 - Caché KV en f32.
 - Solo los tipos Q4_K, Q6_K y F32 (el Q4_K_M de Qwen3-30B-A3B) y solo Linux x86-64 (o WSL2) con
