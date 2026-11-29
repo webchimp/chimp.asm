@@ -202,6 +202,22 @@ def test_threads_clamped_to_cpus(chatm):
         assert "aviso" not in r.stderr.decode() and "threads=1 " in r.stderr.decode()
 
 
+@pytest.mark.parametrize("t", ["65", "9999999"])
+def test_threads_above_max_are_clamped(chatm, t):
+    """Spec 9: -t above 64 is not a usage error; it is clamped to min(CPUs, 64) with the notice."""
+    s, path = chatm
+    ncpu = len(os.sched_getaffinity(0))
+    used = min(ncpu, 64)
+    p = run(path, "-p", "hello", "-n", "3", "-t", t, "--bench", "--raw")
+    assert p.returncode == 0, p.stderr.decode()
+    err = p.stderr.decode()
+    if ncpu <= 64:
+        assert f"aviso: -t {t} pasa de los {ncpu} CPUs disponibles; se usan {used} hilos" in err
+    else:
+        assert f"aviso: -t {t} pasa del máximo de 64 hilos; se usan 64 hilos" in err
+    assert f"threads={used} " in err
+
+
 def test_max_ctx_accepted(chatm):
     s, path = chatm
     p = run(path, "-p", "hello", "-n", "2", "--ctx", "1048576", "-t", "1", "--raw")

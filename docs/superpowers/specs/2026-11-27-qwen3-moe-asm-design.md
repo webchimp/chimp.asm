@@ -299,9 +299,10 @@ físicos del 5700G. Se puede cambiar con `-t`.
 | Falla `mmap` (memoria) | Mensaje sugiriendo revisar `.wslconfig`, código 5 |
 | Se llena el contexto | Deja de generar, avisa en stderr y en chat sugiere `/clear` |
 | En `--chat`, el mensaje no cabe en lo que queda del contexto | Aviso que sugiere `/clear`; no sale |
+| En `--chat`, el mensaje no cabe ni con la caché vacía | Aviso de que es demasiado largo para el contexto, que sugiere un `--ctx` mayor; no sale |
 | En `--chat`, una línea de más de 65,536 bytes | Aviso; se ignora la línea |
 | Opciones sin sentido juntas (p. ej. `--chat` con `-p`, `--top-p` con temperatura 0) | Mensaje, código 1, antes de abrir el modelo |
-| `-t` mayor que los CPUs del proceso (`sched_getaffinity`) | Aviso; se usan los CPUs disponibles |
+| `-t` mayor que los CPUs del proceso (`sched_getaffinity`) o que 64 | Aviso; se usa el menor de los dos (no es error de uso) |
 | El vocabulario no tiene los tokens de la plantilla de chat | Mensaje (sugiere `--raw`), código 1 |
 | No se puede escribir la salida estándar | Mensaje, código 3 |
 | Prompt vacío, de más de 65,536 bytes o que no cabe en el contexto | Mensaje, código 1 |

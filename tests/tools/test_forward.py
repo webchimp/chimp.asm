@@ -156,7 +156,7 @@ def test_prompt_errors(fwd, tmp_path):
     assert q.returncode == 3 and "--dump" in q.stderr.decode()
 
 
-@pytest.mark.parametrize("flag,value", [("-n", "0"), ("--ctx", "0"), ("-t", "0"), ("-t", "65"),
+@pytest.mark.parametrize("flag,value", [("-n", "0"), ("--ctx", "0"), ("-t", "0"),
                                         ("-n", "12x"), ("--ctx", "abc"), ("--ctx", "1048577"),
                                         ("-n", "12345678"), ("-t", "00000008"),
                                         ("--ctx", "18446744073709551617")])   # would wrap to 1

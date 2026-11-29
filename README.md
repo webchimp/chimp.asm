@@ -86,7 +86,7 @@ manda el texto tal cual, sin plantilla, y es greedy salvo que se pase `--temp`.
 |---|---|---|
 | `-n N` | tokens por respuesta, a lo más | sin límite (hasta el EOS o el fin del contexto); `--bench`: 256 |
 | `--ctx N` | tokens de contexto (caché KV) | el del `.asmbin` (8,192) |
-| `-t N` | hilos, hasta 64; si pasa de los CPUs disponibles se usan esos, con aviso | 8 (o los CPUs, si son menos) |
+| `-t N` | hilos; si pasa de los CPUs disponibles o de 64, se usa el menor de los dos, con aviso | 8 (o los CPUs, si son menos) |
 | `--temp X` | temperatura, de 0 a 10; 0 = greedy | 0.6 (0.7 con `--no-think`); `--raw`: 0 |
 | `--top-p X` | masa del núcleo, en (0, 1] | 0.95 (0.8 con `--no-think`); `--raw`: 1 |
 | `--seed N` | semilla del muestreo | el reloj (se imprime `semilla=N`) |
@@ -129,6 +129,8 @@ asm-moe --chat: escribe un mensaje y presiona Enter. /clear reinicia la conversa
 - Los bloques `<think>` de los turnos anteriores se quedan en la caché. La plantilla oficial los
   quita al volver a renderizar la conversación, pero eso obligaría a procesarla de nuevo, que sin
   prefill por lotes es lento; a cambio ocupan contexto y el modelo los sigue viendo.
+- Si un mensaje no cabe ni con la caché vacía, el aviso dice que es demasiado largo para el
+  contexto y sugiere un `--ctx` mayor (`/clear` no ayudaría).
 
 ## Validación
 

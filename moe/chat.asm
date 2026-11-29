@@ -411,6 +411,19 @@ chat_run:
     call    write_cstr
     jmp     .turn
 .no_room:
+    cmp     qword [rbx + CTX3_POS], 0
+    jne     .no_room_used
+    mov     edi, 2                      ; empty cache: /clear would not help
+    lea     rsi, [rel msg_too_long]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, [rbx + CTX_MAX_SEQ]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel msg_too_long2]
+    call    write_cstr
+    jmp     .turn
+.no_room_used:
     mov     edi, 2
     lea     rsi, [rel msg_no_room]
     call    write_cstr
@@ -551,6 +564,8 @@ msg_line_long: db "aviso: el mensaje pasa de 65536 bytes; se ignora", 10, 0
 msg_no_room:  db "aviso: el mensaje no cabe en el contexto (", 0
 msg_no_room2: db " de ", 0
 msg_no_room3: db " tokens usados); escribe /clear para empezar de nuevo", 10, 0
+msg_too_long: db "aviso: el mensaje es demasiado largo para el contexto (", 0
+msg_too_long2: db " tokens) aun vacío; usa un --ctx mayor", 10, 0
 msg_ctx_full: db "aviso: se llenó el contexto (", 0
 msg_ctx_full2: db " tokens); escribe /clear para empezar de nuevo", 10, 0
 msg_err_dump: db "error: no se pudo crear el archivo de --dump: ", 0

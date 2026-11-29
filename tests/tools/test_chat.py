@@ -160,7 +160,7 @@ def test_chat_invalid_utf8_message(chatm, tmp_path):
     q = run(path, "--chat", "--temp", "0", "-n", "1", "-t", "1", "--ctx", "128",
             stdin=b"\xff" * 65536 + b"\nhello\n")
     assert q.returncode == 0, q.stderr.decode()
-    assert "no cabe en el contexto (0 de 128" in q.stderr.decode()
+    assert "demasiado largo para el contexto (128 tokens) aun vacío; usa un --ctx mayor" in q.stderr.decode()
     assert q.stdout == run(path, "-p", "hello", "-n", "1", "-t", "1", "--ctx", "128", "--temp", "0").stdout
 
 
@@ -185,7 +185,7 @@ def test_chat_line_of_exactly_cap_bytes_before_crlf(chatm):
     s, path = chatm
     p = run(path, "--chat", "--temp", "0", "-n", "1", "-t", "1", "--ctx", "64", stdin=b"x" * 65536 + b"\r\n")
     err = p.stderr.decode()
-    assert p.returncode == 0 and "no cabe en el contexto" in err and "pasa de 65536" not in err
+    assert p.returncode == 0 and "demasiado largo para el contexto" in err and "pasa de 65536" not in err
     p = run(path, "--chat", "--temp", "0", "-n", "1", "-t", "1", "--ctx", "64", stdin=b"x" * 65537 + b"\r\n")
     assert p.returncode == 0 and "pasa de 65536" in p.stderr.decode()
 
@@ -224,6 +224,21 @@ def test_chat_pending_token_survives_a_message_that_does_not_fit(chatm, tmp_path
     assert "no cabe en el contexto" in b.stderr.decode()
     assert b.stdout == a.stdout and db == da
     walk_turns(s["tokenizer"], moe_dump.read(str(tmp_path / "big.dump")), ["hello", "hell"], 4)
+
+
+def test_chat_message_too_long_for_an_empty_context(chatm):
+    """A message that does not fit even with an empty cache asks for a larger --ctx (/clear would
+    not help); one that does not fit after earlier turns still suggests /clear. Neither is fatal."""
+    s, path = chatm
+    big = b"x" * 1000                                 # 1000 byte tokens > --ctx 64
+    p = run(path, "--chat", "--temp", "0", "-n", "2", "-t", "1", "--ctx", "64", stdin=big + b"\nhello\n" + big + b"\n")
+    assert p.returncode == 0, p.stderr.decode()
+    err = p.stderr.decode()
+    assert err.count("aviso: el mensaje es demasiado largo para el contexto (64 tokens) aun vacío; "
+                     "usa un --ctx mayor") == 1
+    assert err.count("no cabe en el contexto (") == 1 and err.count("escribe /clear") == 1
+    q = run(path, "-p", "hello", "-n", "2", "-t", "1", "--ctx", "64", "--temp", "0")
+    assert p.stdout == q.stdout                       # only "hello" was answered
 
 
 def test_chat_needs_special_tokens(chatm, tmp_path):

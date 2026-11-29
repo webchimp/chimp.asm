@@ -131,8 +131,6 @@ _start:
     jmp     .arg_lp
 
 .args_done:
-    cmp     qword [rel opt_threads], MAX_THREADS
-    ja      .usage
     cmp     qword [rel opt_ctx], MAX_CTX
     ja      .usage
     vmovss  xmm0, [rel opt_temp]
@@ -254,51 +252,64 @@ check_args:
     call    fail
 
 ; ----------------------------------------------------------------------------
-; void resolve_defaults(void) — threads (clamped to the CPUs of the affinity mask),
-; tokens per answer, thinking, temperature / top-p by mode; rejects --top-p and
-; --seed with a greedy temperature.
+; void resolve_defaults(void) — threads (clamped to min(CPUs of the affinity mask,
+; MAX_THREADS), with a notice if -t asked for more), tokens per answer, thinking,
+; temperature / top-p by mode; rejects --top-p and --seed with a greedy temperature.
 ; ----------------------------------------------------------------------------
 resolve_defaults:
-    push    rbx                         ; 1 push + ret = 16: aligned
+    push    rbx
+    push    r12
+    push    r13                         ; 3 pushes + ret = 32: aligned
     mov     rbx, [rel opt_threads]
     test    rbx, rbx
     jnz     .thr_given
     mov     ebx, DEFAULT_THREADS
 .thr_given:
     call    cpu_count
-    test    rax, rax
-    jz      .thr_ok                     ; unknown: keep the request
-    cmp     rbx, rax
+    mov     r12, rax                    ; CPUs (0 = unknown)
+    mov     r13, rax                    ; limit = min(CPUs, MAX_THREADS)
+    test    r13, r13
+    jz      .lim_max
+    cmp     r13, MAX_THREADS
+    jbe     .lim_ok
+.lim_max:
+    mov     r13d, MAX_THREADS
+.lim_ok:
+    cmp     rbx, r13
     jbe     .thr_ok
     cmp     qword [rel opt_threads], 0
     je      .thr_clamp                  ; the default asked for more: quietly use them all
-    push    rax
-    sub     rsp, 8
     mov     edi, 2
     lea     rsi, [rel msg_w_thr]
     call    write_cstr
     mov     edi, 2
     mov     rsi, rbx
     call    write_u64
+    cmp     r13, r12
+    jne     .w_max                      ; the limit is MAX_THREADS, not the CPUs
     mov     edi, 2
     lea     rsi, [rel msg_w_thr2]
     call    write_cstr
     mov     edi, 2
-    mov     rsi, [rsp + 8]
+    mov     rsi, r12
     call    write_u64
     mov     edi, 2
     lea     rsi, [rel msg_w_thr3]
     call    write_cstr
+    jmp     .w_used
+.w_max:
     mov     edi, 2
-    mov     rsi, [rsp + 8]
+    lea     rsi, [rel msg_w_thr_max]
+    call    write_cstr
+.w_used:
+    mov     edi, 2
+    mov     rsi, r13
     call    write_u64
     mov     edi, 2
     lea     rsi, [rel msg_w_thr4]
     call    write_cstr
-    add     rsp, 8
-    pop     rax
 .thr_clamp:
-    mov     rbx, rax
+    mov     rbx, r13
 .thr_ok:
     mov     [rel n_threads], rbx
 
@@ -347,6 +358,8 @@ resolve_defaults:
     mov     edx, EXIT_USAGE
     call    fail
 .ret:
+    pop     r13
+    pop     r12
     pop     rbx
     ret
 
@@ -916,6 +929,7 @@ msg_e_template: db "error: el vocabulario no tiene los tokens de la plantilla de
 msg_w_thr:    db "aviso: -t ", 0
 msg_w_thr2:   db " pasa de los ", 0
 msg_w_thr3:   db " CPUs disponibles; se usan ", 0
+msg_w_thr_max: db " pasa del máximo de 64 hilos; se usan ", 0   ; 64 = MAX_THREADS
 msg_w_thr4:   db " hilos", 10, 0
 msg_ctx_full: db 10, "aviso: se llenó el contexto (", 0
 msg_ctx_full2: db " tokens); se detiene la generación", 10, 0
