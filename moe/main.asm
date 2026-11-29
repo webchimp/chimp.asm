@@ -40,7 +40,7 @@ extern chat_build
 extern chat_run
 extern mode_sampling
 
-%define DEFAULT_N_GEN    256
+%define DEFAULT_N_BENCH  256            ; -n of --bench (-p and --chat: no limit)
 %define DEFAULT_THREADS  8
 %define MAX_NUM_DIGITS   7              ; -n / --ctx / -t / --seed: enough for MAX_CTX (1048576)
 
@@ -305,10 +305,10 @@ resolve_defaults:
     mov     rax, [rel opt_n]
     test    rax, rax
     jnz     .n_ok
-    mov     eax, DEFAULT_N_GEN
-    cmp     qword [rel opt_chat], 0
+    mov     rax, -1                     ; -p and --chat: no limit (EOS or a full context)
+    cmp     qword [rel opt_bench], 0
     je      .n_ok
-    mov     rax, -1                     ; --chat: no limit per answer
+    mov     eax, DEFAULT_N_BENCH        ; --bench ignores EOS: a fixed length
 .n_ok:
     mov     [rel n_gen], rax
 
@@ -504,7 +504,8 @@ run_generation:
 
 ; ----------------------------------------------------------------------------
 ; void run_prompt(void) — feeds tok_buf[0, n_prompt), prints the answer until EOS,
-; -n tokens or a full context, then "\n". --bench: EOS does not stop it, and the
+; -n tokens (no limit by default) or a full context, then "\n". --bench (256 tokens
+; by default): EOS does not stop it, and the
 ; time of the generation forward passes (prefill excluded) goes to stderr as
 ; "bench: prompt=P forwards=F threads=T ms=M tok_s=X.XX".
 ; ----------------------------------------------------------------------------
@@ -888,7 +889,8 @@ msg_usage:    db "uso: asm-moe -m MODELO.asmbin [--info] [--tokenize TEXTO]", 10
               db "     asm-moe -m MODELO.asmbin --chat [--no-think] [opciones]", 10
               db "  -p usa la plantilla de chat de Qwen3 (--raw: el texto tal cual); el pensamiento", 10
               db "  está activado salvo con --no-think. En --chat: /clear, /think, /no_think, /exit.", 10
-              db "opciones: -n N (tokens por respuesta; -p: 256, --chat: sin límite)", 10
+              db "opciones: -n N (tokens por respuesta; sin -n, hasta el EOS o el fin del contexto;", 10
+              db "  --bench: 256)", 10
               db "  --ctx N (contexto; el del modelo)  -t N (hilos; 8)", 10
               db "  --temp X (0 = greedy; 0.6, o 0.7 con --no-think; con --raw: 0)", 10
               db "  --top-p X (0.95, o 0.8 con --no-think)  /think y /no_think cambian a los del", 10

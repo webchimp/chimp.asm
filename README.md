@@ -74,8 +74,9 @@ build/asm-moe -m $M --tokenize "Hola, mundo"                           # tokens=
 ```
 
 `-p` aplica la plantilla de chat de Qwen3 a un solo mensaje del usuario (sin mensaje de sistema),
-imprime la respuesta en la salida estándar y termina en el EOS, a los `-n` tokens o al llenarse
-el contexto. El pensamiento se imprime tal como lo genera el modelo, entre `<think>` y `</think>`.
+imprime la respuesta en la salida estándar y termina en el EOS o al llenarse el contexto (con un
+aviso); no tiene límite de tokens por omisión, como `--chat` o `llama-cli -n -1`, y `-n N` lo
+pone. El pensamiento se imprime tal como lo genera el modelo, entre `<think>` y `</think>`.
 Por omisión `-p` **muestrea** con los valores del modo (con pensamiento: temperatura 0.6 y
 top-p 0.95; con `--no-think`: 0.7 y 0.8) y una semilla tomada del reloj, que se imprime en la
 salida de errores como `semilla=N`; `--seed N` repite esa salida. `--temp 0` da greedy. `--raw`
@@ -83,7 +84,7 @@ manda el texto tal cual, sin plantilla, y es greedy salvo que se pase `--temp`.
 
 | Opción | Qué hace | Por omisión |
 |---|---|---|
-| `-n N` | tokens por respuesta | `-p`: 256; `--chat`: sin límite |
+| `-n N` | tokens por respuesta, a lo más | sin límite (hasta el EOS o el fin del contexto); `--bench`: 256 |
 | `--ctx N` | tokens de contexto (caché KV) | el del `.asmbin` (8,192) |
 | `-t N` | hilos, hasta 64; si pasa de los CPUs disponibles se usan esos, con aviso | 8 (o los CPUs, si son menos) |
 | `--temp X` | temperatura, de 0 a 10; 0 = greedy | 0.6 (0.7 con `--no-think`); `--raw`: 0 |

@@ -128,6 +128,24 @@ def test_context_full(fwd, run6):
     assert "se llenó el contexto" in q.stderr.decode()
 
 
+def test_prompt_has_no_default_limit(fwd, tmp_path):
+    """-p without -n has no token limit (like --chat and llama-cli -n -1): it stops at EOS or when
+    the context is full; with --ctx 400 that is well past the old default of 256 tokens, and the
+    output is that of a huge -n."""
+    s, path, m, table = fwd
+    dump = tmp_path / "nolimit.dump"
+    q = subprocess.run([BIN, "-m", path, "-p", PROMPT, "--ctx", "400", "-t", "2", "--raw", "--dump", str(dump)],
+                       capture_output=True, timeout=120)
+    assert q.returncode == 0, q.stderr.decode()
+    assert q.stdout == gen(path, n=9999999, ctx=400, threads=2).stdout
+    recs = moe_dump.read(str(dump))["records"]
+    if "se llenó el contexto (400 tokens)" in q.stderr.decode():
+        assert len(recs) == 400
+    else:
+        assert int(np.argmax(recs[-1]["logits"])) in (262, 260)
+    assert len(recs) - len(PROMPT_TOKENS) > 256 or int(np.argmax(recs[-1]["logits"])) in (262, 260)
+
+
 def test_prompt_errors(fwd, tmp_path):
     s, path, m, table = fwd
     q = gen(path, ctx=2)

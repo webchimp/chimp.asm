@@ -15,7 +15,9 @@ máquina de desarrollo (AMD Ryzen 7 5700G, 8 núcleos / 16 hilos, AVX2+FMA+F16C,
 
 ### Incluye
 - Modo de respuesta única (`-p`) y modo chat multi-turno (`--chat`) con caché KV persistente.
-  En `--chat` cada línea es un mensaje; `/clear`, `/think`, `/no_think` y `/exit` (o EOF). Los
+  Ninguno de los dos tiene límite de tokens por omisión (como `llama-cli -n -1`): paran en el EOS
+  o al llenarse el contexto, con aviso; `-n N` limita cada respuesta y `--bench`, que no para en
+  el EOS, genera 256 si no se da `-n`. En `--chat` cada línea es un mensaje; `/clear`, `/think`, `/no_think` y `/exit` (o EOF). Los
   bloques `<think>` de los turnos anteriores se quedan en la caché (la plantilla oficial los quita
   al volver a renderizar, pero eso obligaría a procesar de nuevo toda la conversación).
 - Modo de pensamiento de Qwen3 (`<think>…</think>`), activable/desactivable.
