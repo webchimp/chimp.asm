@@ -1,4 +1,4 @@
-# llm-asm-moe
+# chimp.asm
 
 Motor de inferencia de **Qwen3-30B-A3B** (mezcla de expertos, cuantizado **Q4_K_M**) escrito
 100 % en ensamblador NASM x86-64: sin libc, sin libm y sin dependencias en tiempo de ejecución.
@@ -33,7 +33,11 @@ NumPy, comparación con llama.cpp, pruebas) son Python con `numpy` y `gguf`.
 
 ## Instalación, paso a paso
 
-Los comandos van en una terminal de Linux (en Windows, la de WSL), desde la carpeta del repo.
+Los comandos van en una terminal de Linux (en Windows, la de WSL), desde la carpeta del repo:
+
+```bash
+git clone https://github.com/webchimp/chimp.asm.git && cd chimp.asm
+```
 
 **1. nasm y ld.** Con permisos de administrador:
 
