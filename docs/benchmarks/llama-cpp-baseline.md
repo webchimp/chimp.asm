@@ -185,3 +185,36 @@ que los 13.09 de M4 son carga de la máquina (otras sesiones), no del código.
 El nivel 3 de la corrida con `--bench` dio el mismo resultado (0 fallas, mismo aviso). Los comandos
 fijan `--temp 0` en cada invocación de asm-moe, para que siga siendo greedy cuando `-p` use el
 muestreo por modo de `--chat`.
+
+## Caché KV en f16 (2026-11-30)
+
+Desde el sub-proyecto 1 del agente (`docs/superpowers/specs/2026-11-30-chimp-agent-design.md` §3.4)
+la caché KV es f16 en todos los modos: `kv_store` convierte `k` y `v` con `vcvtps2ph` (redondeo al
+par más cercano) y la atención los lee con `vcvtph2ps` (`dot_f32_f16`, `saxpy_f16`). Son 96 KiB por
+token en lugar de 192 KiB. `tools/ref_numpy.py` redondea `k` y `v` a f16 en los mismos puntos
+(`kv16`), así que el nivel 2 *forced* sigue siendo estricto.
+
+Comandos (uno a la vez, nada más pesado en paralelo): `.superpowers/sdd/s2-heavy.sh` corre
+`test_real_forward.py` + `test_real_threads.py`, `compare.py -t 8 -n 32` y un A/B de
+`bench_moe.py -t 8 -r 3` alternando el binario anterior (`e1cb6ed`, caché f32) y el nuevo, dos rondas.
+
+- Nivel 2 real, *forced*: 0 fallas; coseno mínimo x_att 0.99999989, x_moe 0.99999932, logits
+  0.99999999, expertos hasta el 127. *Free*: coseno de logits 0.989 (> 0.9) y el mismo primer token.
+- Determinismo real: `-t 1`, `8` y `12` dan el mismo texto y el mismo `--dump` byte a byte
+  (`3 passed` en 196 s).
+- Nivel 3: tokenización idéntica en los 5 prompts (crudos y con plantilla); 4 generaciones idénticas
+  (márgenes mínimos 1.0758, 0.1390 —el haiku termina en EOS en el token 30—, 0.8731 y 0.8380) y el
+  mismo empate de M5 en el primer token del prompt de Python, ahora con margen 0.2072 en asm-moe y
+  0.7784 en llama.cpp (suma 0.9856 < 1.0): 0 fallas. Con la caché f16 el margen de asm-moe en ese
+  token pasó de 0.0074 a 0.2072; la regla de empate sigue aplicando, con menos holgura.
+- A/B tg64 `-t 8` (tok/s, media ± desv. est. de 3 corridas; esta sesión corrió más lenta que la del
+  prototipo, con ruido de la máquina):
+
+| ronda | f32 (`e1cb6ed`) | f16 |
+| ---: | ---: | ---: |
+| 1 | 9.15 ± 0.33 | 10.24 ± 0.71 |
+| 2 | 10.04 ± 0.50 | 9.26 ± 1.27 |
+
+  Sin diferencia distinguible del ruido (las rondas se invierten): con 64 tokens de contexto la
+  atención es una parte mínima del forward; la caché f16 lee la mitad de bytes, lo que ayuda en
+  contextos largos.
