@@ -228,7 +228,7 @@ Cada comando es una línea ASCII terminada en `\n`, con las palabras separadas p
 | `INFO` | `INFO pos=p ctx=c vocab=v threads=t gen=g` (`gen=1`: hay logits para `GEN`) |
 | `QUIT` | Sale con 0, igual que cuando se acaba la entrada |
 
-Una sesión real, greedy (`→` lo manda el cliente, `←` lo escribe el motor; `\n` es un salto de
+Una sesión ilustrativa, greedy (`→` lo manda el cliente, `←` lo escribe el motor; `\n` es un salto de
 línea y los bytes de cada token van justo después de su línea `TOK`):
 
 ```text

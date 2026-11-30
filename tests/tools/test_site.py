@@ -47,7 +47,7 @@ REQUIRED_IDS = {
     "docs/guide/install.html": ["requirements", "clone", "nasm", "python-env", "model", "llama-cpp",
                                 "build-and-convert", "tests", "wsl"],
     "docs/guide/cli.html": ["synopsis", "options", "defaults", "validation-rules", "exit-codes",
-                            "info-and-tokenize", "bench-and-dump"],
+                            "info-and-tokenize", "bench-and-dump", "serve"],
     "docs/guide/chat.html": ["start-chat", "commands", "template", "thinking", "kv-cache", "full-context", "pipes"],
     "docs/guide/sampling.html": ["modes", "greedy", "temperature", "top-p", "seed", "determinism"],
     "docs/guide/troubleshooting.html": ["cpu", "model-file", "memory", "threads", "context", "ctrl-c",

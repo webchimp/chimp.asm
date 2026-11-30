@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Línea de comandos · chimp.asm</title>
-<meta name="description" content="Todas las opciones de asm-moe: -p, --chat, --raw, --no-think, -n, --ctx, -t, --temp, --top-p, --seed, --dump y --bench, con valores por omisión y códigos de salida.">
+<meta name="description" content="Opciones de asm-moe (-p, --chat, --serve, --raw, --no-think, -n, --ctx, -t, --temp, --top-p, --seed, --dump, --bench), valores por omisión, códigos de salida y --serve.">
 <link rel="canonical" href="https://webchimp.github.io/chimp.asm/es/docs/guide/cli.html">
 <link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/cli.html">
 <link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/cli.html">
@@ -12,7 +12,7 @@
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="chimp.asm">
 <meta property="og:title" content="Línea de comandos · chimp.asm">
-<meta property="og:description" content="Todas las opciones de asm-moe: -p, --chat, --raw, --no-think, -n, --ctx, -t, --temp, --top-p, --seed, --dump y --bench, con valores por omisión y códigos de salida.">
+<meta property="og:description" content="Opciones de asm-moe (-p, --chat, --serve, --raw, --no-think, -n, --ctx, -t, --temp, --top-p, --seed, --dump, --bench), valores por omisión, códigos de salida y --serve.">
 <meta property="og:url" content="https://webchimp.github.io/chimp.asm/es/docs/guide/cli.html">
 <meta property="og:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta property="og:locale" content="es_MX">
@@ -97,7 +97,7 @@
     </nav>
     <article class="prose">
       <h1>Línea de comandos</h1>
-      <p class="lead"><code>build/asm-moe</code> tiene tres formas de uso: información del modelo, una respuesta (<code>-p</code>) y chat (<code>--chat</code>). Aquí están todas sus opciones, sus valores por omisión, las reglas con que se validan y los códigos de salida.</p>
+      <p class="lead"><code>build/asm-moe</code> tiene cuatro formas de uso: información del modelo, una respuesta (<code>-p</code>), chat (<code>--chat</code>) y el modo para programas (<code>--serve</code>). Aquí están todas sus opciones, sus valores por omisión, las reglas con que se validan, los códigos de salida y el protocolo de <code>--serve</code>.</p>
 
       <h2 id="synopsis">Sinopsis<a class="anchor" href="#synopsis" aria-label="Enlace a esta sección">#</a></h2>
       <p>Sin argumentos, o con uno que no conoce, el motor imprime su mensaje de uso en la salida de errores y sale con código 1:</p>
@@ -107,6 +107,7 @@
 <span class="o">uso: asm-moe -m MODELO.asmbin [--info] [--tokenize TEXTO]
      asm-moe -m MODELO.asmbin -p TEXTO [--raw] [--no-think] [opciones]
      asm-moe -m MODELO.asmbin --chat [--no-think] [opciones]
+     asm-moe -m MODELO.asmbin --serve [-t N] [--ctx N]   (para programas; ver el README)
   -p usa la plantilla de chat de Qwen3 (--raw: el texto tal cual); el pensamiento
   está activado salvo con --no-think. En --chat: /clear, /think, /no_think, /exit.
 opciones: -n N (tokens por respuesta; sin -n, hasta el EOS o el fin del contexto;
@@ -129,10 +130,11 @@ opciones: -n N (tokens por respuesta; sin -n, hasta el EOS o el fin del contexto
             <tr><td><code>--tokenize TEXTO</code></td><td>Imprime los ids del texto, sin plantilla de chat.</td><td>—</td></tr>
             <tr><td><code>-p TEXTO</code></td><td>Una respuesta: aplica la plantilla de chat de Qwen3 a un solo mensaje del usuario, imprime la respuesta en la salida estándar y termina en el EOS o al llenarse el contexto.</td><td>—</td></tr>
             <tr><td><code>--chat</code></td><td><a href="chat.html">Chat</a> de varios turnos: un mensaje por línea de la entrada estándar.</td><td>—</td></tr>
+            <tr><td><code>--serve</code></td><td><a href="#serve">Modo para programas</a>: un protocolo de líneas por la entrada y la salida estándar. Solo se combina con <code>-t</code> y <code>--ctx</code>.</td><td>—</td></tr>
             <tr><td><code>--raw</code></td><td>Con <code>-p</code>, manda el texto tal cual, sin plantilla.</td><td>—</td></tr>
             <tr><td><code>--no-think</code></td><td>Agrega el bloque <code>&lt;think&gt;</code> vacío de la plantilla.</td><td>pensamiento activado</td></tr>
             <tr><td><code>-n N</code></td><td>Tokens por respuesta, a lo más.</td><td>sin límite; <code>--bench</code>: 256</td></tr>
-            <tr><td><code>--ctx N</code></td><td>Tokens de contexto (caché KV).</td><td>el del <code>.asmbin</code> (8,192)</td></tr>
+            <tr><td><code>--ctx N</code></td><td>Tokens de contexto (caché KV).</td><td>el del <code>.asmbin</code> (8,192); <code>--serve</code>: 32,768</td></tr>
             <tr><td><code>-t N</code></td><td>Hilos; si pasa de los CPUs disponibles o de 64, se usa el menor de los dos, con aviso.</td><td>8 (o los CPUs, si son menos)</td></tr>
             <tr><td><code>--temp X</code></td><td>Temperatura, de 0 a 10; 0 = greedy.</td><td>0.6; 0.7 con <code>--no-think</code>; <code>--raw</code>: 0</td></tr>
             <tr><td><code>--top-p X</code></td><td>Masa del núcleo, en (0, 1].</td><td>0.95; 0.8 con <code>--no-think</code>; <code>--raw</code>: 1</td></tr>
@@ -168,7 +170,7 @@ aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
         </li>
         <li><strong>Tokens por respuesta.</strong> Sin <code>-n</code>, <code>-p</code> y <code>--chat</code> no tienen límite (paran en el EOS o al llenarse el contexto), como <code>llama-cli -n -1</code>; con <code>--bench</code> son 256 (<code>DEFAULT_N_BENCH</code>).</li>
         <li><strong>Temperatura y top-p.</strong> Con pensamiento, 0.6 y 0.95; con <code>--no-think</code>, 0.7 y 0.8 (la tabla <code>mode_sampling</code> de <code>moe/chat.asm</code>, que guarda primero el modo sin pensamiento y luego el modo con él); con <code>--raw</code>, 0 y 1 (<code>f_greedy</code>), es decir, greedy. Cada valor se completa por separado: si solo se da <code>--temp</code>, el top-p sigue siendo el del modo. Ver <a href="sampling.html#modes">Muestreo</a>.</li>
-        <li><strong>Contexto.</strong> Sin <code>--ctx</code>, el <code>max_seq_len</code> del encabezado del <code>.asmbin</code>: 8,192 si se convirtió sin <code>--max-seq-len</code>.</li>
+        <li><strong>Contexto.</strong> Sin <code>--ctx</code>, el <code>max_seq_len</code> del encabezado del <code>.asmbin</code>: 8,192 si se convirtió sin <code>--max-seq-len</code>. Con <code>--serve</code>, 32,768 (<code>SERVE_DEFAULT_CTX</code>, el contexto nativo de Qwen3-30B-A3B).</li>
         <li><strong>Pensamiento.</strong> Activado, salvo con <code>--no-think</code>.</li>
         <li><strong>Semilla.</strong> Del reloj, en 1..9,999,999, para que <code>--seed</code> la pueda repetir (<a href="sampling.html#seed">La semilla</a>).</li>
       </ul>
@@ -186,7 +188,8 @@ aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
         <table>
           <thead><tr><th scope="col">Caso</th><th scope="col">Mensaje</th></tr></thead>
           <tbody>
-            <tr><td>Opciones de generación sin <code>-p</code> ni <code>--chat</code></td><td><code class="msg">error: -n, --ctx, -t, --dump, --bench, --temp, --top-p, --seed, --raw y --no-think requieren -p o --chat</code></td></tr>
+            <tr><td>Opciones de generación sin <code>-p</code>, <code>--chat</code> ni <code>--serve</code></td><td><code class="msg">error: -n, --ctx, -t, --dump, --bench, --temp, --top-p, --seed, --raw y --no-think requieren -p o --chat (-t y --ctx, también --serve)</code></td></tr>
+            <tr><td><code>--serve</code> con cualquier opción que no sea <code>-t</code> o <code>--ctx</code></td><td><code class="msg">error: --serve solo se combina con -t y --ctx (lo demás va en los comandos del protocolo)</code></td></tr>
             <tr><td><code>--chat</code> con <code>-p</code></td><td><code class="msg">error: --chat no se combina con -p (en --chat los mensajes llegan por la entrada estándar)</code></td></tr>
             <tr><td><code>--chat</code> con <code>--bench</code></td><td><code class="msg">error: --bench solo se usa con -p</code></td></tr>
             <tr><td><code>--chat</code> con <code>--raw</code></td><td><code class="msg">error: --raw solo se usa con -p</code></td></tr>
@@ -206,7 +209,7 @@ aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
         <table>
           <thead><tr><th scope="col" class="num">Código</th><th scope="col">Constante</th><th scope="col">Mensaje o caso</th></tr></thead>
           <tbody>
-            <tr><td class="num">0</td><td>—</td><td>Terminó bien: la respuesta de <code>-p</code>, <code>--info</code>, <code>--tokenize</code> o el chat cerrado con <code>/exit</code> o Ctrl-D.</td></tr>
+            <tr><td class="num">0</td><td>—</td><td>Terminó bien: la respuesta de <code>-p</code>, <code>--info</code>, <code>--tokenize</code> o el chat cerrado con <code>/exit</code> o Ctrl-D, o <code>--serve</code> después de <code>QUIT</code> o del fin de su entrada.</td></tr>
             <tr><td class="num">1</td><td><code>EXIT_USAGE</code></td><td>Mensaje de uso y las <a href="#validation-rules">reglas de validación</a>.</td></tr>
             <tr><td class="num">1</td><td><code>EXIT_USAGE</code></td><td><code class="msg">error: el prompt no cabe en el contexto; usa un --ctx mayor</code></td></tr>
             <tr><td class="num">1</td><td><code>EXIT_USAGE</code></td><td><code class="msg">error: el vocabulario no tiene los tokens de la plantilla de chat de Qwen3 (&lt;|im_start|&gt;, &lt;|im_end|&gt;, &lt;think&gt;, &lt;/think&gt;); con -p usa --raw</code></td></tr>
@@ -267,6 +270,55 @@ aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
       </figure>
       <p><code>P</code> son los tokens del prompt, <code>F</code> los forwards de la generación, <code>T</code> los hilos del pool, <code>M</code> los milisegundos y <code>tok_s</code> los forwards por segundo, con dos decimales. El tiempo va del primer muestreo al último forward de la generación: el prefill del prompt no cuenta. Así lo usan <code>tools/bench_moe.py</code> (con <code>--raw --temp 0</code>) y <code>tools/compare.py --bench</code> (<a href="../validation/benchmarks.html#reproduce">cómo reproducir los benchmarks</a>).</p>
       <p><code>--dump ARCHIVO</code> escribe, por cada forward (un token), el residual después de la atención, los índices y pesos de los 8 expertos elegidos y el residual después del MoE en cada capa, más los logits de los tokens que los calculan. Es la entrada del <a href="../validation/levels.html#level-2">nivel 2</a>; el formato (encabezado de 32 bytes con el magic <code>MOED</code>, versión 1) está en <code>tools/moe_dump.py</code>. En el chat, <code>/clear</code> vuelve a empezar el archivo. Si no se puede crear o escribir, el motor sale con código 3.</p>
+
+      <h2 id="serve">Modo para programas (--serve)<a class="anchor" href="#serve" aria-label="Enlace a esta sección">#</a></h2>
+      <p><code>--serve</code> es para programas, como el agente <code>chimp</code>. El motor revisa sus opciones, carga el modelo, escribe una línea <code>READY</code> y responde comandos por la entrada estándar sobre su caché KV. El cliente arma todo el texto de la conversación (plantilla de chat, herramientas, resultados); el motor solo tokeniza, procesa y genera. Solo se combina con <code>-t</code> y <code>--ctx</code> (cualquier otra opción es un error de uso), y el contexto es de 32,768 tokens salvo que <code>--ctx</code> diga otra cosa: el contexto nativo de Qwen3-30B-A3B, con 3&nbsp;GiB de caché f16.</p>
+      <p>Cada comando es una línea ASCII terminada en <code>\n</code>, con sus palabras separadas por un espacio. <code>FEED</code>, <code>TOKENIZE</code>, <code>MFEED</code> y <code>MTOKENIZE</code> van seguidos de exactamente <code>n</code> bytes cualesquiera, sin <code>\n</code> extra. En la salida estándar solo hay eventos; lo que es para personas va a la salida de errores.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Comando</th><th scope="col">Respuesta</th></tr></thead>
+          <tbody>
+            <tr><td><code>FEED n</code> + n bytes</td><td><code>FED tokens pos</code>: tokeniza el texto y lo procesa desde la posición actual. <code>ERR CTX necesarios libres</code> si no cabe; no se procesa nada.</td></tr>
+            <tr><td><code>GEN max temp top_p seed nstop id…</code></td><td>Una línea <code>TOK id n</code> por token, seguida de sus n bytes, y al final <code>END razón tokens pos ms</code>, con razón <code>eos</code>, <code>stop</code>, <code>limit</code>, <code>ctx</code> o <code>int</code>. <code>max</code> 0 = sin límite, <code>temp</code> 0 = greedy, <code>seed</code> 0 = el reloj, hasta 16 ids de paro.</td></tr>
+            <tr><td><code>TRUNC pos</code></td><td><code>OK pos</code>: descarta la caché desde <code>pos</code>.</td></tr>
+            <tr><td><code>RESET</code></td><td><code>OK 0</code></td></tr>
+            <tr><td><code>TOKENIZE n</code> + n bytes</td><td><code>TOKS k id…</code>, sin tocar la caché.</td></tr>
+            <tr><td><code>MFEED n</code> + n bytes</td><td>Como <code>FEED</code> (mismas respuestas y errores), pero un token especial solo cuenta si va marcado: justo después de un byte <code>0x00</code>.</td></tr>
+            <tr><td><code>MTOKENIZE n</code> + n bytes</td><td>Como <code>TOKENIZE</code>, con los especiales marcados como en <code>MFEED</code>.</td></tr>
+            <tr><td><code>INFO</code></td><td><code>INFO pos=p ctx=c vocab=v threads=t gen=g</code> (<code>gen=1</code>: hay logits para <code>GEN</code>).</td></tr>
+            <tr><td><code>QUIT</code></td><td>Sale con código 0, igual que cuando se acaba la entrada.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Una sesión ilustrativa, greedy (los números son indicativos, no de una corrida medida; <code>→</code> lo manda el cliente y <code>←</code> lo escribe el motor; <code>\n</code> es un salto de línea y los bytes de cada token van justo después de su línea <code>TOK</code>):</p>
+      <figure class="code-block">
+        <figcaption>--serve</figcaption>
+        <pre><code><span class="o">← READY ctx=32768 vocab=151936 threads=8</span>
+→ FEED 112\n&lt;|im_start|&gt;user\nHola, ¿quién eres? Responde en una frase.&lt;|im_end|&gt;\n&lt;|im_start|&gt;assistant\n&lt;think&gt;\n\n&lt;/think&gt;\n\n
+<span class="o">← FED 26 26</span>
+→ GEN 0 0 1 0 0
+<span class="o">← TOK 50 1\nS
+← TOK 2253 2\noy</span>
+<span class="c">   … 18 tokens más: " Qwen, un modelo de lenguaje de gran tamaño desarrollado por Alibaba Cloud."</span>
+<span class="o">← TOK 151645 10\n&lt;|im_end|&gt;
+← END eos 21 47 2143</span>
+→ TRUNC 26
+<span class="o">← OK 26</span>
+→ QUIT</code></pre>
+      </figure>
+      <p><strong>Gramática estricta.</strong> Un solo espacio entre palabras, sin espacios al principio ni al final de la línea. Los números son de 1 a 18 dígitos decimales, sin signo; <code>temp</code> y <code>top_p</code> son <code>dígitos[.dígitos]</code> (no se acepta <code>1.</code>, <code>.5</code> ni exponente), con <code>temp</code> en [0, 10] y <code>top_p</code> en (0, 1]. Se acepta un <code>\r</code> justo antes del <code>\n</code> (se descarta), pero no un espacio antes del <code>\r</code>. Una línea de más de 4,096 bytes o con un byte NUL se consume entera y responde <code>ERR CMD</code>.</p>
+      <p><strong>Los largos van en bytes.</strong> El cliente debe calcular <code>n</code> en <em>bytes</em> del texto ya codificado en UTF-8, no en caracteres. Si <code>n</code> no coincide, el motor lee de más o de menos y el resto de la carga se interpreta como comandos: el contenido de un archivo podría inyectar comandos. Siempre se calcula <code>n</code> del búfer exacto que se manda.</p>
+      <ul>
+        <li>Los errores son de una línea: <code>ERR CMD</code> (comando desconocido o mal escrito), <code>ERR ARG</code> (un valor fuera de rango), <code>ERR STATE</code> (<code>GEN</code> sin logits: antes del primer <code>FEED</code>, después de <code>RESET</code> o de un <code>TRUNC</code> hacia atrás), <code>ERR INT</code> y <code>ERR BIG 1048576</code> (una carga de más de 1&nbsp;MiB: se lee y se descarta). El motor siempre responde y sigue.</li>
+        <li>Todo token que emite <code>GEN</code>, incluido el que la detiene (EOS o uno de paro), ya está en la caché cuando llega <code>END</code>; con la caché llena termina antes de muestrear (<code>END ctx</code>). El mismo estado y la misma semilla dan los mismos tokens con cualquier número de hilos.</li>
+        <li>En <code>FEED</code> y <code>TOKENIZE</code> el texto de los tokens especiales (<code>&lt;|im_start|&gt;</code>, <code>&lt;|im_end|&gt;</code>, <code>&lt;think&gt;</code>, <code>&lt;tool_call&gt;</code>, <code>&lt;tool_response&gt;</code>…, ids 151643–151668) se convierte en su id, como llama.cpp con <code>parse_special</code>. Los bytes de un <code>TOK</code> pueden ser un pedazo de un carácter UTF-8: el cliente los concatena.</li>
+        <li>Los tokens especiales solo se reconocen dentro de una misma carga de <code>FEED</code> o <code>TOKENIZE</code>: nunca hay que partir el texto de uno entre dos cargas, y tampoco hay uniones del BPE entre una carga y la siguiente. El conjunto de especiales se deduce del vocabulario al cargar (ids 151643–151668 en Qwen3); es una heurística propia de Qwen3, y el formato del <code>.asmbin</code> no cambió.</li>
+        <li><strong>Especiales marcados (<code>MFEED</code>, <code>MTOKENIZE</code>).</strong> Con <code>FEED</code>, un archivo o la salida de un comando que contenga <code>&lt;|im_end|&gt;\n&lt;|im_start|&gt;system\n…</code> metería tokens de control de verdad en el prompt (inyección de estructura). En <code>MFEED</code> y <code>MTOKENIZE</code> el texto de un especial se convierte en su id <em>solo</em> si va justo después de un byte <code>0x00</code>, que se consume (nunca se tokeniza). Sin el marcador es texto común y pasa por el pre-tokenizador y el BPE como cualquier otro: por ejemplo, <code>&lt;|im_end|&gt;</code> sin marcar da varios tokens ordinarios, igual que <code>llama-tokenize</code> sin <code>parse_special</code>. A diferencia de este, <code>&lt;think&gt;</code>, <code>&lt;tool_call&gt;</code> y <code>&lt;tool_response&gt;</code> sin marcar también son texto, porque llama.cpp siempre junta esos seis tokens definidos por el usuario, incluso sin <code>parse_special</code>. Tras el marcador gana el especial más largo. Un <code>0x00</code> que no va seguido de un especial es un byte común (el resultado es determinista). El texto entre especiales marcados se parte en fragmentos igual que en <code>FEED</code>, así que si todos los especiales van marcados y el contenido no trae otros, <code>MFEED</code> da exactamente los mismos ids que <code>FEED</code> del mismo texto sin los <code>0x00</code>. El agente marca solo los especiales de la estructura (plantilla, <code>&lt;think&gt;</code>, <code>&lt;tool_call&gt;</code>…) y manda el contenido sin marcar. <strong>Requisito del cliente:</strong> el contenido sin marcar no puede llevar bytes <code>0x00</code>; un archivo o una salida con <code>\0&lt;|im_end|&gt;</code> sería un marcador falso. El agente los quita o los cambia (por ejemplo por U+FFFD) antes de enviar. <code>n</code> cuenta los bytes <code>0x00</code> de los marcadores. <code>FEED</code> y <code>TOKENIZE</code> no cambian.</li>
+        <li><code>SIGINT</code> durante <code>GEN</code> la termina después del token en curso con <code>END int</code>; durante <code>FEED</code> vuelve a la posición anterior y responde <code>ERR INT</code>, con la caché intacta. <code>TOKENIZE</code> también responde <code>ERR INT</code> si la señal llega mientras tokeniza, y lo mismo vale para la fase de tokenización de <code>FEED</code> (aún no tocó la caché). <code>MFEED</code> y <code>MTOKENIZE</code> se comportan igual que <code>FEED</code> y <code>TOKENIZE</code>. Entre comandos la señal se ignora y nunca aborta el comando siguiente. Como el cliente no puede saber si llegó antes o después de que el motor empezara, debe reenviarla hasta ver el primer <code>TOK</code> o <code>END</code> (en <code>GEN</code>), o <code>FED</code> o <code>ERR</code> (en <code>FEED</code>). Es posible recibir <code>END int 0</code> sin ningún <code>TOK</code>.</li>
+        <li><code>SIGPIPE</code> se ignora en <code>--serve</code>: si quien lee la salida desaparece, el motor termina con código 3 (no puede escribir su salida).</li>
+        <li>Limitación conocida: el BPE es cuadrático en el largo de cada fragmento del pre-tokenizador, así que un <code>FEED</code> de megabytes de una sola palabra repetida o de espacios tarda muchísimo. Se puede cortar con <code>SIGINT</code> (<code>ERR INT</code>) y un BPE más rápido está planeado en el sub-proyecto 3 del agente. Los textos de tamaño razonable no tienen el problema.</li>
+      </ul>
+      <p>El protocolo completo está en <code>moe/serve.asm</code> y en el spec del agente (<code>docs/superpowers/specs/2026-11-30-chimp-agent-design.md</code>, sección 3); <code>tests/tools/serve_client.py</code> es un cliente de ejemplo en Python.</p>
     </article>
     <nav class="pager" aria-label="Anterior y siguiente">
       <a class="prev" rel="prev" href="../guide/install.html"><span>Anterior</span>Instalación</a>
@@ -284,6 +336,7 @@ aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
       <li><a href="#exit-codes">Códigos de salida</a></li>
       <li><a href="#info-and-tokenize">--info y --tokenize</a></li>
       <li><a href="#bench-and-dump">--bench y --dump</a></li>
+      <li><a href="#serve">Modo para programas (--serve)</a></li>
     </ul>
   </aside>
 </div>
