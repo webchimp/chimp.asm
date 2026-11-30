@@ -38,6 +38,8 @@ MOE_OBJS := \
 	$(MOE_BUILD)/forward.o \
 	$(MOE_BUILD)/session.o \
 	$(MOE_BUILD)/chat.o \
+	$(MOE_BUILD)/special.o \
+	$(MOE_BUILD)/serve.o \
 	$(MOE_BUILD)/main.o
 
 KTEST      := $(BUILD)/test_kernels

@@ -390,6 +390,7 @@ chat_run:
     ja      .no_room
     lea     rdi, [rel turn_buf]
     mov     rsi, rbp
+    xor     edx, edx                    ; no interrupt flag
     call    session_feed
     mov     rdi, r15
     xor     esi, esi

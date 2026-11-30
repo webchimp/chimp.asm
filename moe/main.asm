@@ -3,6 +3,7 @@
 ;   -m FILE [--info] [--tokenize TEXT]
 ;   -m FILE -p TEXT [--raw] [--no-think] [options]   one answer (chat template)
 ;   -m FILE --chat [--no-think] [options]             multi-turn chat on stdin
+;   -m FILE --serve [-t N] [--ctx N]                  machine protocol (moe/serve.asm)
 ; Every argument and the prompt are validated before the weights are pre-faulted
 ; (model3_populate), so a usage error costs no 18.6 GB read.
 ; ============================================================================
@@ -39,6 +40,8 @@ extern chat_init
 extern chat_build
 extern chat_run
 extern mode_sampling
+extern special_init
+extern serve_run
 
 %define DEFAULT_N_BENCH  256            ; -n of --bench (-p and --chat: no limit)
 %define DEFAULT_THREADS  8
@@ -157,6 +160,11 @@ _start:
     mov     rdi, rax
     call    report_load_error           ; does not return
 .loaded:
+    cmp     qword [rel opt_serve], 0
+    je      .not_serve
+    call    run_serve
+    jmp     .exit_ok
+.not_serve:
     cmp     qword [rel opt_info], 0
     je      .no_info
     call    print_info
@@ -185,6 +193,27 @@ _start:
 ; ----------------------------------------------------------------------------
 check_args:
     sub     rsp, 8
+    cmp     qword [rel opt_serve], 0
+    je      .not_serve
+    mov     rax, [rel opt_prompt]       ; --serve: only -m, -t and --ctx
+    or      rax, [rel opt_chat]
+    or      rax, [rel opt_raw]
+    or      rax, [rel opt_bench]
+    or      rax, [rel opt_dump]
+    or      rax, [rel opt_tok_text]
+    or      rax, [rel opt_info]
+    or      rax, [rel opt_n]
+    or      rax, [rel opt_no_think]
+    or      rax, [rel opt_seed]
+    mov     ecx, [rel opt_temp + 4]
+    or      rax, rcx
+    mov     ecx, [rel opt_top_p + 4]
+    or      rax, rcx
+    lea     rdi, [rel msg_e_serve]
+    jnz     .fail
+    add     rsp, 8
+    ret
+.not_serve:
     mov     rax, [rel opt_prompt]
     or      rax, [rel opt_chat]
     mov     [rel gen_mode], rax
@@ -312,6 +341,12 @@ resolve_defaults:
     mov     rbx, r13
 .thr_ok:
     mov     [rel n_threads], rbx
+    cmp     qword [rel opt_serve], 0
+    je      .ctx_ok
+    cmp     qword [rel opt_ctx], 0
+    jne     .ctx_ok
+    mov     qword [rel opt_ctx], SERVE_DEFAULT_CTX
+.ctx_ok:
 
     mov     rax, [rel opt_n]
     test    rax, rax
@@ -516,6 +551,37 @@ run_generation:
     ret
 
 ; ----------------------------------------------------------------------------
+; void run_serve(void) — --serve after model3_init: special tokens, arena (--ctx,
+; SERVE_DEFAULT_CTX by default), pre-fault of the weights, the pool, then the
+; protocol (moe/serve.asm) until QUIT or the end of stdin.
+; ----------------------------------------------------------------------------
+run_serve:
+    sub     rsp, 8
+    call    session_init
+    call    special_init
+    mov     rdi, [rel opt_ctx]
+    call    model3_alloc
+    test    rax, rax
+    jz      .alloc_ok
+    lea     rdi, [rel msg_err_arena]
+    xor     esi, esi
+    mov     edx, EXIT_MMAP
+    call    fail
+.alloc_ok:
+    call    model3_populate             ; the 18.6 GB read happens here
+    test    rax, rax
+    jz      .populated
+    mov     rdi, rax
+    call    report_load_error
+.populated:
+    mov     rdi, [rel n_threads]
+    call    pool_init
+    call    serve_run
+    call    pool_shutdown
+    add     rsp, 8
+    ret
+
+; ----------------------------------------------------------------------------
 ; void run_prompt(void) — feeds tok_buf[0, n_prompt), prints the answer until EOS,
 ; -n tokens (no limit by default) or a full context, then "\n". --bench (256 tokens
 ; by default): EOS does not stop it, and the
@@ -531,6 +597,7 @@ run_prompt:
     lea     rbx, [rel g_ctx]
     lea     rdi, [rel tok_buf]
     mov     rsi, [rel n_prompt]
+    xor     edx, edx                    ; no interrupt flag
     call    session_feed                ; fits: checked against CTX_MAX_SEQ
     mov     rdi, [rel n_gen]
     mov     rsi, [rel opt_bench]
@@ -836,6 +903,7 @@ opt_tab:
     dq flg_seed,  OPT_NUM,  opt_seed
     dq flg_dump,  OPT_STR,  opt_dump
     dq flg_bench, OPT_BOOL, opt_bench
+    dq flg_serve, OPT_BOOL, opt_serve
     dq 0, 0, 0
 
 info_tab:
@@ -874,6 +942,7 @@ flg_top_p:    db "--top-p", 0
 flg_seed:     db "--seed", 0
 flg_dump:     db "--dump", 0
 flg_bench:    db "--bench", 0
+flg_serve:    db "--serve", 0
 s_version:    db "version=", 0
 s_dim:        db "dim=", 0
 s_n_layers:   db "n_layers=", 0
@@ -900,6 +969,7 @@ s_nl:         db 10, 0
 msg_usage:    db "uso: asm-moe -m MODELO.asmbin [--info] [--tokenize TEXTO]", 10
               db "     asm-moe -m MODELO.asmbin -p TEXTO [--raw] [--no-think] [opciones]", 10
               db "     asm-moe -m MODELO.asmbin --chat [--no-think] [opciones]", 10
+              db "     asm-moe -m MODELO.asmbin --serve [-t N] [--ctx N]   (para programas; ver el README)", 10
               db "  -p usa la plantilla de chat de Qwen3 (--raw: el texto tal cual); el pensamiento", 10
               db "  está activado salvo con --no-think. En --chat: /clear, /think, /no_think, /exit.", 10
               db "opciones: -n N (tokens por respuesta; sin -n, hasta el EOS o el fin del contexto;", 10
@@ -919,7 +989,8 @@ msg_err_long: db "error: el prompt es demasiado largo (máximo 65536 bytes)", 0
 msg_err_empty: db "error: el prompt está vacío", 0
 msg_err_fit:  db "error: el prompt no cabe en el contexto; usa un --ctx mayor", 0
 msg_e_tok_long: db "error: el texto de --tokenize es demasiado largo (máximo 65536 bytes)", 0
-msg_e_gen_only: db "error: -n, --ctx, -t, --dump, --bench, --temp, --top-p, --seed, --raw y --no-think requieren -p o --chat", 0
+msg_e_gen_only: db "error: -n, --ctx, -t, --dump, --bench, --temp, --top-p, --seed, --raw y --no-think requieren -p o --chat (-t y --ctx, también --serve)", 0
+msg_e_serve:  db "error: --serve solo se combina con -t y --ctx (lo demás va en los comandos del protocolo)", 0
 msg_e_chat_p: db "error: --chat no se combina con -p (en --chat los mensajes llegan por la entrada estándar)", 0
 msg_e_bench:  db "error: --bench solo se usa con -p", 0
 msg_e_raw_chat: db "error: --raw solo se usa con -p", 0
@@ -962,6 +1033,7 @@ opt_top_p:    resq 1
 opt_seed:     resq 1
 opt_dump:     resq 1
 opt_bench:    resq 1
+opt_serve:    resq 1
 gen_mode:     resq 1                    ; -p or --chat
 prompt_len:   resq 1
 n_threads:    resq 1

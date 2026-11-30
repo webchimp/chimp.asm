@@ -27,7 +27,7 @@ extern tok_encode_bpe
 %define C_N     2
 %define C_WS    3                       ; whitespace other than CR / LF
 %define C_CRLF  4
-%define SAN_CAP (3 * MAX_TOK_TEXT + 64) ; bytes: the longest chunk tok_encode's callers pass, all bytes invalid
+%define SAN_CAP (3 * MAX_SERVE_TEXT + 64) ; bytes: the longest chunk tok_encode's callers pass (a --serve payload), all bytes invalid
 
 section .rodata
 align 4

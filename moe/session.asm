@@ -36,26 +36,38 @@ session_init:
     ret
 
 ; ----------------------------------------------------------------------------
-; int64 session_feed(const uint32 *toks, uint64 n)
-; rdi = tokens, rsi = n >= 1. If CTX3_POS + n > CTX_MAX_SEQ returns -1 and feeds
-; nothing. Otherwise runs moe_forward on each token at CTX3_POS (logits only for
-; the last one), advances CTX3_POS, sets CTX3_PENDING = -1 and returns 0.
+; int64 session_feed(const uint32 *toks, uint64 n, const uint8 *stop)
+; rdi = tokens, rsi = n >= 1, rdx = interrupt flag (0 = none). If CTX3_POS + n >
+; CTX_MAX_SEQ returns -1 and feeds nothing. Otherwise runs moe_forward on each token
+; at CTX3_POS (logits only for the last one), advances CTX3_POS, sets CTX3_PENDING =
+; -1 and returns 0. With a flag, it is checked before every token: if it is not 0,
+; CTX3_POS goes back to its value at entry and it returns -2 (the last token was not
+; forwarded, so CTX_BUF_LOGITS still holds the logits from before the call).
 ; ----------------------------------------------------------------------------
 session_feed:
     push    rbx
+    push    rbp
     push    r12
     push    r13
     push    r14
-    push    r15                         ; 5 pushes + ret = 48: aligned
+    push    r15
+    sub     rsp, 8                      ; 48 + 8 + 8 (ret) = 64: aligned
     lea     rbx, [rel g_ctx]
     mov     r12, rdi
     mov     r13, rsi
+    mov     rbp, rdx                    ; interrupt flag or 0
     mov     rax, [rbx + CTX3_POS]
+    mov     [rsp], rax                  ; position at entry
     add     rax, r13
     cmp     rax, [rbx + CTX_MAX_SEQ]
     ja      .no_room
     xor     r14d, r14d
 .lp:
+    test    rbp, rbp
+    jz      .go
+    cmp     byte [rbp], 0
+    jne     .interrupted
+.go:
     mov     r15, [rbx + CTX3_POS]
     cmp     r15, [rbx + CTX_MAX_SEQ]
     jae     .no_room                    ; unreachable after the check above
@@ -73,13 +85,20 @@ session_feed:
     mov     qword [rbx + CTX3_PENDING], -1
     xor     eax, eax
     jmp     .ret
+.interrupted:
+    mov     rax, [rsp]
+    mov     [rbx + CTX3_POS], rax
+    mov     rax, -2
+    jmp     .ret
 .no_room:
     mov     rax, -1
 .ret:
+    add     rsp, 8
     pop     r15
     pop     r14
     pop     r13
     pop     r12
+    pop     rbp
     pop     rbx
     ret
 

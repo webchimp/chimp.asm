@@ -170,6 +170,11 @@
 ; an invalid UTF-8 byte becomes EF BF BD (U+FFFD), 3 bytes before the BPE merges
 %define MAX_TOK_IDS         (3 * MAX_TOK_TEXT + TURN_EXTRA)
 
+; --- Machine mode (moe/serve.asm, moe/special.asm) ---
+%define MAX_SERVE_TEXT      1048576             ; bytes of a FEED / TOKENIZE payload
+%define MAX_SERVE_IDS       (3 * MAX_SERVE_TEXT + 64)   ; tok_encode's 3 * len rule
+%define SERVE_DEFAULT_CTX   32768               ; --serve without --ctx (Qwen3's native context)
+
 ; --- --dump file (format in tools/moe_dump.py) ---
 %define DUMP_MAGIC          0x44454F4D  ; "MOED"
 %define DUMP_VERSION        1
