@@ -42,6 +42,15 @@ DOCS = [p for p in PAGES if p.startswith("docs/")]
 # contenido. Una página de esta lista no puede conservar el marcador data-stub.
 REQUIRED_IDS = {
     "index.html": ["stats", "benchmarks", "how-it-works", "credits"],
+    "docs/index.html": ["what-it-is", "quick-start", "docs-map", "limits"],
+    "docs/guide/install.html": ["requirements", "clone", "nasm", "python-env", "model", "llama-cpp",
+                                "build-and-convert", "tests", "wsl"],
+    "docs/guide/cli.html": ["synopsis", "options", "defaults", "validation-rules", "exit-codes",
+                            "info-and-tokenize", "bench-and-dump"],
+    "docs/guide/chat.html": ["start-chat", "commands", "template", "thinking", "kv-cache", "full-context", "pipes"],
+    "docs/guide/sampling.html": ["modes", "greedy", "temperature", "top-p", "seed", "determinism"],
+    "docs/guide/troubleshooting.html": ["cpu", "model-file", "memory", "threads", "context", "ctrl-c",
+                                        "long-prompts", "tokenization"],
 }
 
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
@@ -446,7 +455,9 @@ class TextAudit(HTMLParser):
     """Busca etiquetas desconocidas, `<` literal en el texto y la información del botón de búsqueda."""
 
     def __init__(self, text):
-        super().__init__(convert_charrefs=True)
+        # sin convertir las referencias: &lt; llega a handle_entityref y no a handle_data, así que
+        # solo un `<` escrito tal cual en el texto cuenta como sin escapar
+        super().__init__(convert_charrefs=False)
         self.unknown, self.lt_in_text = [], []
         self.search_btn = None      # {"aria-label": ..., "text": ...}
         self._in_btn = False

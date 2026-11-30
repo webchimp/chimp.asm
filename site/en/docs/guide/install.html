@@ -96,8 +96,167 @@
     </nav>
     <article class="prose">
       <h1>Installation</h1>
-      <p class="lead">Content in progress.</p>
-      <p data-stub>This page is written in its section's content task.</p>
+      <p class="lead">From a Linux x86-64 machine to a <code>build/asm-moe</code> that answers: the assembler, the Python environment, the model, the conversion and the tests, in that order.</p>
+
+      <h2 id="requirements">Requirements<a class="anchor" href="#requirements" aria-label="Link to this section">#</a></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">What</th><th scope="col">Details</th></tr></thead>
+          <tbody>
+            <tr><td>System</td><td>Linux x86-64. Developed on WSL2 with Ubuntu 24.04.</td></tr>
+            <tr><td>CPU</td><td>With AVX2, FMA, F16C and POPCNT. If any is missing, the engine says so and exits with code 2 (<a href="troubleshooting.html#cpu">CPU without AVX2</a>).</td></tr>
+            <tr><td>Memory</td><td>About 20&nbsp;GB of free RAM: 18.6&nbsp;GB for the model (mapped with <code>mmap</code>, it lives in the page cache) plus the KV cache, 1.5&nbsp;GiB with the 8,192-token context. On WSL, <code>memory=40GB</code> in <code>.wslconfig</code> (<a href="#wsl">WSL2</a>).</td></tr>
+            <tr><td>Build</td><td><code>nasm</code> 2.16 and <code>ld</code> (binutils).</td></tr>
+            <tr><td>Python</td><td>3.11 or newer with <code>numpy</code>, <code>gguf==0.19.0</code> and <code>pytest</code> (<code>requirements.txt</code>), to convert the model and run the tests.</td></tr>
+            <tr><td>llama.cpp</td><td>Optional: prebuilt b12818 for CPU, only for level 3 and the benchmark.</td></tr>
+            <tr><td>Disk</td><td>About 37&nbsp;GB: the GGUF and the <code>.asmbin</code> (18.6&nbsp;GB each) plus <code>tokenizer.json</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="clone">Clone the repository<a class="anchor" href="#clone" aria-label="Link to this section">#</a></h2>
+      <p>The commands in this guide run in a Linux terminal (on Windows, in WSL) and, unless stated otherwise, from the repository folder.</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">git</span> clone https://github.com/webchimp/chimp.asm.git &amp;&amp; <span class="k">cd</span> chimp.asm</code></pre>
+      </figure>
+
+      <h2 id="nasm">nasm and ld<a class="anchor" href="#nasm" aria-label="Link to this section">#</a></h2>
+      <p>With administrator rights:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">sudo</span> apt install nasm binutils make</code></pre>
+      </figure>
+      <p>Without <code>sudo</code>, you can unpack the <code>.deb</code> into <code>~/.local/nasm-pkg</code>, which is where <code>tools/env.sh</code> looks for it:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">mkdir</span> -p ~/.local/nasm-pkg &amp;&amp; <span class="k">cd</span> ~/.local/nasm-pkg &amp;&amp; apt-get download nasm &amp;&amp; dpkg -x nasm_*.deb root
+<span class="p">$ </span><span class="k">cd</span> -   <span class="c"># back to the repo; ~/.local/nasm-pkg/root/usr/bin/nasm -v should say 2.16</span></code></pre>
+      </figure>
+      <p><code>tools/env.sh</code> exports <code>NASM</code> only if it was not already set and <code>~/.local/nasm-pkg/root/usr/bin/nasm</code> exists; otherwise <code>make</code> uses the <code>nasm</code> on the <code>PATH</code> (<code>NASM ?= nasm</code> in the <code>Makefile</code>). To use any other one: <code>make NASM=/path/to/nasm</code>.</p>
+
+      <h2 id="python-env">Python environment<a class="anchor" href="#python-env" aria-label="Link to this section">#</a></h2>
+      <p>The venv lives in <code>~/venvs/llm-asm-moe</code>; for another path, <code>export VENV=...</code> before loading <code>tools/env.sh</code>. On Ubuntu, <code>python3 -m venv</code> needs the <code>python3-venv</code> package.</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">python3</span> -m venv ~/venvs/llm-asm-moe
+<span class="p">$ </span>~/venvs/llm-asm-moe/bin/pip install -r requirements.txt   <span class="c"># numpy, gguf==0.19.0, pytest</span></code></pre>
+      </figure>
+      <p><code>requirements.txt</code> has three lines: <code>numpy</code>, <code>gguf==0.19.0</code> and <code>pytest</code>. When loaded, <code>tools/env.sh</code> activates the venv; if it cannot find it, it prints <code>aviso: no existe el venv $VENV (ver README: python3 -m venv ...)</code> ("warning: the venv $VENV does not exist (see the README: python3 -m venv ...)").</p>
+
+      <h2 id="model">The model<a class="anchor" href="#model" aria-label="Link to this section">#</a></h2>
+      <p>You need the Q4_K_M GGUF from <a href="https://huggingface.co/unsloth/Qwen3-30B-A3B-GGUF">unsloth/Qwen3-30B-A3B-GGUF</a> and the <code>tokenizer.json</code> from <a href="https://huggingface.co/Qwen/Qwen3-30B-A3B">Qwen/Qwen3-30B-A3B</a>, with these names and in this folder (for another one, <code>export MODELS=...</code> before loading <code>tools/env.sh</code>):</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">mkdir</span> -p ~/models/qwen3-30b-a3b &amp;&amp; <span class="k">cd</span> ~/models/qwen3-30b-a3b
+<span class="p">$ </span><span class="k">curl</span> -fL -o Qwen3-30B-A3B-Q4_K_M.gguf \
+    https://huggingface.co/unsloth/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf
+<span class="p">$ </span><span class="k">curl</span> -fL -o tokenizer.json https://huggingface.co/Qwen/Qwen3-30B-A3B/resolve/main/tokenizer.json
+<span class="p">$ </span><span class="k">cd</span> -</code></pre>
+      </figure>
+      <p>With <code>huggingface_hub</code> installed, this does the same as the first <code>curl</code>:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">hf</span> download unsloth/Qwen3-30B-A3B-GGUF Qwen3-30B-A3B-Q4_K_M.gguf --local-dir ~/models/qwen3-30b-a3b</code></pre>
+      </figure>
+      <p>The GGUF the engine was validated with is <strong>18,556,686,912 bytes</strong>:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">stat</span> -c %s ~/models/qwen3-30b-a3b/Qwen3-30B-A3B-Q4_K_M.gguf   <span class="c"># should print 18556686912</span></code></pre>
+      </figure>
+      <div class="callout warn">
+        <p>unsloth has re-uploaded its Qwen3 GGUFs before. If the size does not match, the numbers on this site (validation and benchmarks) may not apply.</p>
+      </div>
+      <p>Keep the model on the Linux disk (<code>~/models/</code> in WSL): <code>mmap</code> over <code>/mnt/c</code> or <code>/mnt/d</code> is slow.</p>
+
+      <h2 id="llama-cpp">llama.cpp (optional)<a class="anchor" href="#llama-cpp" aria-label="Link to this section">#</a></h2>
+      <p>It is only needed for <a href="../validation/levels.html#level-3">level 3</a> and the <a href="../validation/benchmarks.html">benchmark</a>: the prebuilt CPU binaries of release b12818, in <code>~/opt/llama-b12818</code>:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">mkdir</span> -p ~/opt/llama-b12818 &amp;&amp; <span class="k">cd</span> ~/opt
+<span class="p">$ </span><span class="k">curl</span> -fL -o llama-b12818.tar.gz \
+    https://github.com/ggml-org/llama.cpp/releases/download/b12818/llama-b12818-bin-ubuntu-x64.tar.gz
+<span class="p">$ </span><span class="k">tar</span> -xzf llama-b12818.tar.gz -C llama-b12818
+<span class="p">$ </span><span class="k">cd</span> -</code></pre>
+      </figure>
+      <p><code>tools/env.sh</code> keeps an existing <code>$LLAMA_BIN</code> if it holds an executable <code>llama-server</code>; otherwise it searches <code>~/opt/llama-b12818</code> for <code>llama-server</code> at any depth and sets <code>$LLAMA_BIN</code> to its folder. If it finds nothing, it leaves the variable unset and prints <code>aviso: no se encontró llama.cpp en ~/opt/llama-b12818 (LLAMA_BIN sin definir)</code> ("warning: llama.cpp not found in ~/opt/llama-b12818 (LLAMA_BIN not set)").</p>
+
+      <h2 id="build-and-convert">Build and convert<a class="anchor" href="#build-and-convert" aria-label="Link to this section">#</a></h2>
+      <p><code>tools/env.sh</code> works out the repository folder from its own location (under bash or zsh), sets these variables and activates the venv. Except for <code>REPO</code>, each one can be set before loading it.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Variable</th><th scope="col">Default</th></tr></thead>
+          <tbody>
+            <tr><td><code>REPO</code></td><td>the repository folder</td></tr>
+            <tr><td><code>MODELS</code></td><td><code>$HOME/models/qwen3-30b-a3b</code></td></tr>
+            <tr><td><code>GGUF</code></td><td><code>$MODELS/Qwen3-30B-A3B-Q4_K_M.gguf</code></td></tr>
+            <tr><td><code>TOKJSON</code></td><td><code>$MODELS/tokenizer.json</code></td></tr>
+            <tr><td><code>ASMBIN</code></td><td><code>$MODELS/qwen3-30b-a3b-q4km.asmbin</code></td></tr>
+            <tr><td><code>NASM</code></td><td><code>$HOME/.local/nasm-pkg/root/usr/bin/nasm</code>, only if it exists</td></tr>
+            <tr><td><code>LLAMA_BIN</code></td><td>the folder of <code>llama-server</code> under <code>~/opt/llama-b12818</code>, only if found</td></tr>
+            <tr><td><code>VENV</code></td><td><code>$HOME/venvs/llm-asm-moe</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>With the variables in place, build, convert the model and check that the engine reads it:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">source</span> tools/env.sh
+<span class="p">$ </span><span class="k">make</span>            <span class="c"># build/asm-moe and build/test_kernels (make moe: engine only; make clean)</span>
+<span class="p">$ </span><span class="k">python</span> tools/export_gguf.py --gguf <span class="v">"$GGUF"</span> --tokenizer <span class="v">"$TOKJSON"</span> --out <span class="v">"$ASMBIN"</span>
+<span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> --info</code></pre>
+      </figure>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col"><code>make</code> target</th><th scope="col">What it does</th></tr></thead>
+          <tbody>
+            <tr><td><code>all</code> (the default)</td><td><code>moe</code> and <code>test-kernels</code></td></tr>
+            <tr><td><code>moe</code></td><td>the engine only, <code>build/asm-moe</code></td></tr>
+            <tr><td><code>test-kernels</code></td><td><code>build/test_kernels</code>, the <a href="../validation/levels.html#level-1">level 1</a> binary</td></tr>
+            <tr><td><code>clean</code></td><td>deletes <code>build/</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The <a href="../format/converter.html">converter</a> checks dimensions, types, tokens and merges against the GGUF and aborts without leaving a half-written file. <code>--max-seq-len N</code> changes the default context stored in the <code>.asmbin</code> (8,192); for a single run, <code>--ctx N</code> changes it without converting again (<a href="cli.html#options">options</a>). What <code>--info</code> prints is in <a href="cli.html#info-and-tokenize">--info and --tokenize</a>.</p>
+
+      <h2 id="tests">Tests<a class="anchor" href="#tests" aria-label="Link to this section">#</a></h2>
+      <p>The suite lives in <code>tests/tools</code> and runs with the venv active (after <code>source tools/env.sh</code>):</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="v">MOE_SKIP_REAL</span>=<span class="n">1</span> <span class="k">python</span> -m pytest -q tests/tools    <span class="c"># synthetic models only</span>
+<span class="p">$ </span><span class="v">MOE_SKIP_HEAVY</span>=<span class="n">1</span> <span class="k">python</span> -m pytest -q tests/tools   <span class="c"># plus the light checks on the real model</span>
+<span class="p">$ </span><span class="k">python</span> -m pytest -q tests/tools                    <span class="c"># everything, with the 3 heavy ones (~5 min)</span></code></pre>
+      </figure>
+      <p>The real-model tests take their paths from environment variables (<code>$ASMBIN</code>, <code>$GGUF</code>, <code>$LLAMA_BIN</code>…) and behave like this:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Situation</th><th scope="col">Result</th></tr></thead>
+          <tbody>
+            <tr><td><code>MOE_SKIP_REAL=1</code></td><td>Everything that uses the real model is skipped; works without downloading it.</td></tr>
+            <tr><td><code>MOE_SKIP_HEAVY=1</code></td><td>Only the 3 heavy tests are skipped (pre-faulting ~18.6&nbsp;GB and minutes of NumPy).</td></tr>
+            <tr><td>The variable is empty or unset</td><td>The test <strong>fails</strong>, on purpose, so it cannot pass green without having run: <code>falta la variable $X: corre 'source tools/env.sh' antes de pytest</code> ("missing variable $X: run 'source tools/env.sh' before pytest").</td></tr>
+            <tr><td>The variable points to a file that does not exist</td><td>The test is skipped.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>To run the real-model tests without llama.cpp, export the variable <em>after</em> loading <code>tools/env.sh</code>, which unsets it when it cannot find llama.cpp:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">source</span> tools/env.sh
+<span class="p">$ </span><span class="k">export</span> <span class="v">LLAMA_BIN</span>=/no/existe
+<span class="p">$ </span><span class="k">python</span> -m pytest -q tests/tools</code></pre>
+      </figure>
+      <p>What each level validates is in <a href="../validation/levels.html">Levels 1–3</a>.</p>
+
+      <h2 id="wsl">WSL2<a class="anchor" href="#wsl" aria-label="Link to this section">#</a></h2>
+      <p>On Windows, the memory and CPUs WSL2 can see are set in <code>.wslconfig</code>, in the Windows user folder. The benchmarks on this site were measured with:</p>
+      <figure class="code-block">
+        <figcaption>C:\Users\&lt;user&gt;\.wslconfig</figcaption>
+        <pre data-copy><code><span class="d">[wsl2]</span>
+<span class="v">memory</span>=<span class="n">40GB</span>
+<span class="v">processors</span>=<span class="n">12</span></code></pre>
+      </figure>
+      <p>The change takes effect after <code>wsl --shutdown</code> (run from Windows), which also stops Docker Desktop. The model belongs on the WSL ext4 disk (<code>~/models/</code>), not on <code>/mnt/c</code> or <code>/mnt/d</code>. If memory runs short, see <a href="troubleshooting.html#memory">Memory</a>.</p>
     </article>
     <nav class="pager" aria-label="Previous and next">
       <a class="prev" rel="prev" href="../index.html"><span>Previous</span>Introduction</a>
@@ -108,6 +267,15 @@
   <aside class="toc" aria-label="On this page">
     <p class="toc-title">On this page</p>
     <ul>
+      <li><a href="#requirements">Requirements</a></li>
+      <li><a href="#clone">Clone the repository</a></li>
+      <li><a href="#nasm">nasm and ld</a></li>
+      <li><a href="#python-env">Python environment</a></li>
+      <li><a href="#model">The model</a></li>
+      <li><a href="#llama-cpp">llama.cpp (optional)</a></li>
+      <li><a href="#build-and-convert">Build and convert</a></li>
+      <li><a href="#tests">Tests</a></li>
+      <li><a href="#wsl">WSL2</a></li>
     </ul>
   </aside>
 </div>

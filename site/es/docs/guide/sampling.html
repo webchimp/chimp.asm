@@ -96,8 +96,54 @@
     </nav>
     <article class="prose">
       <h1>Muestreo</h1>
-      <p class="lead">Contenido en preparación.</p>
-      <p data-stub>Esta página se escribe en la tarea de contenido de su sección.</p>
+      <p class="lead">Después de cada forward, el motor elige el siguiente token en el hilo principal: greedy (el de mayor logit) o temperatura + top-p exacto con un generador con semilla. Todo está en <code>moe/sample.asm</code>.</p>
+
+      <h2 id="modes">Valores por modo<a class="anchor" href="#modes" aria-label="Enlace a esta sección">#</a></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Modo</th><th scope="col" class="num">Temperatura</th><th scope="col" class="num">Top-p</th><th scope="col">Cuándo</th></tr></thead>
+          <tbody>
+            <tr><td>Con pensamiento</td><td class="num">0.6</td><td class="num">0.95</td><td><code>-p</code> y <code>--chat</code> por omisión, o después de <code>/think</code></td></tr>
+            <tr><td>Sin pensamiento</td><td class="num">0.7</td><td class="num">0.8</td><td><code>--no-think</code>, o después de <code>/no_think</code></td></tr>
+            <tr><td>Texto crudo</td><td class="num">0</td><td class="num">1</td><td><code>--raw -p</code>: greedy, salvo que se dé <code>--temp</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Los dos primeros son los valores que recomienda Qwen3 para cada modo (la tabla <code>mode_sampling</code> de <code>moe/chat.asm</code>); el de <code>--raw</code> es <code>f_greedy</code> de <code>moe/main.asm</code>. <code>--temp</code> y <code>--top-p</code> reemplazan cada uno por separado, y en el chat <code>/think</code> y <code>/no_think</code> pasan a los valores del modo los que no se dieron en la línea de comandos (<a href="chat.html#commands">comandos del chat</a>).</p>
+
+      <h2 id="greedy">Greedy<a class="anchor" href="#greedy" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Con <code>--temp 0</code> el motor toma siempre el token de mayor logit (<code>argmax_f32</code>): el mismo prompt da siempre la misma salida, la semilla no se usa y no se imprime. <code>sample_logits</code> trata como greedy cualquier temperatura menor que 1e-6 (o NaN) y no toca el generador; el corte mantiene finito <code>logits / temperatura</code>.</p>
+      <p>Como con temperatura 0 no hay sorteo, <code>--seed</code> y <code>--top-p</code> son un error de uso (<a href="cli.html#validation-rules">reglas de validación</a>). Greedy sirve para pruebas y comparaciones: <code>tools/compare.py</code> le pasa <code>--temp 0</code> al motor para compararlo con llama.cpp. Con el pensamiento activado, Qwen lo desaconseja porque tiende a repetirse.</p>
+
+      <h2 id="temperature">Temperatura<a class="anchor" href="#temperature" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Con una temperatura <code>temp</code> mayor que 0, las probabilidades son <code>p = softmax(logits / temp)</code>: el motor multiplica cada logit por <code>1 / temp</code> y aplica <code>softmax_avx2</code> sobre los 151,936 valores. Una temperatura menor que 1 concentra la probabilidad en los tokens más probables; una mayor que 1 la reparte. <code>--temp</code> acepta de 0 a 10.</p>
+
+      <h2 id="top-p">Top-p exacto<a class="anchor" href="#top-p" aria-label="Enlace a esta sección">#</a></h2>
+      <p>En palabras llanas: top-p se queda con los tokens más probables hasta juntar una masa de probabilidad de al menos <code>top_p</code> y sortea entre ellos, cada uno con su probabilidad. El motor lo calcula de forma exacta, sin ordenar el vocabulario y sin atajos como min-p:</p>
+      <ol>
+        <li><strong>Candidatos.</strong> Solo entran los ids con <code>p ≥ (1 − top_p) / (n − 1)</code>, donde <code>n</code> es el tamaño del vocabulario; el núcleo siempre queda dentro. Si <code>top_p</code> es 1, o si el redondeo deja la masa de los candidatos por debajo de <code>top_p</code>, entran todos.</li>
+        <li><strong>Umbral.</strong> <code>T</code> es el mayor valor de probabilidad cuya masa (la suma de los candidatos con <code>p ≥ T</code>, en double y en orden de id) sigue siendo ≥ <code>top_p</code>. Se busca por bisección sobre los patrones de bits de los floats no negativos, que se ordenan igual que sus valores. Con <code>top_p</code> = 1, <code>T</code> = 0.</li>
+        <li><strong>Sorteo.</strong> <code>u</code> = <code>rng_next_f64</code>, en [0, 1). Se recorren los ids con <code>p ≥ T</code> en orden de id y se elige el primero cuya suma acumulada pase de <code>u · masa(T)</code> (el último, si ninguno).</li>
+      </ol>
+      <p>El núcleo es <code>{i : p_i ≥ T}</code>, así que se conservan todos los ids empatados con la menor probabilidad que entra, aunque un prefijo más corto de un orden estable ya alcanzara <code>top_p</code>. Es una definición más fina que la del spec del motor ("el menor conjunto de los tokens más probables con masa ≥ p"): con empates, el conjunto no depende de cómo se ordenen.</p>
+      <p>Para ir rápido sin cambiar el resultado, la bisección solo recorre el intervalo entre el menor y el mayor candidato, y cuando todos los candidatos son floats finitos ≥ 2<sup>-29</sup> con suma menor que 2, la suma de cualquier subconjunto es un múltiplo exacto de 2<sup>-52</sup>, así que la masa se suma de 16 en 16 en cualquier orden sin redondeo. El resultado es el mismo bit por bit.</p>
+
+      <h2 id="seed">La semilla<a class="anchor" href="#seed" aria-label="Enlace a esta sección">#</a></h2>
+      <ul>
+        <li>Sin <code>--seed</code>, la semilla sale del reloj y queda en 1..9,999,999, para que <code>--seed</code> la pueda repetir. <code>--seed N</code> acepta de 1 a 7 dígitos.</li>
+        <li>El motor imprime <code>semilla=N</code> en la salida de errores solo si la temperatura es mayor que 0.</li>
+        <li>El estado del generador se inicializa con splitmix64 de la semilla y nunca vale 0 (<code>rng_seed</code>).</li>
+        <li>El generador es xorshift64* (desplazamientos 12, 25 y 27) con multiplicador <code>0x2545F4914F6CDD1D</code>; de cada producto toma los 53 bits altos, que dan un double en [0, 1) (<code>rng_next_f64</code>).</li>
+      </ul>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> -p <span class="s">"Explica la caché de un CPU."</span>             <span class="c"># imprime semilla=N</span>
+<span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> -p <span class="s">"Explica la caché de un CPU."</span> --seed <span class="n">42</span>   <span class="c"># siempre igual</span></code></pre>
+      </figure>
+      <p>Con la misma semilla, el mismo prompt y las mismas opciones de muestreo, la salida se repite. En el chat la semilla se fija una sola vez al arrancar y el generador sigue su secuencia de un turno al siguiente (<code>/clear</code> no lo reinicia): para repetir una conversación hay que mandar los mismos mensajes en el mismo orden.</p>
+
+      <h2 id="determinism">Mismo resultado con cualquier número de hilos<a class="anchor" href="#determinism" aria-label="Enlace a esta sección">#</a></h2>
+      <p>El muestreo corre en el hilo principal, después del forward. Dentro del forward, cada fila de cada matriz (o cada cabeza de atención) la calcula un solo hilo con el mismo kernel y el mismo orden de suma: al hilo <code>tid</code> de <code>N</code> le toca el tramo <code>[ceil(tid·R/N), ceil((tid+1)·R/N))</code> de las <code>R</code> filas de cada trabajo. Como el resultado de cada fila no depende de qué hilo la calcula, la misma semilla da la misma salida byte a byte con cualquier <code>-t</code>; el número de hilos solo cambia la velocidad. El reparto completo está en <a href="../architecture/threads.html#determinism">Hilos deterministas</a>.</p>
     </article>
     <nav class="pager" aria-label="Anterior y siguiente">
       <a class="prev" rel="prev" href="../guide/chat.html"><span>Anterior</span>Chat y pensamiento</a>
@@ -108,6 +154,12 @@
   <aside class="toc" aria-label="En esta página">
     <p class="toc-title">En esta página</p>
     <ul>
+      <li><a href="#modes">Valores por modo</a></li>
+      <li><a href="#greedy">Greedy</a></li>
+      <li><a href="#temperature">Temperatura</a></li>
+      <li><a href="#top-p">Top-p exacto</a></li>
+      <li><a href="#seed">La semilla</a></li>
+      <li><a href="#determinism">Mismo resultado con cualquier número de hilos</a></li>
     </ul>
   </aside>
 </div>

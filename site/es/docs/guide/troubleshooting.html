@@ -96,8 +96,68 @@
     </nav>
     <article class="prose">
       <h1>Problemas comunes</h1>
-      <p class="lead">Contenido en preparación.</p>
-      <p data-stub>Esta página se escribe en la tarea de contenido de su sección.</p>
+      <p class="lead">Cada sección parte de un mensaje del motor o de un síntoma y explica la causa y la solución. Los mensajes salen en la salida de errores; la tabla completa de códigos está en <a href="cli.html#exit-codes">Línea de comandos</a>.</p>
+
+      <h2 id="cpu">El CPU no tiene AVX2<a class="anchor" href="#cpu" aria-label="Enlace a esta sección">#</a></h2>
+      <figure class="code-block">
+        <figcaption>stderr · código 2</figcaption>
+        <pre><code><span class="o">error: este CPU no tiene AVX2 + FMA + F16C + POPCNT</span></code></pre>
+      </figure>
+      <p><strong>Causa.</strong> Es lo primero que revisa el motor, antes de leer los argumentos. <code>cpu_check</code> pide con <code>cpuid</code> FMA, POPCNT, OSXSAVE, AVX y F16C, revisa con <code>xgetbv</code> que el sistema operativo tenga habilitado el estado de los registros XMM y YMM, y luego busca AVX2. Si falta cualquiera, sale con código 2.</p>
+      <p><strong>Solución.</strong> No hay una versión sin AVX2: los kernels están escritos con esas instrucciones. En una máquina virtual, el hipervisor tiene que exponerlas al sistema invitado. Para ver qué banderas reporta Linux:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">grep</span> -o -w <span class="s">'avx2\|fma\|f16c\|popcnt'</span> /proc/cpuinfo | <span class="k">sort</span> -u</code></pre>
+      </figure>
+
+      <h2 id="model-file">El archivo del modelo<a class="anchor" href="#model-file" aria-label="Enlace a esta sección">#</a></h2>
+      <figure class="code-block">
+        <figcaption>stderr</figcaption>
+        <pre><code><span class="o">error: no se pudo abrir RUTA                                     </span><span class="c"># código 3</span>
+<span class="o">error: no es un .asmbin v3 válido o está truncado: RUTA          </span><span class="c"># código 4</span></code></pre>
+      </figure>
+      <p><strong>Código 3.</strong> La ruta de <code>-m</code> no existe o no se puede leer. Si se usa <code>$ASMBIN</code>, revisar que se haya cargado <code>tools/env.sh</code> en esa terminal y que el archivo exista (<code>ls -l "$ASMBIN"</code>).</p>
+      <p><strong>Código 4.</strong> El archivo no es un <code>.asmbin</code> v3 (por ejemplo, el GGUF pasado directo a <code>-m</code>), el tamaño no coincide con el <code>file_size</code> del encabezado (una copia incompleta) o algo de su contenido no es coherente. El cargador revisa todo antes de recorrer un tensor: dimensiones y límites, los arreglos del tokenizador y la tabla de merges, y de cada tensor su alineación, su tipo, sus bytes por fila y que quepa completo dentro del archivo.</p>
+      <p><strong>Solución.</strong> Volver a convertir con <code>tools/export_gguf.py</code> (<a href="install.html#build-and-convert">Compilar y convertir</a>). El conversor nunca deja un archivo a medias: escribe <code>ARCHIVO.tmp</code>, lo renombra al terminar y, si algo falla, lo borra (<a href="../format/converter.html#atomic-write">escritura atómica</a>). Si la conversión falla, el GGUF puede ser otro: el que se validó pesa 18,556,686,912 bytes (<a href="install.html#model">El modelo</a>).</p>
+
+      <h2 id="memory">Memoria<a class="anchor" href="#memory" aria-label="Enlace a esta sección">#</a></h2>
+      <figure class="code-block">
+        <figcaption>stderr · código 5</figcaption>
+        <pre><code><span class="o">error: falló mmap (¿falta memoria? revisa .wslconfig): RUTA
+error: no hay memoria para el contexto pedido; prueba con un --ctx menor</span></code></pre>
+      </figure>
+      <p><strong>Causa.</strong> El motor necesita unos 20&nbsp;GB libres: los 18.6&nbsp;GB del modelo, que viven en la page cache, más la caché KV, de 196,608 bytes por token (48 · 2 · 512 · 4 B), es decir, 1.5&nbsp;GiB con 8,192 tokens. El primer mensaje sale cuando no se puede mapear o pre-cargar el modelo; el segundo, cuando no se puede reservar la arena de las activaciones y la caché KV para el <code>--ctx</code> pedido.</p>
+      <p><strong>Solución.</strong> Liberar memoria o bajar <code>--ctx</code>. En WSL, subir <code>memory=</code> en <code>.wslconfig</code> (así se midió: <code>memory=40GB</code>) y reiniciar con <code>wsl --shutdown</code> (<a href="install.html#wsl">WSL2</a>).</p>
+      <div class="callout warn">
+        <p>Si el modelo no cabe en la page cache no hay mensaje de error, pero cada token vuelve a leer pesos del disco y la generación se vuelve muy lenta. Lo mismo pasa, en menor medida, con el modelo en <code>/mnt/c</code> o <code>/mnt/d</code>: <code>mmap</code> sobre esas rutas es lento.</p>
+      </div>
+      <p>La pre-carga usa <code>madvise(MADV_POPULATE_READ)</code>; en kernels anteriores a 5.14, que no lo tienen, cae a <code>MADV_WILLNEED</code>, que solo es una sugerencia al kernel.</p>
+
+      <h2 id="threads">Más hilos que CPUs<a class="anchor" href="#threads" aria-label="Enlace a esta sección">#</a></h2>
+      <figure class="code-block">
+        <figcaption>stderr</figcaption>
+        <pre><code><span class="o">aviso: -t N pasa de los C CPUs disponibles; se usan C hilos
+aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
+      </figure>
+      <p>No es un error: el motor sigue con el menor de los dos. Los CPUs que cuenta son los de la máscara de afinidad del proceso (<code>sched_getaffinity</code>), así que <code>taskset</code> y los <code>processors=</code> de <code>.wslconfig</code> también lo limitan. Sin <code>-t</code> usa 8, la mejor media de la medición M4 (13.09 ± 0.04 tok/s) y uno por núcleo físico del Ryzen 7 5700G; con 12 hilos fue más lento (<a href="../validation/benchmarks.html#m4">benchmarks de M4</a>).</p>
+
+      <h2 id="context">El prompt no cabe en el contexto<a class="anchor" href="#context" aria-label="Enlace a esta sección">#</a></h2>
+      <figure class="code-block">
+        <figcaption>stderr</figcaption>
+        <pre><code><span class="o">error: el prompt no cabe en el contexto; usa un --ctx mayor           </span><span class="c"># código 1</span>
+<span class="o">aviso: se llenó el contexto (N tokens); se detiene la generación      </span><span class="c"># código 0</span></code></pre>
+      </figure>
+      <p>Con <code>-p</code>, el primero sale antes de generar nada si el prompt, ya con la plantilla, tiene más tokens que el contexto. El segundo sale cuando la respuesta llega al final del contexto: lo impreso hasta ahí se conserva. En los dos casos, la solución es un <code>--ctx</code> mayor (hasta 1,048,576; cada token cuesta 196,608 bytes de caché). En el chat, los avisos son otros y no cierran el programa: ver <a href="chat.html#full-context">Cuando se llena el contexto</a>.</p>
+
+      <h2 id="ctrl-c">Ctrl-C<a class="anchor" href="#ctrl-c" aria-label="Enlace a esta sección">#</a></h2>
+      <p>No hay manejador de SIGINT: Ctrl-C termina el programa completo. En el chat no corta solo la respuesta en curso; se pierde la conversación. Para salir del chat, <code>/exit</code> o Ctrl-D; para que las respuestas no se alarguen, <code>-n N</code>.</p>
+
+      <h2 id="long-prompts">Prompts muy largos<a class="anchor" href="#long-prompts" aria-label="Enlace a esta sección">#</a></h2>
+      <p>No hay prefill por lotes: el prompt se procesa token por token, con un forward por token, así que el primer token tarda más que en llama.cpp y el tiempo crece con el largo del prompt. Antes de eso, el BPE es cuadrático en el largo de cada fragmento del pre-tokenizador: 64&nbsp;KB de una sola palabra tardan unos segundos y 64&nbsp;KB de bytes basura (UTF-8 inválido), decenas de segundos. Un prompt o mensaje puede tener hasta 65,536 bytes. Más detalle en <a href="../format/tokenizer.html#limits">Tokenizador</a>.</p>
+
+      <h2 id="tokenization">Tokenización distinta a la de llama.cpp<a class="anchor" href="#tokenization" aria-label="Enlace a esta sección">#</a></h2>
+      <p><code>&lt;think&gt;</code>, <code>&lt;/think&gt;</code>, <code>&lt;tool_call&gt;</code> y los tokens de control (<code>&lt;|im_start|&gt;</code>, <code>&lt;|im_end|&gt;</code>…) escritos en el prompt o en un mensaje se tokenizan como texto. llama.cpp trata los definidos por el usuario (<code>&lt;think&gt;</code>, <code>&lt;tool_call&gt;</code>…) como un solo token, así que en esos textos la tokenización difiere de la suya. Además, <code>llama-tokenize</code> por omisión también junta los de control (<code>&lt;|im_start|&gt;</code> → 151644); solo coincide con asm-moe usando <code>--no-parse-special</code>, que es lo que usa <code>tools/compare.py</code>.</p>
+      <p>Por lo mismo, <code>--raw</code> no interpreta plantillas escritas a mano: un <code>&lt;|im_start|&gt;user …</code> en el texto son bytes, no la plantilla de chat. Para usar la plantilla, <code>-p</code> sin <code>--raw</code>. Las clases Unicode del pre-tokenizador son las de Unicode 14.0: un code point asignado después cuenta como "otro". Ver <a href="../format/tokenizer.html#special-tokens">tokens especiales</a>.</p>
     </article>
     <nav class="pager" aria-label="Anterior y siguiente">
       <a class="prev" rel="prev" href="../guide/sampling.html"><span>Anterior</span>Muestreo</a>
@@ -108,6 +168,14 @@
   <aside class="toc" aria-label="En esta página">
     <p class="toc-title">En esta página</p>
     <ul>
+      <li><a href="#cpu">El CPU no tiene AVX2</a></li>
+      <li><a href="#model-file">El archivo del modelo</a></li>
+      <li><a href="#memory">Memoria</a></li>
+      <li><a href="#threads">Más hilos que CPUs</a></li>
+      <li><a href="#context">El prompt no cabe en el contexto</a></li>
+      <li><a href="#ctrl-c">Ctrl-C</a></li>
+      <li><a href="#long-prompts">Prompts muy largos</a></li>
+      <li><a href="#tokenization">Tokenización distinta a la de llama.cpp</a></li>
     </ul>
   </aside>
 </div>

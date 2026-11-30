@@ -96,8 +96,54 @@
     </nav>
     <article class="prose">
       <h1>Sampling</h1>
-      <p class="lead">Content in progress.</p>
-      <p data-stub>This page is written in its section's content task.</p>
+      <p class="lead">After every forward pass, the engine picks the next token on the main thread: greedy (the highest logit) or temperature + exact top-p with a seeded generator. It all lives in <code>moe/sample.asm</code>.</p>
+
+      <h2 id="modes">Per-mode values<a class="anchor" href="#modes" aria-label="Link to this section">#</a></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Mode</th><th scope="col" class="num">Temperature</th><th scope="col" class="num">Top-p</th><th scope="col">When</th></tr></thead>
+          <tbody>
+            <tr><td>Thinking</td><td class="num">0.6</td><td class="num">0.95</td><td><code>-p</code> and <code>--chat</code> by default, or after <code>/think</code></td></tr>
+            <tr><td>No thinking</td><td class="num">0.7</td><td class="num">0.8</td><td><code>--no-think</code>, or after <code>/no_think</code></td></tr>
+            <tr><td>Raw text</td><td class="num">0</td><td class="num">1</td><td><code>--raw -p</code>: greedy unless <code>--temp</code> is given</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The first two are the values Qwen3 recommends for each mode (the <code>mode_sampling</code> table in <code>moe/chat.asm</code>); the <code>--raw</code> one is <code>f_greedy</code> in <code>moe/main.asm</code>. <code>--temp</code> and <code>--top-p</code> each override their own value, and in the chat <code>/think</code> and <code>/no_think</code> switch whichever was not given on the command line to the mode's value (<a href="chat.html#commands">chat commands</a>).</p>
+
+      <h2 id="greedy">Greedy<a class="anchor" href="#greedy" aria-label="Link to this section">#</a></h2>
+      <p>With <code>--temp 0</code> the engine always takes the token with the highest logit (<code>argmax_f32</code>): the same prompt always gives the same output, and the seed is neither used nor printed. <code>sample_logits</code> treats any temperature below 1e-6 (or NaN) as greedy and leaves the generator alone; the cut keeps <code>logits / temperature</code> finite.</p>
+      <p>Since there is no draw at temperature 0, <code>--seed</code> and <code>--top-p</code> are usage errors (<a href="cli.html#validation-rules">validation rules</a>). Greedy is for tests and comparisons: <code>tools/compare.py</code> passes <code>--temp 0</code> to the engine to compare it with llama.cpp. With thinking on, Qwen advises against it because it tends to repeat itself.</p>
+
+      <h2 id="temperature">Temperature<a class="anchor" href="#temperature" aria-label="Link to this section">#</a></h2>
+      <p>With a temperature <code>temp</code> above 0, the probabilities are <code>p = softmax(logits / temp)</code>: the engine multiplies every logit by <code>1 / temp</code> and runs <code>softmax_avx2</code> over the 151,936 values. A temperature below 1 concentrates probability on the likeliest tokens; above 1 it spreads it out. <code>--temp</code> accepts 0 to 10.</p>
+
+      <h2 id="top-p">Exact top-p<a class="anchor" href="#top-p" aria-label="Link to this section">#</a></h2>
+      <p>In plain terms: top-p keeps the most probable tokens until they add up to a probability mass of at least <code>top_p</code>, then draws among them, each with its own probability. The engine computes it exactly, without sorting the vocabulary and without shortcuts such as min-p:</p>
+      <ol>
+        <li><strong>Candidates.</strong> Only ids with <code>p ≥ (1 − top_p) / (n − 1)</code> qualify, where <code>n</code> is the vocabulary size; the nucleus is always inside. If <code>top_p</code> is 1, or rounding leaves the candidates' mass below <code>top_p</code>, every id qualifies.</li>
+        <li><strong>Threshold.</strong> <code>T</code> is the largest probability value whose mass (the sum of the candidates with <code>p ≥ T</code>, in double precision and in id order) is still ≥ <code>top_p</code>. It is found by bisection over the bit patterns of non-negative floats, which sort like their values. With <code>top_p</code> = 1, <code>T</code> = 0.</li>
+        <li><strong>Draw.</strong> <code>u</code> = <code>rng_next_f64</code>, in [0, 1). The ids with <code>p ≥ T</code> are walked in id order and the first one whose running sum exceeds <code>u · mass(T)</code> is picked (the last one if none does).</li>
+      </ol>
+      <p>The nucleus is <code>{i : p_i ≥ T}</code>, so every id tied with the smallest kept probability stays in, even when a shorter prefix of a stable sort would already reach <code>top_p</code>. That is a finer definition than the engine spec's ("the smallest set of the most probable tokens with mass ≥ p"): with ties, the set does not depend on how they are ordered.</p>
+      <p>To go fast without changing the result, the bisection only covers the range between the smallest and the largest candidate, and when every candidate is a finite float ≥ 2<sup>-29</sup> and their total is below 2, the sum of any subset is an exact multiple of 2<sup>-52</sup>, so the mass is added 16 at a time in any order with no rounding. The result is the same, bit for bit.</p>
+
+      <h2 id="seed">The seed<a class="anchor" href="#seed" aria-label="Link to this section">#</a></h2>
+      <ul>
+        <li>Without <code>--seed</code>, the seed comes from the clock and lands in 1..9,999,999, so that <code>--seed</code> can repeat it. <code>--seed N</code> takes 1 to 7 digits.</li>
+        <li>The engine prints <code>semilla=N</code> ("seed") on standard error only when the temperature is above 0.</li>
+        <li>The generator state is initialized with splitmix64 of the seed and is never 0 (<code>rng_seed</code>).</li>
+        <li>The generator is xorshift64* (shifts 12, 25 and 27) with multiplier <code>0x2545F4914F6CDD1D</code>; it keeps the top 53 bits of each product, which give a double in [0, 1) (<code>rng_next_f64</code>).</li>
+      </ul>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> -p <span class="s">"Explain a CPU cache."</span>             <span class="c"># prints semilla=N</span>
+<span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> -p <span class="s">"Explain a CPU cache."</span> --seed <span class="n">42</span>   <span class="c"># same every time</span></code></pre>
+      </figure>
+      <p>With the same seed, the same prompt and the same sampling options, the output repeats. In the chat the seed is set once at startup and the generator keeps its sequence from one turn to the next (<code>/clear</code> does not reset it): to repeat a conversation, send the same messages in the same order.</p>
+
+      <h2 id="determinism">Same output with any thread count<a class="anchor" href="#determinism" aria-label="Link to this section">#</a></h2>
+      <p>Sampling runs on the main thread, after the forward pass. Inside the forward pass, every row of every matrix (or every attention head) is computed by a single thread with the same kernel and the same summation order: thread <code>tid</code> of <code>N</code> gets the slice <code>[ceil(tid·R/N), ceil((tid+1)·R/N))</code> of the <code>R</code> rows of each job. Since no row's result depends on which thread computed it, the same seed gives byte-identical output with any <code>-t</code>; the thread count only changes the speed. The full split is in <a href="../architecture/threads.html#determinism">Deterministic threads</a>.</p>
     </article>
     <nav class="pager" aria-label="Previous and next">
       <a class="prev" rel="prev" href="../guide/chat.html"><span>Previous</span>Chat and thinking</a>
@@ -108,6 +154,12 @@
   <aside class="toc" aria-label="On this page">
     <p class="toc-title">On this page</p>
     <ul>
+      <li><a href="#modes">Per-mode values</a></li>
+      <li><a href="#greedy">Greedy</a></li>
+      <li><a href="#temperature">Temperature</a></li>
+      <li><a href="#top-p">Exact top-p</a></li>
+      <li><a href="#seed">The seed</a></li>
+      <li><a href="#determinism">Same output with any thread count</a></li>
     </ul>
   </aside>
 </div>

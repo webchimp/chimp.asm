@@ -96,8 +96,73 @@
     </nav>
     <article class="prose">
       <h1>Troubleshooting</h1>
-      <p class="lead">Content in progress.</p>
-      <p data-stub>This page is written in its section's content task.</p>
+      <p class="lead">Each section starts from an engine message or a symptom and explains the cause and the fix. Messages go to standard error and are in Spanish, with a translation next to them; the full table of exit codes is in <a href="cli.html#exit-codes">Command line</a>.</p>
+
+      <h2 id="cpu">The CPU lacks AVX2<a class="anchor" href="#cpu" aria-label="Link to this section">#</a></h2>
+      <figure class="code-block">
+        <figcaption>stderr · code 2</figcaption>
+        <pre><code><span class="o">error: este CPU no tiene AVX2 + FMA + F16C + POPCNT</span></code></pre>
+      </figure>
+      <p>"This CPU does not have AVX2 + FMA + F16C + POPCNT."</p>
+      <p><strong>Cause.</strong> It is the first thing the engine checks, before reading the arguments. <code>cpu_check</code> asks <code>cpuid</code> for FMA, POPCNT, OSXSAVE, AVX and F16C, uses <code>xgetbv</code> to confirm the operating system has enabled the XMM and YMM register state, and then looks for AVX2. If anything is missing, it exits with code 2.</p>
+      <p><strong>Fix.</strong> There is no build without AVX2: the kernels are written with those instructions. In a virtual machine, the hypervisor has to expose them to the guest. To see which flags Linux reports:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">grep</span> -o -w <span class="s">'avx2\|fma\|f16c\|popcnt'</span> /proc/cpuinfo | <span class="k">sort</span> -u</code></pre>
+      </figure>
+
+      <h2 id="model-file">The model file<a class="anchor" href="#model-file" aria-label="Link to this section">#</a></h2>
+      <figure class="code-block">
+        <figcaption>stderr</figcaption>
+        <pre><code><span class="o">error: no se pudo abrir RUTA                                     </span><span class="c"># code 3</span>
+<span class="o">error: no es un .asmbin v3 válido o está truncado: RUTA          </span><span class="c"># code 4</span></code></pre>
+      </figure>
+      <p>"Could not open PATH" and "not a valid .asmbin v3, or truncated: PATH".</p>
+      <p><strong>Code 3.</strong> The <code>-m</code> path does not exist or cannot be read. If you use <code>$ASMBIN</code>, check that <code>tools/env.sh</code> was loaded in that terminal and that the file exists (<code>ls -l "$ASMBIN"</code>).</p>
+      <p><strong>Code 4.</strong> The file is not an <code>.asmbin</code> v3 (for example, the GGUF passed straight to <code>-m</code>), its size does not match the header's <code>file_size</code> (an incomplete copy), or something in it is inconsistent. The loader checks everything before it walks a single tensor: dimensions and limits, the tokenizer arrays and the merge table, and for every tensor its alignment, type, bytes per row and that it fits entirely inside the file.</p>
+      <p><strong>Fix.</strong> Convert again with <code>tools/export_gguf.py</code> (<a href="install.html#build-and-convert">Build and convert</a>). The converter never leaves a half-written file: it writes <code>FILE.tmp</code>, renames it when done and deletes it if anything fails (<a href="../format/converter.html#atomic-write">atomic write</a>). If the conversion fails, the GGUF may be a different one: the validated one is 18,556,686,912 bytes (<a href="install.html#model">The model</a>).</p>
+
+      <h2 id="memory">Memory<a class="anchor" href="#memory" aria-label="Link to this section">#</a></h2>
+      <figure class="code-block">
+        <figcaption>stderr · code 5</figcaption>
+        <pre><code><span class="o">error: falló mmap (¿falta memoria? revisa .wslconfig): RUTA
+error: no hay memoria para el contexto pedido; prueba con un --ctx menor</span></code></pre>
+      </figure>
+      <p>"mmap failed (out of memory? check .wslconfig): PATH" and "not enough memory for the requested context; try a smaller --ctx".</p>
+      <p><strong>Cause.</strong> The engine needs about 20&nbsp;GB free: the 18.6&nbsp;GB of the model, which live in the page cache, plus the KV cache at 196,608 bytes per token (48 · 2 · 512 · 4 B), that is, 1.5&nbsp;GiB for 8,192 tokens. The first message appears when the model cannot be mapped or pre-faulted; the second, when the arena for the activations and the KV cache cannot be allocated for the requested <code>--ctx</code>.</p>
+      <p><strong>Fix.</strong> Free some memory or lower <code>--ctx</code>. On WSL, raise <code>memory=</code> in <code>.wslconfig</code> (the measurements used <code>memory=40GB</code>) and restart with <code>wsl --shutdown</code> (<a href="install.html#wsl">WSL2</a>).</p>
+      <div class="callout warn">
+        <p>If the model does not fit in the page cache there is no error message, but every token reads weights from disk again and generation becomes very slow. Something similar, to a lesser degree, happens with the model on <code>/mnt/c</code> or <code>/mnt/d</code>: <code>mmap</code> over those paths is slow.</p>
+      </div>
+      <p>Pre-faulting uses <code>madvise(MADV_POPULATE_READ)</code>; on kernels older than 5.14, which lack it, it falls back to <code>MADV_WILLNEED</code>, which is only a hint to the kernel.</p>
+
+      <h2 id="threads">More threads than CPUs<a class="anchor" href="#threads" aria-label="Link to this section">#</a></h2>
+      <figure class="code-block">
+        <figcaption>stderr</figcaption>
+        <pre><code><span class="o">aviso: -t N pasa de los C CPUs disponibles; se usan C hilos
+aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
+      </figure>
+      <p>"Warning: -t N exceeds the C available CPUs; using C threads" and "warning: -t N exceeds the maximum of 64 threads; using 64 threads".</p>
+      <p>It is not an error: the engine carries on with the smaller of the two. The CPUs it counts are those in the process affinity mask (<code>sched_getaffinity</code>), so <code>taskset</code> and <code>processors=</code> in <code>.wslconfig</code> limit it too. Without <code>-t</code> it uses 8, the best mean in the M4 measurement (13.09 ± 0.04 tok/s) and one per physical core of the Ryzen 7 5700G; with 12 threads it was slower (<a href="../validation/benchmarks.html#m4">M4 benchmarks</a>).</p>
+
+      <h2 id="context">The prompt does not fit<a class="anchor" href="#context" aria-label="Link to this section">#</a></h2>
+      <figure class="code-block">
+        <figcaption>stderr</figcaption>
+        <pre><code><span class="o">error: el prompt no cabe en el contexto; usa un --ctx mayor           </span><span class="c"># code 1</span>
+<span class="o">aviso: se llenó el contexto (N tokens); se detiene la generación      </span><span class="c"># code 0</span></code></pre>
+      </figure>
+      <p>"The prompt does not fit in the context; use a larger --ctx" and "warning: the context is full (N tokens); stopping generation".</p>
+      <p>With <code>-p</code>, the first one appears before anything is generated, when the prompt, template included, has more tokens than the context. The second appears when the answer reaches the end of the context; what was printed so far stays. Either way, the fix is a larger <code>--ctx</code> (up to 1,048,576; each token costs 196,608 bytes of cache). In the chat the notices are different and do not end the program: see <a href="chat.html#full-context">When the context fills up</a>.</p>
+
+      <h2 id="ctrl-c">Ctrl-C<a class="anchor" href="#ctrl-c" aria-label="Link to this section">#</a></h2>
+      <p>There is no SIGINT handler: Ctrl-C ends the whole program. In the chat it does not just cut the current answer; the conversation is lost. To leave the chat, use <code>/exit</code> or Ctrl-D; to keep answers short, <code>-n N</code>.</p>
+
+      <h2 id="long-prompts">Very long prompts<a class="anchor" href="#long-prompts" aria-label="Link to this section">#</a></h2>
+      <p>There is no batched prefill: the prompt is processed one token at a time, one forward pass per token, so the first token takes longer than in llama.cpp and the wait grows with the prompt. Before that, BPE is quadratic in the length of each pre-tokenizer chunk: 64&nbsp;KB of a single word takes a few seconds, and 64&nbsp;KB of garbage bytes (invalid UTF-8), tens of seconds. A prompt or message can be up to 65,536 bytes. More in <a href="../format/tokenizer.html#limits">Tokenizer</a>.</p>
+
+      <h2 id="tokenization">Tokenization that differs from llama.cpp<a class="anchor" href="#tokenization" aria-label="Link to this section">#</a></h2>
+      <p><code>&lt;think&gt;</code>, <code>&lt;/think&gt;</code>, <code>&lt;tool_call&gt;</code> and the control tokens (<code>&lt;|im_start|&gt;</code>, <code>&lt;|im_end|&gt;</code>…) typed into a prompt or a message are tokenized as text. llama.cpp treats the user-defined ones (<code>&lt;think&gt;</code>, <code>&lt;tool_call&gt;</code>…) as a single token, so on those texts its tokenization differs. On top of that, <code>llama-tokenize</code> also merges the control tokens by default (<code>&lt;|im_start|&gt;</code> → 151644); it only matches asm-moe with <code>--no-parse-special</code>, which is what <code>tools/compare.py</code> uses.</p>
+      <p>For the same reason, <code>--raw</code> does not interpret hand-written templates: an <code>&lt;|im_start|&gt;user …</code> in the text is just bytes, not the chat template. To get the template, use <code>-p</code> without <code>--raw</code>. The pre-tokenizer's Unicode classes are those of Unicode 14.0: a code point assigned later counts as "other". See <a href="../format/tokenizer.html#special-tokens">special tokens</a>.</p>
     </article>
     <nav class="pager" aria-label="Previous and next">
       <a class="prev" rel="prev" href="../guide/sampling.html"><span>Previous</span>Sampling</a>
@@ -108,6 +173,14 @@
   <aside class="toc" aria-label="On this page">
     <p class="toc-title">On this page</p>
     <ul>
+      <li><a href="#cpu">The CPU lacks AVX2</a></li>
+      <li><a href="#model-file">The model file</a></li>
+      <li><a href="#memory">Memory</a></li>
+      <li><a href="#threads">More threads than CPUs</a></li>
+      <li><a href="#context">The prompt does not fit</a></li>
+      <li><a href="#ctrl-c">Ctrl-C</a></li>
+      <li><a href="#long-prompts">Very long prompts</a></li>
+      <li><a href="#tokenization">Tokenization that differs from llama.cpp</a></li>
     </ul>
   </aside>
 </div>

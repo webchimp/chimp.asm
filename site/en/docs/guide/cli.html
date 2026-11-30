@@ -96,8 +96,192 @@
     </nav>
     <article class="prose">
       <h1>Command line</h1>
-      <p class="lead">Content in progress.</p>
-      <p data-stub>This page is written in its section's content task.</p>
+      <p class="lead"><code>build/asm-moe</code> has three modes: model information, a single answer (<code>-p</code>) and chat (<code>--chat</code>). This page lists every option, its default, the rules it is validated against and the exit codes.</p>
+
+      <h2 id="synopsis">Synopsis<a class="anchor" href="#synopsis" aria-label="Link to this section">#</a></h2>
+      <p>With no arguments, or with one it does not know, the engine prints its usage message on standard error and exits with code 1. The engine's messages are in Spanish:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre><code><span class="p">$ </span>build/asm-moe
+<span class="o">uso: asm-moe -m MODELO.asmbin [--info] [--tokenize TEXTO]
+     asm-moe -m MODELO.asmbin -p TEXTO [--raw] [--no-think] [opciones]
+     asm-moe -m MODELO.asmbin --chat [--no-think] [opciones]
+  -p usa la plantilla de chat de Qwen3 (--raw: el texto tal cual); el pensamiento
+  está activado salvo con --no-think. En --chat: /clear, /think, /no_think, /exit.
+opciones: -n N (tokens por respuesta; sin -n, hasta el EOS o el fin del contexto;
+  --bench: 256)
+  --ctx N (contexto; el del modelo)  -t N (hilos; 8)
+  --temp X (0 = greedy; 0.6, o 0.7 con --no-think; con --raw: 0)
+  --top-p X (0.95, o 0.8 con --no-think)  /think y /no_think cambian a los del
+  modo los que no se dieron  --seed N (sin ella, del reloj; se muestra semilla=N)
+  --dump ARCHIVO  --bench (solo -p)</span></code></pre>
+      </figure>
+      <figure class="code-block">
+        <figcaption>Translation</figcaption>
+        <pre><code><span class="o">usage: asm-moe -m MODEL.asmbin [--info] [--tokenize TEXT]
+       asm-moe -m MODEL.asmbin -p TEXT [--raw] [--no-think] [options]
+       asm-moe -m MODEL.asmbin --chat [--no-think] [options]
+  -p uses the Qwen3 chat template (--raw: the text as is); thinking is
+  on unless --no-think is given. In --chat: /clear, /think, /no_think, /exit.
+options: -n N (tokens per answer; without -n, until EOS or the end of the context;
+  --bench: 256)
+  --ctx N (context; the model's)  -t N (threads; 8)
+  --temp X (0 = greedy; 0.6, or 0.7 with --no-think; with --raw: 0)
+  --top-p X (0.95, or 0.8 with --no-think)  /think and /no_think set the ones
+  not given to the mode's values  --seed N (without it, from the clock;
+  semilla=N is shown)  --dump FILE  --bench (-p only)</span></code></pre>
+      </figure>
+      <p>Options can come in any order. If one is repeated, the last one wins.</p>
+
+      <h2 id="options">Options<a class="anchor" href="#options" aria-label="Link to this section">#</a></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Option</th><th scope="col">What it does</th><th scope="col">Default</th></tr></thead>
+          <tbody>
+            <tr><td><code>-m FILE</code></td><td>The <code>.asmbin</code> v3 to load. Required.</td><td>—</td></tr>
+            <tr><td><code>--info</code></td><td>Prints the model's dimensions and the types of its tensors.</td><td>—</td></tr>
+            <tr><td><code>--tokenize TEXT</code></td><td>Prints the token ids of the text, without the chat template.</td><td>—</td></tr>
+            <tr><td><code>-p TEXT</code></td><td>A single answer: applies the Qwen3 chat template to one user message, prints the answer on standard output and stops at EOS or when the context is full.</td><td>—</td></tr>
+            <tr><td><code>--chat</code></td><td>Multi-turn <a href="chat.html">chat</a>: one message per line of standard input.</td><td>—</td></tr>
+            <tr><td><code>--raw</code></td><td>With <code>-p</code>, sends the text as is, without the template.</td><td>—</td></tr>
+            <tr><td><code>--no-think</code></td><td>Appends the template's empty <code>&lt;think&gt;</code> block.</td><td>thinking on</td></tr>
+            <tr><td><code>-n N</code></td><td>Tokens per answer, at most.</td><td>no limit; <code>--bench</code>: 256</td></tr>
+            <tr><td><code>--ctx N</code></td><td>Context tokens (KV cache).</td><td>the <code>.asmbin</code>'s (8,192)</td></tr>
+            <tr><td><code>-t N</code></td><td>Threads; above the available CPUs or 64, the smaller of the two is used, with a notice.</td><td>8 (or the CPU count, if lower)</td></tr>
+            <tr><td><code>--temp X</code></td><td>Temperature, 0 to 10; 0 = greedy.</td><td>0.6; 0.7 with <code>--no-think</code>; <code>--raw</code>: 0</td></tr>
+            <tr><td><code>--top-p X</code></td><td>Nucleus mass, in (0, 1].</td><td>0.95; 0.8 with <code>--no-think</code>; <code>--raw</code>: 1</td></tr>
+            <tr><td><code>--seed N</code></td><td>Sampling seed.</td><td>the clock (prints <code>semilla=N</code>)</td></tr>
+            <tr><td><code>--dump FILE</code></td><td>Per-layer vectors for <a href="../validation/levels.html#level-2">level 2</a>.</td><td>—</td></tr>
+            <tr><td><code>--bench</code></td><td><code>-p</code> without stopping at EOS; generation tok/s on standard error.</td><td>—</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="c"># thinks, then answers</span>
+<span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> -p <span class="s">"What is the capital of Australia?"</span>
+<span class="c"># no thinking block</span>
+<span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> -p <span class="s">"Write a haiku about the sea."</span> --no-think
+<span class="c"># repeats a sampled output</span>
+<span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> -p <span class="s">"Explain a CPU cache."</span> --seed <span class="n">42</span>
+<span class="c"># greedy</span>
+<span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> -p <span class="s">"What is 17 * 23?"</span> --temp <span class="n">0</span>
+<span class="c"># raw text, greedy</span>
+<span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> --raw -p <span class="s">"The capital of France is"</span></code></pre>
+      </figure>
+
+      <h2 id="defaults">Defaults<a class="anchor" href="#defaults" aria-label="Link to this section">#</a></h2>
+      <p>Once the arguments are checked, <code>resolve_defaults</code> (<code>moe/main.asm</code>) fills in whatever was not given:</p>
+      <ul>
+        <li><strong>Threads.</strong> Without <code>-t</code>, 8 (<code>DEFAULT_THREADS</code>, one per physical core of the CPU it was measured on). The cap is the smaller of the CPUs in the process affinity mask (<code>sched_getaffinity</code>) and 64 (<code>MAX_THREADS</code>); if the mask cannot be read, the cap is 64. If the default 8 is above the cap, the cap is used silently; if <code>-t</code> is above it, a notice goes to standard error and the cap is used as well:
+          <figure class="code-block">
+            <figcaption>stderr</figcaption>
+            <pre><code><span class="o">aviso: -t N pasa de los C CPUs disponibles; se usan C hilos
+aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
+          </figure>
+          ("warning: -t N exceeds the C available CPUs; using C threads" and "warning: -t N exceeds the maximum of 64 threads; using 64 threads".)
+        </li>
+        <li><strong>Tokens per answer.</strong> Without <code>-n</code>, <code>-p</code> and <code>--chat</code> have no limit (they stop at EOS or when the context is full), like <code>llama-cli -n -1</code>; with <code>--bench</code> it is 256 (<code>DEFAULT_N_BENCH</code>).</li>
+        <li><strong>Temperature and top-p.</strong> With thinking, 0.6 and 0.95; with <code>--no-think</code>, 0.7 and 0.8 (the <code>mode_sampling</code> table in <code>moe/chat.asm</code>, which stores the non-thinking mode first and the thinking mode second); with <code>--raw</code>, 0 and 1 (<code>f_greedy</code>), that is, greedy. Each value is filled in separately: if only <code>--temp</code> is given, top-p is still the mode's. See <a href="sampling.html#modes">Sampling</a>.</li>
+        <li><strong>Context.</strong> Without <code>--ctx</code>, the <code>max_seq_len</code> from the <code>.asmbin</code> header: 8,192 if it was converted without <code>--max-seq-len</code>.</li>
+        <li><strong>Thinking.</strong> On, unless <code>--no-think</code> is given.</li>
+        <li><strong>Seed.</strong> From the clock, in 1..9,999,999, so that <code>--seed</code> can repeat it (<a href="sampling.html#seed">The seed</a>).</li>
+      </ul>
+
+      <h2 id="validation-rules">Validation rules<a class="anchor" href="#validation-rules" aria-label="Link to this section">#</a></h2>
+      <p>Everything is checked before the model is opened, so a usage error never costs an 18.6&nbsp;GB read. Breaking any rule exits with code 1.</p>
+      <ul>
+        <li>An unknown argument, an option without its value or a missing <code>-m</code> prints the <a href="#synopsis">usage message</a>.</li>
+        <li>The values of <code>-n</code>, <code>--ctx</code>, <code>-t</code> and <code>--seed</code> are integers made only of digits, 1 or more and at most 7 digits long (<code>MAX_NUM_DIGITS</code>). <code>--ctx</code> goes up to 1,048,576 (<code>MAX_CTX</code>).</li>
+        <li><code>--temp</code> and <code>--top-p</code> start with a digit and must parse completely as a decimal number. <code>--temp</code> goes from 0 to 10; <code>--top-p</code> is in (0, 1].</li>
+        <li>The <code>-p</code> prompt cannot be empty, and neither it nor the <code>--tokenize</code> text can be longer than 65,536 bytes.</li>
+      </ul>
+      <p>Combinations that make no sense are rejected with their own message:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Case</th><th scope="col">Message and translation</th></tr></thead>
+          <tbody>
+            <tr><td>Generation options without <code>-p</code> or <code>--chat</code></td><td><code>error: -n, --ctx, -t, --dump, --bench, --temp, --top-p, --seed, --raw y --no-think requieren -p o --chat</code><br>"… require -p or --chat"</td></tr>
+            <tr><td><code>--chat</code> with <code>-p</code></td><td><code>error: --chat no se combina con -p (en --chat los mensajes llegan por la entrada estándar)</code><br>"--chat does not combine with -p (in --chat the messages come from standard input)"</td></tr>
+            <tr><td><code>--chat</code> with <code>--bench</code></td><td><code>error: --bench solo se usa con -p</code><br>"--bench is only used with -p"</td></tr>
+            <tr><td><code>--chat</code> with <code>--raw</code></td><td><code>error: --raw solo se usa con -p</code><br>"--raw is only used with -p"</td></tr>
+            <tr><td><code>--raw</code> with <code>--no-think</code></td><td><code>error: --no-think no tiene efecto con --raw (no hay plantilla de chat)</code><br>"--no-think has no effect with --raw (there is no chat template)"</td></tr>
+            <tr><td><code>--top-p</code> or <code>--seed</code> at temperature 0 (<code>--temp 0</code>, or <code>--raw</code> without <code>--temp</code>)</td><td><code>error: --top-p y --seed solo tienen efecto con --temp mayor que 0</code><br>"--top-p and --seed only have an effect with --temp above 0"</td></tr>
+            <tr><td>Empty prompt</td><td><code>error: el prompt está vacío</code><br>"the prompt is empty"</td></tr>
+            <tr><td>Prompt longer than 65,536 bytes</td><td><code>error: el prompt es demasiado largo (máximo 65536 bytes)</code><br>"the prompt is too long (at most 65536 bytes)"</td></tr>
+            <tr><td><code>--tokenize</code> text longer than 65,536 bytes</td><td><code>error: el texto de --tokenize es demasiado largo (máximo 65536 bytes)</code><br>"the --tokenize text is too long (at most 65536 bytes)"</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Two more usage errors (code 1) need the model open, but they still come before the weights are pre-faulted: a prompt that does not fit in the context and a vocabulary without the chat template tokens (<a href="#exit-codes">exit codes</a>).</p>
+
+      <h2 id="exit-codes">Exit codes<a class="anchor" href="#exit-codes" aria-label="Link to this section">#</a></h2>
+      <p>Messages go to standard error; where it says <code>RUTA</code> ("path"), the engine prints the file path. The fixes are in <a href="troubleshooting.html">Troubleshooting</a>.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col" class="num">Code</th><th scope="col">Constant</th><th scope="col">Message or case</th></tr></thead>
+          <tbody>
+            <tr><td class="num">0</td><td>—</td><td>Success: the <code>-p</code> answer, <code>--info</code>, <code>--tokenize</code>, or a chat closed with <code>/exit</code> or Ctrl-D.</td></tr>
+            <tr><td class="num">1</td><td><code>EXIT_USAGE</code></td><td>The usage message and the <a href="#validation-rules">validation rules</a>.</td></tr>
+            <tr><td class="num">1</td><td><code>EXIT_USAGE</code></td><td><code>error: el prompt no cabe en el contexto; usa un --ctx mayor</code><br>"the prompt does not fit in the context; use a larger --ctx"</td></tr>
+            <tr><td class="num">1</td><td><code>EXIT_USAGE</code></td><td><code>error: el vocabulario no tiene los tokens de la plantilla de chat de Qwen3 (&lt;|im_start|&gt;, &lt;|im_end|&gt;, &lt;think&gt;, &lt;/think&gt;); con -p usa --raw</code><br>"the vocabulary lacks the Qwen3 chat template tokens (…); with -p use --raw"</td></tr>
+            <tr><td class="num">2</td><td><code>EXIT_CPU</code></td><td><code>error: este CPU no tiene AVX2 + FMA + F16C + POPCNT</code><br>"this CPU does not have AVX2 + FMA + F16C + POPCNT"</td></tr>
+            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code>error: no se pudo abrir RUTA</code><br>"could not open PATH"</td></tr>
+            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code>error: no se pudo escribir en la salida estándar</code><br>"could not write to standard output"</td></tr>
+            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code>error: no se pudo crear el archivo de --dump: RUTA</code><br>"could not create the --dump file: PATH"</td></tr>
+            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code>error: falló la escritura del archivo de --dump</code><br>"writing the --dump file failed"</td></tr>
+            <tr><td class="num">4</td><td><code>EXIT_HEADER</code></td><td><code>error: no es un .asmbin v3 válido o está truncado: RUTA</code><br>"not a valid .asmbin v3, or truncated: PATH"</td></tr>
+            <tr><td class="num">5</td><td><code>EXIT_MMAP</code></td><td><code>error: falló mmap (¿falta memoria? revisa .wslconfig): RUTA</code><br>"mmap failed (out of memory? check .wslconfig): PATH"</td></tr>
+            <tr><td class="num">5</td><td><code>EXIT_MMAP</code></td><td><code>error: no hay memoria para el contexto pedido; prueba con un --ctx menor</code><br>"not enough memory for the requested context; try a smaller --ctx"</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Notices (<code>aviso: …</code>, "warning") do not change the exit code: <code>-t</code> above the cap or a context that fills up during the answer still exit with 0.</p>
+
+      <h2 id="info-and-tokenize">--info and --tokenize<a class="anchor" href="#info-and-tokenize" aria-label="Link to this section">#</a></h2>
+      <p><code>--info</code> opens the model without pre-faulting it and prints one <code>key=value</code> line per field on standard output, in this order. The values in the third column are those of Qwen3-30B-A3B converted with the default options.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Key</th><th scope="col">Meaning</th><th scope="col">Qwen3-30B-A3B</th></tr></thead>
+          <tbody>
+            <tr><td><code>version=</code></td><td><code>.asmbin</code> format version</td><td><code>3</code></td></tr>
+            <tr><td><code>dim=</code></td><td>hidden size</td><td><code>2048</code></td></tr>
+            <tr><td><code>n_layers=</code></td><td>layers</td><td><code>48</code></td></tr>
+            <tr><td><code>n_heads=</code></td><td>query heads</td><td><code>32</code></td></tr>
+            <tr><td><code>n_kv_heads=</code></td><td>key/value heads</td><td><code>4</code></td></tr>
+            <tr><td><code>head_dim=</code></td><td>size of each head</td><td><code>128</code></td></tr>
+            <tr><td><code>vocab_size=</code></td><td>vocabulary tokens</td><td><code>151936</code></td></tr>
+            <tr><td><code>n_experts=</code></td><td>experts per layer</td><td><code>128</code></td></tr>
+            <tr><td><code>n_experts_used=</code></td><td>active experts per token</td><td><code>8</code></td></tr>
+            <tr><td><code>expert_ff=</code></td><td>intermediate size of each expert</td><td><code>768</code></td></tr>
+            <tr><td><code>max_seq_len=</code></td><td>default context</td><td><code>8192</code></td></tr>
+            <tr><td><code>eos_1=</code></td><td>first end token (<code>&lt;|im_end|&gt;</code>)</td><td><code>151645</code></td></tr>
+            <tr><td><code>eos_2=</code></td><td>second end token (<code>&lt;|endoftext|&gt;</code>)</td><td><code>151643</code></td></tr>
+            <tr><td><code>flags=</code></td><td>bit 1: QK-Norm; bit 2: <code>norm_topk_prob</code></td><td><code>3</code></td></tr>
+            <tr><td><code>token_embd_type=</code></td><td>GGML type of <code>token_embd</code> (12 = Q4_K)</td><td><code>12</code></td></tr>
+            <tr><td><code>output_type=</code></td><td>GGML type of <code>output</code> (14 = Q6_K)</td><td><code>14</code></td></tr>
+            <tr><td><code>file_size=</code></td><td>file size in bytes</td><td>—</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Then comes one line per layer, <code>layer=N types=…</code>, with the GGML type of its 12 tensors separated by commas (0 = F32, 12 = Q4_K, 14 = Q6_K), in this order: <code>attn_norm</code>, <code>attn_q</code>, <code>attn_k</code>, <code>attn_v</code>, <code>attn_q_norm</code>, <code>attn_k_norm</code>, <code>attn_output</code>, <code>ffn_norm</code>, <code>ffn_gate_inp</code>, <code>ffn_gate_exps</code>, <code>ffn_up_exps</code> and <code>ffn_down_exps</code>. The full format is in <a href="../format/asmbin.html">.asmbin v3</a>.</p>
+      <p><code>--tokenize</code> runs the text through the <code>qwen2</code> pre-tokenizer and BPE, without the chat template, and prints the ids separated by commas:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> --tokenize <span class="s">"Hola, mundo"</span>
+<span class="o">tokens=68012,11,28352</span></code></pre>
+      </figure>
+      <p>The text can be up to 65,536 bytes. Special tokens typed by hand (<code>&lt;|im_start|&gt;</code>, <code>&lt;think&gt;</code>…) are tokenized as text (<a href="troubleshooting.html#tokenization">different tokenization</a>). <code>--info</code> and <code>--tokenize</code> can be given together: the information comes first, then the tokens.</p>
+
+      <h2 id="bench-and-dump">--bench and --dump<a class="anchor" href="#bench-and-dump" aria-label="Link to this section">#</a></h2>
+      <p><code>--bench</code> is only used with <code>-p</code>. It does not stop at EOS, generates 256 tokens unless <code>-n</code> is given and, when done, writes one line to standard error:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> --raw -p <span class="s">"The capital of France is"</span> --temp <span class="n">0</span> -t <span class="n">8</span> --bench
+<span class="o">bench: prompt=P forwards=F threads=T ms=M tok_s=X.XX</span></code></pre>
+      </figure>
+      <p><code>P</code> is the number of prompt tokens, <code>F</code> the generation forward passes, <code>T</code> the pool threads, <code>M</code> the milliseconds and <code>tok_s</code> the forward passes per second, with two decimals. The clock runs from the first sample to the last generation forward pass: the prompt prefill does not count. That is how <code>tools/bench_moe.py</code> (with <code>--raw --temp 0</code>) and <code>tools/compare.py --bench</code> use it (<a href="../validation/benchmarks.html#reproduce">reproducing the benchmarks</a>).</p>
+      <p><code>--dump FILE</code> writes, for every forward pass (one token), the residual after attention, the indices and weights of the 8 chosen experts and the residual after the MoE block in every layer, plus the logits for the tokens that compute them. It is the input of <a href="../validation/levels.html#level-2">level 2</a>; the format (a 32-byte header with the magic <code>MOED</code>, version 1) is in <code>tools/moe_dump.py</code>. In the chat, <code>/clear</code> starts the file over. If it cannot be created or written, the engine exits with code 3.</p>
     </article>
     <nav class="pager" aria-label="Previous and next">
       <a class="prev" rel="prev" href="../guide/install.html"><span>Previous</span>Installation</a>
@@ -108,6 +292,13 @@
   <aside class="toc" aria-label="On this page">
     <p class="toc-title">On this page</p>
     <ul>
+      <li><a href="#synopsis">Synopsis</a></li>
+      <li><a href="#options">Options</a></li>
+      <li><a href="#defaults">Defaults</a></li>
+      <li><a href="#validation-rules">Validation rules</a></li>
+      <li><a href="#exit-codes">Exit codes</a></li>
+      <li><a href="#info-and-tokenize">--info and --tokenize</a></li>
+      <li><a href="#bench-and-dump">--bench and --dump</a></li>
     </ul>
   </aside>
 </div>

@@ -96,8 +96,122 @@
     </nav>
     <article class="prose">
       <h1>Chat and thinking</h1>
-      <p class="lead">Content in progress.</p>
-      <p data-stub>This page is written in its section's content task.</p>
+      <p class="lead"><code>--chat</code> keeps a multi-turn conversation on one KV cache: every line you type is a message, and each turn only processes the new tokens.</p>
+
+      <h2 id="start-chat">Starting the chat<a class="anchor" href="#start-chat" aria-label="Link to this section">#</a></h2>
+      <p><code>--chat</code> reads messages from standard input. It combines with <code>--no-think</code>, <code>-n</code>, <code>--ctx</code>, <code>-t</code>, <code>--temp</code>, <code>--top-p</code>, <code>--seed</code> and <code>--dump</code>, but not with <code>-p</code>, <code>--raw</code> or <code>--bench</code> (<a href="cli.html#validation-rules">validation rules</a>).</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> --chat
+<span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> --chat --no-think   <span class="c"># no thinking block</span></code></pre>
+      </figure>
+      <p>On startup the engine writes the seed to standard error (<code>semilla=N</code>, "seed", only when the temperature is above 0) and this banner; then it shows the <code>&gt; </code> prompt and waits for the first message:</p>
+      <figure class="code-block">
+        <figcaption>stderr</figcaption>
+        <pre><code><span class="o">asm-moe --chat: escribe un mensaje y presiona Enter. /clear reinicia la conversación,
+/think y /no_think activan o desactivan el pensamiento, /exit o Ctrl-D salen.</span></code></pre>
+      </figure>
+      <p>In English: "type a message and press Enter. /clear resets the conversation, /think and /no_think turn thinking on or off, /exit or Ctrl-D quit." A real session, without thinking and with 8 threads:</p>
+      <figure class="code-block">
+        <figcaption>real session · seed 7595686</figcaption>
+        <pre><code><span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> --chat --no-think -t <span class="n">8</span>
+<span class="o">semilla=7595686
+asm-moe --chat: escribe un mensaje y presiona Enter. /clear reinicia la conversación,
+/think y /no_think activan o desactivan el pensamiento, /exit o Ctrl-D salen.</span>
+<span class="p">&gt; </span>What is the capital of France?
+The capital of France is **Paris**.
+<span class="p">&gt; </span>And of Italy?
+The capital of Italy is **Rome**.
+<span class="p">&gt; </span>/exit</code></pre>
+      </figure>
+      <p>The model writes Markdown and the engine prints its tokens as they are, so bold text keeps its asterisks.</p>
+
+      <h2 id="commands">Commands<a class="anchor" href="#commands" aria-label="Link to this section">#</a></h2>
+      <p>A command is recognized when it is alone on its line (spaces and tabs at either end are ignored). Empty lines are not sent.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Command</th><th scope="col">What it does</th><th scope="col">Reply (stderr)</th></tr></thead>
+          <tbody>
+            <tr><td><code>/clear</code></td><td>Empties the conversation (the cache goes back to position 0) and keeps the mode and the sampling settings. With <code>--dump</code>, it starts the file over.</td><td><code>(conversación reiniciada)</code><br>"(conversation reset)"</td></tr>
+            <tr><td><code>/think</code></td><td>Turns thinking on for the following turns and sets temperature and top-p to 0.6 and 0.95, except the ones given with <code>--temp</code> or <code>--top-p</code>.</td><td><code>(pensamiento activado; temp 0.60, top-p 0.95)</code><br>"(thinking on; …)"</td></tr>
+            <tr><td><code>/no_think</code></td><td>Turns it off and switches to 0.7 and 0.8, with the same exception.</td><td><code>(pensamiento desactivado; temp 0.70, top-p 0.80)</code><br>"(thinking off; …)"</td></tr>
+            <tr><td><code>/exit</code> or Ctrl-D</td><td>Ends the chat (Ctrl-D is end of input); the program exits with code 0.</td><td>—</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>If the temperature is 0 (for example, with <code>--temp 0</code>), <code>/think</code> and <code>/no_think</code> reply <code>(pensamiento activado; greedy)</code> or <code>(pensamiento desactivado; greedy)</code>. Written inside a message, <code>/think</code> and <code>/no_think</code> are sent as text: they are Qwen3's "soft switches", and the model interprets them.</p>
+      <p>The README example, with the model's answer left out:</p>
+      <figure class="code-block">
+        <figcaption>README · Chat</figcaption>
+        <pre><code><span class="p">$ </span>build/asm-moe -m <span class="v">$M</span> --chat --no-think
+<span class="o">semilla=4821337
+asm-moe --chat: escribe un mensaje y presiona Enter. /clear reinicia la conversación,
+/think y /no_think activan o desactivan el pensamiento, /exit o Ctrl-D salen.</span>
+<span class="p">&gt; </span>Hola, ¿quién eres?
+<span class="c">(the model's answer)</span>
+<span class="p">&gt; </span>/think
+<span class="o">(pensamiento activado; temp 0.60, top-p 0.95)</span>
+<span class="p">&gt; </span>/clear
+<span class="o">(conversación reiniciada)</span>
+<span class="p">&gt; </span>/exit</code></pre>
+      </figure>
+
+      <h2 id="template">The chat template<a class="anchor" href="#template" aria-label="Link to this section">#</a></h2>
+      <p>Every message is wrapped in the Qwen3 chat template (the GGUF's <code>tokenizer.chat_template</code>). The header of <code>moe/chat.asm</code> describes it turn by turn:</p>
+      <figure class="code-block">
+        <figcaption>moe/chat.asm · header (lines 2-6)</figcaption>
+        <pre data-copy><code><span class="c">; chat.asm — Qwen3 chat template (tokenizer.chat_template of the GGUF) and the
+; --chat loop. A turn is
+;   [close the previous answer: pending token unless it is an EOS, &lt;|im_end|&gt;, "\n"]
+;   &lt;|im_start|&gt; "user\n" + message &lt;|im_end|&gt; "\n" &lt;|im_start|&gt; "assistant\n"
+;   [thinking off: &lt;think&gt; "\n\n" &lt;/think&gt; "\n\n"]</span></code></pre>
+      </figure>
+      <p>For the message <code>Hello</code> with <code>--no-think</code>, the first turn is equivalent to this text. With thinking on, it ends at the line break after <code>assistant</code>, without the <code>&lt;think&gt;</code> block.</p>
+      <figure class="code-block">
+        <figcaption>equivalent text · first turn with --no-think</figcaption>
+        <pre><code><span class="f">&lt;|im_start|&gt;</span>user
+Hello<span class="f">&lt;|im_end|&gt;</span>
+<span class="f">&lt;|im_start|&gt;</span>assistant
+<span class="f">&lt;think&gt;</span>
+
+<span class="f">&lt;/think&gt;</span>
+
+</code></pre>
+      </figure>
+      <p>The special tokens (<code>&lt;|im_start|&gt;</code>, <code>&lt;|im_end|&gt;</code>, <code>&lt;think&gt;</code>, <code>&lt;/think&gt;</code>) are not tokenized: they are ids the engine looks up by their bytes in the vocabulary at startup. Every text piece between them goes through <code>tok_encode</code>, as llama.cpp does with the rendered template. If the vocabulary lacks any of those four tokens, the engine exits with code 1 and suggests <code>--raw</code> (<a href="cli.html#exit-codes">exit codes</a>).</p>
+      <p>From the second turn on, the template starts by closing the previous answer: it adds the last printed token (unless it is an EOS), <code>&lt;|im_end|&gt;</code> and a line break. <code>-p</code> uses the same template with a single user message and no system message.</p>
+
+      <h2 id="thinking">Thinking<a class="anchor" href="#thinking" aria-label="Link to this section">#</a></h2>
+      <p>Thinking mode is on by default: the model first reasons between <code>&lt;think&gt;</code> and <code>&lt;/think&gt;</code> and then answers. The engine prints that block exactly as the model generates it; it does not hide or filter it.</p>
+      <p><code>--no-think</code> (or <code>/no_think</code> in the chat) appends the empty block <code>&lt;think&gt;\n\n&lt;/think&gt;\n\n</code> to the template, so the model answers right away. In the chat, the switch applies to the following turns. Each mode has its own temperature and top-p (<a href="sampling.html#modes">per-mode values</a>). Qwen advises against greedy decoding with thinking on, because it tends to repeat itself; greedy is for tests and comparisons.</p>
+
+      <h2 id="kv-cache">The conversation in the KV cache<a class="anchor" href="#kv-cache" aria-label="Link to this section">#</a></h2>
+      <p>The conversation lives in the KV cache: the engine keeps count of the tokens already in it (<code>CTX3_POS</code>), and each turn only processes the new tokens (the end of the previous answer, the message and the template) before generating. The last sampled token of each answer (a printed one, or the EOS that ended it) has not gone through the forward pass yet (<code>CTX3_PENDING</code>): unless it is an EOS, it enters the cache at the start of the next turn, before <code>&lt;|im_end|&gt;</code>.</p>
+      <p>The <code>&lt;think&gt;</code> blocks of earlier turns stay in the cache. The official template drops them when it re-renders the conversation, but that would mean processing the whole conversation again, which is slow without batched prefill. The trade-off is that they take up context and the model still sees them.</p>
+      <p>Each token takes 196,608 bytes of cache (48 layers · 2 · 512 · 4 B): 1.5&nbsp;GiB with the 8,192-token context. The layout is in <a href="../architecture/attention.html#kv-layout">GQA attention</a>.</p>
+
+      <h2 id="full-context">When the context fills up<a class="anchor" href="#full-context" aria-label="Link to this section">#</a></h2>
+      <p>The chat never closes for lack of room: it prints a notice on standard error and waits for the next message. <code>N</code> is the number of tokens already in the cache and <code>C</code> the context size.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Situation</th><th scope="col">Notice and translation</th><th scope="col">What to do</th></tr></thead>
+          <tbody>
+            <tr><td>A line longer than 65,536 bytes</td><td><code>aviso: el mensaje pasa de 65536 bytes; se ignora</code><br>"the message is over 65536 bytes; ignored"</td><td>Send a shorter message.</td></tr>
+            <tr><td>The message does not fit in what is left of the context</td><td><code>aviso: el mensaje no cabe en el contexto (N de C tokens usados); escribe /clear para empezar de nuevo</code><br>"the message does not fit in the context (N of C tokens used); type /clear to start over"</td><td><code>/clear</code>; the message was not processed.</td></tr>
+            <tr><td>The message does not fit even in an empty cache</td><td><code>aviso: el mensaje es demasiado largo para el contexto (C tokens) aun vacío; usa un --ctx mayor</code><br>"the message is too long for the context (C tokens) even when empty; use a larger --ctx"</td><td>Restart the chat with a larger <code>--ctx</code>; <code>/clear</code> would not help.</td></tr>
+            <tr><td>The context fills up during the answer</td><td><code>aviso: se llenó el contexto (C tokens); escribe /clear para empezar de nuevo</code><br>"the context is full (C tokens); type /clear to start over"</td><td><code>/clear</code>; the answer was cut short.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>With <code>-p</code>, on the other hand, a prompt that does not fit is an error (<a href="troubleshooting.html#context">the prompt does not fit</a>).</p>
+
+      <h2 id="pipes">Piped input<a class="anchor" href="#pipes" aria-label="Link to this section">#</a></h2>
+      <p>The answer goes to standard output, followed by a line break; the <code>&gt; </code> prompt, the seed and the notices go to standard error. That is why the chat also works with redirected input, and end of input ends it just like Ctrl-D:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">printf</span> <span class="s">'Hello\nAnd in Spanish?\n'</span> | build/asm-moe -m <span class="v">"$ASMBIN"</span> --chat --temp <span class="n">0</span></code></pre>
+      </figure>
+      <p>Each line is one message: there are no multi-line messages. A <code>\r</code> at the end of a line is dropped, so a file with Windows line endings works too. To keep only the answers, redirect standard output to a file.</p>
     </article>
     <nav class="pager" aria-label="Previous and next">
       <a class="prev" rel="prev" href="../guide/cli.html"><span>Previous</span>Command line</a>
@@ -108,6 +222,13 @@
   <aside class="toc" aria-label="On this page">
     <p class="toc-title">On this page</p>
     <ul>
+      <li><a href="#start-chat">Starting the chat</a></li>
+      <li><a href="#commands">Commands</a></li>
+      <li><a href="#template">The chat template</a></li>
+      <li><a href="#thinking">Thinking</a></li>
+      <li><a href="#kv-cache">The conversation in the KV cache</a></li>
+      <li><a href="#full-context">When the context fills up</a></li>
+      <li><a href="#pipes">Piped input</a></li>
     </ul>
   </aside>
 </div>
