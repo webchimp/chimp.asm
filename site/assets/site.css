@@ -311,10 +311,10 @@ h2:hover .anchor, h3:hover .anchor, .anchor:focus { opacity: 1; }
 .prose tr:last-child td, .bench-table tr:last-child td { border-bottom: 0; }
 .prose td.num, .prose th.num, .bench-table .num { white-space: nowrap; text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .callout {
-  margin: 0 0 1.5rem; padding: .875rem 1rem; border: 1px solid var(--border); border-left: 3px solid var(--muted);
+  margin: 0 0 1.5rem; padding: .875rem 1rem; border: 1px solid var(--border);
   border-radius: var(--radius); background: var(--card); font-size: .9375rem;
 }
-.callout.warn { border-left-color: var(--hl-num); }
+.callout.warn { border-color: color-mix(in oklab, var(--hl-num) 45%, var(--border)); }
 .callout p:last-child { margin-bottom: 0; }
 .pager { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-top: 3.5rem; max-width: 46rem; }
 .pager a {
