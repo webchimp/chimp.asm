@@ -1,9 +1,10 @@
 // grep: usa ripgrep si está instalado; si no, una búsqueda propia equivalente (más lenta).
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
-import { join, relative } from "node:path"
+import { isAbsolute, join, relative, sep } from "node:path"
 import { SKIP_DIRS } from "./fs"
 import { ToolError, type Args, type Tool, type ToolContext, type ToolOutput } from "./types"
-import { bool, int, isBinary, resolvePath, str, userPath } from "./util"
+import { bool, displayPath, int, isBinary, resolvePath, str, userPath } from "./util"
+import { realpathSync } from "node:fs"
 
 const MAX_COL = 300
 const MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -31,7 +32,9 @@ async function withRg(rg: string, a: Args, ctx: ToolContext, max: number): Promi
   const g = str(a, "glob")
   if (g) args.push("--glob", g)
   args.push("-e", str(a, "pattern"))
-  if (str(a, "path")) args.push("--", str(a, "path"))
+  // Se le pasa a rg la ruta ya resuelta físicamente (la misma que revisan paths()/isInside), no la cruda.
+  const given = str(a, "path") ? rgPath(userPath(str(a, "path"), ctx.cwd), ctx.cwd) : ""
+  if (given) args.push("--", given)
   if (ctx.signal.aborted) return { ok: false, output: "[interrupted by the user]" }
   const proc = Bun.spawn(args, { cwd: ctx.cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore" })
   const abort = () => proc.kill("SIGKILL")
@@ -40,7 +43,7 @@ async function withRg(rg: string, a: Args, ctx: ToolContext, max: number): Promi
   const errP = new Response(proc.stderr).text()
   const lines: string[] = []
   const dec = new TextDecoder()
-  const notice = binaryNotice(str(a, "path"))
+  const notice = binaryNotice(given)
   const keep = (p: string) => p !== "" && !notice?.test(p)
   let pending = ""
   let capped = false
@@ -195,7 +198,7 @@ export function grepFallback(a: Args, ctx: ToolContext, max: number): ToolOutput
   const listing = listFiles(root, ctx)
   for (const abs of listing.files) {
     if (ctx.signal.aborted || lines.length > max) break
-    const rel = relative(ctx.cwd, abs) || abs
+    const rel = displayPath(abs, ctx.cwd)
     if (matcher && !matcher.match(rel) && !matcher.match(abs.split("/").at(-1)!)) continue
     let buf: Buffer
     try {
@@ -248,4 +251,17 @@ export const grep: Tool = {
     const rg = Bun.which("rg")
     return rg ? withRg(rg, a, ctx, max) : grepFallback(a, ctx, max)
   },
+}
+
+/** La ruta para rg: relativa al cwd (salida legible) si queda dentro; absoluta si no. */
+function rgPath(abs: string, cwd: string): string {
+  let real = cwd
+  try {
+    real = realpathSync(cwd)
+  } catch {
+    // se usa tal cual
+  }
+  const rel = relative(real, abs)
+  if (rel === "") return "."
+  return rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel) ? abs : rel
 }

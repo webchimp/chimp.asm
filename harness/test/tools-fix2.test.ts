@@ -1,8 +1,10 @@
 // Pruebas de la ronda 2 de correcciones de las herramientas (tarea 4). Solo directorios temporales.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import { realpathSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { normalizeGlob } from "../src/tools/fs"
+import { grepFallback } from "../src/tools/grep"
+import { isInside, physicalPath, resolvePath } from "../src/tools/util"
 import { ToolRegistry } from "../src/tools/registry"
 import type { ToolContext } from "../src/tools/types"
 import { tempDir } from "./helpers"
@@ -429,5 +431,66 @@ describe("fix round 3: minors", () => {
     expect(r.output).toContain("write ./~name")
     writeFileSync(join(dir, "~lit.ts"), "")
     expect(lines((await reg.run("glob", { pattern: "./~lit.ts" }, ctx)).output)).toEqual(["~lit.ts"])
+  })
+})
+
+describe("fix round 4: physical path resolution (link/.. is the real parent, not the cwd)", () => {
+  let out: string
+  let real: string
+  beforeEach(() => {
+    out = tempDir("chimp-fix4-out-")
+    mkdirSync(join(out, "a"))
+    writeFileSync(join(out, "secret"), "TOP-SECRET\n")
+    symlinkSync(join(out, "a"), join(dir, "link"))
+    real = realpathSync(out)
+  })
+  const toolPaths = (name: string, args: Record<string, unknown>) => reg.get(name)!.paths(args, dir)
+
+  test("util: physicalPath and isInside follow links before applying ..", () => {
+    expect(physicalPath("link/..", dir)).toBe(real)
+    expect(isInside(resolvePath("link/..", dir), dir)).toBe(false)
+    expect(isInside("link/../secret", dir)).toBe(false)
+    expect(physicalPath("nope/../x", dir)).toBe(join(realpathSync(dir), "x"))
+    expect(physicalPath("new/dir/file", dir)).toBe(join(realpathSync(dir), "new/dir/file"))
+    expect(physicalPath("link", dir)).toBe(join(realpathSync(dir), "link")) // el último componente no se sigue
+    expect(isInside("link", dir)).toBe(false) // pero isInside sí lo sigue
+  })
+
+  test("grep (rg and fallback): paths() reports the outside location and the tool searches exactly there", async () => {
+    expect(toolPaths("grep", { pattern: "TOP", path: "link/.." })).toEqual([real])
+    const r = await reg.run("grep", { pattern: "TOP", path: "link/.." }, ctx)
+    expect(r.ok).toBe(true)
+    expect(r.output).toContain("TOP-SECRET")
+    expect(r.output).toContain(real) // fuera del cwd: ruta absoluta
+    const f = grepFallback({ pattern: "TOP", path: "link/.." }, ctx, 200)
+    expect(f.output).toContain("TOP-SECRET")
+    expect(f.output).toContain(real)
+    // dentro del cwd la salida sigue siendo relativa
+    writeFileSync(join(dir, "in.txt"), "TOP-IN\n")
+    for (const o of [(await reg.run("grep", { pattern: "TOP-IN", path: "." }, ctx)).output, grepFallback({ pattern: "TOP-IN", path: "." }, ctx, 200).output])
+      expect(o).toMatch(/^(\.\/)?in\.txt:1:TOP-IN$/)
+  })
+
+  test("read_file, list_dir, glob path, write_file and edit_file act on the physical location", async () => {
+    expect(toolPaths("read_file", { path: "link/../secret" })).toEqual([join(real, "secret")])
+    expect((await reg.run("read_file", { path: "link/../secret" }, ctx)).output).toContain("TOP-SECRET")
+    expect(toolPaths("list_dir", { path: "link/.." })).toEqual([real])
+    expect((await reg.run("list_dir", { path: "link/.." }, ctx)).output).toContain("secret")
+    expect(toolPaths("glob", { pattern: "*", path: "link/.." })).toEqual([real])
+    expect((await reg.run("glob", { pattern: "*", path: "link/.." }, ctx)).output).toContain("secret")
+    expect(toolPaths("write_file", { path: "link/../w.txt", content: "x" })).toEqual([join(real, "w.txt")])
+    expect((await reg.run("write_file", { path: "link/../w.txt", content: "hi\n" }, ctx)).ok).toBe(true)
+    expect(readFileSync(join(out, "w.txt"), "utf8")).toBe("hi\n")
+    expect(existsSync(join(dir, "w.txt"))).toBe(false)
+    expect(toolPaths("edit_file", { path: "link/../w.txt" })).toEqual([join(real, "w.txt")])
+    expect((await reg.run("edit_file", { path: "link/../w.txt", old_string: "hi", new_string: "yo" }, ctx)).ok).toBe(true)
+    expect(readFileSync(join(out, "w.txt"), "utf8")).toBe("yo\n")
+  })
+
+  test("bash cwd link/.. is the real parent", async () => {
+    expect(toolPaths("bash", { command: "pwd", cwd: "link/.." })).toEqual([real])
+    const r = await reg.run("bash", { command: "pwd -P; ls", cwd: "link/.." }, ctx)
+    expect(r.output).toContain(real)
+    expect(r.output).toContain("secret")
   })
 })

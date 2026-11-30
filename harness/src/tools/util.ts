@@ -31,8 +31,36 @@ export function truncateMiddle(s: string, max: number): string {
   return `${s.slice(0, head)}\n… [${omitted} characters omitted] …\n${s.slice(s.length - tail)}`
 }
 
+/**
+ * Ruta física: la que abriría el kernel. `resolve()` colapsa `..` en lo léxico, pero el kernel lo aplica DESPUÉS de
+ * seguir los enlaces (`link/..` con link -> /otro/a es /otro, no el cwd). Se recorren los componentes de izquierda a
+ * derecha y cada prefijo que existe se pasa por realpath antes de aplicar el siguiente componente. Un enlace en el
+ * ÚLTIMO componente no se sigue (escribir lo atraviesa, pero el nombre se conserva; isInside sí lo sigue). Lo que no
+ * existe se agrega tal cual, y un `..` tras algo inexistente se aplica en lo léxico (debajo no hay nada que seguir).
+ */
+export function physicalPath(p: string, cwd: string): string {
+  let cur = isAbsolute(p) ? sep : realish(resolve(cwd))
+  let dead = false // el prefijo ya no existe (o es un enlace colgante)
+  const parts = p.split(sep).filter((c) => c !== "" && c !== ".")
+  parts.forEach((c, i) => {
+    if (c === "..") {
+      cur = dirname(cur)
+      return
+    }
+    const next = join(cur, c)
+    cur = next
+    if (dead || i === parts.length - 1) return
+    try {
+      cur = realpathSync(next)
+    } catch {
+      dead = true
+    }
+  })
+  return cur
+}
+
 export function resolvePath(p: string, cwd: string): string {
-  return isAbsolute(p) ? resolve(p) : resolve(cwd, p)
+  return physicalPath(p, cwd)
 }
 
 /** La ruta real (siguiendo enlaces) de p o, si no existe, la de su primer ancestro que exista. */
@@ -51,7 +79,7 @@ function realish(p: string): string {
 
 /** ¿p queda dentro de root, resolviendo `..` y enlaces simbólicos? (los permisos usan esto) */
 export function isInside(p: string, root: string): boolean {
-  const rel = relative(realish(root), realish(p))
+  const rel = relative(realish(physicalPath(root, process.cwd())), realish(physicalPath(p, process.cwd())))
   return rel === "" || (rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel))
 }
 
@@ -335,6 +363,9 @@ export const int = (a: Args, k: string, d: number) => (typeof a[k] === "number" 
 export const bool = (a: Args, k: string) => a[k] === true
 
 export function displayPath(abs: string, cwd: string): string {
-  const rel = relative(cwd, abs)
-  return rel && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel) ? rel : abs
+  for (const base of [cwd, realish(cwd)]) {
+    const rel = relative(base, abs)
+    if (rel && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel)) return rel
+  }
+  return abs
 }

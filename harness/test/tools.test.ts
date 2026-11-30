@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { grepFallback } from "../src/tools/grep"
 import { ToolRegistry } from "../src/tools/registry"
@@ -206,7 +206,8 @@ describe("util", () => {
     expect(isInside(join(dir, "esc", "new", "file.txt"), dir)).toBe(false)
     writeFileSync(join(dir, "..hidden"), "x")
     expect(isInside(join(dir, "..hidden"), dir)).toBe(true)
-    expect(reg.get("read_file")!.paths({ path: "esc/secret.txt" }, dir)).toEqual([join(dir, "esc", "secret.txt")])
+    // paths() da la ruta física (la que abre el kernel): el enlace intermedio ya se siguió.
+    expect(reg.get("read_file")!.paths({ path: "esc/secret.txt" }, dir)).toEqual([join(realpathSync(outside), "secret.txt")])
   })
 })
 
