@@ -93,6 +93,23 @@ export interface AgentOptions {
   emit: (e: AgentEvent) => void
   /** Bytes máximos de cada MFEED de un texto largo (por omisión FEED_PIECE_BYTES; 0 = nunca partir). */
   feedPieceBytes?: number
+  /** Caché de prefijo en disco: con la caché del motor vacía, el preámbulo se carga con LOAD si está guardado; si
+   * no, se lee con MFEED y se guarda con SAVE. Sin ella, siempre MFEED. */
+  prefixCache?: PrefixStore
+}
+
+/** Avisos de PrefixStore.load para la UI. */
+export interface PrefixLoadHooks {
+  /** Justo antes del LOAD: hay una entrada para este preámbulo y se va a cargar. */
+  loading?: () => void
+  /** La entrada existía pero no sirvió (el motor la rechazó o no coincide); la caché del motor quedó vacía. */
+  rejected?: (reason: string) => void
+}
+
+/** La caché de prefijo (engine/prefix-cache.ts): LOAD del preámbulo si está guardado, SAVE después de leerlo. */
+export interface PrefixStore {
+  load(engine: EngineClient, text: string, hooks?: PrefixLoadHooks): Promise<{ tokens: number; ms: number; loadMs: number } | null>
+  save(engine: EngineClient, text: string): Promise<boolean>
 }
 
 export const SAMPLING = {
@@ -416,7 +433,7 @@ export class Agent {
   private turnQ: TurnQuestion | undefined
   /** La lectura larga en curso (prefill-progress): desde qué posición de la caché y cuántos tokens en total.
    * La abre refeedFrom (con el total ya contado) o feed() con un texto de varios pedazos. */
-  private reading: { start: number; total: number } | null = null
+  private reading: { start: number; total: number; cached?: boolean } | null = null
 
   constructor(private o: AgentOptions) {
     this.think = o.config.think
@@ -593,12 +610,15 @@ export class Agent {
         const c = chunks[j]!
         this.checkInterrupt()
         const at = this.pos
-        await this.feedSure(c.text)
+        if (c.index === PREAMBLE && at === 0 && this.o.prefixCache) await this.feedPreamble(c.text)
+        else await this.feedSure(c.text)
         this.kvStart[c.index === PREAMBLE ? 0 : c.index] = at
         const nx = chunks[j + 1]
         this.staleFrom = nx ? (nx.index === PREAMBLE ? 0 : nx.index) : this.messages.length
         this.staleAt = this.pos
         this.emitProgress()
+        // solo el preámbulo pudo venir de la caché de prefijo: lo que sigue se lee
+        if (this.reading?.cached) this.reading.cached = false
       }
       if (own && this.pos - this.reading!.start < total) this.emitProgress(total)
     } finally {
@@ -667,7 +687,12 @@ export class Agent {
   private emitProgress(done?: number) {
     const r = this.reading
     if (!r) return
-    this.safeEmit({ type: "prefill-progress", done: done ?? Math.max(0, Math.min(r.total, this.pos - r.start)), total: r.total })
+    this.safeEmit({
+      type: "prefill-progress",
+      done: done ?? Math.max(0, Math.min(r.total, this.pos - r.start)),
+      total: r.total,
+      ...(r.cached ? { cached: true } : {}),
+    })
   }
 
   /**
@@ -719,6 +744,57 @@ export class Agent {
         if (i >= 5) throw e
       }
     }
+  }
+
+  /**
+   * El preámbulo en una caché vacía: LOAD de la caché de prefijo si está; si no, MFEED como siempre y luego SAVE.
+   * Una falla de la caché nunca impide leerlo: se avisa y se sigue con MFEED desde una caché vacía (solo una caída
+   * del motor se propaga). El aviso del tiempo sale solo cuando la conversación es solo el sistema (arranque,
+   * /clear), no en compactaciones.
+   */
+  private async feedPreamble(text: string) {
+    const pc = this.o.prefixCache!
+    const engine = this.o.engine
+    const announce = this.messages.length <= 1
+    const t0 = performance.now()
+    let hit: { tokens: number; ms: number } | null = null
+    let failed = false
+    try {
+      hit = await pc.load(engine, text, {
+        loading: () => {
+          // la UI (splash, fila de estado) muestra "cargando de la caché" en vez del avance del MFEED
+          if (this.reading) {
+            this.reading.cached = true
+            this.emitProgress(0)
+          }
+        },
+        rejected: (reason) =>
+          this.safeEmit({ type: "notice", level: "warn", text: `The prefix cache entry could not be used (${reason}); reading the system prompt instead.` }),
+      })
+    } catch (e) {
+      if (e instanceof EngineCrashed) throw e
+      failed = true
+      this.safeEmit({ type: "notice", level: "warn", text: `The prefix cache failed (${errMsg(e)}); reading the system prompt instead.` })
+    }
+    if (this.reading?.cached && !hit) {
+      this.reading.cached = false
+      this.emitProgress(0)
+    }
+    if (hit) {
+      if (announce) this.notice("info", `System prompt loaded from the prefix cache (${hit.tokens} tokens in ${(hit.ms / 1000).toFixed(1)} s).`)
+      return
+    }
+    // tras una falla la caché del motor puede no ser la que cree el cliente (un LOAD a medias vacía la del motor):
+    // RESET la deja vacía y pone `pos` al día
+    if (failed || engine.pos !== 0) await engine.reset()
+    await this.feedSure(text)
+    let saved = false
+    try {
+      saved = await pc.save(engine, text)
+    } catch (e) {
+      if (e instanceof EngineCrashed) throw e
+    }
+    if (announce) this.notice("info", `System prompt read in ${((performance.now() - t0) / 1000).toFixed(1)} s (${this.pos} tokens)${saved ? "; saved to the prefix cache" : ""}.`)
   }
 
   /** MTOKENIZE; el motor real contesta ERR INT si le llega un SIGINT perdido: se reintenta, salvo Esc. */

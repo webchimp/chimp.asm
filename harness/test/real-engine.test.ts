@@ -12,14 +12,15 @@
 //   "huella": un GEN greedy tras un mismo texto da los mismos ids que en un segundo motor que leyó la plantilla
 //   de una vez).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { Agent, LOST_BY_ESC, splitForFeed } from "../src/agent/agent"
+import { Agent, LOST_BY_ESC, splitForFeed, type PrefixStore } from "../src/agent/agent"
 import type { AgentEvent, PermissionRequest } from "../src/agent/events"
 import { SUMMARY_ACK, SUMMARY_HEADER, envNote, systemPrompt } from "../src/agent/prompt"
 import { MARK, marksValid, renderAssistant, renderChunks, renderConversation, special, SPECIAL_TEXTS, type Msg } from "../src/agent/template"
 import { defaultConfig, REPO_ROOT, type ChimpConfig } from "../src/config"
 import { EngineClient, EngineError, type GenResult, type GenToken } from "../src/engine/client"
+import { PrefixCache, sha256File } from "../src/engine/prefix-cache"
 import type { GenParams } from "../src/engine/protocol"
 import { PermissionPolicy, type PermissionAnswer } from "../src/permissions"
 import { bash } from "../src/tools/bash"
@@ -222,7 +223,16 @@ interface Rig {
 /** Un agente sobre `c` (init() hace RESET) en un directorio temporal; registra cada carga de MFEED. */
 async function newAgent(
   c: EngineClient,
-  o: { tools?: Tool[]; config?: Partial<ChimpConfig>; system?: string; envNote?: string; answer?: PermissionAnswer; files?: Record<string, string>; feedPieceBytes?: number } = {},
+  o: {
+    tools?: Tool[]
+    config?: Partial<ChimpConfig>
+    system?: string
+    envNote?: string
+    answer?: PermissionAnswer
+    files?: Record<string, string>
+    feedPieceBytes?: number
+    prefixCache?: PrefixStore
+  } = {},
 ): Promise<Rig> {
   const dir = tempDir("chimp-real-")
   for (const [name, text] of Object.entries(o.files ?? { "README.md": "# demo\nhello\n" })) writeFileSync(join(dir, name), text)
@@ -248,6 +258,7 @@ async function newAgent(
       rig.onEvent?.(e)
     },
     ...(o.feedPieceBytes !== undefined ? { feedPieceBytes: o.feedPieceBytes } : {}),
+    ...(o.prefixCache !== undefined ? { prefixCache: o.prefixCache } : {}),
   })
   await rig.agent.init()
   return rig
@@ -582,6 +593,25 @@ describe.skipIf(!ready)("real engine, synthetic model", () => {
     // la nota de entorno va (como contenido llano) al inicio de la primera pregunta
     expect(rig.agent.messages[1]).toEqual({ role: "user", content: env + "hi" })
     await expectCacheIsTemplate(rig.agent, rig.reg, checker)
+  })
+
+  test("prefix cache: the first engine saves the preamble, a second one LOADs it; cache == template", async () => {
+    const dir = tempDir("chimp-prefix-")
+    const pc = new PrefixCache({ dir, maxBytes: 1 << 30, engineId: sha256File(BIN) })
+    const system = systemPrompt()
+    const e1 = await startEngine(MODEL, 8192)
+    await newAgent(e1, { tools: [readFile, listDir], system, prefixCache: pc })
+    const files = readdirSync(dir).filter((f) => f.endsWith(".kvc"))
+    expect(files.length).toBe(1)
+    expect(readFileSync(join(dir, files[0]!)).subarray(0, 4).toString("latin1")).toBe("CKVC")
+    expect(readdirSync(dir)).toEqual(files) // sin temporales
+    expect(statSync(dir).mode & 0o777).toBe(0o700)
+    expect(statSync(join(dir, files[0]!)).mode & 0o777).toBe(0o600)
+    const e2 = await startEngine(MODEL, 8192)
+    const r2 = await newAgent(e2, { tools: [readFile, listDir], system, prefixCache: pc })
+    expect(e2.pos).toBe(e1.pos)
+    expect(ofType(r2.events, "notice").some((x) => /loaded from the prefix cache/.test(x.text))).toBe(true)
+    await expectCacheIsTemplate(r2.agent, r2.reg, checker)
   })
 
   test("Esc while a question is fed in pieces (real SIGINT): rolled back, the question is returned, next turn works", async () => {

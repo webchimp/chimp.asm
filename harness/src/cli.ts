@@ -2,6 +2,7 @@
 import { accessSync, closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
 import { THEME_NAMES, type ChimpConfig, type ThemeName } from "./config"
+import { cacheStats } from "./engine/prefix-cache"
 
 export interface CliArgs {
   help: boolean
@@ -211,6 +212,13 @@ export function checkModel(path: string): Check {
   } finally {
     closeSync(fd)
   }
+}
+
+/** La línea de la caché de prefijo de `chimp --doctor`. */
+export function prefixLine(cfg: ChimpConfig, dir: string): string {
+  if (!cfg.prefixCache) return `  prefix    ${dir} (off)`
+  const s = cacheStats(dir)
+  return `  prefix    ${dir} (${s.entries} entries, ${Math.round(s.bytes / 1048576)} MB of ${cfg.prefixCacheMaxMB} MB)`
 }
 
 /** El guion de demostración del motor falso (`chimp --fake`). */

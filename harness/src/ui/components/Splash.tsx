@@ -40,13 +40,16 @@ const num = (n: number) => n.toLocaleString("en-US")
 
 /**
  * Segunda fase del arranque (READY ya llegó): la lectura del prompt de sistema con su avance real, p. ej.
- * barra al 47 % y "reading the system prompt · 640 / 1,361 tokens · ~1 min left". Sin evento todavía, 0 %.
+ * barra al 47 % y "reading the system prompt · 640 / 1,361 tokens · ~1 min left". Sin evento todavía, 0 %. Si
+ * viene de la caché de prefijo: "loading the system prompt from cache · 1,361 tokens".
  */
 export function prefillBar(p: Prefill | null, now: number): { bar: string; label: string; caption: string } {
   const frac = p && p.total > 0 ? Math.min(1, Math.max(0, p.done / p.total)) : 0
   const filled = Math.round(frac * BAR)
   const bar = "█".repeat(filled) + "░".repeat(BAR - filled)
   if (!p) return { bar, label: "0%", caption: "reading the system prompt…" }
+  // de la caché de prefijo (LOAD): un solo paso, sin velocidad ni tiempo restante
+  if (p.cached) return { bar, label: `${Math.floor(frac * 100)}%`, caption: `loading the system prompt from cache · ${num(p.total)} tokens` }
   const eta = p.done >= p.total ? undefined : prefillEtaMs(p, now)
   const left = eta !== undefined ? ` · ${fmtLeft(eta)}` : ""
   return { bar, label: `${Math.floor(frac * 100)}%`, caption: `reading the system prompt · ${num(p.done)} / ${num(p.total)} tokens${left}` }

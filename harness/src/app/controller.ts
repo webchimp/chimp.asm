@@ -13,7 +13,7 @@
 //   resumirla, se sigue en una sesión nueva y el archivo original conserva la transcripción completa.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { basename, dirname } from "node:path"
-import { Agent } from "../agent/agent"
+import { Agent, type PrefixStore } from "../agent/agent"
 import type { AgentEvent, PermissionReply, PermissionRequest } from "../agent/events"
 import { envNote, systemPrompt } from "../agent/prompt"
 import { THEME_NAMES, type ChimpConfig, type ThemeName } from "../config"
@@ -61,6 +61,8 @@ export interface ControllerOptions {
   /** Guardar la duración de la precarga en `statePath` (por omisión sí; chimp --fake no: la del motor falso
    * no dice nada del modelo real). */
   recordLoadMs?: boolean
+  /** Caché de prefijo en disco del prompt de sistema (engine/prefix-cache.ts); sin ella, siempre se lee con MFEED. */
+  prefixCache?: PrefixStore
   /** Al terminar: código 0 en una salida normal; 1 y el error tras un error fatal (fatal()). */
   onExit: (code: number, error?: unknown) => void
 }
@@ -248,6 +250,7 @@ export class Controller implements AppActions {
       envNote: envNote({ cwd: this.o.cwd, date: localDate(), platform: `${process.platform} (${process.arch})`, gitRepo }),
       ask: (r, signal) => this.ask(r, signal),
       emit: (e) => this.onAgentEvent(e),
+      prefixCache: this.o.prefixCache,
     })
     this.agent.think = this.store.getState().think
     try {

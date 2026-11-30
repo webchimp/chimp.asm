@@ -59,6 +59,8 @@ export interface Prefill {
   total: number
   startedAt: number
   at: number
+  /** El prompt de sistema se carga de la caché de prefijo (LOAD): sin velocidad ni tiempo restante. */
+  cached?: boolean
 }
 
 export interface UiState {
@@ -196,9 +198,9 @@ function closeThinking(it: Extract<Item, { kind: "assistant" }>, tokens: number)
 }
 
 /** El avance tras un prefill-progress: una lectura nueva (done 0, otro total o ninguna antes) reinicia el reloj. */
-function nextPrefill(prev: Prefill | null, done: number, total: number, now: number): Prefill {
-  const fresh = !prev || done === 0 || prev.total !== total || done < prev.done
-  return { done, total, startedAt: fresh ? now : prev.startedAt, at: now }
+function nextPrefill(prev: Prefill | null, done: number, total: number, now: number, cached = false): Prefill {
+  const fresh = !prev || done === 0 || prev.total !== total || done < prev.done || (prev.cached ?? false) !== cached
+  return { done, total, startedAt: fresh ? now : prev.startedAt, at: now, ...(cached ? { cached: true } : {}) }
 }
 
 /**
@@ -225,8 +227,9 @@ export function reduce(s: UiState, a: UiAction): UiState {
     case "prefill-progress": {
       const now = Date.now()
       // en el arranque es la lectura del prompt de sistema (el splash); después, la fila de estado
-      if (s.phase === "loading") return { ...s, loading: { ...s.loading, prefill: nextPrefill(s.loading.prefill, a.done, a.total, now) } }
-      return { ...s, prefill: a.done >= a.total ? null : nextPrefill(s.prefill, a.done, a.total, now) }
+      const cached = a.cached === true
+      if (s.phase === "loading") return { ...s, loading: { ...s.loading, prefill: nextPrefill(s.loading.prefill, a.done, a.total, now, cached) } }
+      return { ...s, prefill: a.done >= a.total ? null : nextPrefill(s.prefill, a.done, a.total, now, cached) }
     }
     case "status": {
       const busySince = a.status === "idle" ? 0 : s.busySince || Date.now()

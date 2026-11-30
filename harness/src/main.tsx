@@ -7,8 +7,9 @@ import { createRoot } from "@opentui/react"
 import { existsSync, statSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { Controller, EXIT_SIGNALS, installProcessHandlers, readPersisted, readyTimeoutFor } from "./app/controller"
-import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, USAGE, type Check, type CliArgs } from "./cli"
-import { configPath, ConfigError, dataDir, loadConfig, saveConfigPatch, type ChimpConfig } from "./config"
+import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, prefixLine, USAGE, type Check, type CliArgs } from "./cli"
+import { cacheDir, configPath, ConfigError, dataDir, loadConfig, saveConfigPatch, type ChimpConfig } from "./config"
+import { PrefixCache, sha256File } from "./engine/prefix-cache"
 import { SessionStore } from "./sessions"
 import { App } from "./ui/App"
 import { HistoryFile } from "./ui/history-store"
@@ -74,6 +75,7 @@ function doctor(cwd: string, config: ChimpConfig): number {
     `  project   ${cwd}`,
     `  config    ${cfg} (${existsSync(cfg) ? "found" : "not found: defaults"})`,
     `  data      ${dataDir()}`,
+    prefixLine(config, cacheDir()),
     `  engine    ${config.enginePath} (${show(engine)})`,
     `  model     ${config.modelPath} (${show(model)})`,
     `  threads   ${config.threads || "engine default"} · ctx ${config.ctx || 32768} · theme ${config.theme} · think ${config.think ? "on" : "off"}`,
@@ -136,6 +138,16 @@ async function main() {
   // las señales con las que OpenTUI restaura la terminal son exactamente las que cierran chimp (EXIT_SIGNALS)
   const renderer = await createCliRenderer({ exitOnCtrlC: false, targetFps: 30, useMouse: true, exitSignals: [...EXIT_SIGNALS] })
   activeRenderer = renderer
+  // caché de prefijo: solo con el motor real (la clave incluye el hash de su binario). Si el binario no se puede
+  // leer, sin caché: chimp arranca igual
+  let prefixCache: PrefixCache | undefined
+  if (!fake && config.prefixCache) {
+    try {
+      prefixCache = new PrefixCache({ dir: cacheDir(), maxBytes: config.prefixCacheMaxMB * 1048576, engineId: sha256File(config.enginePath) })
+    } catch {
+      prefixCache = undefined
+    }
+  }
   const controller = new Controller({
     config,
     cwd,
@@ -148,6 +160,7 @@ async function main() {
     modelBytes,
     // la precarga del motor falso no dice nada del modelo real: no se guarda
     recordLoadMs: !fake,
+    prefixCache,
     resume: args.resume,
     saveConfigPatch: (p) => saveConfigPatch(p),
     // "history": false en config.json: historial solo en memoria (no se lee ni se escribe el archivo)

@@ -52,7 +52,13 @@ export type AgentEvent =
    * done === total al terminar; si la lectura se interrumpe no llega el final (la UI lo limpia con el
    * siguiente status "idle" o turn-end).
    */
-  | { type: "prefill-progress"; done: number; total: number }
+  | {
+      type: "prefill-progress"
+      done: number
+      total: number
+      /** El prompt de sistema se está cargando de la caché de prefijo (LOAD), no leyendo con MFEED. */
+      cached?: boolean
+    }
   /** `engineStopped`: el aviso de que el turno falló porque el motor se cayó (el controlador, que ya avisa de
    * la caída y reinicia el motor, no lo repite). */
   | { type: "notice"; level: "info" | "warn" | "error"; text: string; engineStopped?: boolean }

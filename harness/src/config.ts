@@ -30,6 +30,10 @@ export interface ChimpConfig {
   /** Espera mínima del READY del motor (ms). La espera real es la mayor entre esta, el tamaño del modelo leído
    * a 40 MB/s y 3 × la última precarga: un disco lento nunca impide arrancar. 0 = sin límite. */
   readyTimeoutMs: number
+  /** Caché de prefijo en disco (spec del prefill §11): el prompt de sistema se lee una vez y después se carga con LOAD. */
+  prefixCache: boolean
+  /** Tope de la carpeta de la caché de prefijo, en MB: después de cada SAVE se borran las entradas más viejas. */
+  prefixCacheMaxMB: number
   /** Guardar lo que se escribe en la entrada (↑/↓ entre sesiones) en ~/.local/share/chimp/history. false: el
    * historial queda solo en memoria durante la sesión (el archivo no se lee ni se escribe). */
   history: boolean
@@ -63,6 +67,8 @@ export function defaultConfig(env: Record<string, string | undefined> = process.
     stripThinkingMaxRefeed: 256,
     maxRefeedTokens: 8192,
     readyTimeoutMs: 120_000,
+    prefixCache: true,
+    prefixCacheMaxMB: 2048,
     history: true,
     permissions: { allow: [], deny: [] },
   }
@@ -84,6 +90,12 @@ export function dataDir(env: Record<string, string | undefined> = process.env): 
   return join(base, "chimp")
 }
 
+/** La carpeta de la caché de prefijo: $XDG_CACHE_HOME/chimp/prefix (solo si es absoluta) o ~/.cache/chimp/prefix. */
+export function cacheDir(env: Record<string, string | undefined> = process.env): string {
+  const base = xdgBase(env.XDG_CACHE_HOME) ?? join(env.HOME ?? homedir(), ".cache")
+  return join(base, "chimp", "prefix")
+}
+
 export class ConfigError extends Error {}
 
 /** Rango de cada número de la configuración (enteros finitos). */
@@ -98,6 +110,7 @@ const NUMBER_RANGES: Record<string, [number, number]> = {
   maxRefeedTokens: [1, 1 << 24],
   // hasta 24 h; 0 = sin límite
   readyTimeoutMs: [0, 86_400_000],
+  prefixCacheMaxMB: [256, 65536],
 }
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"])

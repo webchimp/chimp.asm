@@ -1,7 +1,7 @@
 import { expect } from "bun:test"
 import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { Agent, feedCutOk, splitForTokenize } from "../src/agent/agent"
+import { Agent, feedCutOk, splitForTokenize, type PrefixStore } from "../src/agent/agent"
 import { pyJson } from "../src/agent/pyjson"
 import type { AgentEvent, PermissionReply, PermissionRequest } from "../src/agent/events"
 import { SPECIAL_TEXTS, renderConversation, type Wire } from "../src/agent/template"
@@ -94,6 +94,10 @@ export async function makeAgent(o: {
   policy?: (config: ChimpConfig, dir: string) => PermissionPolicy
   /** Textos que NO son especiales en el motor falso (como el modelo sintético: sin <tool_call>…). */
   withoutSpecials?: string[]
+  /** Identidad del "modelo" del motor falso (`--model-id`): activa model/kvfmt en INFO y LOAD. */
+  modelId?: string
+  /** Caché de prefijo del agente. */
+  prefixCache?: PrefixStore
 }): Promise<AgentRig> {
   const dir = tempDir()
   writeFileSync(join(dir, "README.md"), "# demo\nhello\n")
@@ -106,6 +110,7 @@ export async function makeAgent(o: {
     feedDelayMs: o.feedDelayMs,
     crashOnGen: o.crashOnGen,
     log,
+    modelId: o.modelId,
   }
   const without = o.withoutSpecials ?? []
   const engine = without.length
@@ -134,6 +139,7 @@ export async function makeAgent(o: {
       return o.answer ? o.answer(r, signal) : "once"
     },
     emit: (e) => events.push(e),
+    prefixCache: o.prefixCache,
   })
   await agent.init()
   return {
