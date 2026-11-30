@@ -7,12 +7,16 @@
 // allá de pos), ERR BIG 1048576, ERR STATE (GEN sin logits: antes del primer FEED, tras RESET o tras
 // un TRUNC hacia atrás), ERR CTX, ERR INT.
 // Guion: {"responses": ["texto", {"text": "...", "stop": "eos" | "limit"}]}. Cada GEN consume una
-// respuesta; con "eos" (por omisión) se emite además <|im_end|>. Comando extra solo de prueba: DUMP.
+// respuesta; con "eos" (por omisión) se emite además <|im_end|>; con "marked": true el texto se tokeniza
+// en modo marcado. MFEED/MTOKENIZE como el motor real (especiales solo tras un byte 0x00). Comandos extra
+// solo de prueba: DUMP (el texto de la caché) y DUMPIDS (sus ids, "id id …", en una carga DUMP).
 // `--bad-line-on-gen` (solo prueba): el primer GEN termina con una línea END mal formada.
 import { appendFileSync, readFileSync } from "node:fs"
-import { fakeDetokenize, fakeTokenBytes, fakeTokenize } from "./fake-tokenizer"
+import { fakeDetokenize, fakeTokenBytes, fakeTokenize, fakeTokenizeMarked } from "./fake-tokenizer"
 
-type Scripted = { text: string; stop?: "eos" | "limit" }
+/** `marked`: el texto de la respuesta se tokeniza en modo marcado (solo "\0<especial>" da el id especial;
+ * así una respuesta puede traer, p. ej., un "<tool_call>" escrito como texto común). */
+type Scripted = { text: string; stop?: "eos" | "limit"; marked?: boolean }
 
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(name)
@@ -103,10 +107,16 @@ class ByteReader {
   }
 }
 
+/** FEED/TOKENIZE reconocen el texto de los especiales donde sea; MFEED/MTOKENIZE solo tras un "\0". */
+function tokenizeFor(cmd: string | undefined, data: Uint8Array): number[] {
+  const text = new TextDecoder().decode(data)
+  return cmd === "MFEED" || cmd === "MTOKENIZE" ? fakeTokenizeMarked(text) : fakeTokenize(text)
+}
+
 async function gen(max: number, stops: Set<number>) {
   genCount++
   const r = responses.shift() ?? { text: "(no more scripted responses)" }
-  const ids = fakeTokenize(r.text)
+  const ids = r.marked ? fakeTokenizeMarked(r.text) : fakeTokenize(r.text)
   if ((r.stop ?? "eos") === "eos") ids.push(IM_END)
   const t0 = Date.now()
   await yieldLoop()
@@ -171,7 +181,8 @@ async function main() {
     }
     const p = line.split(" ")
     switch (p[0]) {
-      case "FEED": {
+      case "FEED":
+      case "MFEED": {
         const n = p.length === 2 ? num(p[1]) : null
         if (n === null) {
           out("ERR CMD\n")
@@ -183,7 +194,7 @@ async function main() {
           out(`ERR BIG ${MAX_TEXT}\n`)
           break
         }
-        const ids = fakeTokenize(new TextDecoder().decode(data))
+        const ids = tokenizeFor(p[0], data)
         if (kv.length + ids.length > ctx) {
           out(`ERR CTX ${ids.length} ${ctx - kv.length}\n`)
           break
@@ -209,7 +220,8 @@ async function main() {
         out(`FED ${ids.length} ${kv.length}\n`)
         break
       }
-      case "TOKENIZE": {
+      case "TOKENIZE":
+      case "MTOKENIZE": {
         const n = p.length === 2 ? num(p[1]) : null
         if (n === null) {
           out("ERR CMD\n")
@@ -221,7 +233,7 @@ async function main() {
           out(`ERR BIG ${MAX_TEXT}\n`)
           break
         }
-        const ids = fakeTokenize(new TextDecoder().decode(data))
+        const ids = tokenizeFor(p[0], data)
         out(`TOKS ${ids.length}${ids.map((i) => " " + i).join("")}\n`)
         break
       }
@@ -274,6 +286,12 @@ async function main() {
         break
       case "DUMP": {
         const b = enc.encode(fakeDetokenize(kv))
+        out(`DUMP ${b.length}\n`)
+        out(b)
+        break
+      }
+      case "DUMPIDS": {
+        const b = enc.encode(kv.join(" "))
         out(`DUMP ${b.length}\n`)
         out(b)
         break

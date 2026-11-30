@@ -5,7 +5,8 @@ import { EngineClient } from "../src/engine/client"
 
 export const FAKE_ENGINE = join(import.meta.dir, "..", "src", "engine", "fake-engine.ts")
 
-export type ScriptItem = string | { text: string; stop?: "eos" | "limit" }
+/** `marked`: la respuesta se tokeniza en modo marcado ("\0<think>" es el especial; "<think>" solo, texto). */
+export type ScriptItem = string | { text: string; stop?: "eos" | "limit"; marked?: boolean }
 
 export interface FakeOpts {
   responses?: ScriptItem[]

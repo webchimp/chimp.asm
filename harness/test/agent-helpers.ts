@@ -1,7 +1,7 @@
 import { expect } from "bun:test"
 import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { Agent } from "../src/agent/agent"
+import { Agent, splitForTokenize } from "../src/agent/agent"
 import { pyJson } from "../src/agent/pyjson"
 import type { AgentEvent, PermissionRequest } from "../src/agent/events"
 import { renderConversation } from "../src/agent/template"
@@ -19,27 +19,41 @@ export interface AgentRig {
   asks: PermissionRequest[]
   /** La señal que recibió cada `ask` (en el mismo orden que `asks`). */
   signals: AbortSignal[]
-  /** Cada carga de FEED que mandó el agente, en orden. */
+  /** Cada carga de MFEED que mandó el agente, en orden, en forma llana (sin los marcadores 0x00). */
   feeds: string[]
+  /** Las mismas cargas tal como fueron (con los marcadores). */
+  wireFeeds: string[]
   dir: string
   log: string
   tools: ToolRegistry
   /** El texto de toda la caché del motor falso. */
   dump: () => Promise<string>
+  /** Los ids de toda la caché del motor falso. */
+  dumpIds: () => Promise<number[]>
   /** La plantilla de Qwen3 para la conversación actual del agente (sin add_generation_prompt). */
   template: () => string
+  /** La misma plantilla en la forma para el motor (especiales de la estructura marcados). */
+  wireTemplate: () => string
   /** La plantilla tal como quedará cuando llegue la siguiente pregunta (sin ese último mensaje). */
   templateForNext: () => string
   genLines: () => string[]
 }
 
-/** Registra las cargas de FEED de un cliente (para revisar los límites entre pedazos). */
-export function recordFeeds(engine: EngineClient, feeds: string[]): void {
-  const orig = engine.feed.bind(engine)
-  engine.feed = (text: string) => {
-    feeds.push(text)
+/** Registra las cargas de MFEED de un cliente (para revisar los límites entre pedazos). */
+export function recordFeeds(engine: EngineClient, feeds: string[], wireFeeds: string[] = []): void {
+  const orig = engine.mfeed.bind(engine)
+  engine.mfeed = (text: string) => {
+    feeds.push(text.replaceAll("\0", ""))
+    wireFeeds.push(text)
     return orig(text)
   }
+}
+
+/** MTOKENIZE de un texto largo en pedazos (una respuesta TOKS debe caber en una línea del protocolo). */
+export async function mtokenizeAll(engine: EngineClient, text: string): Promise<number[]> {
+  const out: number[] = []
+  for (const p of splitForTokenize(text, 8192)) out.push(...(await engine.mtokenize(p)))
+  return out
 }
 
 export async function makeAgent(o: {
@@ -68,7 +82,8 @@ export async function makeAgent(o: {
     log,
   })
   const feeds: string[] = []
-  recordFeeds(engine, feeds)
+  const wireFeeds: string[] = []
+  recordFeeds(engine, feeds, wireFeeds)
   const config = { ...defaultConfig({ HOME: dir }), ...o.config }
   const tools = new ToolRegistry(o.tools)
   const events: AgentEvent[] = []
@@ -96,11 +111,14 @@ export async function makeAgent(o: {
     asks,
     signals,
     feeds,
+    wireFeeds,
     dir,
     log,
     tools,
     dump: () => agent.engine.dump(),
+    dumpIds: () => agent.engine.dumpIds(),
     template: () => renderConversation(agent.messages, tools.specs(), { addGenerationPrompt: false, think: agent.think }),
+    wireTemplate: () => renderConversation(agent.messages, tools.specs(), { addGenerationPrompt: false, think: agent.think, wire: true }),
     templateForNext: () =>
       renderConversation([...agent.messages, { role: "user", content: "" }], tools.specs(), { addGenerationPrompt: false, think: agent.think }).slice(
         0,
@@ -121,15 +139,15 @@ export function reply(o: { think?: string; text?: string; calls?: { name: string
   return s
 }
 
-const IM_START = 151644
+export const IM_START = 151644
+export const IM_END = 151645
 
 /**
  * Invariante de la caché: `pos` es el largo de la caché y cada kvStart definido apunta a un <|im_start|>
- * (los mensajes por reconstruir no tienen kvStart).
+ * (los mensajes por reconstruir no tienen kvStart). Con los ids reales de la caché (DUMPIDS del motor falso).
  */
 export async function checkKv(agent: Agent): Promise<void> {
-  const d = await agent.engine.dump()
-  const toks = await agent.engine.tokenize(d)
+  const toks = await agent.engine.dumpIds()
   expect(agent.engine.pos).toBe(toks.length)
   agent.kvStart.forEach((k, i) => {
     if (k !== undefined) expect([i, toks[k]]).toEqual([i, IM_START])
@@ -137,14 +155,14 @@ export async function checkKv(agent: Agent): Promise<void> {
 }
 
 /**
- * Simula un Esc que llega durante un FEED cuya carga cumple `when` (una vez): llama a interrupt() y el FEED
- * contesta ERR INT sin tocar la caché, como el motor real. Determinista (no depende de tiempos).
+ * Simula un Esc que llega durante un MFEED cuya carga (en forma llana) cumple `when` (una vez): llama a
+ * interrupt() y el MFEED contesta ERR INT sin tocar la caché, como el motor real. Determinista.
  */
 export function escOnFeed(r: AgentRig, when: (text: string) => boolean): void {
-  const orig = r.engine.feed.bind(r.engine)
+  const orig = r.engine.mfeed.bind(r.engine)
   let fired = false
-  r.engine.feed = (text: string) => {
-    if (!fired && when(text)) {
+  r.engine.mfeed = (text: string) => {
+    if (!fired && when(text.replaceAll("\0", ""))) {
       fired = true
       r.agent.interrupt()
       return Promise.reject(new EngineError("INT", []))
@@ -153,12 +171,12 @@ export function escOnFeed(r: AgentRig, when: (text: string) => boolean): void {
   }
 }
 
-/** Simula un Esc durante un TOKENIZE cuyo texto cumple `when` (una vez): el TOKENIZE termina normal. */
+/** Simula un Esc durante un MTOKENIZE cuyo texto (forma llana) cumple `when` (una vez): termina normal. */
 export function escOnTokenize(r: AgentRig, when: (text: string) => boolean): void {
-  const orig = r.engine.tokenize.bind(r.engine)
+  const orig = r.engine.mtokenize.bind(r.engine)
   let fired = false
-  r.engine.tokenize = (text: string) => {
-    if (!fired && when(text)) {
+  r.engine.mtokenize = (text: string) => {
+    if (!fired && when(text.replaceAll("\0", ""))) {
       fired = true
       r.agent.interrupt()
     }

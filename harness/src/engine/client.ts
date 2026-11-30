@@ -18,9 +18,12 @@ import type { Subprocess } from "bun"
 import {
   EventParser,
   encodeDump,
+  encodeDumpIds,
   encodeFeed,
   encodeGen,
   encodeInfo,
+  encodeMFeed,
+  encodeMTokenize,
   encodeQuit,
   encodeReset,
   encodeTokenize,
@@ -60,6 +63,10 @@ export interface GenResult {
   pos: number
   ms: number
   ids: number[]
+  /** El texto de cada id (mismo largo que `ids`; un especial conocido da su texto de `specialText`). Un
+   * carácter UTF-8 partido entre tokens queda en la pieza del token que lo completa; el vaciado final del
+   * decodificador se suma a la última pieza. `pieces.join("") === text`. */
+  pieces: string[]
   text: string
 }
 
@@ -364,7 +371,17 @@ export class EngineClient {
   }
 
   feed(text: string): Promise<{ tokens: number; pos: number }> {
-    return this.run("feed", () => encodeFeed(text), (resolve, reject) => (ev) => {
+    return this.feedWith(() => encodeFeed(text))
+  }
+
+  /** MFEED: como feed(), pero un especial solo cuenta si va justo después de un byte 0x00 (marcado). */
+  mfeed(text: string): Promise<{ tokens: number; pos: number }> {
+    return this.feedWith(() => encodeMFeed(text))
+  }
+
+  private feedWith(encode: () => Uint8Array): Promise<{ tokens: number; pos: number }> {
+    // mismo `kind` que FEED: interrupt() le manda SIGINT igual
+    return this.run("feed", encode, (resolve, reject) => (ev) => {
       if (ev.type === "fed") {
         this.pos = ev.pos
         resolve({ tokens: ev.tokens, pos: ev.pos })
@@ -381,6 +398,7 @@ export class EngineClient {
   gen(params: GenParams, onToken?: (t: GenToken) => void): Promise<GenResult> {
     const decoder = new TextDecoder()
     const ids: number[] = []
+    const pieces: string[] = []
     let text = ""
     let userErr: Error | null = null
     const deliver = (t: GenToken) => {
@@ -398,6 +416,7 @@ export class EngineClient {
         const special = this.specialText.get(ev.id)
         const piece = special !== undefined ? special : decoder.decode(ev.bytes, { stream: true })
         text += piece
+        pieces.push(piece)
         deliver({ id: ev.id, text: piece })
         return false
       }
@@ -405,11 +424,12 @@ export class EngineClient {
         const rest = decoder.decode()
         if (rest) {
           text += rest
+          if (pieces.length > 0) pieces[pieces.length - 1] += rest
           deliver({ id: ids.at(-1) ?? -1, text: rest, flush: true })
         }
         this.pos = ev.pos
         if (userErr) reject(userErr)
-        else resolve({ reason: ev.reason, tokens: ev.tokens, pos: ev.pos, ms: ev.ms, ids, text })
+        else resolve({ reason: ev.reason, tokens: ev.tokens, pos: ev.pos, ms: ev.ms, ids, pieces, text })
         return true
       }
       if (ev.type === "err") {
@@ -441,7 +461,16 @@ export class EngineClient {
   }
 
   tokenize(text: string): Promise<number[]> {
-    return this.run("tokenize", () => encodeTokenize(text), (resolve, reject) => (ev) => {
+    return this.tokenizeWith(() => encodeTokenize(text))
+  }
+
+  /** MTOKENIZE: como tokenize(), con los especiales marcados como en MFEED. */
+  mtokenize(text: string): Promise<number[]> {
+    return this.tokenizeWith(() => encodeMTokenize(text))
+  }
+
+  private tokenizeWith(encode: () => Uint8Array): Promise<number[]> {
+    return this.run("tokenize", encode, (resolve, reject) => (ev) => {
       if (ev.type === "toks") resolve(ev.ids)
       else if (ev.type === "err") reject(new EngineError(ev.code, ev.args))
       else return false
@@ -462,6 +491,16 @@ export class EngineClient {
   dump(): Promise<string> {
     return this.run("dump", encodeDump, (resolve, reject) => (ev) => {
       if (ev.type === "dump") resolve(ev.text)
+      else if (ev.type === "err") reject(new EngineError(ev.code, ev.args))
+      else return false
+      return true
+    })
+  }
+
+  /** Solo el motor falso: los ids de toda la caché (para ver qué es especial y qué es texto). */
+  dumpIds(): Promise<number[]> {
+    return this.run("dump", encodeDumpIds, (resolve, reject) => (ev) => {
+      if (ev.type === "dump") resolve(ev.text === "" ? [] : ev.text.split(" ").map(Number))
       else if (ev.type === "err") reject(new EngineError(ev.code, ev.args))
       else return false
       return true

@@ -3,14 +3,26 @@
 // herramientas pedidas y sigue hasta una respuesta sin llamadas.
 //
 // Invariantes:
+// - Todo va al motor con MFEED/MTOKENIZE en la forma "para el motor" de la plantilla (template.ts): solo los
+//   especiales de la estructura llevan el marcador 0x00; el contenido (mensajes, archivos, salidas de
+//   herramientas, texto libre del modelo) va sin marcar, así que su texto nunca se vuelve un token especial.
+//   Todo contenido cambia sus 0x00 por U+FFFD al crear el mensaje (noNul), no solo al mandarlo: así la
+//   re-lectura y dump() === plantilla siguen iguales.
+// - La estructura de cada respuesta se lee por los ids especiales que generó el modelo (parseAssistantTokens),
+//   y al re-renderizar el turno se marcan justo esos (los textos que generó como texto común siguen siendo
+//   texto).
 // - Un mensaje entra a `messages` solo después de que su FEED entró; `kvStart[i]` es la posición de la
 //   caché donde empieza (undefined: va dentro del pedazo de otro, p. ej. el 2.º resultado de un grupo, o
 //   todavía no está en la caché).
-// - Toda carga de FEED empieza con <|im_start|> o <|im_end|> y termina en "\n": el motor reconoce los
-//   tokens especiales solo dentro de una misma carga, así que ninguno queda partido entre dos FEED.
+// - Toda carga de MFEED empieza con "\0<|im_start|>" o "\0<|im_end|>" y termina en "\n".
 // - `messages` nunca se pierde por un Esc ni por una falla a medias. Si la caché deja de reflejarla (Esc a
 //   media re-lectura o compactación, RESET para resumir una transcripción), se marca "por reconstruir"
 //   (`staleFrom`: desde qué mensaje falta) y el siguiente send()/compact() la reconstruye primero.
+// - Una pregunta nunca queda sin respuesta en `messages`: si el turno termina sin que el modelo haya empezado
+//   a responder (Esc, error, sin espacio), la pregunta se quita (también de la caché) y se devuelve con el
+//   evento `user-returned` para que la UI la regrese a la entrada.
+// - Las llamadas que sí corrieron nunca se reportan como "no corrió": si sus resultados se pierden (Esc,
+//   error o caída al alimentarlos), cada una se contesta con su estado real ("ran … output lost").
 // - Esc: `interrupt()` interrumpe el GEN/FEED en curso (SIGINT); entre pasos (TOKENIZE, re-lecturas,
 //   antes de cada GEN o compactación) se revisa `interrupted` y se lanza `Interrupted` dejando la caché
 //   consistente. Solo el cierre corto de un turno ("<|im_end|>\n", las notas de llamadas omitidas) se
@@ -24,7 +36,7 @@ import type { ToolRegistry } from "../tools/registry"
 import type { Preview, ToolContext } from "../tools/types"
 import { displayPath, validateArgs } from "../tools/util"
 import type { AgentEvent, AgentStatus, PermissionRequest, TurnEndReason } from "./events"
-import { parseAssistant, type ParsedAssistant, type ParsedCall } from "./parse"
+import { parseAssistant, parseAssistantTokens, type ParsedAssistant, type ParsedCall } from "./parse"
 import {
   CONTINUE_TASK,
   PENDING_RESULTS_HEADER,
@@ -34,15 +46,20 @@ import {
   SUMMARY_REQUEST,
 } from "./prompt"
 import {
+  MARK,
   PREAMBLE,
+  SPECIAL_TEXTS,
   generationPrompt,
   lastQueryIndex,
+  noNul,
+  plainText,
   renderAssistant,
   renderChunks,
   renderSystem,
   renderToolGroup,
   renderUser,
   type Chunk,
+  type MarkedParts,
   type Msg,
   type ToolCallRecord,
   type ToolResultStatus,
@@ -76,15 +93,19 @@ export class Interrupted extends Error {
 
 /** Tokens máximos del resumen de /compact. */
 export const SUMMARY_MAX_TOKENS = 1024
-/** Espacio libre que necesita el resumen dentro de la caché (pedido + resumen). */
+/** Espacio libre que necesita el resumen dentro de la caché (pedido + resumen). También es lo mínimo que
+ * debe ocupar lo compactable para que compactar por falta de espacio sirva de algo. */
 export const SUMMARY_ROOM = 1280
 /** Tamaño máximo de la transcripción que se vuelve a leer cuando no hay espacio en la caché. */
 export const TRANSCRIPT_MAX_TOKENS = 4096
 /** Tokens que se dejan libres tras los resultados de herramientas (además de la reserva de generación). */
 export const RESULT_RESERVE = 512
-/** Tope de la reserva para generar: antes de cada GEN de un ciclo de herramientas deben quedar libres
- * min(maxTokensPerTurn, esto, 25 % del contexto); si no, se compacta primero. */
+/** Reserva para generar: antes de cada GEN deben quedar libres
+ * min(maxTokensPerTurn, GEN_RESERVE_MAX, max(GEN_RESERVE_MIN, GEN_RESERVE_FRACTION del contexto)); si no, se
+ * compacta primero cuando sirve (4915 a 32k: los ciclos de herramientas compactan hacia el 85 %). */
 export const GEN_RESERVE_MAX = 8192
+export const GEN_RESERVE_MIN = 2048
+export const GEN_RESERVE_FRACTION = 0.15
 /** Tokens del cierre "<|im_end|>\n": un GEN nunca usa este último espacio, así el turno siempre se cierra. */
 export const CLOSE_TOKENS = 2
 /** Más de esto no se manda a TOKENIZE (el tokenizador del motor es cuadrático en fragmentos enormes): se
@@ -100,6 +121,27 @@ const MIN_RESULT_CHARS = 400
 export const CUT_NOTE = "\n… [output cut to fit the context]"
 /** Resultado de una llamada que no corrió por Esc. */
 export const SKIPPED_NOTE = "Error: interrupted by the user before this call ran."
+/** Motivo de la pérdida de resultados cuando el Esc llega mientras se leían. */
+export const LOST_BY_ESC = "interrupted by the user before this result was read"
+
+/** El resultado de una llamada que ya pasó por runCalls (corrió o no). */
+interface CallResult {
+  content: string
+  status: ToolResultStatus
+  /** La herramienta llegó a ejecutarse. */
+  ran: boolean
+}
+
+/** La pregunta del turno en curso (para devolverla a la entrada si el turno termina sin respuesta). */
+interface TurnQuestion {
+  /** El texto tal como llegó a send(). */
+  text: string
+  /** El id del evento `user`, si ya se emitió. */
+  uid?: string
+  msg?: Msg
+  /** Está en `messages` (alimentada o por reconstruir). */
+  added: boolean
+}
 
 const isInt = (e: unknown) => e instanceof EngineError && e.code === "INT"
 const isInterrupt = (e: unknown) => e instanceof Interrupted || isInt(e)
@@ -107,8 +149,9 @@ const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const utf8 = new TextEncoder()
 
 /**
- * Parte un texto en pedazos de a lo más `maxBytes` bytes UTF-8 para contarlos con TOKENIZE: de preferencia
- * tras un salto de línea, nunca dentro de un par sustituto ni de algo que parezca un token especial (<…>).
+ * Parte un texto en pedazos de a lo más `maxBytes` bytes UTF-8 para contarlos con MTOKENIZE: de preferencia
+ * tras un salto de línea, nunca dentro de un par sustituto, de algo que parezca un token especial (<…>) ni
+ * entre un marcador 0x00 y su especial.
  */
 export function splitForTokenize(text: string, maxBytes: number): string[] {
   const maxUnits = Math.max(8, Math.floor(maxBytes / 3)) // una unidad UTF-16 ocupa a lo más 3 bytes
@@ -125,6 +168,8 @@ export function splitForTokenize(text: string, maxBytes: number): string[] {
         const lt = text.lastIndexOf("<", e - 1)
         const gt = lt >= 0 ? text.indexOf(">", lt) : -1
         if (lt > start && e - lt <= 32 && (gt < 0 || gt >= e)) e = lt
+        // el marcador va pegado a su especial
+        if (e - 1 > start && text[e - 1] === MARK) e--
       }
     }
     out.push(text.slice(start, e))
@@ -141,6 +186,39 @@ function cut(s: string, n: number): string {
     if (c >= 0xd800 && c <= 0xdbff) k--
   }
   return s.slice(0, k) + CUT_NOTE
+}
+
+/** Un mensaje con su contenido sin 0x00 (y sus formas marcadas solo si corresponden a la llana). */
+export function sanitizeMsg(m: Msg): Msg {
+  if (m.role !== "assistant") return { ...m, content: noNul(m.content) }
+  const ok = (plain: string | undefined, marked: string | undefined) =>
+    plain !== undefined && marked !== undefined && plainText(marked) === plain ? marked : undefined
+  const content = noNul(m.content)
+  const reasoning = m.reasoning === undefined ? undefined : noNul(m.reasoning)
+  const marked: MarkedParts = {}
+  const mc = ok(content, m.marked?.content)
+  const mr = ok(reasoning, m.marked?.reasoning)
+  if (mc !== undefined) marked.content = mc
+  if (mr !== undefined) marked.reasoning = mr
+  const { marked: _old, toolCalls, ...rest } = m
+  const calls = toolCalls?.map((c): ToolCallRecord => {
+    const { rawArgumentsMarked, invalidRawMarked, ...base } = c
+    const r: ToolCallRecord = { ...base, name: noNul(c.name), arguments: typeof c.arguments === "string" ? noNul(c.arguments) : c.arguments }
+    if (c.rawArguments !== undefined) r.rawArguments = noNul(c.rawArguments)
+    if (c.invalidRaw !== undefined) r.invalidRaw = noNul(c.invalidRaw)
+    const ra = ok(r.rawArguments, rawArgumentsMarked)
+    const ir = ok(r.invalidRaw, invalidRawMarked)
+    if (ra !== undefined) r.rawArgumentsMarked = ra
+    if (ir !== undefined) r.invalidRawMarked = ir
+    return r
+  })
+  return {
+    ...rest,
+    content,
+    ...(reasoning !== undefined ? { reasoning } : {}),
+    ...(calls ? { toolCalls: calls } : {}),
+    ...(mc !== undefined || mr !== undefined ? { marked } : {}),
+  }
 }
 
 /** Resultado de un GEN. `full`: se llenó el contexto; `kept`: aun así la respuesta quedó (cerrada) en la
@@ -163,7 +241,10 @@ export class Agent {
   busy = false
   private interrupted = false
   private abort = new AbortController()
+  private specialsLoaded = false
   private eos: number[] = []
+  /** Ids que el motor reconoce como especiales (por MTOKENIZE de "\0" + texto). */
+  private specialIds = new Set<number>()
   private thinkEndId: number | undefined
   /** Tokens del bloque vacío "<think>\n\n</think>\n\n" del prompt de generación sin razonamiento. */
   private noThinkTokens = 0
@@ -175,6 +256,12 @@ export class Agent {
   private staleAt: number | undefined
   /** Ya se avisó (evento cache valid:false) que la caché está por reconstruir. */
   private staleAnnounced = false
+  /** La última compactación ya reemplazó la conversación por el resumen (aunque su re-lectura fallara). */
+  private compactReplaced = false
+  /** Resultados de llamadas que ya corrieron y todavía no están en `messages` (ni en un resumen). */
+  private pendingResults: CallResult[] | undefined
+  /** La pregunta del send() en curso. */
+  private turnQ: TurnQuestion | undefined
 
   constructor(private o: AgentOptions) {
     this.think = o.config.think
@@ -199,7 +286,10 @@ export class Agent {
   setEngine(engine: EngineClient): void {
     if (this.busy) throw new Error("the agent is busy")
     this.o.engine = engine
-    this.eos = [] // los ids especiales se vuelven a pedir al motor nuevo
+    // los ids especiales se vuelven a pedir al motor nuevo
+    this.specialsLoaded = false
+    this.eos = []
+    this.specialIds = new Set()
     if (this.messages.length > 0) this.markStale(0)
   }
 
@@ -226,6 +316,9 @@ export class Agent {
   private notice(level: "info" | "warn" | "error", text: string) {
     this.emit({ type: "notice", level, text })
   }
+  private systemMsg(): Msg {
+    return { role: "system", content: noNul(this.o.system) }
+  }
 
   /** Empieza una operación ocupada (send, compact, restore, init, clear): Esc la interrumpe. */
   private begin() {
@@ -233,11 +326,18 @@ export class Agent {
     this.busy = true
     this.interrupted = false
     this.abort = new AbortController()
+    this.pendingResults = undefined
+    this.compactReplaced = false
   }
 
   /** Cierre común de una operación ocupada. */
   private finish() {
     this.busy = false
+    if (this.staleFrom === null && this.staleAnnounced) {
+      // se había avisado que estaba a medias y ya volvió a estar al día (p. ej. una compactación)
+      this.staleAnnounced = false
+      this.safeEmit({ type: "cache", valid: true })
+    }
     this.announceStale()
     this.safeEmit({ type: "context", pos: this.pos, ctx: this.ctx })
     this.safeEmit({ type: "status", status: "idle" })
@@ -272,7 +372,9 @@ export class Agent {
     this.safeEmit({
       type: "notice",
       level: "warn",
-      text: "The context was left incomplete by the interruption. The conversation is kept and will be read again before the next message.",
+      text: this.interrupted
+        ? "The context was left incomplete by the interruption. The conversation is kept and will be read again before the next message."
+        : "The context could not be brought up to date. The conversation is kept and will be read again before the next message.",
     })
   }
 
@@ -286,11 +388,11 @@ export class Agent {
     this.staleAt = undefined
   }
 
-  /** Los pedazos de la plantilla desde el mensaje k, en la forma que tendrán cuando llegue la siguiente
-   * pregunta (sin razonamiento en el historial). El pedazo PREAMBLE cuenta como el mensaje 0. */
+  /** Los pedazos (forma para el motor) de la plantilla desde el mensaje k, en la forma que tendrán cuando
+   * llegue la siguiente pregunta (sin razonamiento en el historial). El pedazo PREAMBLE cuenta como el 0. */
   private nextChunks(k: number): Chunk[] {
     const n = this.messages.length
-    return renderChunks([...this.messages, { role: "user", content: "" }], this.o.tools.specs()).filter((c) => {
+    return renderChunks([...this.messages, { role: "user", content: "" }], this.o.tools.specs(), true).filter((c) => {
       const i = c.index === PREAMBLE ? 0 : c.index
       return i >= k && i < n
     })
@@ -331,11 +433,14 @@ export class Agent {
     this.staleAt = undefined
   }
 
-  /** Si la caché está por reconstruir: re-lee lo que falta o, si es demasiado, resume la transcripción. */
-  private async rebuild(): Promise<void> {
-    if (this.eos.length === 0) await this.loadSpecials()
-    if (this.messages.length === 0) this.setConversation([{ role: "system", content: this.o.system }])
-    if (this.staleFrom === null) return
+  /**
+   * Si la caché está por reconstruir: re-lee lo que falta o, si es demasiado, resume la transcripción (con
+   * un aviso). true si resumió.
+   */
+  private async rebuild(): Promise<boolean> {
+    if (!this.specialsLoaded) await this.loadSpecials()
+    if (this.messages.length === 0) this.setConversation([this.systemMsg()])
+    if (this.staleFrom === null) return false
     this.status("reading")
     let k: number
     let base: number
@@ -358,25 +463,32 @@ export class Agent {
         break
       }
     }
-    if (tooBig && this.messages.length > 1) await this.doCompact(undefined, { fromTranscript: true })
-    else await this.refeedFrom(k, base, chunks)
+    let summarized = false
+    if (tooBig && this.messages.length > 1) {
+      this.notice("info", "The conversation is too long to read again, so it is being summarized instead.")
+      await this.doCompact(undefined, { fromTranscript: true })
+      this.status("reading")
+      summarized = true
+    } else await this.refeedFrom(k, base, chunks)
     if (this.staleAnnounced && this.staleFrom === null) {
       this.staleAnnounced = false
       this.emit({ type: "cache", valid: true })
     }
+    return summarized
   }
 
   // ---------- motor ----------
 
   private checkBoundary(text: string) {
-    if (!(text.startsWith("<|im_start|>") || text.startsWith("<|im_end|>")) || !text.endsWith("\n"))
-      throw new Error(`internal error: a FEED must start with a special token and end with a newline (${JSON.stringify(text.slice(0, 40))})`)
+    if (!(text.startsWith(MARK + "<|im_start|>") || text.startsWith(MARK + "<|im_end|>")) || !text.endsWith("\n"))
+      throw new Error(`internal error: a FEED must start with a marked special token and end with a newline (${JSON.stringify(text.slice(0, 40))})`)
   }
 
+  /** MFEED de un texto en la forma para el motor. */
   private async feed(text: string) {
     this.checkBoundary(text)
     try {
-      await this.o.engine.feed(text)
+      await this.o.engine.mfeed(text)
     } catch (e) {
       if (e instanceof EngineError && e.code === "CTX") throw new ContextFull(`the context is full (${e.args.join(" / ")} tokens)`)
       throw e
@@ -399,11 +511,11 @@ export class Agent {
     }
   }
 
-  /** TOKENIZE; el motor real contesta ERR INT si le llega un SIGINT perdido: se reintenta, salvo Esc. */
+  /** MTOKENIZE; el motor real contesta ERR INT si le llega un SIGINT perdido: se reintenta, salvo Esc. */
   private async tokenize(text: string): Promise<number[]> {
     for (let i = 0; ; i++) {
       try {
-        return await this.o.engine.tokenize(text)
+        return await this.o.engine.mtokenize(text)
       } catch (e) {
         if (!isInt(e)) throw e
         if (this.interrupted) throw new Interrupted()
@@ -412,7 +524,8 @@ export class Agent {
     }
   }
 
-  /** Tokens de un texto, para presupuestar (no es exacto si se parte: cada corte suma a lo más unos tokens). */
+  /** Tokens de un texto en la forma para el motor, para presupuestar (no es exacto si se parte: cada corte
+   * suma a lo más unos tokens). */
   private async countTokens(text: string): Promise<number> {
     const bytes = utf8.encode(text).length
     if (bytes > TOKENIZE_MAX_BYTES) return bytes
@@ -422,20 +535,26 @@ export class Agent {
     return n
   }
 
-  /** Tokens especiales del modelo (por TOKENIZE: así funciona igual con el modelo sintético). */
+  /** Tokens especiales del modelo: los textos de SPECIAL_TEXTS que con el marcador dan un solo id (así
+   * funciona igual con el modelo sintético). Primero todos juntos; si no salen uno por uno, de a uno. */
   private async loadSpecials() {
-    const want = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"]
     const ids = new Map<string, number>()
-    for (const s of want) {
-      const t = await this.tokenize(s)
-      if (t.length === 1) {
-        ids.set(s, t[0]!)
-        this.o.engine.specialText.set(t[0]!, s)
+    const all = await this.tokenize(SPECIAL_TEXTS.map((s) => MARK + s).join(""))
+    if (all.length === SPECIAL_TEXTS.length) SPECIAL_TEXTS.forEach((s, i) => ids.set(s, all[i]!))
+    else
+      for (const s of SPECIAL_TEXTS) {
+        const t = await this.tokenize(MARK + s)
+        if (t.length === 1) ids.set(s, t[0]!)
       }
+    this.specialIds = new Set()
+    for (const [s, id] of ids) {
+      this.specialIds.add(id)
+      this.o.engine.specialText.set(id, s)
     }
     this.thinkEndId = ids.get("</think>")
-    this.noThinkTokens = (await this.tokenize(generationPrompt(false).slice(generationPrompt(true).length))).length
+    this.noThinkTokens = (await this.tokenize(generationPrompt(false, true).slice(generationPrompt(true, true).length))).length
     this.eos = ["<|im_end|>", "<|endoftext|>"].map((s) => ids.get(s)).filter((x): x is number => x !== undefined)
+    this.specialsLoaded = true
   }
 
   /** Alimenta el texto de un mensaje y, si entra, lo agrega a la conversación. */
@@ -483,11 +602,27 @@ export class Agent {
     }
   }
 
+  /** Quita el último mensaje de la conversación y, si estaba en la caché, también de ahí. */
+  private async dropLast() {
+    const i = this.messages.length - 1
+    if (i < 0) return
+    const start = this.kvStart[i]
+    this.messages.pop()
+    this.kvStart.pop()
+    this.thinkTokens.pop()
+    if (this.staleFrom !== null && this.staleFrom <= i) return // ya faltaba desde antes: se reconstruye
+    if (!this.o.engine.alive) return
+    this.staleFrom = null
+    this.staleAt = undefined
+    if (start === undefined) this.markStale(i)
+    else await this.rollbackTo(start)
+  }
+
   async init(): Promise<void> {
     this.begin()
     try {
       await this.loadSpecials()
-      this.setConversation([{ role: "system", content: this.o.system }])
+      this.setConversation([this.systemMsg()])
       await this.rebuild()
     } catch (e) {
       if (!isInterrupt(e)) throw e
@@ -498,103 +633,147 @@ export class Agent {
 
   // ---------- un turno ----------
 
+  /**
+   * Un turno: la pregunta y el ciclo de herramientas. Nunca lanza por errores del motor o de herramientas
+   * (los avisa con `notice` + `turn-end`); solo si ya estaba ocupado. Si la pregunta no quedó contestada en
+   * la conversación, emite `user-returned` con el texto (la UI lo regresa a la entrada).
+   */
   async send(text: string): Promise<TurnEndReason> {
     this.begin()
-    const end = (reason: TurnEndReason): TurnEndReason => {
+    const t: TurnQuestion = { text, added: false }
+    this.turnQ = t
+    try {
+      let reason: TurnEndReason
+      try {
+        reason = await this.runTurn(noNul(text), t)
+      } catch (e) {
+        reason = await this.turnFailed(e)
+      }
+      try {
+        await this.settleQuestion(t)
+      } catch {
+        // el resultado del turno es lo que importa
+      }
       this.safeEmit({ type: "turn-end", reason })
       return reason
-    }
-    try {
-      this.status("reading")
-      await this.rebuild()
-      this.checkInterrupt()
-      await this.stripPreviousThinking()
-      this.checkInterrupt()
-      const userText = renderUser(text)
-      const need = (await this.countTokens(userText)) + 256
-      this.checkInterrupt()
-      if (this.systemEnd + need > this.ctx) {
-        this.notice("error", `The message is too long for the context (${need} tokens, ${this.ctx - this.systemEnd} available).`)
-        return end("error")
-      }
-      // con solo el prompt de sistema no hay nada que compactar: si el mensaje cabe, se acepta
-      if (this.pos + need > this.ctx * 0.95 && this.messages.length > 1) {
-        await this.doCompact()
-        this.checkInterrupt()
-        this.status("reading")
-      }
-      if (this.pos + need > this.ctx) {
-        this.notice("error", `The message is too long for the context (${need} tokens).`)
-        return end("error")
-      }
-      this.emit({ type: "user", id: this.id("u"), text })
-      await this.append({ role: "user", content: text }, userText)
-      this.emitContext()
-      let retried = false
-      for (let step = 0; step < this.o.config.maxToolSteps; step++) {
-        this.checkInterrupt()
-        // ciclo de herramientas: sin espacio para otra respuesta se compacta antes (los resultados van en el resumen)
-        if (step > 0 && this.needsRoomForGen()) {
-          await this.doCompact(undefined, { continueTask: true })
-          this.checkInterrupt()
-        }
-        let g = await this.generate(retried || !this.canCompactForRoom())
-        if (g.full && !g.kept && !retried) {
-          // se llenó el contexto: el turno ya se deshizo; se compacta y se genera otra vez (una sola vez)
-          retried = true
-          this.checkInterrupt()
-          if (this.canCompactForRoom()) {
-            this.notice("info", "The context filled up during the answer: compacting the conversation and answering again.")
-            await this.compactForRoom()
-            this.checkInterrupt()
-            g = await this.generate(true)
-          }
-        }
-        if (g.full) {
-          this.notice(
-            "error",
-            g.kept
-              ? `The context filled up during the answer (it was cut after ${g.tokens} tokens). Use /compact or /clear and ask again.`
-              : "The context is full: there is no room for an answer. Use /compact or /clear and ask again.",
-          )
-          return end("error")
-        }
-        if (g.reason === "int" || this.interrupted) {
-          // llamadas ya escritas pero no ejecutadas: se contestan como omitidas (caché y mensajes iguales)
-          await this.closeUnansweredCalls(SKIPPED_NOTE, true)
-          return end("interrupted")
-        }
-        if (g.parsed.calls.length === 0) {
-          if (g.reason === "limit") this.notice("warn", `The answer stopped at the limit of ${this.o.config.maxTokensPerTurn} tokens.`)
-          this.warnIfFull()
-          return end("done")
-        }
-        const results = await this.runCalls(g.parsed.calls)
-        await this.feedToolResults(results)
-        if (this.interrupted) return end("interrupted")
-      }
-      this.notice("warn", `Stopped after ${this.o.config.maxToolSteps} tool steps.`)
-      return end("limit")
-    } catch (e) {
-      const interrupted = isInterrupt(e)
-      try {
-        await this.closeUnansweredCalls(interrupted ? SKIPPED_NOTE : `Error: this call did not run (${errMsg(e)}).`, true)
-      } catch {
-        // el error original es el que importa
-      }
-      if (interrupted) return end("interrupted")
-      this.safeEmit({ type: "notice", level: "error", text: e instanceof EngineCrashed ? `The engine stopped: ${e.message}` : errMsg(e) })
-      return end("error")
     } finally {
+      this.turnQ = undefined
       this.finish()
     }
+  }
+
+  private async runTurn(text: string, t: TurnQuestion): Promise<TurnEndReason> {
+    this.status("reading")
+    await this.rebuild()
+    this.checkInterrupt()
+    await this.stripPreviousThinking()
+    this.checkInterrupt()
+    const userText = renderUser(text, true)
+    const need = (await this.countTokens(userText)) + 256
+    this.checkInterrupt()
+    if (this.systemEnd + need > this.ctx) {
+      this.notice("error", `The message is too long for the context (${need} tokens, ${this.ctx - this.systemEnd} available).`)
+      return "error"
+    }
+    // con solo el prompt de sistema no hay nada que compactar: si el mensaje cabe, se acepta
+    if (this.pos + need > this.ctx * 0.95 && this.messages.length > 1) {
+      await this.doCompact()
+      this.checkInterrupt()
+      this.status("reading")
+    }
+    if (this.pos + need > this.ctx) {
+      this.notice("error", `The message is too long for the context (${need} tokens).`)
+      return "error"
+    }
+    const msg: Msg = { role: "user", content: text }
+    t.uid = this.id("u")
+    t.msg = msg
+    this.emit({ type: "user", id: t.uid, text })
+    await this.append(msg, userText)
+    t.added = true
+    this.emitContext()
+    for (let step = 0; step < this.o.config.maxToolSteps; step++) {
+      this.checkInterrupt()
+      // antes de cada GEN (también el primero): sin la reserva libre se compacta primero, si sirve
+      if (this.needsRoomForGen() && this.canCompactForRoom()) {
+        await this.compactForRoom()
+        this.checkInterrupt()
+      }
+      let g = await this.generate(!this.canCompactForRoom())
+      if (g.full && !g.kept && this.canCompactForRoom()) {
+        // se llenó el contexto: el turno ya se deshizo; se compacta y se genera otra vez (una vez por paso)
+        this.checkInterrupt()
+        this.notice("info", "The context filled up during the answer: compacting the conversation and answering again.")
+        await this.compactForRoom()
+        this.checkInterrupt()
+        g = await this.generate(true)
+      }
+      if (g.full) {
+        this.notice(
+          "error",
+          g.kept
+            ? `The context filled up during the answer (it was cut after ${g.tokens} tokens). Use /compact or /clear and ask again.`
+            : "The context is full: there is no room for an answer. Use /compact or /clear and ask again.",
+        )
+        return "error"
+      }
+      if (g.reason === "int" || this.interrupted) {
+        // llamadas ya escritas pero no ejecutadas: se contestan como omitidas (caché y mensajes iguales)
+        await this.closeUnansweredCalls(SKIPPED_NOTE, true)
+        return "interrupted"
+      }
+      if (g.parsed.calls.length === 0) {
+        if (g.reason === "limit") this.notice("warn", `The answer stopped at the limit of ${this.o.config.maxTokensPerTurn} tokens.`)
+        this.warnIfFull()
+        return "done"
+      }
+      const results = await this.runCalls(g.parsed.calls)
+      this.pendingResults = results
+      await this.feedToolResults(results)
+      if (this.interrupted) return "interrupted"
+    }
+    this.notice("warn", `Stopped after ${this.o.config.maxToolSteps} tool steps.`)
+    return "limit"
+  }
+
+  /** Un turno que lanzó: las llamadas sin respuesta se contestan (con su estado real si ya corrieron). */
+  private async turnFailed(e: unknown): Promise<TurnEndReason> {
+    const interrupted = isInterrupt(e)
+    try {
+      if (this.pendingResults) await this.answerLost(this.pendingResults, interrupted ? LOST_BY_ESC : errMsg(e))
+      else
+        await this.closeUnansweredCalls(
+          interrupted ? SKIPPED_NOTE : `Error: this call did not run (${errMsg(e)}).`,
+          true,
+          interrupted ? "skipped" : "error",
+        )
+    } catch {
+      // el error original es el que importa
+    }
+    this.pendingResults = undefined
+    if (interrupted) return "interrupted"
+    this.safeEmit({ type: "notice", level: "error", text: e instanceof EngineCrashed ? `The engine stopped: ${e.message}` : errMsg(e) })
+    return "error"
+  }
+
+  /** Si la pregunta quedó sin respuesta al final de la conversación se quita; si no está en la conversación,
+   * vuelve a la entrada (`user-returned`). */
+  private async settleQuestion(t: TurnQuestion) {
+    if (t.added && t.msg !== undefined && this.messages.at(-1) === t.msg) {
+      await this.dropLast()
+      t.added = false
+    }
+    if (!t.added) this.safeEmit({ type: "user-returned", ...(t.uid !== undefined ? { id: t.uid } : {}), text: t.text })
   }
 
   private warnIfFull() {
     if (!this.warned80 && this.pos > this.ctx * 0.8) {
       this.warned80 = true
       const pct = Math.round((100 * this.pos) / this.ctx)
-      this.notice("warn", `Context ${pct}% full. Run /compact to summarize (it runs by itself at 95%).`)
+      this.notice(
+        "warn",
+        `Context ${pct}% full. Run /compact to summarize it now; otherwise it is summarized automatically when a new message would pass 95% or when fewer than ${this.genReserve()} tokens are left for an answer.`,
+      )
     }
   }
 
@@ -603,9 +782,9 @@ export class Agent {
     return this.messages.length > 1 ? (this.kvStart[1] ?? this.pos) : this.pos
   }
 
-  /** Lo que se deja libre para que el modelo responda: min(maxTokensPerTurn, 8192, 25 % del contexto). */
+  /** Lo que se deja libre para que el modelo responda: min(maxTokensPerTurn, 8192, max(2048, 15 % del contexto)). */
   private genReserve(): number {
-    return Math.min(this.o.config.maxTokensPerTurn, GEN_RESERVE_MAX, Math.floor(this.ctx * 0.25))
+    return Math.min(this.o.config.maxTokensPerTurn, GEN_RESERVE_MAX, Math.max(GEN_RESERVE_MIN, Math.floor(this.ctx * GEN_RESERVE_FRACTION)))
   }
 
   private needsRoomForGen(): boolean {
@@ -617,20 +796,29 @@ export class Agent {
     return Math.min(this.ctx * 0.95 - RESULT_RESERVE, this.ctx - this.genReserve())
   }
 
+  /**
+   * Compactar para hacer espacio solo sirve si lo compactable ocupa más que un resumen (SUMMARY_ROOM): si la
+   * conversación ya es casi solo un resumen, compactar otra vez no libera nada (evita ciclos sin progreso).
+   */
   private canCompactForRoom(): boolean {
     const q = this.messages.length - 1
     const last = this.messages[q]
-    if (last?.role === "user" && lastQueryIndex(this.messages) === q) return q > 1
-    return this.messages.length > 1
+    const from = this.kvStart[1]
+    if (last?.role === "user" && lastQueryIndex(this.messages) === q) {
+      if (q <= 1) return false
+      const to = this.kvStart[q]
+      return from === undefined || to === undefined || to - from > SUMMARY_ROOM
+    }
+    if (this.messages.length <= 1) return false
+    return from === undefined || this.pos - from > SUMMARY_ROOM
   }
 
   /**
    * Hace espacio para generar. Si lo último es la pregunta del usuario, se compacta lo anterior y la pregunta
-   * se vuelve a poner tal cual; si es un ciclo de herramientas, se resume todo y se pide seguir la tarea.
-   * false si no hay nada que compactar.
+   * se vuelve a poner tal cual (si la compactación falla, la pregunta sale de la conversación y vuelve a la
+   * entrada); si es un ciclo de herramientas, se resume todo y se pide seguir la tarea.
    */
-  private async compactForRoom(): Promise<boolean> {
-    if (!this.canCompactForRoom()) return false
+  private async compactForRoom(): Promise<void> {
     const q = this.messages.length - 1
     const last = this.messages[q]!
     if (last.role === "user" && lastQueryIndex(this.messages) === q) {
@@ -641,21 +829,20 @@ export class Agent {
       try {
         await this.doCompact()
       } catch (e) {
-        // la pregunta nunca se pierde: queda al final, por reconstruir
-        this.messages.push(last)
-        this.kvStart.push(undefined)
-        this.thinkTokens.push(0)
-        if (this.o.engine.alive) this.markStale(this.messages.length - 1)
+        // no se vuelve a poner: así no quedan dos preguntas seguidas; send() la devuelve a la entrada
+        if (this.turnQ?.msg === last) this.turnQ.added = false
         throw e
       }
-      await this.appendKeep([last], renderUser(last.content))
-      return true
+      this.status("reading")
+      await this.appendKeep([last], renderUser(last.content, true))
+      return
     }
     await this.doCompact(undefined, { continueTask: true })
-    return true
+    this.status("reading")
   }
 
-  /** Quita el razonamiento del ciclo anterior (como la plantilla) si re-leer lo que sigue es barato. */
+  /** Quita el razonamiento del ciclo anterior (como la plantilla) si re-leer lo que sigue cuesta a lo más
+   * stripThinkingMaxRefeed tokens; si no, se queda (la caché difiere de la plantilla en eso). */
   private async stripPreviousThinking() {
     const q = lastQueryIndex(this.messages)
     if (q <= 0 || this.messages[q]!.role !== "user") return
@@ -684,7 +871,12 @@ export class Agent {
     const index = this.messages.length
     const think = this.think
     this.checkInterrupt()
-    await this.feed(generationPrompt(think))
+    await this.feed(generationPrompt(think, true))
+    if (this.interrupted) {
+      // Esc justo cuando terminaba el FEED del prompt: no se genera
+      await this.rollbackTo(start)
+      throw new Interrupted()
+    }
     const id = this.id("a")
     const discarded = (tokens: number): GenOutcome => ({ parsed: parseAssistant("", think), reason: "ctx", tokens, full: true, kept: false })
     const discard = async () => {
@@ -723,23 +915,30 @@ export class Agent {
       // si no (límite, interrupción) se agrega.
       const last = r.ids.at(-1)
       if (last !== undefined && this.eos.includes(last)) await this.o.engine.trunc(r.pos - 1)
-      await this.feedSure("<|im_end|>\n", { evenIfInterrupted: true })
+      await this.feedSure(MARK + "<|im_end|>\n", { evenIfInterrupted: true })
     } catch (e) {
       if (e instanceof EngineCrashed) this.safeEmit({ type: "assistant-discard", id })
       else await discard()
       throw e
     }
-    const parsed = parseAssistant(r.text, think)
+    // la estructura por ids: un "<tool_call>" que el modelo escribió como texto sigue siendo texto
+    const parsed = parseAssistantTokens(r.ids, r.pieces, think, this.specialIds)
     const toolCalls: ToolCallRecord[] = parsed.calls.map((c) =>
       c.ok
-        ? { name: c.name, arguments: c.arguments, ...(c.rawArguments !== undefined ? { rawArguments: c.rawArguments } : {}) }
-        : { name: "", arguments: "", invalidRaw: c.raw },
+        ? {
+            name: c.name,
+            arguments: c.arguments,
+            ...(c.rawArguments !== undefined ? { rawArguments: c.rawArguments } : {}),
+            ...(c.rawArgumentsMarked !== undefined ? { rawArgumentsMarked: c.rawArgumentsMarked } : {}),
+          }
+        : { name: "", arguments: "", invalidRaw: c.raw, ...(c.rawMarked !== undefined ? { invalidRawMarked: c.rawMarked } : {}) },
     )
     const msg: Msg = {
       role: "assistant",
       content: parsed.content,
       reasoning: parsed.reasoning,
       ...(toolCalls.length ? { toolCalls } : {}),
+      ...(parsed.marked ? { marked: parsed.marked } : {}),
     }
     this.messages.push(msg)
     this.kvStart.push(start)
@@ -752,7 +951,7 @@ export class Agent {
     // Con llamadas y sin razonamiento, la plantilla escribe este turno sin el bloque <think> vacío en cuanto
     // deja de ser el último mensaje (o sea, ya): se re-lee sin él si es barato (como al quitar el razonamiento).
     if (parsed.calls.length > 0 && parsed.reasoning.trim() === "" && thinkTokens > 0 && !this.interrupted && r.reason !== "int") {
-      if ((await this.countTokens(renderAssistant(msg, false))) <= this.o.config.stripThinkingMaxRefeed) await this.refeedFrom(index, start)
+      if ((await this.countTokens(renderAssistant(msg, false, true))) <= this.o.config.stripThinkingMaxRefeed) await this.refeedFrom(index, start)
     }
     return { parsed, reason: full ? "ctx" : r.reason, tokens: r.tokens, full, kept: true }
   }
@@ -795,16 +994,17 @@ export class Agent {
     })
   }
 
-  private async runCalls(calls: ParsedCall[]): Promise<{ content: string; status: ToolResultStatus }[]> {
-    const results: { content: string; status: ToolResultStatus }[] = []
+  private async runCalls(calls: ParsedCall[]): Promise<CallResult[]> {
+    const results: CallResult[] = []
     for (const c of calls) {
       const id = this.id("t")
       let tRun: number | undefined
       let waitMs: number | undefined
       let finished = false
-      const finish = (ok: boolean, output: string, extra: { denied?: boolean; skipped?: boolean; display?: Preview } = {}) => {
+      const finish = (ok: boolean, output0: string, extra: { denied?: boolean; skipped?: boolean; display?: Preview } = {}) => {
         if (finished) return
         finished = true
+        const output = noNul(output0) // el resultado no trae 0x00 (sería un marcador falso)
         this.safeEmit({
           type: "tool-end",
           id,
@@ -816,7 +1016,7 @@ export class Agent {
           durationMs: tRun === undefined ? 0 : performance.now() - tRun,
           ...(waitMs !== undefined ? { waitMs } : {}),
         })
-        results.push({ content: output, status: ok ? "ok" : extra.skipped ? "skipped" : extra.denied ? "denied" : "error" })
+        results.push({ content: output, status: ok ? "ok" : extra.skipped ? "skipped" : extra.denied ? "denied" : "error", ran: tRun !== undefined })
       }
       if (this.interrupted) {
         this.safeEmit({ type: "tool-start", id, name: c.ok ? c.name : "invalid", icon: "!", summary: "", args: c.ok ? c.arguments : {} })
@@ -930,7 +1130,8 @@ export class Agent {
   }
 
   /** Si el último mensaje es un asistente con llamadas sin respuesta, las contesta con `note` (por omisión
-   * como omitidas; con `emitEvents` la UI recibe una tarjeta "omitida" por llamada). */
+   * como omitidas; con `emitEvents` la UI recibe una tarjeta "omitida" por llamada). Solo para llamadas que
+   * nunca pasaron por runCalls (las que sí pasaron van por answerLost). */
   private async closeUnansweredCalls(note: string, emitEvents: boolean, status: ToolResultStatus = "skipped") {
     const last = this.messages.at(-1)
     if (last?.role !== "assistant" || !last.toolCalls?.length) return
@@ -939,12 +1140,34 @@ export class Agent {
         const id = this.id("t")
         const args = c.invalidRaw === undefined && typeof c.arguments === "object" ? c.arguments : {}
         this.safeEmit({ type: "tool-start", id, name: c.invalidRaw !== undefined ? "invalid" : c.name, icon: "!", summary: "", args })
-        this.safeEmit({ type: "tool-end", id, ok: false, denied: false, skipped: true, output: note, durationMs: 0 })
+        this.safeEmit({ type: "tool-end", id, ok: false, denied: false, ...(status === "skipped" ? { skipped: true } : {}), output: note, durationMs: 0 })
       }
     const notes = last.toolCalls.map(() => note)
     await this.appendKeep(
       notes.map((content): Msg => ({ role: "tool", content, status })),
-      renderToolGroup(notes),
+      renderToolGroup(notes, true),
+      { evenIfInterrupted: true },
+    )
+  }
+
+  /**
+   * Los resultados de llamadas que ya pasaron por runCalls no llegaron a la conversación (Esc, error o caída
+   * al alimentarlos o al hacerles espacio): cada una se contesta con su estado real. Las que corrieron dicen
+   * que corrieron y que su salida se perdió; las que no corrieron (negadas, omitidas, inválidas) llevan su
+   * propio resultado, que es corto. Sin tarjetas nuevas: la UI ya recibió su tool-end.
+   */
+  private async answerLost(results: CallResult[], reason: string) {
+    this.pendingResults = undefined // appendKeep agrega los mensajes aunque su FEED falle: nunca dos veces
+    const notes = results.map((r) =>
+      r.ran
+        ? `Error: this call ran and ${r.status === "ok" ? "succeeded" : "failed"}, but its output was lost (${reason}). Do not assume it did nothing.`
+        : r.content.length > 1000
+          ? cut(r.content, 1000)
+          : r.content,
+    )
+    await this.appendKeep(
+      notes.map((content, i): Msg => ({ role: "tool", content, status: results[i]!.status })),
+      renderToolGroup(notes, true),
       { evenIfInterrupted: true },
     )
   }
@@ -977,42 +1200,32 @@ export class Agent {
   }
 
   /** Resultados de herramientas: caben (recortados si hace falta) dejando la reserva para generar; si no,
-   * se compacta con ellos pendientes. */
-  private async feedToolResults(results: { content: string; status: ToolResultStatus }[]) {
+   * se compacta con ellos pendientes. Al terminar (o al quedar dentro de un resumen) ya no están pendientes;
+   * si lanza antes, siguen en `pendingResults` y send() los contesta como perdidos. */
+  private async feedToolResults(results: CallResult[]) {
+    const contents = results.map((r) => r.content)
     const room = Math.floor(this.resultsLimit() - this.pos)
-    const fitted = await this.fitTexts(
-      results.map((r) => r.content),
-      renderToolGroup,
-      room,
-      MIN_RESULT_CHARS,
-    )
+    const render = (t: string[]) => renderToolGroup(t, true)
+    const fitted = await this.fitTexts(contents, render, room, MIN_RESULT_CHARS)
     if (!fitted) {
       try {
-        await this.doCompact(results.map((r) => r.content))
+        await this.doCompact(contents)
       } catch (e) {
-        // las llamadas sí corrieron: el modelo debe saber que sus resultados se perdieron
-        await this.closeUnansweredCalls(
-          "Error: the result of this call was lost (making room for it in the context was interrupted or failed).",
-          false,
-          "error",
-        ).catch(() => {})
+        // si el resumen ya reemplazó la conversación, los resultados van dentro de él
+        if (this.compactReplaced) this.pendingResults = undefined
         throw e
       }
+      this.pendingResults = undefined
       return
     }
     const start = this.pos
     try {
-      await this.feed(renderToolGroup(fitted))
+      await this.feed(render(fitted))
     } catch (e) {
       if (!isInt(e)) throw e
       // Esc mientras se leían los resultados: el modelo recibe un aviso corto en su lugar.
       this.interrupted = true
-      const notes = results.map(() => "Error: interrupted by the user before this result was read.")
-      await this.appendKeep(
-        notes.map((content, i): Msg => ({ role: "tool", content, status: results[i]!.status })),
-        renderToolGroup(notes),
-        { evenIfInterrupted: true },
-      )
+      await this.answerLost(results, LOST_BY_ESC)
       this.emitContext()
       return
     }
@@ -1021,6 +1234,7 @@ export class Agent {
       this.kvStart.push(i === 0 ? start : undefined)
       this.thinkTokens.push(0)
     })
+    this.pendingResults = undefined
     this.emitContext()
   }
 
@@ -1028,20 +1242,22 @@ export class Agent {
 
   /** /compact: el modelo resume, RESET y se alimenta sistema + resumen (spec §4.6). Con `pending`
    * (resultados de herramientas que ya no caben) el resumen los incluye y el ciclo sigue.
+   * Si la caché estaba a medias, primero se reconstruye (y si eso ya resumió, no se resume otra vez).
    * Lanza si el agente está ocupado o si falla; la conversación nunca se pierde (si la caché ya se había
    * vaciado queda por reconstruir). Esc la cancela sin lanzar. Sin nada que compactar no hace nada. */
   async compact(pending?: string[], opts: { fromTranscript?: boolean } = {}): Promise<void> {
     this.begin()
     try {
+      if (await this.rebuild()) return
       if (this.messages.length <= 1 && !pending?.length) {
-        await this.rebuild()
         this.notice("info", "Nothing to compact yet.")
         return
       }
-      await this.doCompact(pending, opts)
+      await this.doCompact(pending?.map(noNul), opts)
     } catch (e) {
       if (isInterrupt(e)) {
-        this.safeEmit({ type: "notice", level: "warn", text: "Compaction interrupted." })
+        // si el resumen ya reemplazó la conversación, la compactación sí ocurrió (falta re-leerla: otro aviso)
+        if (!this.compactReplaced) this.safeEmit({ type: "notice", level: "warn", text: "Compaction interrupted." })
         return
       }
       throw e
@@ -1053,6 +1269,7 @@ export class Agent {
   private async doCompact(pending?: string[], opts: { fromTranscript?: boolean; continueTask?: boolean } = {}): Promise<void> {
     if (this.messages.length <= 1 && !pending) return // solo el sistema: nada que resumir
     this.checkInterrupt()
+    this.compactReplaced = false
     this.status("compacting")
     const before = this.pos
     const sysKnown = this.staleFrom === null && this.messages.length > 1 ? this.kvStart[1] : undefined
@@ -1071,12 +1288,12 @@ export class Agent {
       // vacía la caché; si falla o se interrumpe, `messages` queda intacta y por reconstruir
       summary = await this.summarizeFromTranscript()
     }
-    const system: Msg = { role: "system", content: this.o.system }
+    const system = this.systemMsg()
     let next: Msg[]
     if (pending) {
-      const sysTokens = sysKnown ?? (await this.countTokens(renderSystem(this.o.system, this.o.tools.specs())))
+      const sysTokens = sysKnown ?? (await this.countTokens(renderSystem(system.content, this.o.tools.specs(), true)))
       const head = SUMMARY_HEADER + summary + PENDING_RESULTS_HEADER
-      const render = (t: string[]) => renderUser(head + t.join(PENDING_RESULTS_SEPARATOR) + CONTINUE_TASK)
+      const render = (t: string[]) => renderUser(head + t.join(PENDING_RESULTS_SEPARATOR) + CONTINUE_TASK, true)
       const room = Math.floor(this.resultsLimit() - sysTokens)
       const fitted = (await this.fitTexts(pending, render, room, 0)) ?? pending.map(() => "(output dropped: it did not fit in the context)")
       next = [system, { role: "user", content: head + fitted.join(PENDING_RESULTS_SEPARATOR) + CONTINUE_TASK }]
@@ -1086,6 +1303,7 @@ export class Agent {
       next = [system, { role: "user", content: SUMMARY_HEADER + summary }, { role: "assistant", content: SUMMARY_ACK, reasoning: "" }]
     }
     this.setConversation(next)
+    this.compactReplaced = true
     try {
       await this.refeedFrom(0, 0)
     } finally {
@@ -1100,25 +1318,28 @@ export class Agent {
     if (max <= 0) throw new ContextFull("the context is full: there is no room to write the summary")
     const r = await this.o.engine.gen({ max, temp: SAMPLING.noThink.temp, topP: SAMPLING.noThink.topP, seed: 0, stop: this.eos })
     if (r.reason === "int" || this.interrupted) throw new Interrupted()
-    const s = parseAssistant(r.text, false).content.trim()
+    // el resumen va como contenido (sin marcar): los ids especiales que haya generado quedan como texto
+    const s = parseAssistantTokens(r.ids, r.pieces, false, this.specialIds).content.trim()
     if (!s) throw new Error("the model returned an empty summary")
     return s
   }
 
   private async summarizeInPlace(): Promise<string> {
-    await this.feed(renderUser(SUMMARY_REQUEST) + generationPrompt(false))
+    await this.feed(renderUser(SUMMARY_REQUEST, true) + generationPrompt(false, true))
     return this.genSummary()
   }
 
   /** Sin espacio para resumir en la caché: RESET y se resume una transcripción recortada (a lo más
-   * TRANSCRIPT_MAX_TOKENS: sin prefill por lotes, leer cada token cuesta lo mismo que generarlo). */
+   * TRANSCRIPT_MAX_TOKENS: sin prefill por lotes, leer cada token cuesta lo mismo que generarlo). La
+   * transcripción es contenido: va sin marcar, así que no trae especiales de verdad. */
   private async summarizeFromTranscript(): Promise<string> {
     this.markStale(0)
     await this.o.engine.reset()
     let maxChars = TRANSCRIPT_MAX_TOKENS * 4
     const limit = Math.min(this.ctx * 0.7, TRANSCRIPT_MAX_TOKENS)
     for (;;) {
-      const text = renderUser(`${SUMMARY_REQUEST}\n\n<conversation>\n${transcript(this.messages, maxChars)}\n</conversation>`) + generationPrompt(false)
+      const text =
+        renderUser(`${SUMMARY_REQUEST}\n\n<conversation>\n${transcript(this.messages, maxChars)}\n</conversation>`, true) + generationPrompt(false, true)
       const n = await this.countTokens(text)
       this.checkInterrupt()
       if (n <= limit || maxChars < 2000) {
@@ -1134,7 +1355,7 @@ export class Agent {
   async clear(): Promise<void> {
     this.begin()
     try {
-      this.setConversation([{ role: "system", content: this.o.system }])
+      this.setConversation([this.systemMsg()])
       await this.rebuild()
     } catch (e) {
       if (!isInterrupt(e)) throw e
@@ -1146,15 +1367,15 @@ export class Agent {
   /**
    * Vuelve a cargar una conversación (para /resume o tras reiniciar el motor con setEngine), en la forma
    * que tendrá con la siguiente pregunta (sin razonamiento en el historial). Si leerla costaría más de
-   * min(90 % del contexto, maxRefeedTokens) tokens, se resume en su lugar. Con Esc no lanza: los mensajes
-   * quedan cargados y la caché por reconstruir.
+   * min(90 % del contexto, maxRefeedTokens) tokens, se resume en su lugar (con un aviso). Con Esc no lanza:
+   * los mensajes quedan cargados y la caché por reconstruir. El contenido se limpia de 0x00 al cargarlo.
    */
   async restore(msgs: Msg[]): Promise<void> {
     this.begin()
     try {
       this.status("reading")
       const body = msgs[0]?.role === "system" ? msgs.slice(1) : msgs
-      this.setConversation([{ role: "system", content: this.o.system }, ...body])
+      this.setConversation([this.systemMsg(), ...body.map(sanitizeMsg)])
       await this.rebuild()
     } catch (e) {
       if (!isInterrupt(e)) throw e
@@ -1164,7 +1385,8 @@ export class Agent {
   }
 }
 
-/** Transcripción compacta para resumir: lo más reciente cabe completo; lo viejo se recorta. */
+/** Transcripción compacta para resumir: lo más reciente cabe completo; lo viejo se recorta. Usa la forma
+ * llana de cada mensaje (sin marcadores) y va como contenido sin marcar. */
 export function transcript(msgs: Msg[], maxChars: number): string {
   const lines: string[] = []
   for (const m of msgs) {
@@ -1181,7 +1403,7 @@ export function transcript(msgs: Msg[], maxChars: number): string {
   }
   let out = lines.join("\n")
   if (out.length > maxChars) out = "[… older part omitted …]\n" + out.slice(out.length - maxChars)
-  return out
+  return noNul(out)
 }
 
 function clip(s: string, n: number) {

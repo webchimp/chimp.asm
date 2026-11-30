@@ -1,5 +1,6 @@
 // Codec del protocolo de `asm-moe --serve` (spec §3.3).
-// Entrada: líneas ASCII terminadas en "\n"; FEED y TOKENIZE llevan "<n>\n" y luego n bytes exactos.
+// Entrada: líneas ASCII terminadas en "\n"; FEED, TOKENIZE, MFEED y MTOKENIZE llevan "<n>\n" y luego n
+// bytes exactos.
 // Salida: eventos de una línea; TOK (y DUMP, solo del motor falso) llevan "<n>\n" y luego n bytes.
 //
 // Política de errores del parser: una línea de cabecera mal formada NUNCA se pierde en silencio ni
@@ -69,6 +70,11 @@ export function fmtFloat(x: number): string {
 
 export const encodeFeed = (text: string | Uint8Array) => withPayload("FEED", text)
 export const encodeTokenize = (text: string | Uint8Array) => withPayload("TOKENIZE", text)
+/** MFEED / MTOKENIZE: un especial solo es su id justo después de un byte 0x00 (el marcador cuenta en n). */
+export const encodeMFeed = (text: string | Uint8Array) => withPayload("MFEED", text)
+export const encodeMTokenize = (text: string | Uint8Array) => withPayload("MTOKENIZE", text)
+/** Solo el motor falso: los ids de toda la caché, como texto "id id …" en una carga DUMP. */
+export const encodeDumpIds = () => enc.encode("DUMPIDS\n")
 export const encodeTrunc = (pos: number) => enc.encode(`TRUNC ${uint("pos", pos)}\n`)
 export const encodeReset = () => enc.encode("RESET\n")
 export const encodeInfo = () => enc.encode("INFO\n")

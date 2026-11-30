@@ -60,6 +60,37 @@ export function fakeTokenize(text: string): number[] {
   return ids
 }
 
+/**
+ * Modo marcado (MFEED / MTOKENIZE): el texto de un especial es su id solo justo después de un "\0" (que se
+ * consume; gana el especial más largo). Sin marcador, el texto de un especial es texto común (un token por
+ * byte), y un "\0" que no va seguido de un especial es un byte común.
+ */
+export function fakeTokenizeMarked(text: string): number[] {
+  const ids: number[] = []
+  let plain = ""
+  const flush = () => {
+    if (plain) for (const b of enc.encode(plain)) ids.push(b)
+    plain = ""
+  }
+  let i = 0
+  while (i < text.length) {
+    if (text[i] === "\0") {
+      let best: readonly [string, number] | undefined
+      for (const s of QWEN3_SPECIALS) if (text.startsWith(s[0], i + 1) && (!best || s[0].length > best[0].length)) best = s
+      if (best) {
+        flush()
+        ids.push(best[1])
+        i += 1 + best[0].length
+        continue
+      }
+    }
+    plain += text[i]
+    i++
+  }
+  flush()
+  return ids
+}
+
 export function fakeTokenBytes(id: number): Uint8Array {
   const s = byId.get(id)
   if (s !== undefined) return enc.encode(s)

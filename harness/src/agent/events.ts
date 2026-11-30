@@ -9,6 +9,13 @@ export type TurnEndReason = "done" | "interrupted" | "error" | "limit"
 export type AgentEvent =
   | { type: "status"; status: AgentStatus }
   | { type: "user"; id: string; text: string }
+  /**
+   * El send() terminó sin que su pregunta quedara contestada en la conversación (Esc o error antes de que el
+   * modelo empezara a responder, mensaje demasiado largo, sin espacio para responder): la pregunta no está en
+   * `messages` (ni en la caché). `text`: el texto tal como llegó a send(), para regresarlo a la entrada.
+   * `id`: el del evento `user` si ya se había mostrado (la UI debe quitar esa burbuja). Llega antes de turn-end.
+   */
+  | { type: "user-returned"; id?: string; text: string }
   | { type: "assistant-start"; id: string; think: boolean }
   /** `raw`: todo el texto generado hasta ahora en este turno (acumulado, no solo el token nuevo). */
   | { type: "assistant-delta"; id: string; raw: string; tokens: number; tokPerSec: number }
