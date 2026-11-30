@@ -301,8 +301,8 @@ calcula `n` del búfer exacto que se manda.
   código 3 (no puede abrir/escribir su salida).
 - El BPE es cuadrático en el largo de cada fragmento del pre-tokenizador: un `FEED` de megabytes de
   una sola palabra repetida o de espacios tarda muchísimo. Es una limitación conocida; se puede
-  cortar con `SIGINT` (`ERR INT`) y un BPE más rápido está planeado en el sub-proyecto 3 del
-  agente. Textos de tamaño razonable no tienen el problema.
+  cortar con `SIGINT` (`ERR INT`). Un BPE sin ese costo cuadrático queda para después: no es parte
+  del sub-proyecto 3 (el prefill rápido). Textos de tamaño razonable no tienen el problema.
 - El protocolo completo está en `moe/serve.asm` y en el spec del agente
   (`docs/superpowers/specs/2026-11-30-chimp-agent-design.md` §3); `tests/tools/serve_client.py` es
   un cliente de ejemplo en Python.
@@ -544,7 +544,7 @@ Valores de cada corrida y el entorno de cada medición en `docs/benchmarks/llama
 - Sin mensaje de sistema (`--system`) ni top-k; en el chat, un mensaje por línea.
 - En `--serve`, el BPE es cuadrático en fragmentos enormes de una sola pieza del pre-tokenizador
   (megabytes de la misma palabra o de espacios): tarda mucho, aunque se puede cortar con SIGINT;
-  un BPE más rápido está planeado en el sub-proyecto 3 del agente. Los tokens especiales se
+  un BPE sin ese costo queda para después (no es parte del prefill rápido). Los tokens especiales se
   deducen del vocabulario (ids 151643–151668 en Qwen3): es una heurística propia de Qwen3.
 - `tools/export_gguf.py` acepta mezclas de tipos de tensor que el cargador rechaza (pendiente).
 - Solo los tipos Q4_K, Q6_K y F32 (el Q4_K_M de Qwen3-30B-A3B) y solo Linux x86-64 (o WSL2) con

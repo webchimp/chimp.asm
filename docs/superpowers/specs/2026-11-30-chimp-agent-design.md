@@ -20,7 +20,7 @@ lanza el motor y le habla por entrada/salida estándar.
 |---|---|---|---|
 | 1 | Modo para máquinas del motor (`--serve`) | NASM | Protocolo, tokens especiales, interrupción, caché KV f16, contexto 32k |
 | 2 | Núcleo del agente `chimp` | TypeScript + OpenTUI | TUI, ciclo del agente, herramientas, permisos, compactación, sesiones |
-| 3 | Prefill por lotes | NASM | Procesar el prompt en lotes (GEMM y agrupación por experto) |
+| 3 | Prefill rápido | NASM + TypeScript | Prefill por lotes, caché de prefijo y especulación (spec propio) |
 | 4 | Búsqueda web | TypeScript | Herramientas `web_search` y `web_fetch` |
 
 Cada uno tiene su plan, su ejecución con revisión por tarea y su revisión final. Este documento
@@ -115,7 +115,8 @@ Diagnóstico humano solo en stderr.
   151643–151668 en Qwen3): heurística específica de Qwen3; el formato del `.asmbin` no cambió.
 - Limitación conocida: el BPE es cuadrático en fragmentos enormes de una sola pieza del
   pre-tokenizador (megabytes de la misma palabra o de espacios); se puede cortar con SIGINT. Un BPE
-  más rápido queda para el sub-proyecto 3.
+  sin costo cuadrático queda para después: no es parte del sub-proyecto 3 (ver
+  `2026-11-30-chimp-prefill-design.md` §16).
 - Cliente de referencia y pruebas: `tests/tools/serve_client.py`, `tests/tools/test_serve.py`,
   `tests/tools/test_real_serve.py`.
 
@@ -188,9 +189,11 @@ pruebas de componentes y capturas revisadas a mano); una sesión real con el mod
 prueba de humo pesada.
 
 ## 5. Sub-proyectos 3 y 4 (resumen)
-- **3. Prefill por lotes:** procesar B tokens por pasada: GEMM en las proyecciones densas y
-  agrupación de tokens por experto en el MoE, atención causal por lotes. Meta: varias veces más
-  rápido al leer prompts largos. Se diseña con perfiles de sesiones reales del agente.
+- **3. Prefill rápido:** prefill por lotes con equivalencia exacta al camino token por token (GEMM
+  sobre Q4_K/Q6_K, MoE agrupado por experto, atención causal por bloque), caché de prefijo
+  persistente (`SAVE`/`LOAD`) para el prompt de sistema del agente y, en un plan posterior,
+  decodificación especulativa por n-gramas. Diseño: `2026-11-30-chimp-prefill-design.md`. Un BPE
+  sin costo cuadrático no es parte de este sub-proyecto.
 - **4. Búsqueda web:** `web_search` (proveedor sin llave por omisión; con llave opcional) y
   `web_fetch` (descarga y convierte a texto legible), con permisos y límites de tamaño.
 
