@@ -88,7 +88,7 @@ export const bash: Tool = {
   async preview(a, ctx) {
     return { kind: "command", command: str(a, "command"), cwd: resolvePath(str(a, "cwd", "."), ctx.cwd) }
   },
-  async run(a, ctx) {
+  async run(a, ctx, opts) {
     const cwd = userPath(str(a, "cwd", "."), ctx.cwd)
     let cst
     try {
@@ -98,13 +98,16 @@ export const bash: Tool = {
     }
     if (!cst.isDirectory()) throw new ToolError(`${cwd} is not a directory`)
     const timeout = Math.min(MAX_TIMEOUT, Math.max(1000, int(a, "timeout_ms", ctx.bashTimeoutMs)))
+    // Entorno: el del proceso, lo fijo de abajo y luego opts.env (una clave en undefined se quita).
+    const env: Record<string, string | undefined> = { ...process.env, TERM: "dumb", NO_COLOR: "1", PAGER: "cat", GIT_PAGER: "cat", ...opts?.env }
+    for (const k of Object.keys(env)) if (env[k] === undefined) delete env[k]
     // El comando va como un único argumento de `bash -c`; nada del modelo se interpola en otra cadena de shell.
     const proc = Bun.spawn(["setsid", "bash", "-c", "--", str(a, "command")], {
       cwd,
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, TERM: "dumb", NO_COLOR: "1", PAGER: "cat", GIT_PAGER: "cat" },
+      env,
     })
     const st = { why: "" as "" | "timeout" | "interrupted" }
     let killTimer: ReturnType<typeof setTimeout> | undefined

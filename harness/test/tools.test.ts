@@ -528,4 +528,10 @@ describe("fix round 1: bash", () => {
     expect(r.output).toContain("is not a directory")
     expect((await reg.run("bash", { command: "pwd", cwd: "src" }, ctx)).output).toBe(join(dir, "src"))
   })
+  test("opts.env adds variables and undefined removes them", async () => {
+    const cmd = 'printf "%s|%s|%s" "$CHIMP_X" "${HOME-unset}" "$GIT_PAGER"'
+    expect((await reg.run("bash", { command: cmd }, ctx)).output).toBe(`|${process.env.HOME}|cat`)
+    const r = await reg.run("bash", { command: cmd }, ctx, { env: { CHIMP_X: "1", HOME: undefined, GIT_PAGER: "less" } })
+    expect(r.output).toBe("1|unset|less")
+  })
 })

@@ -41,7 +41,10 @@ export class ToolError extends Error {}
 /**
  * Opciones de ejecución. `expectedHash`: el `baseHash` de la vista previa aprobada; write_file y edit_file
  * fallan si el archivo ya no tiene ese contenido (ver contentHash en util.ts).
+ * `env`: variables extra para bash (las que valen `undefined` se quitan del entorno). La política de
+ * permisos la manda en sus decisiones "allow" (p. ej. el endurecimiento de git); el agente la pasa tal cual.
  */
 export interface RunOptions {
   expectedHash?: string
+  env?: Record<string, string | undefined>
 }
