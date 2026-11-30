@@ -1,6 +1,23 @@
 import { createTwoFilesPatch } from "diff"
 import { createHash } from "node:crypto"
-import { accessSync, chmodSync, constants, existsSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import {
+  accessSync,
+  closeSync,
+  constants,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  fsyncSync,
+  ftruncateSync,
+  lstatSync,
+  openSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import type { ToolSpec } from "../agent/template"
 import { ToolError, type Args } from "./types"
@@ -44,16 +61,103 @@ export function isBinary(buf: Uint8Array): boolean {
   return false
 }
 
+const errCode = (e: unknown): string => (e as NodeJS.ErrnoException | undefined)?.code ?? ""
+
+/** Error de escritura para el modelo: causa legible y qué pasó con el archivo. */
+function writeError(target: string, e: unknown, outcome: string): ToolError {
+  const code = errCode(e)
+  const why =
+    code === "ENOSPC"
+      ? "no space left on the device"
+      : code === "EDQUOT"
+        ? "disk quota exceeded"
+        : code === "EFBIG"
+          ? "file too large (file system or process limit)"
+          : code === "EIO"
+            ? "input/output error"
+            : (e as Error)?.message ?? String(e)
+  return new ToolError(`could not write ${target}: ${why}${code && !why.includes(code) ? ` (${code})` : ""}; ${outcome}`)
+}
+
+/** writeSync en bucle hasta escribir `len` bytes de buf[off..] en la posición pos del archivo. */
+function writeAll(fd: number, buf: Buffer, off: number, len: number, pos: number): void {
+  while (len > 0) {
+    const n = writeSync(fd, buf, off, len, pos)
+    if (n <= 0) throw Object.assign(new Error("short write"), { code: "EIO" })
+    off += n
+    len -= n
+    pos += n
+  }
+}
+
 /**
- * Escritura: archivo temporal en la misma carpeta y rename. Si el destino es un enlace simbólico se escribe
- * sobre su destino real; conserva los permisos. Antes de tocar un archivo existente se exige que sea un
- * archivo regular y escribible (el rename no respeta los permisos del archivo). Con enlaces duros
- * (nlink > 1) o si no se puede crear el temporal en la carpeta, se escribe en el sitio (truncar + escribir).
+ * Escritura en el sitio (enlaces duros, o carpeta donde no se puede crear/renombrar el temporal).
+ * Para que un disco lleno no destruya el original, primero se escribe lo que CRECE el archivo (los bytes
+ * nuevos a partir del tamaño viejo) y se hace fsync: si eso falla (ENOSPC, EDQUOT, EFBIG, EIO) se trunca
+ * al tamaño viejo y el original queda intacto, porque sus bytes no se tocaron. Después se sobrescriben
+ * los bytes ya reservados (no pide espacio nuevo en ext4/xfs) y se trunca si el contenido nuevo es más corto.
+ * Límite documentado: si esa segunda fase falla (error de E/S, o un sistema copy-on-write como btrfs/zfs
+ * sin espacio) o el proceso muere a la mitad, el archivo puede quedar a medias; por eso solo se usa cuando
+ * el rename no es posible.
+ */
+function writeInPlace(target: string, buf: Buffer): void {
+  let fd: number
+  try {
+    fd = openSync(target, "r+")
+  } catch (e) {
+    throw writeError(target, e, "the file was not changed")
+  }
+  try {
+    const st0 = fstatSync(fd)
+    const oldLen = st0.size
+    const oldMode = st0.mode & 0o7777
+    if (buf.length > oldLen) {
+      try {
+        writeAll(fd, buf, oldLen, buf.length - oldLen, oldLen)
+        fsyncSync(fd)
+      } catch (e) {
+        try {
+          ftruncateSync(fd, oldLen)
+          if ((fstatSync(fd).mode & 0o7777) !== oldMode) fchmodSync(fd, oldMode)
+        } catch {
+          // si ni siquiera se puede truncar, el error de abajo lo dice
+        }
+        throw writeError(target, e, "the file was not changed")
+      }
+    }
+    try {
+      writeAll(fd, buf, 0, Math.min(oldLen, buf.length), 0)
+      if (buf.length < oldLen) ftruncateSync(fd, buf.length)
+      // Escribir borra setuid/setgid: se restaura el modo que tenía.
+      if ((fstatSync(fd).mode & 0o7777) !== oldMode) fchmodSync(fd, oldMode)
+      fsyncSync(fd)
+    } catch (e) {
+      throw writeError(target, e, "the file was written in place and may be incomplete; check it")
+    }
+  } finally {
+    closeSync(fd)
+  }
+}
+
+const dirPermError = (e: unknown) => errCode(e) === "EACCES" || errCode(e) === "EPERM"
+
+/**
+ * Escritura segura. Si el destino es un enlace simbólico se escribe sobre su destino real; se conservan los
+ * permisos. Antes de tocar un archivo existente se exige que sea regular y escribible (el rename no respeta
+ * los permisos del archivo).
+ *
+ * | caso                                              | qué se hace                                          |
+ * |---------------------------------------------------|------------------------------------------------------|
+ * | nlink = 1 (o archivo nuevo)                       | temporal en la misma carpeta + fsync + rename        |
+ * | crear el temporal falla con EACCES/EPERM          | en el sitio (writeInPlace), solo si el archivo existe |
+ * | rename falla con EACCES/EPERM (carpeta sticky)    | en el sitio (writeInPlace)                           |
+ * | cualquier otro error (ENOSPC, EDQUOT, EFBIG, EIO…)| ToolError, temporal borrado, original intacto        |
+ * | nlink > 1 (enlaces duros)                         | en el sitio (writeInPlace) para no romper el enlace  |
  */
 export function writeAtomic(abs: string, data: string): void {
+  const buf = Buffer.from(data, "utf8")
   let target = abs
   let mode: number | undefined
-  let inPlaceOnly = false
   if (existsSync(abs)) {
     target = realpathSync(abs)
     const st = statSync(target)
@@ -64,50 +168,84 @@ export function writeAtomic(abs: string, data: string): void {
       throw new ToolError(`${target} is not writable (permission denied)`)
     }
     mode = st.mode & 0o7777
-    inPlaceOnly = st.nlink > 1
-    if (inPlaceOnly) {
-      writeFileSync(target, data)
-      return
-    }
+    if (st.nlink > 1) return writeInPlace(target, buf)
   }
+  const exists = mode !== undefined
+  const outcome = exists ? "the file was not changed" : "the file was not created"
   const tmp = join(dirname(target), `.${basename(target)}.chimp-${process.pid}-${Math.random().toString(36).slice(2, 8)}.tmp`)
+  let fd: number
   try {
-    writeFileSync(tmp, data)
-    if (mode !== undefined) chmodSync(tmp, mode)
+    // Reemplazo de un archivo existente: el temporal nace privado (0600) y recibe el modo original al final.
+    fd = exists ? openSync(tmp, "wx", 0o600) : openSync(tmp, "wx")
+  } catch (e) {
+    // Carpeta sin permiso de escritura pero archivo escribible: único caso en que se escribe en el sitio.
+    if (exists && dirPermError(e)) return writeInPlace(target, buf)
+    throw writeError(target, e, outcome)
+  }
+  let stage: "write" | "rename" = "write"
+  try {
+    try {
+      writeAll(fd, buf, 0, buf.length, 0)
+      // Después de escribir: escribir borra setuid/setgid, así que el modo se pone al final.
+      if (mode !== undefined) fchmodSync(fd, mode)
+      // fsync: algunos sistemas (NFS, cuotas) avisan del disco lleno hasta aquí.
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+    stage = "rename"
     renameSync(tmp, target)
   } catch (e) {
     try {
       unlinkSync(tmp)
     } catch {
-      // no se llegó a crear
+      // ya no existe
     }
-    // Carpeta sin permiso de escritura pero archivo escribible: se escribe en el sitio.
-    if (mode !== undefined) {
-      writeFileSync(target, data)
-      return
-    }
-    throw e
+    if (stage === "rename" && exists && dirPermError(e)) return writeInPlace(target, buf)
+    throw writeError(target, e, outcome)
   }
 }
 
-const ABSENT = "absent"
-
-/** Huella del contenido de un archivo de texto (null = no existe). Es el `baseHash` de las vistas previas. */
-export function contentHash(text: string | null): string {
-  return text === null ? ABSENT : "sha256:" + createHash("sha256").update(text, "utf8").digest("hex")
+/** La ruta real donde terminaría una escritura en abs (sigue enlaces; un enlace colgante se identifica como tal). */
+export function targetIdentity(abs: string): string {
+  try {
+    if (lstatSync(abs).isSymbolicLink()) {
+      try {
+        return realpathSync(abs)
+      } catch {
+        return `dangling ${realish(dirname(abs))}${sep}${basename(abs)} -> ${readlinkSync(abs)}`
+      }
+    }
+  } catch {
+    // no existe
+  }
+  return realish(abs)
 }
 
-/** Falla si el contenido actual ya no es el que se aprobó en la vista previa. */
-export function checkBase(expected: string | undefined, current: string | null): void {
-  if (expected !== undefined && expected !== contentHash(current))
+/**
+ * Huella de lo que se aprueba en una vista previa (`baseHash`): la ruta real del destino más su contenido
+ * (null = no existe). Así, redirigir un enlace o cambiar una carpeta padre por un enlace entre la vista previa y
+ * la ejecución también cuenta como "el archivo cambió", aunque el contenido sea el mismo.
+ */
+export function contentHash(abs: string, text: string | null): string {
+  const h = createHash("sha256").update(targetIdentity(abs), "utf8").update("\0")
+  return text === null ? "absent:" + h.digest("hex") : "sha256:" + h.update(text, "utf8").digest("hex")
+}
+
+/** Falla si el destino o su contenido ya no son los que se aprobaron en la vista previa. */
+export function checkBase(expected: string | undefined, abs: string, current: string | null): void {
+  if (expected !== undefined && expected !== contentHash(abs, current))
     throw new ToolError("the file changed since it was approved; read it again and repeat the change")
 }
 
-/** Ruta que escribió el usuario o el modelo: `~` no se expande, así que se rechaza en vez de crear ./~. */
+/**
+ * Ruta que escribió el usuario o el modelo: `~` no se expande, así que toda ruta que empiece con `~` (`~`, `~/x`,
+ * `~user`, `~user/x`) se rechaza en vez de crear ./~…; un archivo que de verdad se llame así se nombra como ./~x.
+ */
 export function userPath(p: string, cwd: string): string {
   if (p === "") throw new ToolError("path is empty")
-  if (/^~([/]|[\\]|$)|^~[\w.-]+[/\\]/.test(p))
-    throw new ToolError(`"${p}": ~ is not expanded; use an absolute path or a path relative to the working directory`)
+  if (p.startsWith("~"))
+    throw new ToolError(`"${p}": ~ is not expanded; use an absolute path or a path relative to the working directory (./${p} for a file literally named so)`)
   return resolvePath(p, cwd)
 }
 

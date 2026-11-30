@@ -1,0 +1,322 @@
+// Pruebas de la ronda 2 de correcciones de las herramientas (tarea 4). Solo directorios temporales.
+import { beforeAll, beforeEach, describe, expect, test } from "bun:test"
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { normalizeGlob } from "../src/tools/fs"
+import { ToolRegistry } from "../src/tools/registry"
+import type { ToolContext } from "../src/tools/types"
+import { tempDir } from "./helpers"
+
+const isRoot = process.getuid?.() === 0
+const hasRg = Bun.which("rg") !== null
+const reg = new ToolRegistry()
+let dir: string
+let ctx: ToolContext
+const mk = (cwd: string, signal = new AbortController().signal): ToolContext => ({ cwd, signal, maxOutputChars: 200000, bashTimeoutMs: 120000 })
+beforeEach(() => {
+  dir = tempDir("chimp-fix2-")
+  ctx = mk(dir)
+})
+const lines = (out: string) => (out === "(no matches)" ? [] : out.split("\n").filter((l) => !l.startsWith("(")))
+
+describe("fix round 2: writes never destroy the original (I-A)", () => {
+  test("EFBIG/disk full: rename path, edit, hard link, new file and read-only dir keep the original", () => {
+    const fixture = join(import.meta.dir, "fixtures", "write-limit.ts")
+    const p = Bun.spawnSync(["bash", "-c", `trap '' XFSZ; ulimit -f 1; exec "$0" "$1" "$2"`, process.execPath, fixture, dir])
+    const text = p.stdout.toString()
+    expect(p.exitCode).toBe(0)
+    const r = JSON.parse(text.trim().split("\n").at(-1)!)
+    for (const k of ["write", "edit", "hardlink"]) {
+      expect(r[k].r.ok).toBe(false)
+      expect(r[k].r.output).toContain("file too large")
+      expect(r[k].r.output).toContain("the file was not changed")
+    }
+    expect(r.write.after).toBe("IMPORTANT ORIGINAL CONTENT\n")
+    expect(r.edit.after).toBe("keep me\nline2\n")
+    expect(r.hardlink.after).toBe("hardlinked original\n")
+    expect(r.fresh.r.ok).toBe(false)
+    expect(r.fresh.r.output).toContain("the file was not created")
+    expect(r.fresh.exists).toBe(false)
+    if (!isRoot) {
+      expect(r.roDir.r.ok).toBe(false)
+      expect(r.roDir.after).toBe("ro original\n")
+    }
+    expect(r.leftovers).toEqual([])
+    expect(readdirSync(dir).filter((n) => n.endsWith(".tmp"))).toEqual([])
+  })
+  test("in-place writes (hard links) grow and shrink correctly", async () => {
+    writeFileSync(join(dir, "h.txt"), "middle\n")
+    linkSync(join(dir, "h.txt"), join(dir, "h2.txt"))
+    expect((await reg.run("write_file", { path: "h.txt", content: "a much longer content\nline 2\n" }, ctx)).ok).toBe(true)
+    expect(readFileSync(join(dir, "h2.txt"), "utf8")).toBe("a much longer content\nline 2\n")
+    expect((await reg.run("write_file", { path: "h.txt", content: "s\n" }, ctx)).ok).toBe(true)
+    expect(readFileSync(join(dir, "h2.txt"), "utf8")).toBe("s\n")
+    expect(statSync(join(dir, "h.txt")).nlink).toBe(2)
+  })
+  test("the mode survives, setuid included, both with rename and in place", async () => {
+    writeFileSync(join(dir, "m.sh"), "a\n")
+    chmodSync(join(dir, "m.sh"), 0o4755)
+    expect((await reg.run("write_file", { path: "m.sh", content: "b, longer\n" }, ctx)).ok).toBe(true)
+    expect(statSync(join(dir, "m.sh")).mode & 0o7777).toBe(0o4755)
+    writeFileSync(join(dir, "s.txt"), "secret\n")
+    chmodSync(join(dir, "s.txt"), 0o600)
+    expect((await reg.run("write_file", { path: "s.txt", content: "secret 2\n" }, ctx)).ok).toBe(true)
+    expect(statSync(join(dir, "s.txt")).mode & 0o7777).toBe(0o600)
+    linkSync(join(dir, "m.sh"), join(dir, "m2.sh"))
+    expect((await reg.run("write_file", { path: "m.sh", content: "c, even longer\n" }, ctx)).ok).toBe(true)
+    expect(readFileSync(join(dir, "m2.sh"), "utf8")).toBe("c, even longer\n")
+    expect(statSync(join(dir, "m.sh")).mode & 0o7777).toBe(0o4755)
+  })
+  test.skipIf(isRoot)("a read-only directory still allows writing a writable file in place", async () => {
+    mkdirSync(join(dir, "ro"))
+    writeFileSync(join(dir, "ro", "f.txt"), "one\n")
+    chmodSync(join(dir, "ro"), 0o555)
+    try {
+      expect((await reg.run("write_file", { path: "ro/f.txt", content: "two, longer\n" }, ctx)).ok).toBe(true)
+      expect(readFileSync(join(dir, "ro", "f.txt"), "utf8")).toBe("two, longer\n")
+      const nf = await reg.run("write_file", { path: "ro/new.txt", content: "x" }, ctx)
+      expect(nf.ok).toBe(false)
+      expect(nf.output).toContain("the file was not created")
+    } finally {
+      chmodSync(join(dir, "ro"), 0o755)
+    }
+  })
+})
+
+describe("fix round 2: the approved preview binds the real target (M-2)", () => {
+  test("retargeting a symlink to a file with the same content fails", async () => {
+    const out = tempDir("chimp-fix2-out-")
+    writeFileSync(join(dir, "inside.txt"), "same\n")
+    writeFileSync(join(out, "outside.txt"), "same\n")
+    symlinkSync(join(dir, "inside.txt"), join(dir, "link.txt"))
+    const args = { path: "link.txt", content: "PWNED\n" }
+    const p = (await reg.get("write_file")!.preview!(args, ctx)) as { baseHash?: string }
+    unlinkSync(join(dir, "link.txt"))
+    symlinkSync(join(out, "outside.txt"), join(dir, "link.txt"))
+    const r = await reg.run("write_file", args, ctx, { expectedHash: p.baseHash })
+    expect(r.ok).toBe(false)
+    expect(r.output).toContain("changed since it was approved")
+    expect(readFileSync(join(out, "outside.txt"), "utf8")).toBe("same\n")
+    const e = { path: "link.txt", old_string: "same", new_string: "SAME" }
+    const pe = (await reg.get("edit_file")!.preview!(e, ctx)) as { baseHash?: string }
+    unlinkSync(join(dir, "link.txt"))
+    symlinkSync(join(dir, "inside.txt"), join(dir, "link.txt"))
+    expect((await reg.run("edit_file", e, ctx, { expectedHash: pe.baseHash })).output).toContain("changed since it was approved")
+    expect(readFileSync(join(dir, "inside.txt"), "utf8")).toBe("same\n")
+  })
+  test("swapping a parent directory for a symlink fails for a new file", async () => {
+    const out = tempDir("chimp-fix2-out-")
+    mkdirSync(join(dir, "sub"))
+    const args = { path: "sub/x.txt", content: "x\n" }
+    const p = (await reg.get("write_file")!.preview!(args, ctx)) as { baseHash?: string }
+    expect(p.baseHash).toStartWith("absent:")
+    renameSync(join(dir, "sub"), join(dir, "sub-old"))
+    symlinkSync(out, join(dir, "sub"))
+    const r = await reg.run("write_file", args, ctx, { expectedHash: p.baseHash })
+    expect(r.output).toContain("changed since it was approved")
+    expect(existsSync(join(out, "x.txt"))).toBe(false)
+  })
+  test("a dangling symlink that appears after an 'absent' preview fails", async () => {
+    const out = tempDir("chimp-fix2-out-")
+    const args = { path: "nn.txt", content: "data\n" }
+    const p = (await reg.get("write_file")!.preview!(args, ctx)) as { baseHash?: string }
+    symlinkSync(join(out, "created-outside.txt"), join(dir, "nn.txt"))
+    const r = await reg.run("write_file", args, ctx, { expectedHash: p.baseHash })
+    expect(r.output).toContain("changed since it was approved")
+    expect(existsSync(join(out, "created-outside.txt"))).toBe(false)
+    expect(lstatSync(join(dir, "nn.txt")).isSymbolicLink()).toBe(true)
+  })
+  test("an unchanged target still runs", async () => {
+    writeFileSync(join(dir, "t.txt"), "t\n")
+    symlinkSync(join(dir, "t.txt"), join(dir, "tl.txt"))
+    const args = { path: "tl.txt", content: "u\n" }
+    const p = (await reg.get("write_file")!.preview!(args, ctx)) as { baseHash?: string }
+    expect((await reg.run("write_file", args, ctx, { expectedHash: p.baseHash })).ok).toBe(true)
+    expect(readFileSync(join(dir, "t.txt"), "utf8")).toBe("u\n")
+  })
+})
+
+/** Lo que debería devolver glob: todos los archivos (sin seguir carpetas enlazadas, sin .git/node_modules) filtrados por Bun.Glob. */
+function bruteGlob(root: string, pattern: string): string[] {
+  const all: string[] = []
+  const walk = (d: string, rel: string) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      const r = rel ? `${rel}/${e.name}` : e.name
+      if (e.isDirectory()) {
+        if (e.name !== ".git" && e.name !== "node_modules") walk(join(d, e.name), r)
+      } else if (e.isFile()) all.push(r)
+      else if (e.isSymbolicLink()) {
+        try {
+          if (statSync(join(d, e.name)).isFile() && !readFileSync(join(d, e.name), "utf8").startsWith("OUTSIDE")) all.push(r)
+        } catch {
+          // colgante
+        }
+      }
+    }
+  }
+  walk(root, "")
+  const g = new Bun.Glob(normalizeGlob(pattern))
+  return all.filter((f) => g.match(f)).sort()
+}
+
+describe("fix round 2: glob pruning and ./ patterns (I-B, I-C)", () => {
+  test("pruned results equal a brute-force match for many pattern shapes", async () => {
+    const out = tempDir("chimp-fix2-out-")
+    writeFileSync(join(out, "secret.ts"), "OUTSIDE\n")
+    for (const p of ["a.ts", "B.TS", ".env", ".hidden/h.ts", "src/x.ts", "src/.dot/y.ts", "src/sub/z.ts", "src/sub/deep/w.ts", "src/axxb/q.ts", "node_modules/m.ts", ".git/g.ts", "lib/q.js", "lib/sub/r.ts", "a b/c.ts", "[x]/k.ts", "x{1}.ts", "sub"]) {
+      mkdirSync(join(dir, p, ".."), { recursive: true })
+      writeFileSync(join(dir, p), "x\n")
+    }
+    symlinkSync(out, join(dir, "esc"))
+    symlinkSync(dir, join(dir, "src", "loop"))
+    symlinkSync(join(out, "secret.ts"), join(dir, "outlink.ts"))
+    symlinkSync(join(dir, "a.ts"), join(dir, "inlink.ts"))
+    const pats = ["*", "*.ts", "**/*.ts", "**", "src/**", "src/*.ts", "./*.ts", "./src/**/*.ts", "src/./sub/*.ts", "src//sub/*", "*.TS", "**/*.{ts,js}", "[ab]*", "**/.dot/*", ".*", "a b/*", "\\[x\\]/*", "src/**/", "**/sub", "**/sub/*", "{src,lib}/**/*", "{src/sub,lib}/*", "@(src|lib)/*.?s", "!*.ts", "s*/**/z.ts", "*/sub/*.ts", "src/su?/*", "[sl]*/*", "src/a**b/*", "src/sub/deep/w.ts", "esc/*", "esc/**", "src/loop/**", "node_modules/*"]
+    for (const p of pats) {
+      const r = await reg.run("glob", { pattern: p }, ctx)
+      expect({ p, got: lines(r.output) }).toEqual({ p, got: bruteGlob(dir, p) })
+    }
+    expect(lines((await reg.run("glob", { pattern: "./*.ts" }, ctx)).output)).toEqual(lines((await reg.run("glob", { pattern: "*.ts" }, ctx)).output))
+    expect(lines((await reg.run("glob", { pattern: "./src/**/*.ts" }, ctx)).output)).toContain("src/sub/deep/w.ts")
+    expect((await reg.run("glob", { pattern: "./" }, ctx)).output).toContain("empty")
+  })
+  test("normalizeGlob drops ./ segments and repeated slashes", () => {
+    expect(normalizeGlob("./*.ts")).toBe("*.ts")
+    expect(normalizeGlob("./src/./a//b/*.ts")).toBe("src/a/b/*.ts")
+    expect(normalizeGlob("src/")).toBe("src/")
+  })
+  test("an already aborted signal returns interrupted (M-4)", async () => {
+    const ac = new AbortController()
+    ac.abort()
+    const r = await reg.run("glob", { pattern: "*" }, mk(dir, ac.signal))
+    expect(r).toMatchObject({ ok: false, output: "[interrupted by the user]" })
+  })
+  test.skipIf(isRoot)("an unreadable directory on the literal prefix or below is reported", async () => {
+    mkdirSync(join(dir, "src", "locked"), { recursive: true })
+    writeFileSync(join(dir, "src", "locked", "l.ts"), "")
+    writeFileSync(join(dir, "src", "ok.ts"), "")
+    chmodSync(join(dir, "src", "locked"), 0)
+    try {
+      expect((await reg.run("glob", { pattern: "src/**/*.ts" }, ctx)).output).toBe("src/ok.ts\n(1 directory skipped (permission denied))")
+      expect((await reg.run("glob", { pattern: "src/locked/*.ts" }, ctx)).output).toContain("1 directory skipped")
+    } finally {
+      chmodSync(join(dir, "src", "locked"), 0o755)
+    }
+  })
+})
+
+describe("fix round 2: glob on a big tree (I-B)", () => {
+  let big: string
+  beforeAll(() => {
+    big = tempDir("chimp-fix2-big-")
+    // 20 000 archivos en 2 000 carpetas de tres niveles, más src/ con 10 .ts.
+    for (let i = 0; i < 20; i++)
+      for (let j = 0; j < 50; j++) {
+        const d = join(big, `pkg${i}`, `mod${j}`, "deep")
+        mkdirSync(d, { recursive: true })
+        for (let k = 0; k < 20; k++) writeFileSync(join(d, `f${k}.txt`), "")
+      }
+    mkdirSync(join(big, "src"))
+    for (let k = 0; k < 10; k++) writeFileSync(join(big, "src", `m${k}.ts`), "")
+  })
+  test("literal-prefix patterns take milliseconds (pruned, not a full walk)", async () => {
+    const c = mk(big)
+    const t0 = performance.now()
+    expect((await reg.run("glob", { pattern: "**/*.nomatch" }, c)).output).toBe("(no matches)")
+    const fullMs = performance.now() - t0
+    console.log(`glob **/*.nomatch on 20k files (full walk): ${fullMs.toFixed(1)} ms`)
+    for (const [p, n] of [["src/*.ts", 10], ["pkg7/mod3/deep/f1*.txt", 11], ["pkg1?/mod4?/deep/f0.txt", 100]] as const) {
+      const t1 = performance.now()
+      const r = await reg.run("glob", { pattern: p }, c)
+      const ms = performance.now() - t1
+      console.log(`glob ${p} on 20k files: ${ms.toFixed(1)} ms`)
+      expect(lines(r.output).length).toBe(n)
+      // src/*.ts lee 2 carpetas; los otros, unas pocas decenas: muy por debajo del recorrido completo (2 000 carpetas).
+      expect(ms).toBeLessThan(p === "src/*.ts" ? 50 : 200)
+      expect(ms).toBeLessThan(fullMs / 3)
+    }
+  }, 30000)
+  test("a full walk keeps the event loop running and Esc stops it within ~100 ms", async () => {
+    const t0 = performance.now()
+    let ticks = 0
+    const iv = setInterval(() => ticks++, 5)
+    const full = await reg.run("glob", { pattern: "**/*.nomatch" }, mk(big))
+    const fullMs = performance.now() - t0
+    clearInterval(iv)
+    console.log(`glob **/*.nomatch on 20k files: ${fullMs.toFixed(0)} ms, ${ticks} timer ticks`)
+    expect(full.output).toBe("(no matches)")
+    expect(ticks).toBeGreaterThan(0)
+    const ac = new AbortController()
+    const abortAt = 3
+    setTimeout(() => ac.abort(), abortAt)
+    const t1 = performance.now()
+    const r = await reg.run("glob", { pattern: "**/*.nomatch" }, mk(big, ac.signal))
+    const ms = performance.now() - t1
+    console.log(`abort at ${abortAt} ms -> returned after ${ms.toFixed(0)} ms`)
+    expect(r).toMatchObject({ ok: false, output: "[interrupted by the user]" })
+    expect(ms).toBeLessThan(abortAt + 100)
+  }, 30000)
+})
+
+describe("fix round 2: ranged read of large files (M-3)", () => {
+  const pad = "p".repeat(6 * 1024 * 1024)
+  const BOM = String.fromCharCode(0xfeff)
+  test("a range that ends on the last line does not say there are more lines", async () => {
+    writeFileSync(join(dir, "exact.txt"), pad + "\nA\nB\nC\n")
+    expect((await reg.run("read_file", { path: "exact.txt", offset: 2, limit: 3 }, ctx)).output).toBe("     2\tA\n     3\tB\n     4\tC")
+    expect((await reg.run("read_file", { path: "exact.txt", offset: 2, limit: 2 }, ctx)).output).toBe("     2\tA\n     3\tB\n(showing lines 2-3; the file has more lines, continue with offset 4)")
+    writeFileSync(join(dir, "nolf.txt"), pad + "\nA\nB")
+    expect((await reg.run("read_file", { path: "nolf.txt", offset: 2, limit: 2 }, ctx)).output).toBe("     2\tA\n     3\tB")
+  })
+  test("the BOM is hidden on line 1 like for small files", async () => {
+    writeFileSync(join(dir, "bom-big.txt"), BOM + "first\n" + pad + "\n")
+    writeFileSync(join(dir, "bom-small.txt"), BOM + "first\n")
+    expect((await reg.run("read_file", { path: "bom-big.txt", offset: 1, limit: 1 }, ctx)).output).toStartWith("     1\tfirst\n")
+    expect((await reg.run("read_file", { path: "bom-small.txt", offset: 1, limit: 1 }, ctx)).output).toBe("     1\tfirst")
+  })
+  test("a NUL byte anywhere makes the file binary, in both paths", async () => {
+    writeFileSync(join(dir, "latebin.txt"), pad + "\nok\n\0\0\0bin\n")
+    const big = await reg.run("read_file", { path: "latebin.txt", offset: 2, limit: 2 }, ctx)
+    expect(big.ok).toBe(false)
+    expect(big.output).toContain("binary")
+    writeFileSync(join(dir, "late-small.txt"), "x".repeat(20000) + "\nok\n\0bin\n")
+    const small = await reg.run("read_file", { path: "late-small.txt" }, ctx)
+    expect(small.ok).toBe(false)
+    expect(small.output).toContain("binary")
+    expect((await reg.run("edit_file", { path: "late-small.txt", old_string: "ok", new_string: "OK" }, ctx)).output).toContain("binary")
+  })
+})
+
+describe("fix round 2: grep binary notices (M-1)", () => {
+  test.skipIf(!hasRg)("an explicit binary file path gives no notice line", async () => {
+    writeFileSync(join(dir, "bin.dat"), Buffer.concat([Buffer.from("needle\n"), Buffer.from([0, 1, 2])]))
+    expect((await reg.run("grep", { pattern: "needle", path: "bin.dat" }, ctx)).output).toBe("(no matches)")
+    expect((await reg.run("grep", { pattern: "needle", path: "./bin.dat" }, ctx)).output).toBe("(no matches)")
+  })
+  test.skipIf(!hasRg)("a text line that contains 'binary file matches' is kept", async () => {
+    writeFileSync(join(dir, "t.txt"), "x:binary file matches here\nbinary file matches (found it)\nneedle\n")
+    expect((await reg.run("grep", { pattern: "binary", path: "t.txt" }, ctx)).output).toBe("t.txt:1:x:binary file matches here\nt.txt:2:binary file matches (found it)")
+    expect((await reg.run("grep", { pattern: "binary" }, ctx)).output).toBe("t.txt:1:x:binary file matches here\nt.txt:2:binary file matches (found it)")
+  })
+})
+
+describe("fix round 2: ~ forms are rejected everywhere (M-4)", () => {
+  test("~user without a slash and ~anything", async () => {
+    for (const [tool, args] of [
+      ["write_file", { path: "~root", content: "x" }],
+      ["read_file", { path: "~root" }],
+      ["edit_file", { path: "~x", old_string: "a", new_string: "b" }],
+      ["list_dir", { path: "~root" }],
+      ["glob", { pattern: "*", path: "~root" }],
+      ["grep", { pattern: "x", path: "~root" }],
+      ["bash", { command: "true", cwd: "~root" }],
+    ] as const) {
+      const r = await reg.run(tool, args, ctx)
+      expect({ tool, ok: r.ok }).toEqual({ tool, ok: false })
+      expect(r.output).toContain("~ is not expanded")
+    }
+    expect(readdirSync(dir)).toEqual([])
+    writeFileSync(join(dir, "~lit"), "literal\n")
+    expect((await reg.run("read_file", { path: "./~lit" }, ctx)).output).toBe("     1\tliteral")
+  })
+})

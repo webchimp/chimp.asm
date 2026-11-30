@@ -1,7 +1,7 @@
 // Herramientas de archivos: read_file, write_file, edit_file, list_dir, glob.
 import { pathToFiletype } from "@opentui/core"
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, type Stats } from "node:fs"
-import { open } from "node:fs/promises"
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent, type Stats } from "node:fs"
+import { lstat, open, readdir, realpath, stat } from "node:fs/promises"
 import { dirname, isAbsolute, join } from "node:path"
 import { ToolError, type Args, type Preview, type Tool, type ToolContext } from "./types"
 import {
@@ -11,7 +11,6 @@ import {
   diffStats,
   displayPath,
   int,
-  isBinary,
   isInside,
   resolvePath,
   str,
@@ -41,7 +40,8 @@ function readText(abs: string): string {
   const st = statRegular(abs)
   if (st.size > MAX_READ_BYTES) throw new ToolError(`${abs} is ${st.size} bytes; files over ${MAX_READ_BYTES} bytes cannot be edited or overwritten by these tools`)
   const buf = readFileSync(abs)
-  if (isBinary(buf)) throw new ToolError(`${abs} looks like a binary file`)
+  // Un NUL en cualquier parte (no solo al principio) = binario; igual que la lectura por rango de archivos grandes.
+  if (buf.indexOf(0) >= 0) throw new ToolError(`${abs} looks like a binary file`)
   const text = buf.toString("utf8")
   // Si al volver a codificar no sale lo mismo, el archivo no es UTF-8 y escribirlo lo corrompería.
   if (!Buffer.from(text, "utf8").equals(buf)) throw new ToolError(`${abs} is not valid UTF-8 text`)
@@ -66,10 +66,11 @@ async function scanRange(abs: string, offset: number, limit: number, signal: Abo
     let partial = false
     let eof = false
     let outChars = 0
-    let first = true
     const finish = () => {
       if (lineNo >= offset) {
-        const s = Buffer.concat(cur).toString("utf8")
+        let s = Buffer.concat(cur).toString("utf8")
+        // Igual que la lectura normal: el BOM no se muestra.
+        if (lineNo === 1 && s.charCodeAt(0) === 0xfeff) s = s.slice(1)
         lines.push(s)
         outChars += Math.min(s.length, MAX_LINE + 20) + 8
       }
@@ -83,10 +84,8 @@ async function scanRange(abs: string, offset: number, limit: number, signal: Abo
         eof = true
         break
       }
-      if (first) {
-        first = false
-        if (isBinary(buf.subarray(0, bytesRead))) throw new ToolError(`${abs} looks like a binary file`)
-      }
+      // Un NUL en cualquier bloque leído (hasta donde termina el rango) = binario, como en la lectura normal.
+      if (buf.subarray(0, bytesRead).indexOf(0) >= 0) throw new ToolError(`${abs} looks like a binary file`)
       let pos = 0
       while (pos < bytesRead) {
         const nl = buf.indexOf(10, pos)
@@ -104,7 +103,11 @@ async function scanRange(abs: string, offset: number, limit: number, signal: Abo
         lineNo++
         partial = false
         pos = end + 1
-        if (lines.length >= limit || outChars > MAX_RANGE_CHARS) break scan
+        if (lines.length >= limit || outChars > MAX_RANGE_CHARS) {
+          // ¿Queda algo después? Si el rango acabó justo en la última línea, no hay que decir "continue".
+          if (pos >= bytesRead && (await fh.read(buf, 0, 1, null)).bytesRead === 0) eof = true
+          break scan
+        }
       }
     }
     if (eof && partial) {
@@ -241,7 +244,7 @@ export const writeFile: Tool = {
       const abs = writeTarget(a, ctx)
       const existed = existsSync(abs)
       const before = existed ? readText(abs) : ""
-      return diffPreview(abs, before, str(a, "content"), ctx.cwd, contentHash(existed ? before : null))
+      return diffPreview(abs, before, str(a, "content"), ctx.cwd, contentHash(abs, existed ? before : null))
     } catch (err) {
       return { kind: "error", message: (err as Error).message }
     }
@@ -250,11 +253,11 @@ export const writeFile: Tool = {
     const abs = writeTarget(a, ctx)
     const existed = existsSync(abs)
     const before = existed ? readText(abs) : ""
-    checkBase(opts?.expectedHash, existed ? before : null)
+    checkBase(opts?.expectedHash, abs, existed ? before : null)
     const content = str(a, "content")
     mkdirSync(dirname(abs), { recursive: true })
     writeAtomic(abs, content)
-    const display = diffPreview(abs, before, content, ctx.cwd, contentHash(existed ? before : null))
+    const display = diffPreview(abs, before, content, ctx.cwd, contentHash(abs, existed ? before : null))
     const n = content === "" ? 0 : content.split("\n").length - (content.endsWith("\n") ? 1 : 0)
     return { ok: true, output: `${existed ? "Overwrote" : "Created"} ${displayPath(abs, ctx.cwd)} (${n} lines)${noteSuffix(display)}`, display }
   },
@@ -315,16 +318,16 @@ export const editFile: Tool = {
   async preview(a, ctx) {
     try {
       const e = applyEdit(a, ctx)
-      return diffPreview(e.abs, e.before, e.after, ctx.cwd, contentHash(e.before))
+      return diffPreview(e.abs, e.before, e.after, ctx.cwd, contentHash(e.abs, e.before))
     } catch (err) {
       return { kind: "error", message: (err as Error).message }
     }
   },
   async run(a, ctx, opts) {
     const e = applyEdit(a, ctx)
-    checkBase(opts?.expectedHash, e.before)
+    checkBase(opts?.expectedHash, e.abs, e.before)
     writeAtomic(e.abs, e.after)
-    const display = diffPreview(e.abs, e.before, e.after, ctx.cwd, contentHash(e.before))
+    const display = diffPreview(e.abs, e.before, e.after, ctx.cwd, contentHash(e.abs, e.before))
     const st = diffStats(display.kind === "diff" ? display.diff : "")
     return {
       ok: true,
@@ -365,12 +368,185 @@ export const listDir: Tool = {
 export const SKIP_DIRS = new Set([".git", "node_modules"])
 
 const GLOB_CAP = MAX_ENTRIES * 4
+const GLOB_CONCURRENCY = 16
+/** Caracteres especiales de Bun.Glob (incluye extglob: `+(…)`, `@(…)`, `!(…)`) y el escape. */
+const GLOB_META = /[*?[\]{}()!+@\\]/
+const INTERRUPTED = { ok: false, output: "[interrupted by the user]" }
+
+const permDenied = (e: unknown) => {
+  const c = (e as NodeJS.ErrnoException | undefined)?.code
+  return c === "EACCES" || c === "EPERM"
+}
+
+/** Quita los segmentos `.` (`./*.ts`, `./src/**`, `src/./x.ts`) y las barras repetidas; conserva una barra final. */
+export function normalizeGlob(pattern: string): string {
+  const segs = pattern.split("/")
+  return segs.filter((s, i) => s !== "." && (s !== "" || i === segs.length - 1)).join("/")
+}
+
+/** ¿Hay una "/" dentro de {…}, (…) o […]? Entonces el patrón no se puede partir por segmentos. */
+function slashInGroup(p: string): boolean {
+  let depth = 0
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i]
+    if (c === "\\") i++
+    else if (c === "{" || c === "(" || c === "[") depth++
+    else if ((c === "}" || c === ")" || c === "]") && depth > 0) depth--
+    else if (c === "/" && depth > 0) return true
+  }
+  return false
+}
+
+/** Un segmento del patrón: `**` (cualquier número de carpetas) o un glob de un solo nombre. */
+type SegMatcher = "**" | Bun.Glob
+
+/**
+ * Plan del recorrido: `prefix` son los segmentos literales del principio (se baja directo a esa carpeta) y `rest`
+ * decide en qué carpetas vale la pena entrar (null = sin poda). Es conservador: solo se descarta una carpeta si
+ * ninguna ruta debajo de ella puede coincidir; la decisión final siempre es Bun.Glob.match sobre la ruta completa.
+ */
+function globPlan(pattern: string): { prefix: string[]; rest: SegMatcher[] | null } {
+  if (pattern.startsWith("!") || slashInGroup(pattern)) return { prefix: [], rest: null }
+  const segs = pattern.split("/")
+  let k = 0
+  while (k < segs.length - 1 && !GLOB_META.test(segs[k]!)) k++
+  // Un `**` pegado a otro texto (`a**b`) se trata como `**`: de más, nunca de menos.
+  return { prefix: segs.slice(0, k), rest: segs.slice(k).map((s) => (s.includes("**") ? "**" : new Bun.Glob(s))) }
+}
+
+/** Agrega a los estados los que se alcanzan saltando `**` que no consumen ninguna carpeta. */
+function closure(rest: SegMatcher[], states: number[]): number[] {
+  const out = new Set<number>()
+  const add = (i: number): void => {
+    if (out.has(i)) return
+    out.add(i)
+    if (i < rest.length && rest[i] === "**") add(i + 1)
+  }
+  for (const s of states) add(s)
+  return [...out]
+}
+
+/** Estados tras entrar en la carpeta `name` (vacío = debajo no puede haber coincidencias). */
+function stepDir(rest: SegMatcher[], states: number[], name: string): number[] {
+  const next: number[] = []
+  for (const i of states) {
+    if (i >= rest.length) continue
+    const m = rest[i]!
+    if (m === "**") next.push(i)
+    else if (i < rest.length - 1 && m.match(name)) next.push(i + 1)
+  }
+  return next.length ? closure(rest, next) : next
+}
+
+const byName = (x: Dirent, y: Dirent) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0)
+
+/**
+ * Recorrido asíncrono de glob (no congela la interfaz y atiende Esc). Garantías:
+ * - no sigue enlaces a carpetas (ni en el prefijo literal), así que no sale de la raíz ni entra en ciclos;
+ * - un enlace a archivo cuenta solo si su destino real queda dentro de la raíz (se listan, es lo esperado);
+ * - no entra en SKIP_DIRS (.git, node_modules), ni siquiera si el patrón las nombra;
+ * - una carpeta ilegible (EACCES/EPERM) se salta y se cuenta para el aviso;
+ * - empieza en el prefijo literal más largo y solo baja a carpetas que pueden coincidir con el resto.
+ */
+async function walkGlob(root: string, pattern: string, signal: AbortSignal) {
+  const res = { found: [] as string[], skipped: 0, aborted: false }
+  const g = new Bun.Glob(pattern)
+  const realRoot = realpathSync(root)
+  const { prefix, rest } = globPlan(pattern)
+  let start = root
+  for (const comp of prefix) {
+    if (SKIP_DIRS.has(comp)) return res
+    start = join(start, comp)
+    try {
+      // lstat: un enlace a carpeta no es carpeta aquí, igual que en el recorrido.
+      if (!(await lstat(start)).isDirectory()) return res
+    } catch (e) {
+      if (permDenied(e)) res.skipped++
+      return res
+    }
+  }
+  type Item = { dir: string; rel: string; states: number[] }
+  const stack: Item[] = [{ dir: start, rel: prefix.join("/"), states: rest ? closure(rest, [0]) : [] }]
+  let seen = 0
+  let active = 0
+  let stop = false
+
+  /** Procesa las entradas de una carpeta: archivos que coinciden y subcarpetas a visitar. */
+  const visit = async ({ dir, rel, states }: Item, ents: Dirent[]): Promise<void> => {
+    ents.sort(byName)
+    const subdirs: Item[] = []
+    for (const e of ents) {
+      // Carpetas enormes: cede el turno cada 1024 entradas.
+      if ((++seen & 1023) === 0) await new Promise((r) => setImmediate(r))
+      if (stop) return
+      const r = rel ? `${rel}/${e.name}` : e.name
+      if (e.isDirectory()) {
+        if (SKIP_DIRS.has(e.name)) continue
+        const next = rest ? stepDir(rest, states, e.name) : states
+        if (!rest || next.length) subdirs.push({ dir: join(dir, e.name), rel: r, states: next })
+      } else if (e.isFile() || e.isSymbolicLink()) {
+        if (!g.match(r)) continue
+        if (e.isSymbolicLink()) {
+          try {
+            const abs = join(dir, e.name)
+            if (!(await stat(abs)).isFile() || !isInside(await realpath(abs), realRoot)) continue
+          } catch {
+            continue
+          }
+          if (stop) return
+        }
+        res.found.push(r)
+        if (res.found.length > GLOB_CAP) stop = true
+      }
+    }
+    // Orden alfabético al sacar de la pila (aproximado: hay varias carpetas en vuelo).
+    for (let i = subdirs.length - 1; i >= 0; i--) stack.push(subdirs[i]!)
+  }
+
+  // Hasta GLOB_CONCURRENCY lecturas de carpeta a la vez (en /mnt/d de WSL es 5 veces más rápido que una por una).
+  // Esc o el tope terminan la espera al momento; las lecturas que sigan en vuelo ven `stop` y no tocan nada.
+  await new Promise<void>((done) => {
+    const onAbort = () => {
+      stop = true
+      res.aborted = true
+      done()
+    }
+    if (signal.aborted) return onAbort()
+    signal.addEventListener("abort", onAbort, { once: true })
+    const finish = () => {
+      signal.removeEventListener("abort", onAbort)
+      done()
+    }
+    const pump = (): void => {
+      if (stop) return finish()
+      while (active < GLOB_CONCURRENCY && stack.length) {
+        const it = stack.pop()!
+        active++
+        readdir(it.dir, { withFileTypes: true })
+          .then(
+            (ents) => (stop ? undefined : visit(it, ents)),
+            (e) => {
+              if (permDenied(e)) res.skipped++
+            },
+          )
+          .catch(() => {})
+          .finally(() => {
+            active--
+            pump()
+          })
+      }
+      if (active === 0) finish()
+    }
+    pump()
+  })
+  return res
+}
 
 export const glob: Tool = {
   spec: {
     name: "glob",
     description:
-      "Find files whose path matches a glob pattern such as src/**/*.ts. The pattern is relative to path and cannot start with / or contain ..; use the path argument to search elsewhere. Skips .git and node_modules.",
+      "Find files whose path matches a glob pattern such as src/**/*.ts. The pattern is relative to path and cannot start with / or contain ..; use the path argument to search elsewhere. Skips .git and node_modules; symlinks to files inside path are listed, symlinked directories are not followed.",
     parameters: {
       type: "object",
       properties: {
@@ -386,57 +562,24 @@ export const glob: Tool = {
   // El patrón no puede salir de `path` (se rechazan los absolutos y los `..`), así que la única carpeta leída es esa.
   paths: (a, cwd) => [resolvePath(str(a, "path", "."), cwd)],
   async run(a, ctx) {
-    const pattern = str(a, "pattern")
-    if (isAbsolute(pattern) || /^[A-Za-z]:[\\/]/.test(pattern) || pattern.startsWith("~"))
+    const raw = str(a, "pattern")
+    if (isAbsolute(raw) || /^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith("~"))
       throw new ToolError("the glob pattern must be relative to path; to search another directory pass it in the path argument")
-    if (pattern.split(/[\\/]/).includes(".."))
+    if (raw.split(/[\\/]/).includes(".."))
       throw new ToolError("the glob pattern cannot contain .. segments; to search another directory pass it in the path argument")
+    const pattern = normalizeGlob(raw)
+    if (pattern === "") throw new ToolError("the glob pattern is empty; use * for the files in path")
     const root = userPath(str(a, "path", "."), ctx.cwd)
     if (!existsSync(root)) throw new ToolError(`directory not found: ${root}`)
     if (!statSync(root).isDirectory()) throw new ToolError(`${root} is not a directory`)
-    const realRoot = realpathSync(root)
-    const g = new Bun.Glob(pattern)
-    const found: string[] = []
-    let skipped = 0
-    let capped = false
-    // Recorrido propio: no sigue enlaces a carpetas, no entra en SKIP_DIRS y un error en una carpeta no aborta el resto.
-    const walk = (dir: string, rel: string): void => {
-      if (ctx.signal.aborted || capped) return
-      let ents
-      try {
-        ents = readdirSync(dir, { withFileTypes: true })
-      } catch {
-        skipped++
-        return
-      }
-      ents.sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0))
-      for (const e of ents) {
-        if (capped) return
-        const r = rel ? `${rel}/${e.name}` : e.name
-        const abs = join(dir, e.name)
-        if (e.isDirectory()) {
-          if (!SKIP_DIRS.has(e.name)) walk(abs, r)
-        } else if (e.isFile() || e.isSymbolicLink()) {
-          if (!g.match(r)) continue
-          if (e.isSymbolicLink()) {
-            // Solo enlaces a archivos cuyo destino real queda dentro de la carpeta de búsqueda.
-            try {
-              if (!statSync(abs).isFile() || !isInside(realpathSync(abs), realRoot)) continue
-            } catch {
-              continue
-            }
-          }
-          found.push(r)
-          if (found.length > GLOB_CAP) capped = true
-        }
-      }
-    }
-    walk(root, "")
-    found.sort()
+    if (ctx.signal.aborted) return INTERRUPTED
+    const r = await walkGlob(root, pattern, ctx.signal)
+    if (r.aborted) return INTERRUPTED
+    const found = r.found.sort()
     const shown = found.slice(0, MAX_ENTRIES)
     const notes: string[] = []
     if (found.length > MAX_ENTRIES) notes.push(`more than ${MAX_ENTRIES} matches; narrow the pattern`)
-    if (skipped) notes.push(`${skipped} director${skipped === 1 ? "y" : "ies"} skipped (permission denied)`)
+    if (r.skipped) notes.push(`${r.skipped} director${r.skipped === 1 ? "y" : "ies"} skipped (permission denied)`)
     return { ok: true, output: (shown.join("\n") || "(no matches)") + (notes.length ? `\n(${notes.join("; ")})` : "") }
   },
 }

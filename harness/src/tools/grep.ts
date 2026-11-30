@@ -9,8 +9,17 @@ const MAX_COL = 300
 const MAX_FILE_BYTES = 2 * 1024 * 1024
 const MAX_FILES = 20000
 
-/** Aviso de rg ("binary file matches (found "\0" byte around offset N)"): no es una coincidencia. */
-const BINARY_NOTICE = /^(?:.*?:)?binary file matches\b/i
+/**
+ * Aviso de rg 14 al buscar en un archivo binario NOMBRADO como ruta (`bin.dat: binary file matches (found "\0" byte
+ * around offset 7)`); con carpetas rg salta los binarios sin avisar y no hay opción que lo apague para rutas
+ * explícitas. Se reconoce la línea completa con la ruta exacta que se le pasó a rg: una coincidencia real siempre
+ * trae `ruta:línea:`, así que un texto como `x:binary file matches here` no se confunde.
+ */
+function binaryNotice(path: string): RegExp | null {
+  if (!path) return null
+  const esc = path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  return new RegExp(`^${esc}: binary file matches \\([^)]*\\)$`)
+}
 
 function clip(line: string): string {
   return line.length > MAX_COL ? line.slice(0, MAX_COL) + " …" : line
@@ -31,6 +40,8 @@ async function withRg(rg: string, a: Args, ctx: ToolContext, max: number): Promi
   const errP = new Response(proc.stderr).text()
   const lines: string[] = []
   const dec = new TextDecoder()
+  const notice = binaryNotice(str(a, "path"))
+  const keep = (p: string) => p !== "" && !notice?.test(p)
   let pending = ""
   let capped = false
   try {
@@ -38,7 +49,7 @@ async function withRg(rg: string, a: Args, ctx: ToolContext, max: number): Promi
       pending += dec.decode(chunk, { stream: true })
       const parts = pending.split("\n")
       pending = parts.pop()!
-      for (const p of parts) if (p !== "" && !BINARY_NOTICE.test(p)) lines.push(p)
+      for (const p of parts) if (keep(p)) lines.push(p)
       if (lines.length > max) {
         capped = true
         proc.kill("SIGKILL")
@@ -48,7 +59,7 @@ async function withRg(rg: string, a: Args, ctx: ToolContext, max: number): Promi
   } finally {
     ctx.signal.removeEventListener("abort", abort)
   }
-  if (!capped && pending !== "" && !BINARY_NOTICE.test(pending)) lines.push(pending)
+  if (!capped && keep(pending)) lines.push(pending)
   if (ctx.signal.aborted) return { ok: false, output: "[interrupted by the user]" }
   const [err, code] = await Promise.all([errP, proc.exited])
   if (code === 2 && !capped && lines.length === 0) throw new ToolError(`rg: ${err.trim()}`)
