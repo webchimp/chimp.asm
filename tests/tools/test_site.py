@@ -58,6 +58,11 @@ REQUIRED_IDS = {
     "docs/architecture/attention.html": ["heads", "qk-norm", "rope", "kv-layout", "attention-math", "parallelism"],
     "docs/architecture/threads.html": ["pool", "jobs", "split", "barriers", "determinism", "thread-count"],
     "docs/architecture/kernels.html": ["block-formats", "q8k", "q4k-dot", "q6k-dot", "matmul", "throughput"],
+    "docs/format/asmbin.html": ["overview", "header", "tokenizer-section", "tensor-table", "weights",
+                                "loader-checks"],
+    "docs/format/converter.html": ["usage", "checks", "tokenizer-check", "layout", "atomic-write", "other-tools"],
+    "docs/format/tokenizer.html": ["pipeline", "utf8", "pretokenizer", "unicode-classes", "bpe", "special-tokens",
+                                   "limits"],
 }
 
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}

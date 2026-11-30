@@ -96,8 +96,177 @@
     </nav>
     <article class="prose">
       <h1>Conversor</h1>
-      <p class="lead">Contenido en preparación.</p>
-      <p data-stub>Esta página se escribe en la tarea de contenido de su sección.</p>
+      <p class="lead"><code>tools/export_gguf.py</code> convierte el GGUF Q4_K_M de Qwen3-30B-A3B en un <a href="asmbin.html">.asmbin v3</a>: revisa dimensiones, tipos, tokens y merges contra el GGUF, copia los bloques sin tocarlos y nunca deja un archivo a medias.</p>
+
+      <h2 id="usage">Uso<a class="anchor" href="#usage" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Se corre una vez, después de descargar el GGUF y <code>tokenizer.json</code> (<a href="../guide/install.html#build-and-convert">Compilar y convertir</a>):</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">source</span> tools/env.sh
+<span class="p">$ </span><span class="k">python</span> tools/export_gguf.py --gguf <span class="v">"$GGUF"</span> --tokenizer <span class="v">"$TOKJSON"</span> --out <span class="v">"$ASMBIN"</span></code></pre>
+      </figure>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Opción</th><th scope="col">Por omisión</th><th scope="col">Qué es</th></tr></thead>
+          <tbody>
+            <tr><td><code>--gguf RUTA</code></td><td>obligatoria</td><td>El GGUF de entrada</td></tr>
+            <tr><td><code>--tokenizer RUTA</code></td><td>obligatoria</td><td>El <code>tokenizer.json</code> del modelo</td></tr>
+            <tr><td><code>--out RUTA</code></td><td>obligatoria</td><td>El <code>.asmbin</code> de salida</td></tr>
+            <tr><td><code>--max-seq-len N</code></td><td>8,192</td><td>El contexto por omisión que se guarda en el encabezado (<code>max_seq_len</code>); en cada corrida, <code>--ctx</code> lo cambia sin volver a convertir</td></tr>
+            <tr><td><code>--expect NOMBRE</code></td><td><code>qwen3-30b-a3b</code></td><td>Las dimensiones que se exigen; <code>none</code> no exige valores fijos, pero las formas de los tensores se siguen comparando con los metadatos del GGUF</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Lee el GGUF con la librería <code>gguf</code> (gguf-py de llama.cpp, <code>gguf==0.19.0</code> en <code>requirements.txt</code>) y valida con <code>numpy</code>; no usa PyTorch. Cuando una revisión falla, el conversor lanza un <code>ExportError</code>, que <code>main()</code> imprime en stderr con el prefijo <code>ERROR: </code> antes de salir con código 1:</p>
+      <figure class="code-block">
+        <figcaption>tools/export_gguf.py · main (líneas 207-212)</figcaption>
+        <pre data-copy><code>    a = ap.parse_args()
+    <span class="k">try</span>:
+        export(a.gguf, a.tokenizer, a.out, a.max_seq_len, a.expect)
+    <span class="k">except</span> ExportError <span class="k">as</span> e:
+        print(<span class="s">f"ERROR: {e}"</span>, file=sys.stderr)
+        sys.exit(<span class="n">1</span>)</code></pre>
+      </figure>
+
+      <h2 id="checks">Qué revisa<a class="anchor" href="#checks" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Todas las revisiones ocurren antes de abrir el archivo de salida, en este orden:</p>
+      <ol>
+        <li><strong>Arquitectura.</strong> <code>general.architecture</code> tiene que ser <code>qwen3moe</code>.</li>
+        <li><strong>Metadatos.</strong> Lee del GGUF las dimensiones, de las claves <code>qwen3moe.*</code> (<code>embedding_length</code>, <code>block_count</code>, las cabezas, <code>expert_count</code>, <code>expert_used_count</code>…), además de <code>rms_eps</code>, <code>rope_theta</code> y <code>eos_1</code> (el <code>eos_token_id</code> de <code>tokenizer.ggml</code>); <code>vocab_size</code> es el número de tokens de <code>tokenizer.ggml.tokens</code>.</li>
+        <li><strong>Dimensiones esperadas.</strong> Con <code>--expect qwen3-30b-a3b</code>, cada una tiene que valer lo de <code>EXPECT</code>: <code>dim</code> 2048, <code>n_layers</code> 48, <code>n_heads</code> 32, <code>n_kv_heads</code> 4, <code>head_dim</code> 128, <code>vocab_size</code> 151,936, <code>n_experts</code> 128, <code>n_experts_used</code> 8 y <code>expert_ff</code> 768.</li>
+        <li><strong>Tokenizador</strong> (sección siguiente).</li>
+        <li><strong>Tensores.</strong> Que existan <code>token_embd</code>, <code>output_norm</code> y <code>output</code> y los 12 tensores de cada capa, y que cada uno pase <code>check_tensor</code>.</li>
+      </ol>
+      <p><code>check_tensor</code> compara cada tensor con la forma que le toca según los metadatos (la tabla de <a href="asmbin.html#weights">Pesos</a>). Los seis tensores de <code>F32_TENSORS</code> (<code>attn_norm</code>, <code>attn_q_norm</code>, <code>attn_k_norm</code>, <code>ffn_norm</code>, <code>ffn_gate_inp</code> y <code>output_norm</code>) tienen que ser F32; todos los demás, Q4_K o Q6_K:</p>
+      <figure class="code-block">
+        <figcaption>tools/export_gguf.py · check_tensor (líneas 83-93)</figcaption>
+        <pre data-copy><code><span class="k">def</span> <span class="f">check_tensor</span>(t, shape, short_name):
+    allowed = {QT.F32} <span class="k">if</span> short_name <span class="k">in</span> F32_TENSORS <span class="k">else</span> {QT.Q4_K, QT.Q6_K}
+    <span class="k">if</span> t.tensor_type <span class="k">not in</span> allowed:
+        want = <span class="s">"/"</span>.join(sorted(a.name <span class="k">for</span> a <span class="k">in</span> allowed))
+        <span class="k">raise</span> ExportError(<span class="s">f"{t.name}: tipo {t.tensor_type.name} no soportado (se esperaba {want})"</span>)
+    got = tuple(int(x) <span class="k">for</span> x <span class="k">in</span> t.shape)
+    <span class="k">if</span> got != shape:
+        <span class="k">raise</span> ExportError(<span class="s">f"{t.name}: dims {got}, se esperaba {shape}"</span>)
+    rows = int(np.prod(shape[<span class="n">1</span>:], dtype=np.int64)) <span class="k">if</span> len(shape) &gt; <span class="n">1</span> <span class="k">else</span> <span class="n">1</span>
+    <span class="k">if</span> int(t.n_bytes) != row_bytes(t) * rows:
+        <span class="k">raise</span> ExportError(<span class="s">f"{t.name}: {t.n_bytes} bytes, se esperaban {row_bytes(t) * rows}"</span>)</code></pre>
+      </figure>
+      <p>Así, cada tensor tiene exactamente <code>row_bytes · filas</code> bytes, con <code>row_bytes</code> = 4·K en F32 y K / 256 · 144 o K / 256 · 210 en Q4_K y Q6_K. Los mensajes, tal como están en el código (entre llaves, lo que Python sustituye; todos salen con el prefijo <code>ERROR: </code>):</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Revisión</th><th scope="col">Mensaje</th></tr></thead>
+          <tbody>
+            <tr><td>Falta un metadato</td><td><code class="msg">falta el metadato '{key}' en el GGUF</code></td></tr>
+            <tr><td>Otra arquitectura</td><td><code class="msg">arquitectura '{arch}', se esperaba '{ARCH}'</code></td></tr>
+            <tr><td>Una dimensión distinta de <code>EXPECT</code></td><td><code class="msg">{k}={d[k]}, se esperaba {v} para {expect}</code></td></tr>
+            <tr><td>Falta un tensor</td><td><code class="msg">falta el tensor {name}</code></td></tr>
+            <tr><td>Tipo no permitido</td><td><code class="msg">{t.name}: tipo {t.tensor_type.name} no soportado (se esperaba {want})</code></td></tr>
+            <tr><td>Forma distinta</td><td><code class="msg">{t.name}: dims {got}, se esperaba {shape}</code></td></tr>
+            <tr><td>K que no es múltiplo de 256</td><td><code class="msg">{t.name}: ne0={k} no es múltiplo de {QK_K}</code></td></tr>
+            <tr><td>Bytes que no cuadran</td><td><code class="msg">{t.name}: {t.n_bytes} bytes, se esperaban {row_bytes(t) * rows}</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p><code>ARCH</code> es <code>qwen3moe</code>, <code>QK_K</code> es 256 y <code>want</code> es <code>F32</code> o <code>Q4_K/Q6_K</code>. El cargador del motor vuelve a revisar todo al abrir el archivo, y es más estricto con los tipos (<a href="asmbin.html#loader-checks">Lo que revisa el cargador</a>).</p>
+
+      <h2 id="tokenizer-check">Revisión del tokenizador<a class="anchor" href="#tokenizer-check" aria-label="Enlace a esta sección">#</a></h2>
+      <p>El tokenizador del <code>.asmbin</code> sale de <code>tokenizer.json</code>, no del GGUF, así que antes de usarlo el conversor comprueba que los dos digan lo mismo:</p>
+      <figure class="code-block">
+        <figcaption>tools/export_gguf.py · verify_tokenizer (líneas 96-109)</figcaption>
+        <pre data-copy><code><span class="k">def</span> <span class="f">verify_tokenizer</span>(tok, reader):
+    <span class="s">"""Every GGUF token equals tokenizer.json; ids that tokenizer.json does not define must be the
+    GGUF padding "[PAD&lt;id&gt;]", and tokenizer.json may not define ids beyond the GGUF vocabulary."""</span>
+    gg_tokens = meta(reader, <span class="s">"tokenizer.ggml.tokens"</span>)
+    <span class="k">for</span> tid, got <span class="k">in</span> enumerate(gg_tokens):
+        piece = tok[<span class="s">"id_to_piece"</span>].get(tid, <span class="s">f"[PAD{tid}]"</span>)
+        <span class="k">if</span> got != piece:
+            <span class="k">raise</span> ExportError(<span class="s">f"tokenizer.json no coincide con el GGUF en el token {tid}: {piece!r} vs {got!r}"</span>)
+    extra = [tid <span class="k">for</span> tid <span class="k">in</span> tok[<span class="s">"id_to_piece"</span>] <span class="k">if</span> tid &gt;= len(gg_tokens)]
+    <span class="k">if</span> extra:
+        <span class="k">raise</span> ExportError(<span class="s">f"tokenizer.json define el token {min(extra)}, fuera del vocabulario del GGUF "</span>
+                          <span class="s">f"({len(gg_tokens)} tokens)"</span>)
+    <span class="k">if</span> list(meta(reader, <span class="s">"tokenizer.ggml.merges"</span>)) != tok[<span class="s">"merges"</span>]:
+        <span class="k">raise</span> ExportError(<span class="s">"las merges de tokenizer.json no coinciden con tokenizer.ggml.merges"</span>)</code></pre>
+      </figure>
+      <ul>
+        <li>Cada uno de los 151,936 tokens de <code>tokenizer.ggml.tokens</code> tiene que ser igual al de <code>tokenizer.json</code> con el mismo id (su vocabulario más los <code>added_tokens</code>).</li>
+        <li>Los ids que <code>tokenizer.json</code> no define tienen que ser, en el GGUF, el relleno <code>[PAD&lt;id&gt;]</code>.</li>
+        <li><code>tokenizer.json</code> no puede definir ids fuera del vocabulario del GGUF.</li>
+        <li>La lista de merges tiene que ser idéntica a <code>tokenizer.ggml.merges</code>.</li>
+      </ul>
+      <p>Después toma <code>eos_2</code> del id de <code>&lt;|endoftext|&gt;</code> en los <code>added_tokens</code> de <code>tokenizer.json</code>; si no está, falla con <code class="msg">tokenizer.json no define &lt;|endoftext|&gt;</code>. <code>eos_1</code> ya venía del GGUF (<code>tokenizer.ggml.eos_token_id</code>). Al armar la sección del tokenizador, <code>build_tokenizer_blob</code> imprime una línea con el número de merges, la ocupación de la tabla hash y los bytes de los tokens.</p>
+
+      <h2 id="layout">Cómo calcula los offsets<a class="anchor" href="#layout" aria-label="Enlace a esta sección">#</a></h2>
+      <p>El orden de los tensores es el de la lista <code>order</code>, que se llena mientras se revisan: primero <code>token_embd</code>, <code>output_norm</code> y <code>output</code>, luego las capas 0 a 47 con sus 12 tensores en el orden de <code>LAYER_TENSORS</code>. Los offsets se calculan con un cursor que se redondea a 64 después de cada pieza:</p>
+      <figure class="code-block">
+        <figcaption>tools/export_gguf.py · export (líneas 149-157)</figcaption>
+        <pre data-copy><code>    tok_blob = build_tokenizer_blob(tok_json, d[<span class="s">"vocab_size"</span>])
+    off_tok = HEADER_SIZE
+    off_tt = align64(off_tok + len(tok_blob))
+    cur = align64(off_tt + d[<span class="s">"n_layers"</span>] * len(LAYER_TENSORS) * TT_ENTRY_SIZE)
+    offsets = {}
+    <span class="k">for</span> t <span class="k">in</span> order:
+        offsets[t.name] = cur
+        cur = align64(cur + int(t.n_bytes))
+    file_size = cur</code></pre>
+      </figure>
+      <p><code>align64(n)</code> es <code>(n + 63) &amp; ~63</code> (<code>tools/asmbin.py</code>, líneas 30-31). El tokenizador empieza en 256 (<code>HEADER_SIZE</code>), la tabla de tensores en el siguiente múltiplo de 64 y el primer tensor después de los 48 × 12 descriptores de 16 bytes; <code>file_size</code> es el cursor final, ya redondeado. Con esos offsets se arma la tabla (offset, tipo y <code>row_bytes</code> de cada tensor de capa) y el encabezado, con <code>flags</code> = <code>FLAG_QK_NORM</code> | <code>FLAG_NORM_TOPK_PROB</code> (3) y <code>ht_mask</code> = <code>HT_MASK</code> (líneas 159-173).</p>
+
+      <h2 id="atomic-write">Escritura atómica<a class="anchor" href="#atomic-write" aria-label="Enlace a esta sección">#</a></h2>
+      <p>El conversor escribe en <code>RUTA.tmp</code> y solo al final lo renombra al nombre pedido. Si algo falla a medio camino, incluida una interrupción con Ctrl-C (<code>BaseException</code> también atrapa <code>KeyboardInterrupt</code>), borra el <code>.tmp</code> y vuelve a lanzar el error, así que nunca queda un <code>.asmbin</code> a medias con el nombre final:</p>
+      <figure class="code-block">
+        <figcaption>tools/export_gguf.py · export (líneas 175-190)</figcaption>
+        <pre data-copy><code>    tmp = out_path + <span class="s">".tmp"</span>
+    <span class="k">try</span>:
+        <span class="k">with</span> open(tmp, <span class="s">"wb"</span>) <span class="k">as</span> f:
+            f.write(pack_header(hdr))
+            f.write(tok_blob)
+            f.seek(off_tt)
+            f.write(pack_tensor_table(table))
+            <span class="k">for</span> t <span class="k">in</span> order:
+                f.seek(offsets[t.name])
+                f.write(memoryview(np.ascontiguousarray(t.data)).cast(<span class="s">"B"</span>))
+            f.truncate(file_size)
+        os.replace(tmp, out_path)
+    <span class="k">except</span> BaseException:
+        <span class="k">if</span> os.path.exists(tmp):
+            os.remove(tmp)
+        <span class="k">raise</span></code></pre>
+      </figure>
+      <p>Cada tensor se escribe con <code>f.seek</code> a su offset y los bytes de <code>t.data</code> tal como vienen del GGUF (<code>memoryview(...).cast("B")</code> los ve como bytes, sin convertir nada): es la copia de bloques sin modificar. Los huecos de alineación quedan en ceros, y <code>f.truncate(file_size)</code> fija el tamaño final, incluido el relleno del último tensor. Al terminar imprime un resumen con este formato:</p>
+      <figure class="code-block">
+        <figcaption>tools/export_gguf.py · export (líneas 192-197)</figcaption>
+        <pre data-copy><code>    n_q6 = sum(<span class="n">1</span> <span class="k">for</span> t <span class="k">in</span> order <span class="k">if</span> t.tensor_type == QT.Q6_K)
+    print(<span class="s">f"  Capas        : {d['n_layers']}  dim={d['dim']}  expertos={d['n_experts']} (usa {d['n_experts_used']})"</span>)
+    print(<span class="s">f"  Tensores     : {len(order)} ({n_q6} en Q6_K)"</span>)
+    print(<span class="s">f"  off_tokenizer: {off_tok:,}   off_tabla: {off_tt:,}"</span>)
+    print(<span class="s">f"  Tamaño total : {file_size:,} bytes ({file_size / 2**30:.2f} GiB)"</span>)
+    print(<span class="s">f"  Tiempo       : {time.time() - t0:.1f} s"</span>)</code></pre>
+      </figure>
+      <p>El tamaño total que imprime es el mismo <code>file_size</code> que queda en el encabezado; el motor rechaza el archivo si su tamaño real no coincide (<a href="asmbin.html#loader-checks">Lo que revisa el cargador</a>).</p>
+
+      <h2 id="other-tools">Otras herramientas<a class="anchor" href="#other-tools" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Todo lo que hay en <code>tools/</code>, con lo que dice la documentación de cada archivo. Nada de esto corre al inferir: el motor es solo ensamblador.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Archivo</th><th scope="col">Qué hace</th><th scope="col">Dónde se usa</th></tr></thead>
+          <tbody>
+            <tr><td><code>env.sh</code></td><td>Rutas del modelo, <code>nasm</code>, llama.cpp y el venv; se carga con <code>source tools/env.sh</code></td><td><a href="../guide/install.html#build-and-convert">Instalación</a></td></tr>
+            <tr><td><code>export_gguf.py</code></td><td>GGUF Qwen3-MoE (Q4_K / Q6_K / F32) → <code>.asmbin</code> v3</td><td>Esta página</td></tr>
+            <tr><td><code>asmbin.py</code></td><td>Constantes y (des)empaquetado del contenedor <code>.asmbin</code> v3</td><td><a href="asmbin.html">.asmbin v3</a></td></tr>
+            <tr><td><code>asmbin_tokenizer.py</code></td><td>La sección del tokenizador y los oráculos Python del tokenizador del motor (<code>encode_like_asm</code>, <code>encode_qwen</code>)</td><td><a href="tokenizer.html">Tokenizador</a></td></tr>
+            <tr><td><code>gen_unicode_ranges.py</code></td><td>Genera <code>moe/unicode_ranges.inc</code>, las clases Unicode del pre-tokenizador</td><td><a href="tokenizer.html#unicode-classes">Tokenizador</a></td></tr>
+            <tr><td><code>kquants_ref.py</code></td><td>Referencias NumPy de los kernels K-quant, espejo de <code>ggml-quants.c</code></td><td><a href="../validation/levels.html">Niveles 1–3</a></td></tr>
+            <tr><td><code>ref_numpy.py</code></td><td>Forward de referencia en NumPy para el nivel 2; lee los pesos del GGUF, nunca del <code>.asmbin</code></td><td><a href="../validation/levels.html">Niveles 1–3</a></td></tr>
+            <tr><td><code>moe_dump.py</code></td><td>Lee y escribe el archivo de <code>--dump</code> (nivel 2)</td><td><a href="../guide/cli.html#bench-and-dump">Línea de comandos</a></td></tr>
+            <tr><td><code>llama_cpp.py</code></td><td>Envoltorios de <code>llama-tokenize</code> y <code>llama-server</code> para el nivel 3</td><td><a href="../validation/levels.html">Niveles 1–3</a></td></tr>
+            <tr><td><code>compare.py</code></td><td>Nivel 3: tokenización, generación greedy y <code>--bench</code> contra llama.cpp con el mismo GGUF</td><td><a href="../validation/levels.html">Niveles 1–3</a>, <a href="../validation/benchmarks.html">Benchmarks</a></td></tr>
+            <tr><td><code>bench_moe.py</code></td><td>Velocidad de generación de <code>build/asm-moe</code> con <code>--bench</code>, con los mismos hilos que <code>llama-bench</code></td><td><a href="../validation/benchmarks.html">Benchmarks</a></td></tr>
+            <tr><td><code>bench_kernels.py</code></td><td>Rendimiento en un hilo de los kernels K-quant (operación 9 de <code>build/test_kernels</code>)</td><td><a href="../architecture/kernels.html#throughput">Kernels AVX2</a></td></tr>
+          </tbody>
+        </table>
+      </div>
     </article>
     <nav class="pager" aria-label="Anterior y siguiente">
       <a class="prev" rel="prev" href="../format/asmbin.html"><span>Anterior</span>.asmbin v3</a>
@@ -108,6 +277,12 @@
   <aside class="toc" aria-label="En esta página">
     <p class="toc-title">En esta página</p>
     <ul>
+      <li><a href="#usage">Uso</a></li>
+      <li><a href="#checks">Qué revisa</a></li>
+      <li><a href="#tokenizer-check">Revisión del tokenizador</a></li>
+      <li><a href="#layout">Cómo calcula los offsets</a></li>
+      <li><a href="#atomic-write">Escritura atómica</a></li>
+      <li><a href="#other-tools">Otras herramientas</a></li>
     </ul>
   </aside>
 </div>

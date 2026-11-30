@@ -96,8 +96,304 @@
     </nav>
     <article class="prose">
       <h1>.asmbin v3</h1>
-      <p class="lead">Contenido en preparación.</p>
-      <p data-stub>Esta página se escribe en la tarea de contenido de su sección.</p>
+      <p class="lead">El <code>.asmbin</code> v3 es el único archivo que lee <code>asm-moe</code>: los pesos del GGUF tal cual, el tokenizador y una tabla de tensores, con offsets absolutos y todo alineado para mapearlo con <code>mmap</code>.</p>
+
+      <h2 id="overview">Visión general<a class="anchor" href="#overview" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Es un solo archivo (~18.6 GB) pensado para <code>mmap</code> de solo lectura: <code>model3_init</code> lo mapea con <code>PROT_READ</code> y <code>MAP_PRIVATE</code>, y los kernels leen los pesos directamente de la page cache, sin copiarlos. Todos los offsets son absolutos desde el inicio del archivo, y cada sección y cada tensor empieza en un múltiplo de 64 bytes. Lleva los mismos bloques Q4_K, Q6_K y F32 del GGUF, sin modificar, más el tokenizador y la tabla de tensores. Lo escribe <code>tools/export_gguf.py</code> (<a href="converter.html">Conversor</a>).</p>
+      <figure class="diagram">
+        <div class="diagram-scroll">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 620" role="img" aria-labelledby="asmbin-title asmbin-desc">
+  <title id="asmbin-title">Estructura de un archivo .asmbin v3</title>
+  <desc id="asmbin-desc">Columna de bloques del archivo, de arriba abajo, con su offset a la izquierda; no está a escala. En el offset 0, el encabezado de 256 B con el magic, la versión, las dimensiones y los offsets. En off_tokenizer, que vale 256, el tokenizador: un encabezado de 64 B, byte→token, offsets, bytes y la tabla hash de merges de 2^19 entradas de 16 B. En off_tensor_table, la tabla de tensores: 48 capas por 12 descriptores de 16 B, cada uno con u64 offset, u32 tipo y u32 row_bytes. Luego token_embd (Q4_K, 2048 × 151936), output_norm (F32, 2048) y output (Q6_K, 2048 × 151936), en off_token_embd, off_output_norm y off_output. Después las capas blk.0 a blk.47, cada una con 12 tensores en este orden: attn_norm, attn_q, attn_k, attn_v, attn_q_norm, attn_k_norm, attn_output, ffn_norm, ffn_gate_inp, ffn_gate_exps, ffn_up_exps y ffn_down_exps; sus offsets están en la tabla de tensores. El archivo termina en file_size. Una llave a la derecha indica que cada sección y cada tensor empieza en un múltiplo de 64 B.</desc>
+  <style>
+    .dg-box { fill: #0a0a0a; stroke: #6b6b6b; stroke-width: 1; }
+    .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
+    .dg-ok-box { fill: #0a0a0a; stroke: #9ece6a; stroke-width: 1.5; }
+    .dg-amb-box { fill: #0a0a0a; stroke: #e0af68; stroke-width: 1.5; }
+    .dg-pur-box { fill: #0a0a0a; stroke: #bb9af7; stroke-width: 1.5; }
+    .dg-t { fill: #fafafa; font: 600 16px "Geist", ui-sans-serif, system-ui, sans-serif; }
+    .dg-m { fill: #a1a1a1; font: 13px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-n { fill: #a1a1a1; font: 12px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-acc { fill: #7aa2f7; }
+    .dg-ok { fill: #9ece6a; }
+    .dg-amb { fill: #e0af68; }
+    .dg-pur { fill: #bb9af7; }
+    .dg-line { stroke: #a1a1a1; stroke-width: 1.5; fill: none; }
+  </style>
+  <text class="dg-n" x="120" y="43" text-anchor="end">0</text>
+  <rect class="dg-amb-box" x="130" y="20" width="356" height="56" rx="10"/>
+  <text class="dg-t" x="142" y="43">encabezado · 256 B</text>
+  <text class="dg-m" x="142" y="63">magic, versión, dimensiones y offsets</text>
+  <text class="dg-n" x="120" y="114" text-anchor="end">off_tokenizer</text>
+  <text class="dg-n" x="120" y="130" text-anchor="end">= 256</text>
+  <rect class="dg-box" x="130" y="92" width="356" height="96" rx="10"/>
+  <text class="dg-t" x="142" y="114">tokenizador</text>
+  <rect x="142" y="124" width="40" height="28" rx="4" fill="#262626"/>
+  <text class="dg-n" x="162" y="142" text-anchor="middle">64 B</text>
+  <rect x="184" y="124" width="80" height="28" rx="4" fill="#262626"/>
+  <text class="dg-n" x="224" y="142" text-anchor="middle">byte→token</text>
+  <rect x="266" y="124" width="60" height="28" rx="4" fill="#262626"/>
+  <text class="dg-n" x="296" y="142" text-anchor="middle">offsets</text>
+  <rect x="328" y="124" width="48" height="28" rx="4" fill="#262626"/>
+  <text class="dg-n" x="352" y="142" text-anchor="middle">bytes</text>
+  <rect x="378" y="124" width="96" height="28" rx="4" fill="#262626"/>
+  <text class="dg-n" x="426" y="142" text-anchor="middle">merges</text>
+  <text class="dg-n" x="142" y="174">merges: tabla hash de 2^19 entradas × 16 B</text>
+  <text class="dg-n" x="120" y="226" text-anchor="end">off_tensor_table</text>
+  <rect class="dg-box" x="130" y="204" width="356" height="72" rx="10"/>
+  <text class="dg-t" x="142" y="226">tabla de tensores</text>
+  <text class="dg-m" x="142" y="246">48 capas × 12 descriptores × 16 B</text>
+  <text class="dg-n dg-amb" x="142" y="264">u64 offset · u32 tipo · u32 row_bytes</text>
+  <text class="dg-n" x="120" y="313" text-anchor="end">off_token_embd</text>
+  <rect class="dg-box" x="130" y="292" width="356" height="32" rx="10"/>
+  <text class="dg-m" x="142" y="313">token_embd</text>
+  <text class="dg-n" x="474" y="313" text-anchor="end">Q4_K · 2048 × 151936</text>
+  <text class="dg-n" x="120" y="351" text-anchor="end">off_output_norm</text>
+  <rect class="dg-box" x="130" y="330" width="356" height="32" rx="10"/>
+  <text class="dg-m" x="142" y="351">output_norm</text>
+  <text class="dg-n" x="474" y="351" text-anchor="end">F32 · 2048</text>
+  <text class="dg-n" x="120" y="389" text-anchor="end">off_output</text>
+  <rect class="dg-box" x="130" y="368" width="356" height="32" rx="10"/>
+  <text class="dg-m" x="142" y="389">output</text>
+  <text class="dg-n" x="474" y="389" text-anchor="end">Q6_K · 2048 × 151936</text>
+  <text class="dg-n" x="120" y="438" text-anchor="end">offsets en</text>
+  <text class="dg-n" x="120" y="454" text-anchor="end">la tabla</text>
+  <rect class="dg-box" x="130" y="416" width="356" height="110" rx="10"/>
+  <text class="dg-t" x="142" y="438">blk.0</text>
+  <text class="dg-n" x="474" y="438" text-anchor="end">12 tensores</text>
+  <text class="dg-n" x="142" y="460">attn_norm, attn_q, attn_k, attn_v,</text>
+  <text class="dg-n" x="142" y="478">attn_q_norm, attn_k_norm, attn_output,</text>
+  <text class="dg-n" x="142" y="496">ffn_norm, ffn_gate_inp,</text>
+  <text class="dg-n dg-ok" x="142" y="514">ffn_gate_exps, ffn_up_exps, ffn_down_exps</text>
+  <rect class="dg-box" x="130" y="542" width="356" height="32" rx="10"/>
+  <text class="dg-m" x="142" y="563">blk.1 … blk.47</text>
+  <text class="dg-n" x="474" y="563" text-anchor="end">12 tensores por capa</text>
+  <path class="dg-line" d="M130 590 H486"/>
+  <text class="dg-n" x="120" y="594" text-anchor="end">file_size</text>
+  <text class="dg-n" x="142" y="610">fin del archivo</text>
+  <path class="dg-line" d="M492 20 Q500 20 500 28 V297 Q500 305 508 305 Q500 305 500 313 V582 Q500 590 492 590"/>
+  <text class="dg-n" x="514" y="285">cada sección y</text>
+  <text class="dg-n" x="514" y="301">cada tensor</text>
+  <text class="dg-n" x="514" y="317">empieza en un</text>
+  <text class="dg-n dg-amb" x="514" y="333">múltiplo de 64 B</text>
+  <text class="dg-n" x="636" y="610" text-anchor="end">no a escala</text>
+</svg>
+        </div>
+        <figcaption>Las secciones del archivo en el orden en que las escribe el conversor, con el offset de cada una a la izquierda.</figcaption>
+      </figure>
+      <p>Después del encabezado vienen el tokenizador, la tabla de tensores, los tres tensores globales (<code>token_embd</code>, <code>output_norm</code> y <code>output</code>) y las 48 capas, cada una con sus 12 tensores en un orden fijo. Los offsets de los tensores globales están en el encabezado; los de las capas, en la tabla.</p>
+
+      <h2 id="header">Encabezado<a class="anchor" href="#header" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Los primeros 256 bytes, en little endian. La columna de la derecha es el valor en el <code>.asmbin</code> de Qwen3-30B-A3B; los offsets de las secciones los calcula el conversor (<a href="converter.html#layout">Conversor</a>).</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col" class="num">Offset</th><th scope="col">Tipo</th><th scope="col">Campo</th><th scope="col">Valor en Qwen3-30B-A3B</th></tr></thead>
+          <tbody>
+            <tr><td class="num">0</td><td>u32</td><td>magic</td><td><code>ASML</code> (0x4C4D5341)</td></tr>
+            <tr><td class="num">4</td><td>u32</td><td>versión</td><td>3</td></tr>
+            <tr><td class="num">8</td><td>u32</td><td><code>dim</code></td><td>2048</td></tr>
+            <tr><td class="num">12</td><td>u32</td><td><code>n_layers</code></td><td>48</td></tr>
+            <tr><td class="num">16</td><td>u32</td><td><code>n_heads</code></td><td>32</td></tr>
+            <tr><td class="num">20</td><td>u32</td><td><code>n_kv_heads</code></td><td>4</td></tr>
+            <tr><td class="num">24</td><td>u32</td><td><code>head_dim</code></td><td>128</td></tr>
+            <tr><td class="num">28</td><td>u32</td><td><code>vocab_size</code></td><td>151,936</td></tr>
+            <tr><td class="num">32</td><td>u32</td><td><code>n_experts</code></td><td>128</td></tr>
+            <tr><td class="num">36</td><td>u32</td><td><code>n_experts_used</code></td><td>8</td></tr>
+            <tr><td class="num">40</td><td>u32</td><td><code>expert_ff</code></td><td>768</td></tr>
+            <tr><td class="num">44</td><td>u32</td><td><code>max_seq_len</code> por omisión</td><td>8,192</td></tr>
+            <tr><td class="num">48</td><td>f32</td><td><code>rms_eps</code></td><td>1e-6</td></tr>
+            <tr><td class="num">52</td><td>f32</td><td><code>rope_theta</code></td><td>1,000,000</td></tr>
+            <tr><td class="num">56</td><td>u32</td><td><code>eos_1</code></td><td>151,645 (<code>&lt;|im_end|&gt;</code>)</td></tr>
+            <tr><td class="num">60</td><td>u32</td><td><code>eos_2</code></td><td>151,643 (<code>&lt;|endoftext|&gt;</code>)</td></tr>
+            <tr><td class="num">64</td><td>u32</td><td><code>ht_mask</code> del tokenizador</td><td>524,287 (2^19 − 1)</td></tr>
+            <tr><td class="num">68</td><td>u32</td><td><code>flags</code></td><td>3 (<code>QK_NORM</code> y <code>NORM_TOPK_PROB</code>)</td></tr>
+            <tr><td class="num">72</td><td>u64</td><td><code>off_tokenizer</code></td><td>256</td></tr>
+            <tr><td class="num">80</td><td>u64</td><td><code>off_tensor_table</code></td><td>Fin del tokenizador, alineado a 64</td></tr>
+            <tr><td class="num">88</td><td>u64</td><td><code>off_token_embd</code></td><td>Primer tensor, después de la tabla</td></tr>
+            <tr><td class="num">96</td><td>u32</td><td>tipo de <code>token_embd</code></td><td>12 (Q4_K)</td></tr>
+            <tr><td class="num">100</td><td>u32</td><td>reservado</td><td>0</td></tr>
+            <tr><td class="num">104</td><td>u64</td><td><code>off_output</code></td><td>Tercer tensor</td></tr>
+            <tr><td class="num">112</td><td>u32</td><td>tipo de <code>output</code></td><td>14 (Q6_K)</td></tr>
+            <tr><td class="num">116</td><td>u32</td><td>reservado</td><td>0</td></tr>
+            <tr><td class="num">120</td><td>u64</td><td><code>off_output_norm</code></td><td>Segundo tensor</td></tr>
+            <tr><td class="num">128</td><td>u64</td><td><code>file_size</code></td><td>Tamaño del archivo en bytes</td></tr>
+            <tr><td class="num">136–255</td><td>—</td><td>reservado</td><td>Ceros</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Los códigos de tipo son los mismos de GGUF: <code>F32</code> = 0, <code>Q4_K</code> = 12 y <code>Q6_K</code> = 14. En <code>flags</code>, el bit 0 (valor 1) es <code>QK_NORM</code> y el bit 1 (valor 2) es <code>NORM_TOPK_PROB</code>: el conversor siempre escribe 3, y el cargador exige exactamente 3, porque el motor siempre aplica QK-Norm y siempre renormaliza los pesos del top-k del enrutador (<a href="../architecture/moe.html#renormalization">MoE y enrutador</a>).</p>
+      <p>El lado de Python y el de ensamblador describen el mismo encabezado con dos tablas que coinciden campo por campo. El conversor empaca con <code>HEADER_FIELDS</code>:</p>
+      <figure class="code-block">
+        <figcaption>tools/asmbin.py · HEADER_FIELDS (líneas 17-27)</figcaption>
+        <pre data-copy><code><span class="c"># (name, struct format, byte offset) — magic and version live at offsets 0 and 4.</span>
+HEADER_FIELDS = [
+    (<span class="s">"dim"</span>, <span class="s">"I"</span>, <span class="n">8</span>), (<span class="s">"n_layers"</span>, <span class="s">"I"</span>, <span class="n">12</span>), (<span class="s">"n_heads"</span>, <span class="s">"I"</span>, <span class="n">16</span>), (<span class="s">"n_kv_heads"</span>, <span class="s">"I"</span>, <span class="n">20</span>),
+    (<span class="s">"head_dim"</span>, <span class="s">"I"</span>, <span class="n">24</span>), (<span class="s">"vocab_size"</span>, <span class="s">"I"</span>, <span class="n">28</span>), (<span class="s">"n_experts"</span>, <span class="s">"I"</span>, <span class="n">32</span>),
+    (<span class="s">"n_experts_used"</span>, <span class="s">"I"</span>, <span class="n">36</span>), (<span class="s">"expert_ff"</span>, <span class="s">"I"</span>, <span class="n">40</span>), (<span class="s">"max_seq_len"</span>, <span class="s">"I"</span>, <span class="n">44</span>),
+    (<span class="s">"rms_eps"</span>, <span class="s">"f"</span>, <span class="n">48</span>), (<span class="s">"rope_theta"</span>, <span class="s">"f"</span>, <span class="n">52</span>), (<span class="s">"eos_1"</span>, <span class="s">"I"</span>, <span class="n">56</span>), (<span class="s">"eos_2"</span>, <span class="s">"I"</span>, <span class="n">60</span>),
+    (<span class="s">"ht_mask"</span>, <span class="s">"I"</span>, <span class="n">64</span>), (<span class="s">"flags"</span>, <span class="s">"I"</span>, <span class="n">68</span>), (<span class="s">"off_tokenizer"</span>, <span class="s">"Q"</span>, <span class="n">72</span>),
+    (<span class="s">"off_tensor_table"</span>, <span class="s">"Q"</span>, <span class="n">80</span>), (<span class="s">"off_token_embd"</span>, <span class="s">"Q"</span>, <span class="n">88</span>), (<span class="s">"token_embd_type"</span>, <span class="s">"I"</span>, <span class="n">96</span>),
+    (<span class="s">"off_output"</span>, <span class="s">"Q"</span>, <span class="n">104</span>), (<span class="s">"output_type"</span>, <span class="s">"I"</span>, <span class="n">112</span>), (<span class="s">"off_output_norm"</span>, <span class="s">"Q"</span>, <span class="n">120</span>),
+    (<span class="s">"file_size"</span>, <span class="s">"Q"</span>, <span class="n">128</span>),
+]</code></pre>
+      </figure>
+      <p><code>"I"</code> es u32, <code>"f"</code> es f32 y <code>"Q"</code> es u64. El motor lee los mismos offsets con constantes de NASM:</p>
+      <figure class="code-block">
+        <figcaption>moe/moe_constants.inc · encabezado v3 (líneas 11-41)</figcaption>
+        <pre data-copy><code><span class="c">; --- .asmbin v3 header (256 bytes) ---</span>
+<span class="d">%define</span> H3_MAGIC            <span class="n">0</span>
+<span class="d">%define</span> H3_VERSION          <span class="n">4</span>
+<span class="d">%define</span> H3_DIM              <span class="n">8</span>
+<span class="d">%define</span> H3_N_LAYERS         <span class="n">12</span>
+<span class="d">%define</span> H3_N_HEADS          <span class="n">16</span>
+<span class="d">%define</span> H3_N_KV_HEADS       <span class="n">20</span>
+<span class="d">%define</span> H3_HEAD_DIM         <span class="n">24</span>
+<span class="d">%define</span> H3_VOCAB_SIZE       <span class="n">28</span>
+<span class="d">%define</span> H3_N_EXPERTS        <span class="n">32</span>
+<span class="d">%define</span> H3_N_EXP_USED       <span class="n">36</span>
+<span class="d">%define</span> H3_EXPERT_FF        <span class="n">40</span>
+<span class="d">%define</span> H3_MAX_SEQ_LEN      <span class="n">44</span>
+<span class="d">%define</span> H3_RMS_EPS          <span class="n">48</span>
+<span class="d">%define</span> H3_ROPE_THETA       <span class="n">52</span>
+<span class="d">%define</span> H3_EOS_1            <span class="n">56</span>
+<span class="d">%define</span> H3_EOS_2            <span class="n">60</span>
+<span class="d">%define</span> H3_HT_MASK          <span class="n">64</span>
+<span class="d">%define</span> H3_FLAGS            <span class="n">68</span>
+<span class="d">%define</span> H3_OFF_TOKENIZER    <span class="n">72</span>
+<span class="d">%define</span> H3_OFF_TENSOR_TABLE <span class="n">80</span>
+<span class="d">%define</span> H3_OFF_TOKEN_EMBD   <span class="n">88</span>
+<span class="d">%define</span> H3_TOKEN_EMBD_TYPE  <span class="n">96</span>
+<span class="d">%define</span> H3_OFF_OUTPUT       <span class="n">104</span>
+<span class="d">%define</span> H3_OUTPUT_TYPE      <span class="n">112</span>
+<span class="d">%define</span> H3_OFF_OUTPUT_NORM  <span class="n">120</span>
+<span class="d">%define</span> H3_FILE_SIZE        <span class="n">128</span>
+<span class="d">%define</span> H3_SIZE             <span class="n">256</span>
+
+<span class="d">%define</span> H3_FLAG_QK_NORM         <span class="n">1</span>
+<span class="d">%define</span> H3_FLAG_NORM_TOPK_PROB  <span class="n">2</span></code></pre>
+      </figure>
+      <p>La opción <code>--info</code> de <code>build/asm-moe</code> muestra lo que el motor leyó del encabezado (versión, dimensiones, los dos EOS, <code>flags</code>, los tipos de <code>token_embd</code> y <code>output</code> y el tamaño del archivo) y una línea por capa con los tipos de sus 12 tensores (<a href="../guide/cli.html#info-and-tokenize">Línea de comandos</a>).</p>
+
+      <h2 id="tokenizer-section">Sección del tokenizador<a class="anchor" href="#tokenizer-section" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Empieza en <code>off_tokenizer</code> = 256, justo después del encabezado, y tiene el mismo formato que la sección de tokenizador de los <code>.asmbin</code> v1/v2 del repo original. La arma <code>build_tokenizer_blob</code> de <code>tools/asmbin_tokenizer.py</code> a partir de <code>tokenizer.json</code>. Su encabezado de 64 B guarda cuatro offsets u64 relativos al inicio de la sección, y cada arreglo empieza en un múltiplo de 64:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col" class="num">Offset</th><th scope="col">Arreglo</th><th scope="col">Contenido</th></tr></thead>
+          <tbody>
+            <tr><td class="num">0</td><td><code>byte_to_tok</code></td><td>u32[256]: el token base de cada byte</td></tr>
+            <tr><td class="num">8</td><td><code>offsets</code></td><td>u32[vocab + 1]: dónde empiezan los bytes de cada token; el último es el total</td></tr>
+            <tr><td class="num">16</td><td><code>bytes</code></td><td>Los bytes de todos los tokens, uno tras otro (vacío para los ids que <code>tokenizer.json</code> no define)</td></tr>
+            <tr><td class="num">24</td><td>tabla de merges</td><td>2^19 = 524,288 entradas de 16 B (8,388,608 bytes)</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Cada entrada de la tabla de merges tiene <code>u64 key</code>, <code>u32 merged_id</code> y <code>u32 rank</code>: la clave es el par de tokens <code>(izquierdo &lt;&lt; 32) | derecho</code>, <code>merged_id</code> es el token que resulta de unirlos y <code>rank</code> es el orden de la merge en <code>tokenizer.json</code> (una casilla vacía tiene <code>rank</code> = 0xFFFFFFFF). La casilla sale de un hash de Fibonacci y, si está ocupada, se prueba la siguiente:</p>
+      <figure class="code-block">
+        <figcaption>tools/asmbin_tokenizer.py · build_tokenizer_blob (líneas 93-101)</figcaption>
+        <pre data-copy><code>        key = (ia &lt;&lt; <span class="n">32</span>) | ib
+        slot = ((key * FIB_MULT) &amp; <span class="n">0xFFFFFFFFFFFFFFFF</span>) &gt;&gt; (<span class="n">64</span> - HT_BITS)
+        probes = <span class="n">1</span>
+        <span class="k">while</span> ht_rank[slot] != <span class="n">0xFFFFFFFF</span>:
+            slot = (slot + <span class="n">1</span>) &amp; HT_MASK
+            probes += <span class="n">1</span>
+        ht_keys[slot] = key
+        ht_merged[slot] = ic
+        ht_rank[slot] = rank</code></pre>
+      </figure>
+      <p><code>FIB_MULT</code> es 0x9E3779B97F4A7C15 y <code>HT_BITS</code> es 19 (líneas 14-17). El motor busca con la misma fórmula (<code>HT_SHIFT</code> = 45 = 64 − 19 en <code>shared/constants.inc</code>), así que usa la tabla directamente desde el archivo mapeado, sin construir nada al arrancar. Por eso el campo <code>ht_mask</code> del encabezado tiene que ser 524,287: <code>tok_encode_bpe</code> supone 2^19 casillas. Cómo se usa esta sección para tokenizar está en <a href="tokenizer.html">Tokenizador</a>.</p>
+
+      <h2 id="tensor-table">Tabla de tensores<a class="anchor" href="#tensor-table" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Empieza en <code>off_tensor_table</code>, el final del tokenizador redondeado a 64. Tiene <code>n_layers</code> entradas de 12 descriptores de 16 bytes (48 × 12 × 16 = 9,216 bytes en este modelo), siempre en el mismo orden. Cada descriptor es <code>u64 offset</code>, <code>u32 tipo</code> y <code>u32 row_bytes</code>, y el del tensor <code>t</code> de la capa <code>l</code> está en <code>off_tensor_table</code> + <code>(l · 12 + t) · 16</code>:</p>
+      <figure class="code-block">
+        <figcaption>moe/moe_constants.inc · tabla de tensores (líneas 43-62)</figcaption>
+        <pre data-copy><code><span class="c">; --- Tensor table: n_layers x 12 descriptors of 16 bytes ---</span>
+<span class="d">%define</span> TT_N_PER_LAYER      <span class="n">12</span>
+<span class="d">%define</span> TT_ENTRY            <span class="n">16</span>
+<span class="d">%define</span> TT_LAYER_STRIDE     (TT_N_PER_LAYER * TT_ENTRY)
+<span class="d">%define</span> TD_OFFSET           <span class="n">0</span>           <span class="c">; uint64 absolute file offset</span>
+<span class="d">%define</span> TD_TYPE             <span class="n">8</span>           <span class="c">; uint32 GGML type</span>
+<span class="d">%define</span> TD_ROW_BYTES        <span class="n">12</span>          <span class="c">; uint32 bytes per row of K elements</span>
+
+<span class="d">%define</span> T_ATTN_NORM         <span class="n">0</span>
+<span class="d">%define</span> T_ATTN_Q            <span class="n">1</span>
+<span class="d">%define</span> T_ATTN_K            <span class="n">2</span>
+<span class="d">%define</span> T_ATTN_V            <span class="n">3</span>
+<span class="d">%define</span> T_ATTN_Q_NORM       <span class="n">4</span>
+<span class="d">%define</span> T_ATTN_K_NORM       <span class="n">5</span>
+<span class="d">%define</span> T_ATTN_OUTPUT       <span class="n">6</span>
+<span class="d">%define</span> T_FFN_NORM          <span class="n">7</span>
+<span class="d">%define</span> T_FFN_GATE_INP      <span class="n">8</span>
+<span class="d">%define</span> T_FFN_GATE_EXPS     <span class="n">9</span>
+<span class="d">%define</span> T_FFN_UP_EXPS       <span class="n">10</span>
+<span class="d">%define</span> T_FFN_DOWN_EXPS     <span class="n">11</span></code></pre>
+      </figure>
+      <p>Es el mismo orden que <code>LAYER_TENSORS</code> en <code>tools/asmbin.py</code> (líneas 12-15). <code>row_bytes</code> son los bytes de una fila de K elementos, donde K es la primera dimensión del tensor en GGUF (<code>ne0</code>): para F32 es 4·K, para Q4_K es K / 256 · 144 y para Q6_K, K / 256 · 210. Por ejemplo, <code>attn_q</code> (K = 2048, Q4_K) tiene filas de 8 × 144 = 1,152 bytes. Los tres tensores globales no están en la tabla: sus offsets y tipos van en el encabezado y el cargador calcula sus <code>row_bytes</code>.</p>
+
+      <h2 id="weights">Pesos<a class="anchor" href="#weights" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Los bloques del GGUF se copian <strong>sin modificar</strong>: un superbloque Q4_K de 256 pesos ocupa 144 B y uno Q6_K, 210 B (sus campos están en <a href="../architecture/kernels.html#block-formats">Kernels AVX2</a>). Las filas son contiguas y van en el mismo orden que en el GGUF, así que la fila <code>r</code> de un tensor está en <code>offset + r · row_bytes</code>. En los tensores de expertos (<code>ne2</code> = 128), el experto <em>e</em> ocupa, contando desde el inicio del tensor, los bytes de <code>e · rows · row_bytes</code> a <code>(e+1) · rows · row_bytes</code> (sin incluir este último), con <code>rows</code> = <code>ne1</code>: 768 filas en <code>ffn_gate_exps</code> y <code>ffn_up_exps</code>, 2048 en <code>ffn_down_exps</code> (<a href="../architecture/moe.html#expert-layout">MoE y enrutador</a>).</p>
+      <p>Los tensores del Q4_K_M de Qwen3-30B-A3B, con su tipo y sus dimensiones en orden GGUF (<code>ne0</code> es K, el largo de la fila):</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Tensor</th><th scope="col">Tipo</th><th scope="col">Dims GGUF (ne0 × ne1 × ne2)</th></tr></thead>
+          <tbody>
+            <tr><td><code>token_embd</code></td><td>Q4_K</td><td>2048 × 151936</td></tr>
+            <tr><td><code>blk.N.attn_norm</code>, <code>ffn_norm</code></td><td>F32</td><td>2048</td></tr>
+            <tr><td><code>blk.N.attn_q</code></td><td>Q4_K</td><td>2048 × 4096</td></tr>
+            <tr><td><code>blk.N.attn_k</code></td><td>Q4_K</td><td>2048 × 512</td></tr>
+            <tr><td><code>blk.N.attn_v</code></td><td>Q4_K en 24 capas, Q6_K en 24</td><td>2048 × 512</td></tr>
+            <tr><td><code>blk.N.attn_q_norm</code>, <code>attn_k_norm</code></td><td>F32</td><td>128</td></tr>
+            <tr><td><code>blk.N.attn_output</code></td><td>Q4_K</td><td>4096 × 2048</td></tr>
+            <tr><td><code>blk.N.ffn_gate_inp</code> (enrutador)</td><td>F32</td><td>2048 × 128</td></tr>
+            <tr><td><code>blk.N.ffn_gate_exps</code>, <code>ffn_up_exps</code></td><td>Q4_K</td><td>2048 × 768 × 128</td></tr>
+            <tr><td><code>blk.N.ffn_down_exps</code></td><td>Q4_K en 24 capas, Q6_K en 24</td><td>768 × 2048 × 128</td></tr>
+            <tr><td><code>output_norm</code></td><td>F32</td><td>2048</td></tr>
+            <tr><td><code>output</code></td><td>Q6_K</td><td>2048 × 151936</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Todas las K (2048, 4096 y 768) son múltiplos de 256, el tamaño de superbloque de los K-quants, así que cada fila es un número entero de bloques. Los embeddings no están atados: <code>token_embd</code> y <code>output</code> son tensores distintos.</p>
+
+      <h2 id="loader-checks">Lo que revisa el cargador<a class="anchor" href="#loader-checks" aria-label="Enlace a esta sección">#</a></h2>
+      <p><code>model3_init</code> revisa todo el archivo antes de que nadie recorra un tensor, así que un archivo dañado o de otro modelo se rechaza al abrirlo y no a medio forward:</p>
+      <figure class="code-block">
+        <figcaption>moe/model.asm · encabezado del archivo (líneas 3-6)</figcaption>
+        <pre data-copy><code><span class="c">;   model3_init : maps the file and validates all of it before anything walks a</span>
+<span class="c">;                 tensor: dims and limits, tokenizer sub-arrays and the 2^19-slot</span>
+<span class="c">;                 merge table, and for every tensor its alignment, type, row_bytes</span>
+<span class="c">;                 and full extent (rows x row_bytes, all experts) inside the file.</span></code></pre>
+      </figure>
+      <ul>
+        <li><strong>Encabezado.</strong> El archivo mide al menos 256 bytes, el magic es <code>ASML</code>, la versión es 3, <code>file_size</code> es igual al tamaño real que da <code>fstat</code> y <code>flags</code> vale exactamente 3.</li>
+        <li><strong>Dimensiones y límites</strong>, con las constantes <code>MAX_*</code> de <code>moe/moe_constants.inc</code> (los kernels necesitan K múltiplo de 256 y <code>head_dim</code> múltiplo de 32); ver la tabla de abajo.</li>
+        <li><strong>Tokenizador.</strong> La sección está alineada a 64 y cada arreglo cabe en el archivo; todos los ids de <code>byte_to_tok</code> y de la tabla de merges (los dos tokens del par y el resultado) son menores que el vocabulario, y los offsets empiezan en 0 y nunca bajan.</li>
+        <li><strong>Tensores globales.</strong> <code>token_embd</code> tiene que ser Q4_K (<code>dequant_row_q4_k</code> es el único kernel de embedding) y <code>output</code>, Q6_K; los dos, de <code>vocab_size</code> filas, y <code>output_norm</code> de <code>dim</code> floats, alineados y completos dentro del archivo.</li>
+        <li><strong>Cada descriptor de la tabla.</strong> Offset alineado a 64; un tipo permitido en su casilla (F32 en las normas y el enrutador; Q4_K en <code>attn_q</code>, <code>attn_k</code>, <code>attn_output</code>, <code>ffn_gate_exps</code> y <code>ffn_up_exps</code>; Q4_K o Q6_K en <code>attn_v</code> y <code>ffn_down_exps</code>); <code>row_bytes</code> igual al que dan K y el tipo; y <code>filas × row_bytes</code>, con todos los expertos, dentro del archivo.</li>
+      </ul>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Campo</th><th scope="col">Rango que acepta</th></tr></thead>
+          <tbody>
+            <tr><td><code>n_layers</code></td><td>1 a 256 (<code>MAX_LAYERS</code>)</td></tr>
+            <tr><td><code>dim</code></td><td>256 a 16,384 (<code>MAX_DIM</code>), múltiplo de 256</td></tr>
+            <tr><td><code>n_heads</code>, <code>n_kv_heads</code></td><td>1 a 256 (<code>MAX_HEADS</code>); <code>n_kv_heads</code> divide a <code>n_heads</code></td></tr>
+            <tr><td><code>head_dim</code></td><td>32 a 512 (<code>MAX_HEAD_DIM</code>), múltiplo de 32; <code>n_heads · head_dim</code> múltiplo de 256</td></tr>
+            <tr><td><code>vocab_size</code></td><td>1 a 4,194,304 (<code>MAX_VOCAB</code>)</td></tr>
+            <tr><td><code>n_experts</code></td><td>1 a 1,024 (<code>MAX_EXPERTS</code>)</td></tr>
+            <tr><td><code>n_experts_used</code></td><td>1 a 16 (<code>MAX_EXPERTS_USED</code>) y no más que <code>n_experts</code></td></tr>
+            <tr><td><code>expert_ff</code></td><td>256 a 65,536 (<code>MAX_EXPERT_FF</code>), múltiplo de 256</td></tr>
+            <tr><td><code>max_seq_len</code></td><td>1 a 1,048,576 (<code>MAX_CTX</code>)</td></tr>
+            <tr><td><code>eos_1</code>, <code>eos_2</code></td><td>Menores que <code>vocab_size</code></td></tr>
+            <tr><td><code>ht_mask</code></td><td>Exactamente 524,287 (<code>TOK_HT_MASK</code>)</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Si algo falla, <code>model3_init</code> desmapea el archivo, deja <code>g_ctx</code> en ceros y devuelve <code>ERR_HEADER</code>; la línea de comandos imprime un solo mensaje, con la ruta, y sale con código 4:</p>
+      <figure class="code-block">
+        <figcaption>stderr</figcaption>
+        <pre><code><span class="o">error: no es un .asmbin v3 válido o está truncado: RUTA</span></code></pre>
+      </figure>
+      <div class="callout"><p>El cargador es más estricto que el conversor en los tipos: <code>tools/export_gguf.py</code> acepta Q4_K o Q6_K en cualquier tensor cuantizado, pero el motor solo acepta <code>token_embd</code> en Q4_K, <code>output</code> en Q6_K y Q6_K solo en <code>attn_v</code> y <code>ffn_down_exps</code>, que es lo que trae el Q4_K_M de Qwen3-30B-A3B.</p></div>
+      <p>Las causas habituales del código 4 y cómo resolverlas están en <a href="../guide/troubleshooting.html#model-file">Problemas comunes</a>.</p>
     </article>
     <nav class="pager" aria-label="Anterior y siguiente">
       <a class="prev" rel="prev" href="../architecture/kernels.html"><span>Anterior</span>Kernels AVX2</a>
@@ -108,6 +404,12 @@
   <aside class="toc" aria-label="En esta página">
     <p class="toc-title">En esta página</p>
     <ul>
+      <li><a href="#overview">Visión general</a></li>
+      <li><a href="#header">Encabezado</a></li>
+      <li><a href="#tokenizer-section">Sección del tokenizador</a></li>
+      <li><a href="#tensor-table">Tabla de tensores</a></li>
+      <li><a href="#weights">Pesos</a></li>
+      <li><a href="#loader-checks">Lo que revisa el cargador</a></li>
     </ul>
   </aside>
 </div>

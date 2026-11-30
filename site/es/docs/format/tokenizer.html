@@ -96,8 +96,169 @@
     </nav>
     <article class="prose">
       <h1>Tokenizador</h1>
-      <p class="lead">Contenido en preparación.</p>
-      <p data-stub>Esta página se escribe en la tarea de contenido de su sección.</p>
+      <p class="lead">El motor convierte texto en ids igual que llama.cpp con el pre-tokenizador <code>qwen2</code>: corrige el UTF-8 inválido, parte el texto con la regex de Qwen2 y aplica el BPE a cada fragmento. Todo es ensamblador y usa la tabla de merges directamente desde el <code>.asmbin</code> mapeado.</p>
+
+      <h2 id="pipeline">De texto a ids<a class="anchor" href="#pipeline" aria-label="Enlace a esta sección">#</a></h2>
+      <p>La entrada es <code>tok_encode</code>, en <code>moe/pretok.asm</code>. Lo usan <code>-p</code>, cada mensaje de <code>--chat</code> y <code>--tokenize</code>:</p>
+      <ol>
+        <li>Cada byte de UTF-8 inválido se vuelve U+FFFD (<a href="#utf8">UTF-8 inválido</a>).</li>
+        <li>El pre-tokenizador parte el texto en fragmentos con la regex de Qwen2 (<a href="#pretokenizer">Pre-tokenizador qwen2</a>).</li>
+        <li>Cada fragmento pasa por el BPE por separado, así que ninguna merge cruza el borde de un fragmento (<a href="#bpe">BPE por fragmento</a>).</li>
+        <li>Los ids de todos los fragmentos, en orden, son el resultado.</li>
+      </ol>
+      <p>Es lo que hace llama.cpp para los modelos con <code>tokenizer.ggml.pre = "qwen2"</code>, así que los ids son los de <code>llama-tokenize</code>. <code>--tokenize</code> los muestra sin pre-cargar los pesos (<a href="../guide/cli.html#info-and-tokenize">Línea de comandos</a>):</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> --tokenize <span class="s">"Hello world"</span>
+<span class="o">tokens=9707,1879</span>
+<span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> --tokenize <span class="s">"Explain how a CPU cache works."</span>
+<span class="o">tokens=840,20772,1246,264,13940,6500,4278,13</span>
+<span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> --tokenize <span class="s">"¿Qué onda? Ñandú y café ☕"</span>
+<span class="o">tokens=30182,65706,389,3235,30,1683,239,437,6654,379,51950,25125,243</span>
+<span class="p">$ </span>build/asm-moe -m <span class="v">"$ASMBIN"</span> --tokenize <span class="s">"Hola, mundo"</span>
+<span class="o">tokens=68012,11,28352</span></code></pre>
+      </figure>
+      <p>Los tres primeros se compararon con <code>llama-tokenize --ids</code> sobre el mismo GGUF y coinciden exactamente (<code>llama-cpp-baseline.md</code>, en <code>docs/benchmarks/</code>). La prueba <code>test_real_tokenize</code> de <code>tests/tools/test_real_model.py</code> hace lo mismo con más textos, incluidos varios con UTF-8 inválido: exige que <code>--tokenize</code>, <code>llama-tokenize</code> y el oráculo Python <code>encode_qwen</code> den los mismos ids (<a href="../validation/levels.html">Niveles 1–3</a>).</p>
+
+      <h2 id="utf8">UTF-8 inválido<a class="anchor" href="#utf8" aria-label="Enlace a esta sección">#</a></h2>
+      <p>El motor decodifica el UTF-8 como <code>unicode_cpts_from_utf8</code> de llama.cpp b12818: cada secuencia inválida mide exactamente un byte y se reemplaza por U+FFFD antes de pre-tokenizar. Un byte es una secuencia inválida si es:</p>
+      <ul>
+        <li>un byte de continuación suelto (80-BF sin un byte inicial antes);</li>
+        <li>F8-FF, que nunca aparecen en UTF-8;</li>
+        <li>el primer byte de una secuencia truncada, sobrelarga (un valor que cabía en menos bytes) o mayor que U+10FFFF.</li>
+      </ul>
+      <p>Los sustitutos (D800-DFFF) se aceptan, como en llama.cpp. Después de un byte inválido, la decodificación sigue en el byte siguiente, así que <code>E4 B8</code> al final de un texto (un carácter de tres bytes al que le falta el último) da dos U+FFFD.</p>
+      <figure class="code-block">
+        <figcaption>moe/pretok.asm · encabezado (líneas 9-15)</figcaption>
+        <pre data-copy><code><span class="c">; Invalid UTF-8 is handled as llama.cpp's unicode_cpts_from_utf8 (b12818, checked</span>
+<span class="c">; against llama-tokenize): every invalid sequence is exactly one byte (a stray</span>
+<span class="c">; continuation byte, F8-FF, or the lead byte of a truncated, overlong or &gt; U+10FFFF</span>
+<span class="c">; sequence; surrogates are accepted) and becomes U+FFFD before pre-tokenization and</span>
+<span class="c">; BPE. U+FFFD is class "other" (So), like the invalid byte, so the chunks are found</span>
+<span class="c">; on the original bytes and only the chunks that contain an invalid sequence are</span>
+<span class="c">; copied, with EF BF BD in its place, to a scratch buffer for the BPE.</span></code></pre>
+      </figure>
+      <p>Como U+FFFD es de clase "otro", igual que el byte inválido, el reemplazo no cambia dónde se corta el texto: el pre-tokenizador trabaja sobre los bytes originales, y solo los fragmentos que tienen bytes inválidos se copian a un búfer aparte (<code>san_buf</code>) con <code>EF BF BD</code> en lugar de cada uno, para que el BPE vea los bytes de U+FFFD.</p>
+
+      <h2 id="pretokenizer">Pre-tokenizador qwen2<a class="anchor" href="#pretokenizer" aria-label="Enlace a esta sección">#</a></h2>
+      <p><code>pretok_end</code> devuelve dónde termina el fragmento que empieza en una posición, probando las alternativas de la regex de Qwen2 en orden. La regex está en el encabezado del archivo:</p>
+      <figure class="code-block">
+        <figcaption>moe/pretok.asm · encabezado (líneas 2-8)</figcaption>
+        <pre data-copy><code><span class="c">; pretok.asm — Qwen2 pre-tokenizer + BPE (what llama.cpp does for tokenizer.ggml.pre</span>
+<span class="c">; = "qwen2"): the text is split into chunks with the regex</span>
+<span class="c">;   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}</span>
+<span class="c">;   | ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+</span>
+<span class="c">; and each chunk goes through tok_encode_bpe (shared/tokenizer.asm) on its own, so no</span>
+<span class="c">; merge crosses a chunk boundary. Classes of code points &gt;= 0x80 come from</span>
+<span class="c">; unicode_ranges.inc (tools/gen_unicode_ranges.py).</span></code></pre>
+      </figure>
+      <p>Gana la primera alternativa que coincide en la posición actual:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Alternativa</th><th scope="col">Qué toma</th></tr></thead>
+          <tbody>
+            <tr><td><code>(?i:'s|'t|'re|'ve|'m|'ll|'d)</code></td><td>Una contracción del inglés, con mayúsculas o minúsculas: <code>'s</code>, <code>'t</code>, <code>'re</code>, <code>'ve</code>, <code>'m</code>, <code>'ll</code>, <code>'d</code></td></tr>
+            <tr><td><code>[^\r\n\p{L}\p{N}]?\p{L}+</code></td><td>Una palabra: letras seguidas, con un carácter opcional al frente que no sea letra, número ni salto de línea (el espacio de <code>" world"</code> o el <code>¿</code> de <code>"¿Qué"</code>)</td></tr>
+            <tr><td><code>\p{N}</code></td><td>Un solo número: las cifras van de una en una</td></tr>
+            <tr><td><code> ?[^\s\p{L}\p{N}]+[\r\n]*</code></td><td>Signos y símbolos seguidos, con un espacio opcional al frente y los saltos de línea que vengan después</td></tr>
+            <tr><td><code>\s*[\r\n]+</code></td><td>Espacios que terminan en uno o más saltos de línea</td></tr>
+            <tr><td><code>\s+(?!\S)</code></td><td>Espacios que no van seguidos de algo visible; si después viene una palabra, el último espacio se queda para ella</td></tr>
+            <tr><td><code>\s+</code></td><td>El resto de los espacios</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Por ejemplo, <code>¿Qué onda? Ñandú y café ☕</code> se parte en siete fragmentos, <code>¿Qué</code>, <code>␣onda</code>, <code>?</code>, <code>␣Ñandú</code>, <code>␣y</code>, <code>␣café</code> y <code>␣☕</code> (<code>␣</code> es un espacio), y el BPE convierte cada uno por su cuenta en los 13 ids de arriba. El oráculo Python <code>qwen_pretokenize</code> de <code>tools/asmbin_tokenizer.py</code> implementa las mismas alternativas, y <code>tests/tools/test_pretok.py</code> exige que los cortes del ensamblador sean los suyos, en textos escogidos, en cadenas aleatorias y con bytes inválidos.</p>
+
+      <h2 id="unicode-classes">Clases Unicode<a class="anchor" href="#unicode-classes" aria-label="Enlace a esta sección">#</a></h2>
+      <p>La regex solo necesita saber si cada code point es letra (<code>\p{L}</code>), número (<code>\p{N}</code>), espacio (<code>\s</code>) u otra cosa. Para los bytes ASCII hay una tabla de 128 entradas en <code>pretok.asm</code> (<code>ascii_cls</code>: letras, dígitos, <code>\t</code> <code>\v</code> <code>\f</code> y espacio, <code>\r</code> y <code>\n</code>, y el resto). Para los code points ≥ 0x80, <code>cp_class</code> hace una búsqueda binaria en <code>moe/unicode_ranges.inc</code>, una tabla de rangos generada por <code>tools/gen_unicode_ranges.py</code>:</p>
+      <figure class="code-block">
+        <figcaption>moe/unicode_ranges.inc (líneas 1-9)</figcaption>
+        <pre data-copy><code><span class="c">; unicode_ranges.inc — GENERADO por tools/gen_unicode_ranges.py; no editar a mano.</span>
+<span class="c">; Unicode 14.0.0 (unicodedata de Python). Rangos [inicio, fin] de code</span>
+<span class="c">; points &gt;= 0x80 ordenados por inicio: clase 1 = \p{L}, 2 = \p{N}, 3 = White_Space.</span>
+<span class="d">%define</span> UCLS_N <span class="n">787</span>
+<span class="f">ucls_ranges:</span>
+    <span class="d">dd</span> <span class="n">0x000085</span>, <span class="n">0x000085</span>, <span class="n">3</span>
+    <span class="d">dd</span> <span class="n">0x0000A0</span>, <span class="n">0x0000A0</span>, <span class="n">3</span>
+    <span class="d">dd</span> <span class="n">0x0000AA</span>, <span class="n">0x0000AA</span>, <span class="n">1</span>
+    <span class="d">dd</span> <span class="n">0x0000B2</span>, <span class="n">0x0000B3</span>, <span class="n">2</span></code></pre>
+      </figure>
+      <ul>
+        <li>Clase 1 = <code>\p{L}</code>: categoría general L (letras).</li>
+        <li>Clase 2 = <code>\p{N}</code>: categoría general N (números).</li>
+        <li>Clase 3 = espacio: la propiedad <code>White_Space</code> de Unicode, la lista <code>WHITE_SPACE</code> del generador.</li>
+        <li>Lo que no está en la tabla es "otro".</li>
+      </ul>
+      <p>Son 787 rangos, sacados de <code>unicodedata</code> de Python 3.11, que trae Unicode 14.0: un code point asignado en una versión posterior cuenta como "otro" (ni letra, ni número, ni espacio). <code>tools/gen_unicode_ranges.py</code> con <code>--check</code> no escribe nada y falla con código 1 si el archivo no coincide con lo que generaría; <code>tests/tools/test_pretok.py</code> lo revisa.</p>
+
+      <h2 id="bpe">BPE por fragmento<a class="anchor" href="#bpe" aria-label="Enlace a esta sección">#</a></h2>
+      <p><code>tok_encode_bpe</code>, en <code>shared/tokenizer.asm</code>, es el BPE del repo original. Convierte cada byte del fragmento en su token base (<code>byte_to_tok</code>) y luego, mientras pueda, busca el par de tokens vecinos con la merge de menor rango y lo une; si dos pares empatan, gana el de más a la izquierda. Cada par se busca en la tabla hash de merges del <code>.asmbin</code> (<a href="asmbin.html#tokenizer-section">Sección del tokenizador</a>), leída directamente del archivo mapeado, sin reservar memoria:</p>
+      <figure class="code-block">
+        <figcaption>shared/tokenizer.asm · tok_encode_bpe (líneas 76-104)</figcaption>
+        <pre data-copy><code>    <span class="c">; key = ((uint64)toks[i] &lt;&lt; 32) | toks[i + 1]</span>
+    <span class="k">mov</span>     <span class="r">eax</span>, [<span class="r">r15</span> + <span class="r">rcx</span>*<span class="n">4</span>]
+    <span class="k">shl</span>     <span class="r">rax</span>, <span class="n">32</span>
+    <span class="k">mov</span>     <span class="r">edx</span>, [<span class="r">r15</span> + <span class="r">rcx</span>*<span class="n">4</span> + <span class="n">4</span>]
+    <span class="k">or</span>      <span class="r">rax</span>, <span class="r">rdx</span>                    <span class="c">; rax = key</span>
+
+    <span class="c">; slot = (key * FIB_MULT_64) &gt;&gt; 45</span>
+    <span class="k">mov</span>     <span class="r">rdx</span>, <span class="r">rax</span>
+    <span class="k">imul</span>    <span class="r">rdx</span>, <span class="r">rsi</span>
+    <span class="k">shr</span>     <span class="r">rdx</span>, HT_SHIFT
+
+<span class="f">.probe_lp:</span>
+    <span class="k">mov</span>     <span class="r">rdi</span>, <span class="r">rdx</span>
+    <span class="k">shl</span>     <span class="r">rdi</span>, <span class="n">4</span>                      <span class="c">; slot * 16 bytes</span>
+    <span class="k">mov</span>     <span class="r">r8d</span>, [<span class="r">r13</span> + <span class="r">rdi</span> + HT_RANK]
+    <span class="k">cmp</span>     <span class="r">r8d</span>, HT_EMPTY_RANK
+    <span class="k">je</span>      <span class="f">.scan_next</span>                  <span class="c">; empty slot -&gt; pair not in merge table</span>
+    <span class="k">cmp</span>     [<span class="r">r13</span> + <span class="r">rdi</span> + HT_KEY], <span class="r">rax</span>
+    <span class="k">je</span>      <span class="f">.found_pair</span>
+    <span class="k">inc</span>     <span class="r">rdx</span>
+    <span class="k">and</span>     <span class="r">rdx</span>, <span class="r">r14</span>                    <span class="c">; (slot + 1) &amp; ht_mask</span>
+    <span class="k">jmp</span>     <span class="f">.probe_lp</span>
+
+<span class="f">.found_pair:</span>
+    <span class="k">cmp</span>     <span class="r">r8d</span>, <span class="r">ebp</span>                    <span class="c">; rank &lt; best_rank?</span>
+    <span class="k">jae</span>     <span class="f">.scan_next</span>
+    <span class="k">mov</span>     <span class="r">ebp</span>, <span class="r">r8d</span>
+    <span class="k">mov</span>     <span class="r">r9</span>, <span class="r">rcx</span>
+    <span class="k">mov</span>     <span class="r">r10d</span>, [<span class="r">r13</span> + <span class="r">rdi</span> + HT_MERGED]</code></pre>
+      </figure>
+      <p>Después de recorrer todos los pares, aplica la mejor merge, recorre la cola del fragmento un lugar a la izquierda y vuelve a empezar. Antes de las merges, un fragmento necesita un lugar por byte, ya con los U+FFFD de 3 bytes: a <code>tok_encode</code> siempre le alcanza un búfer de 3 veces el largo del texto, y <code>MAX_TOK_IDS</code> (3 · <code>MAX_TOK_TEXT</code> + 64) alcanza para el texto más largo con la plantilla de un turno.</p>
+      <p>Las pruebas usan dos oráculos Python de <code>tools/asmbin_tokenizer.py</code>: <code>encode_like_asm</code>, el mismo algoritmo sobre un texto, y <code>encode_qwen</code>, que pre-tokeniza con <code>qwen_pretokenize</code> y aplica <code>encode_like_asm</code> a cada fragmento.</p>
+
+      <h2 id="special-tokens">Tokens especiales<a class="anchor" href="#special-tokens" aria-label="Enlace a esta sección">#</a></h2>
+      <p><code>tok_encode</code> no reconoce tokens especiales: <code>&lt;think&gt;</code>, <code>&lt;/think&gt;</code>, <code>&lt;tool_call&gt;</code> y los de control (<code>&lt;|im_start|&gt;</code>, <code>&lt;|im_end|&gt;</code>…) escritos en un prompt o en un mensaje se tokenizan como texto común, con el pre-tokenizador y el BPE. llama.cpp los trata distinto:</p>
+      <ul>
+        <li>Junta como un solo token los definidos por el usuario (<code>&lt;think&gt;</code>, <code>&lt;tool_call&gt;</code>…), así que en esos textos su tokenización difiere de la del motor.</li>
+        <li><code>llama-tokenize</code> por omisión también junta los de control (<code>&lt;|im_start|&gt;</code> → 151644); solo coincide con <code>asm-moe</code> con <code>--no-parse-special</code>, que es lo que usa <code>tools/compare.py</code> para comparar el texto de cada prompt (para los ids de la plantilla de chat pasa <code>special=True</code>, porque ahí los tokens de control sí son ids).</li>
+      </ul>
+      <figure class="code-block">
+        <figcaption>tools/llama_cpp.py · tokenize (líneas 35-46)</figcaption>
+        <pre data-copy><code><span class="k">def</span> <span class="f">tokenize</span>(llama_bin, gguf, text, special=<span class="k">False</span>):
+    <span class="s">"""Token ids of `text` with llama-tokenize. special=True parses &lt;|im_start|&gt; etc. `text` may be
+    bytes (any bytes, invalid UTF-8 included): then it goes through --stdin, unchanged."""</span>
+    args = [check_bin(llama_bin, <span class="s">"llama-tokenize"</span>), <span class="s">"-m"</span>, gguf, <span class="s">"--ids"</span>, <span class="s">"--log-disable"</span>]
+    <span class="k">if</span> isinstance(text, bytes):
+        args.append(<span class="s">"--stdin"</span>)
+        data = text
+    <span class="k">else</span>:
+        args += [<span class="s">"-p"</span>, text]
+        data = <span class="k">None</span>
+    <span class="k">if not</span> special:
+        args.append(<span class="s">"--no-parse-special"</span>)</code></pre>
+      </figure>
+      <p>Esto no afecta a la plantilla de chat: <code>moe/chat.asm</code> pone <code>&lt;|im_start|&gt;</code>, <code>&lt;|im_end|&gt;</code>, <code>&lt;think&gt;</code> y <code>&lt;/think&gt;</code> como ids, que busca por sus bytes en el vocabulario, y solo pasa por <code>tok_encode</code> el texto entre ellos (<a href="../guide/chat.html#template">La plantilla de chat</a>). Por lo mismo, <code>--raw</code> no interpreta plantillas escritas a mano: un <code>&lt;|im_start|&gt;user …</code> en el texto son bytes.</p>
+
+      <h2 id="limits">Límites<a class="anchor" href="#limits" aria-label="Enlace a esta sección">#</a></h2>
+      <ul>
+        <li><strong>Largo del texto.</strong> Un prompt, un mensaje de <code>--chat</code> o el texto de <code>--tokenize</code> pueden medir hasta 65,536 bytes (<code>MAX_TOK_TEXT</code>).</li>
+        <li><strong>Tiempo.</strong> El BPE es cuadrático en el largo de cada fragmento: cada merge vuelve a recorrer todos los pares del fragmento. Con texto normal los fragmentos son palabras y no se nota, pero 64 KB de una sola palabra tardan unos segundos y 64 KB de bytes basura (UTF-8 inválido), decenas de segundos: los bytes inválidos seguidos forman un solo fragmento de clase "otro" y cada uno se vuelve los 3 bytes de U+FFFD.</li>
+        <li><strong>Unicode 14.0.</strong> Los code points asignados después cuentan como "otro" (<a href="#unicode-classes">Clases Unicode</a>).</li>
+        <li><strong>Tokens especiales</strong> escritos en el texto: se tokenizan como texto (<a href="#special-tokens">Tokens especiales</a>).</li>
+      </ul>
+      <p>Qué hacer con un prompt muy largo o con una tokenización que no coincide con la de llama.cpp: <a href="../guide/troubleshooting.html#long-prompts">Problemas comunes</a>.</p>
     </article>
     <nav class="pager" aria-label="Anterior y siguiente">
       <a class="prev" rel="prev" href="../format/converter.html"><span>Anterior</span>Conversor</a>
@@ -108,6 +269,13 @@
   <aside class="toc" aria-label="En esta página">
     <p class="toc-title">En esta página</p>
     <ul>
+      <li><a href="#pipeline">De texto a ids</a></li>
+      <li><a href="#utf8">UTF-8 inválido</a></li>
+      <li><a href="#pretokenizer">Pre-tokenizador qwen2</a></li>
+      <li><a href="#unicode-classes">Clases Unicode</a></li>
+      <li><a href="#bpe">BPE por fragmento</a></li>
+      <li><a href="#special-tokens">Tokens especiales</a></li>
+      <li><a href="#limits">Límites</a></li>
     </ul>
   </aside>
 </div>
