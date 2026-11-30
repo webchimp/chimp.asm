@@ -125,7 +125,7 @@ a { color: inherit; }
 }
 .search-btn:hover { color: var(--fg); border-color: var(--border-strong); }
 .search-btn kbd, .search-dialog kbd {
-  margin-left: auto; padding: .05rem .4rem;
+  margin-left: auto; padding: .15rem .5rem;
   border: 1px solid var(--border-strong); border-radius: .3rem;
   font-family: var(--font-mono); font-size: .75rem; color: var(--muted); background: var(--bg);
 }
@@ -225,7 +225,7 @@ a { color: inherit; }
 .term-body {
   margin: 0; padding: 1rem 1.125rem 1.25rem; min-height: 19rem;
   font-family: var(--font-mono); font-size: .8125rem; line-height: 1.7;
-  white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
+  white-space: pre-wrap; word-break: normal; overflow-wrap: normal; overflow-x: auto;
 }
 .term-body .ln.is-hidden { visibility: hidden; }
 .term .t-p { color: var(--t-ok); }
@@ -299,7 +299,7 @@ a { color: inherit; }
 .prose a:hover { text-decoration-color: var(--fg); }
 .prose strong { color: var(--fg); font-weight: 600; }
 :not(pre) > code {
-  padding: .125rem .35rem; border-radius: .3rem; background: var(--border);
+  padding: .2rem .45rem; border-radius: .3rem; background: var(--border);
   font-family: var(--font-mono); font-size: .875em; color: var(--fg);
 }
 .anchor { margin-left: .375rem; color: var(--muted); text-decoration: none !important; opacity: 0; }
@@ -361,7 +361,7 @@ h2:hover .anchor, h3:hover .anchor, .anchor:focus { opacity: 1; }
 /* ---------- diagrams ---------- */
 .diagram { margin: 0 0 1.75rem; }
 .diagram-scroll { overflow-x: auto; padding: 1.25rem; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); }
-.diagram-scroll svg { display: block; width: 100%; min-width: 40rem; height: auto; margin: 0 auto; }
+.diagram-scroll svg { display: block; width: 100%; min-width: 60rem; height: auto; margin: 0 auto; }
 .diagram figcaption { margin-top: .625rem; font-size: .875rem; color: var(--muted); }
 
 /* ---------- search ---------- */

@@ -2,7 +2,7 @@
   <title id="pipeline-title">How chimp.asm works in 4 steps</title>
   <desc id="pipeline-desc">The GGUF is converted once to .asmbin v3; the engine maps it into memory, runs every token through the 48 layers choosing 8 of 128 experts and samples the next token, which goes back into the forward pass.</desc>
   <style>
-    .dg-box { fill: #0a0a0a; stroke: #404040; stroke-width: 1; }
+    .dg-box { fill: #0a0a0a; stroke: #6b6b6b; stroke-width: 1; }
     .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
     .dg-ok-box { fill: #0a0a0a; stroke: #9ece6a; stroke-width: 1.5; }
     .dg-amb-box { fill: #0a0a0a; stroke: #e0af68; stroke-width: 1.5; }

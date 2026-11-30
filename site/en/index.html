@@ -45,7 +45,7 @@
   <section class="container hero" aria-labelledby="hero-title">
     <div class="hero-copy">
       <p class="eyebrow">Qwen3-30B-A3B · NASM x86-64 · MIT</p>
-      <h1 id="hero-title">A 30B LLM in 34 KB of assembly.</h1>
+      <h1 id="hero-title">A 30B LLM in 34&nbsp;KB of assembly.</h1>
       <p class="lead">Qwen3-30B-A3B, a mixture-of-experts model, in pure x86-64 NASM: no libc, no dependencies, on every core of the CPU. In the M4 measurement, faster than llama.cpp on the same machine: 13.09 vs 12.52 tok/s with 8 threads.</p>
       <div class="cmd"><pre data-copy><code><span class="p">$ </span>git clone https://github.com/webchimp/chimp.asm.git</code></pre></div>
       <div class="hero-actions">
@@ -61,12 +61,13 @@
 <span class="ln t-com">asm-moe --chat: escribe un mensaje y presiona Enter. /clear reinicia la conversación,</span>
 <span class="ln t-com">/think y /no_think activan o desactivan el pensamiento, /exit o Ctrl-D salen.</span>
 <span class="ln"><span class="t-p">&gt; </span><span data-type>What is the capital of France?</span></span>
-<span class="ln">The capital of France is <span class="t-b">**Paris**</span>.</span>
+<span class="ln">The capital of France is **Paris**.</span>
 <span class="ln"><span class="t-p">&gt; </span><span data-type>And of Italy?</span></span>
-<span class="ln">The capital of Italy is <span class="t-b">**Rome**</span>.</span>
-<span class="ln t-acc"># M4 · tg64 · 8 threads: 13.09 tok/s (llama.cpp b12818: 12.52)</span></code></pre>
+<span class="ln">The capital of Italy is **Rome**.</span>
+<span class="ln"><span class="t-p">&gt; </span><span data-type>/exit</span></span>
+<span class="ln t-acc"><span class="t-p">$ </span># M4 · tg64 · 8 threads: 13.09 tok/s (llama.cpp b12818: 12.52)</span></code></pre>
       </div>
-      <p class="term-note">The engine's own messages are in Spanish (<code>semilla</code> is "seed").</p>
+      <p class="term-note">The engine's own messages are in Spanish: <code>semilla</code> is "seed", and the banner says "type a message and press Enter. /clear resets the conversation, /think and /no_think turn thinking on or off, /exit or Ctrl-D quit."</p>
       <div class="theme-picker" role="group" aria-label="Terminal theme" data-theme-picker hidden>
         <button type="button" data-term-pick="tokyo-night" aria-pressed="true">Tokyo Night</button>
         <button type="button" data-term-pick="dracula" aria-pressed="false">Dracula</button>
@@ -81,7 +82,7 @@
       <h2 id="stats">Key numbers</h2>
       <p class="section-lead">Everything that runs at inference time is assembly; the offline tools (converter, NumPy reference, llama.cpp comparison and tests) are Python.</p>
       <ul class="stats">
-        <li><span class="stat-value">34 KB</span><span class="stat-label">static ELF binary <code>build/asm-moe</code> (33,960 bytes)</span></li>
+        <li><span class="stat-value">34&nbsp;KB</span><span class="stat-label">static ELF binary <code>build/asm-moe</code> (33,960 bytes)</span></li>
         <li><span class="stat-value">13.09</span><span class="stat-label">tok/s vs 12.52 for llama.cpp (M4, 8 threads, tg64)</span></li>
         <li><span class="stat-value">0</span><span class="stat-label">runtime dependencies: no libc, no libm</span></li>
         <li><span class="stat-value">48</span><span class="stat-label">layers validated against a NumPy reference (minimum cosine 0.99999969)</span></li>
@@ -96,19 +97,20 @@
       <p class="section-lead">AMD Ryzen 7 5700G (8 cores / 16 threads), WSL2 with 40 GB and 12 CPUs. Generating 64 tokens (tg64) with the same thread count in both engines; M4 session of 2026-11-28, tok/s, mean ± standard deviation of 3 runs.</p>
       <div class="table-wrap">
         <table class="bench-table">
+            <caption class="sr-only">Generation speed in tok/s, llama.cpp against asm-moe, by thread count (M4 session)</caption>
           <thead>
             <tr><th scope="col" class="num">Threads</th><th scope="col" class="num">llama.cpp b12818</th><th scope="col" class="num">asm-moe</th></tr>
           </thead>
           <tbody>
-            <tr><td class="num">4</td><td class="num">9.11 ± 2.35</td><td class="num">10.43 ± 4.47</td></tr>
-            <tr><td class="num">6</td><td class="num">12.28 ± 0.32</td><td class="num">12.70 ± 0.43</td></tr>
-            <tr><td class="num">8</td><td class="num">12.52 ± 0.20</td><td class="num"><strong>13.09 ± 0.04</strong></td></tr>
-            <tr><td class="num">12</td><td class="num">8.97 ± 0.54</td><td class="num">9.83 ± 0.25</td></tr>
+            <tr><th scope="row" class="num">4</th><td class="num">9.11 ± 2.35</td><td class="num">10.43 ± 4.47</td></tr>
+            <tr><th scope="row" class="num">6</th><td class="num">12.28 ± 0.32</td><td class="num">12.70 ± 0.43</td></tr>
+            <tr><th scope="row" class="num">8</th><td class="num">12.52 ± 0.20</td><td class="num"><strong>13.09 ± 0.04</strong></td></tr>
+            <tr><th scope="row" class="num">12</th><td class="num">8.97 ± 0.54</td><td class="num">9.83 ± 0.25</td></tr>
           </tbody>
         </table>
       </div>
       <div class="callout">
-        <p>With 4 and 6 threads the difference is within the noise. In the M5 session (<code>compare.py --bench</code>, 8 threads, 5 runs) the machine was busier and the two were practically tied: llama.cpp averaged 11.98 ± 1.32 tok/s (median 11.48) and asm-moe 11.14 ± 0.16 (median 11.18). Neither table shows that one engine is faster than the other in general, and the setups differ: llama.cpp uses an f16 KV cache, flash attention and weight repacking; asm-moe an f32 KV cache and no batched prefill.</p>
+        <p>With 4 and 6 threads the difference is within the noise. In the M5 session (<code>compare.py --bench</code>, 8 threads, 5 runs) the machine was busier and llama.cpp was ahead on the mean, 11.98 ± 1.32 tok/s against 11.14 ± 0.16 for asm-moe; on the median (11.48 vs 11.18) it was nearly a tie. Neither table shows that one engine is faster than the other in general, and the setups differ: llama.cpp uses an f16 KV cache, flash attention and weight repacking; asm-moe an f32 KV cache and no batched prefill.</p>
       </div>
       <p><a class="btn" href="docs/validation/benchmarks.html">See all benchmarks</a></p>
     </div>
@@ -124,7 +126,7 @@
   <title id="pipeline-title">How chimp.asm works in 4 steps</title>
   <desc id="pipeline-desc">The GGUF is converted once to .asmbin v3; the engine maps it into memory, runs every token through the 48 layers choosing 8 of 128 experts and samples the next token, which goes back into the forward pass.</desc>
   <style>
-    .dg-box { fill: #0a0a0a; stroke: #404040; stroke-width: 1; }
+    .dg-box { fill: #0a0a0a; stroke: #6b6b6b; stroke-width: 1; }
     .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
     .dg-ok-box { fill: #0a0a0a; stroke: #9ece6a; stroke-width: 1.5; }
     .dg-amb-box { fill: #0a0a0a; stroke: #e0af68; stroke-width: 1.5; }
