@@ -6,7 +6,8 @@
    - key numbers: a reveal when they scroll into view.
    The HTML stays the source of truth: the title, the terminal and the logo stay visible and the
    canvas (pointer-events: none) only draws on top of them; the numbers are hidden only until their
-   reveal ends. Any error undoes everything (the page simply stays as it is).
+   reveal ends. Any error, or prefers-reduced-motion turning on, undoes everything (the page simply
+   stays as plain HTML). Printing never shows the canvas and always shows the numbers.
    No network: the only fetches are this site's own fonts, already in the browser cache. */
 
 const reduce = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -56,9 +57,12 @@ void main() {
 }
 `;
 
-// Hero terminal. Drawn over the live terminal: it never changes the text pixels themselves, only
-// darkens the background between them (scanlines, vignette) and adds a faint glow and colour
-// fringes around the text, so the contrast of the text itself is untouched.
+// Hero terminal. Drawn over the live terminal. The darkening (scanlines, vignette) only falls where
+// the snapshot has no ink, i.e. on the background between the letters. It does touch the text
+// pixels, lightly: a faint glow (at most 25 % of the neighbours' colour, x 0.3 on a full stroke)
+// and a very faint rolling band (1.8 %); and the glow and the colour fringes brighten the
+// background right around the strokes. Measured on the four terminal themes, the dimmest text
+// (comments, 5.0:1 to 5.8:1 in CSS) loses at most ~6 % of its contrast, so it stays above 4.5:1.
 const CRT = HEADER + `
 uniform vec3 bg;
 float ink(vec4 c) { return c.a * smoothstep(.06, .3, distance(c.rgb, bg)); }
@@ -138,35 +142,50 @@ async function dataUrl(path) {
   });
 }
 
-/* VFX-JS draws an element from a snapshot (an SVG <foreignObject> image), and an SVG image cannot
-   use the page's web fonts. So each element gets a <style> child with the same fonts as data: URLs
-   under alias names (fx-geist, fx-geist-mono), and its font stacks list the alias right after the
-   real family. On the page the real family is loaded, so the alias is never used or decoded; in the
-   snapshot only the alias exists, so it matches the page. All of it is undone on teardown. */
-function makeFonts(sans, mono) {
-  const css = (fam, url) => `@font-face{font-family:"${fam}";src:url(${url}) format("woff2");font-weight:100 900;font-style:normal}`;
-  const stackSans = '"Geist", "fx-geist", ui-sans-serif, system-ui, sans-serif';
-  const stackMono = '"Geist Mono", "fx-geist-mono", ui-monospace, Menlo, Consolas, monospace';
-  const touched = [];
+/* VFX-JS draws an element from a snapshot: it deep-clones the element (element.cloneNode(true)),
+   copies the computed styles onto the clone, and draws the clone's outerHTML as an SVG
+   <foreignObject> image. An SVG image cannot use the page's web fonts, so the clone needs its own
+   @font-face rules. Each effected element gets an own cloneNode() that appends a <style> with Geist
+   and/or Geist Mono (as data: URLs, under their real names) to the copy only. The live element and
+   the page never contain that CSS; the copy is thrown away after each snapshot. The <style> goes
+   last, after all the real children, so VFX-JS's child-by-child style copy stays aligned. `extra`
+   is more CSS for the copy only (an !important rule there beats the inline styles VFX-JS copies). */
+function snapshotFonts(sans, mono) {
+  const face = (fam, url) => `@font-face{font-family:"${fam}";src:url(${url}) format("woff2");font-weight:100 900;font-style:normal}`;
+  const SANS = face("Geist", sans);
+  const MONO = face("Geist Mono", mono);
+  const patched = [];
+  // Only the families the element's subtree really uses (the title needs Geist, the numbers Geist
+  // Mono, the terminal and the logo both), so a snapshot does not carry a font it never draws.
+  const cssFor = (el) => {
+    let s = false;
+    let m = false;
+    [el].concat(Array.prototype.slice.call(el.querySelectorAll("*"))).forEach((n) => {
+      const f = getComputedStyle(n).fontFamily;
+      if (/Geist Mono/.test(f)) { m = true; } else if (/Geist/.test(f)) { s = true; }
+    });
+    return (s ? SANS : "") + (m ? MONO : "");
+  };
   return {
-    apply(el) {
-      const st = document.createElement("style");
-      st.setAttribute("data-fx", "");
-      st.textContent = css("fx-geist", sans) + css("fx-geist-mono", mono);
-      el.appendChild(st);
-      const prev = el.getAttribute("style");
-      el.style.setProperty("--font-sans", stackSans);
-      el.style.setProperty("--font-mono", stackMono);
-      if (!/Geist Mono/.test(getComputedStyle(el).fontFamily)) { el.style.setProperty("font-family", "var(--font-sans)"); }
-      touched.push({ el, st, prev });
+    attach(el, extra) {
+      if (patched.indexOf(el) >= 0) { return; }
+      const css = cssFor(el) + (extra || "");
+      el.cloneNode = function (deep) {
+        const copy = Node.prototype.cloneNode.call(this, deep);
+        if (deep && css) {
+          const st = document.createElement("style");
+          st.textContent = css;
+          copy.appendChild(st);
+        }
+        return copy;
+      };
+      patched.push(el);
     },
-    undo(el) {
-      for (let i = touched.length - 1; i >= 0; i--) {
-        const t = touched[i];
-        if (el && t.el !== el) { continue; }
-        t.st.remove();
-        if (t.prev === null) { t.el.removeAttribute("style"); } else { t.el.setAttribute("style", t.prev); }
-        touched.splice(i, 1);
+    detach(el) {
+      for (let i = patched.length - 1; i >= 0; i--) {
+        if (el && patched[i] !== el) { continue; }
+        delete patched[i].cloneNode;
+        patched.splice(i, 1);
       }
     }
   };
@@ -191,9 +210,10 @@ export async function start() {
     dataUrl("./fonts/Geist-Variable.woff2"),
     dataUrl("./fonts/GeistMono-Variable.woff2")
   ]);
+  if (reduce.matches) { return; }   // turned on while loading
   const vfx = VFX.init({ pixelRatio: DPR, autoplay: false });
   if (!vfx) { return; }   // no WebGL
-  const fonts = makeFonts(sans, mono);
+  const fonts = snapshotFonts(sans, mono);
   const cleanups = [];
   let dead = false;
 
@@ -202,13 +222,39 @@ export async function start() {
     dead = true;
     cleanups.forEach((fn) => { try { fn(); } catch (e) { /* ignore */ } });
     try { vfx.destroy(); } catch (e) { /* ignore */ }
-    fonts.undo();
+    fonts.detach();
     stats.forEach((el) => { el.style.removeProperty("opacity"); });
   };
   const on = (target, type, fn, opts) => {
     target.addEventListener(type, fn, opts);
     cleanups.push(() => target.removeEventListener(type, fn, opts));
   };
+  // Effects only add on top of the live HTML. VFX-JS 1.7.0's add() always snapshots a clone
+  // (it never takes the experimental html-in-canvas path that moves the element into a <canvas>);
+  // if a future version ever did, undo everything rather than run an untested path.
+  const add = async (el, opts, extraCss) => {
+    const parent = el.parentNode;
+    fonts.attach(el, extraCss);
+    await vfx.add(el, opts);
+    if (dead || el.parentNode !== parent) { throw new Error("fx: stopped"); }
+  };
+
+  // prefers-reduced-motion turned on after load: drop everything, leave plain HTML.
+  const onReduce = (e) => { if (e.matches) { teardown(); } };
+  if (reduce.addEventListener) { on(reduce, "change", onReduce); } else if (reduce.addListener) {
+    reduce.addListener(onReduce);
+    cleanups.push(() => reduce.removeListener(onReduce));
+  }
+
+  // Printing: the canvas is an absolutely positioned layer at z-index 9999 that would print frozen
+  // over the page, and the numbers still waiting for their reveal are at opacity 0. Print the plain
+  // HTML instead (an !important print rule beats the inline opacity).
+  vfx.canvas.setAttribute("data-fx-canvas", "");
+  const printCss = document.createElement("style");
+  printCss.setAttribute("data-fx-print", "");
+  printCss.textContent = "@media print{canvas[data-fx-canvas]{display:none!important}.stat-value{opacity:1!important}}";
+  document.head.appendChild(printCss);
+  cleanups.push(() => printCss.remove());
 
   try {
     const headerH = () => header.getBoundingClientRect().bottom;
@@ -227,7 +273,7 @@ export async function start() {
       rv.done = true;
       st.revealing--;
       vfx.remove(rv.el);
-      fonts.undo(rv.el);
+      fonts.detach(rv.el);
       rv.el.style.removeProperty("opacity");
     };
     const afterRender = (now) => {
@@ -281,47 +327,68 @@ export async function start() {
 
     /* hero title */
     const g1 = glitch();
-    fonts.apply(title);
-    await vfx.add(title, {
+    await add(title, {
       shader: GLITCH, overlay: true,
       uniforms: { amount: g1.amount, seed: g1.seed, strength: 1, bg: () => pageBg, clipTop: clipFor(title), dpr: DPR }
     });
     if (finePointer.matches) { on(title, "mouseenter", () => g1.fire(performance.now())); }
 
     /* hero terminal */
-    fonts.apply(term);
     // Touch screens draw overlay scrollbars that the snapshot would draw as a solid bar (and the
     // CRT would make it glow); there the terminal still scrolls sideways, just without a bar.
     if (!finePointer.matches) {
       termBody.style.setProperty("scrollbar-width", "none");
       cleanups.push(() => termBody.style.removeProperty("scrollbar-width"));
     }
-    await vfx.add(term, {
+    // The typing caret blinks; frozen in a snapshot that lags the typing it would leave a glowing
+    // ghost where it was, so the snapshot never shows it (the live caret still blinks).
+    await add(term, {
       shader: CRT, overlay: true,
       uniforms: { bg: () => termBg, clipTop: clipFor(term), dpr: DPR }
-    });
-    // The snapshot is a still image: take a new one while the session types itself, when the
-    // terminal scrolls sideways and when the theme changes (at most every 400 ms).
-    let pending = 0;
+    }, ".caret{visibility:hidden!important}");
+    // The snapshot is a still image, and each one costs a long task (styles of ~40 nodes copied,
+    // an SVG with an embedded font decoded). While the session types itself, take one when a line
+    // appears (its "is-hidden" class goes) and one when the typing has been still for 600 ms (the
+    // end of the session), not one per keystroke. Scrolling sideways and theme changes take one
+    // at most every 300 ms.
+    const GAP = 250;    // minimum time between two snapshots
+    const IDLE = 600;   // quiet time after the last typed character
+    let soonTimer = 0;
+    let idleTimer = 0;
     let lastShot = 0;
-    const refresh = () => {
-      if (pending || dead) { return; }
-      pending = window.setTimeout(() => {
-        pending = 0;
-        lastShot = performance.now();
-        vfx.update(term).catch(teardown);
-        kick();
-      }, Math.max(0, 400 - (performance.now() - lastShot)));
+    const shoot = () => {
+      window.clearTimeout(soonTimer);
+      window.clearTimeout(idleTimer);
+      soonTimer = 0;
+      idleTimer = 0;
+      if (dead) { return; }
+      lastShot = performance.now();
+      vfx.update(term).catch(teardown);
+      kick();
     };
-    cleanups.push(() => window.clearTimeout(pending));
-    const mo = new MutationObserver(refresh);
+    const soon = (gap) => {
+      if (soonTimer || dead) { return; }
+      soonTimer = window.setTimeout(shoot, Math.max(0, gap - (performance.now() - lastShot)));
+    };
+    const idle = () => {
+      if (dead) { return; }
+      window.clearTimeout(idleTimer);
+      idleTimer = window.setTimeout(shoot, IDLE);
+    };
+    cleanups.push(() => { window.clearTimeout(soonTimer); window.clearTimeout(idleTimer); });
+    const mo = new MutationObserver((records) => {
+      const lineShown = records.some((r) => r.type === "attributes" && r.target.classList &&
+        r.target.classList.contains("ln") && !r.target.classList.contains("is-hidden"));
+      if (lineShown) { soon(GAP); } else { idle(); }
+    });
     mo.observe(termBody, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["class"] });
     cleanups.push(() => mo.disconnect());
-    on(termBody, "scroll", refresh, { passive: true });
+    idle();   // whatever changed while the first snapshot was being taken
+    on(termBody, "scroll", () => soon(300), { passive: true });
     const themeMo = new MutationObserver(() => {
       termBg = rgb(getComputedStyle(term).backgroundColor);
       pageBg = rgb(getComputedStyle(document.body).backgroundColor);
-      refresh();
+      soon(0);
     });
     themeMo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-term"] });
     cleanups.push(() => themeMo.disconnect());
@@ -329,8 +396,7 @@ export async function start() {
     /* header logo: glitch on hover (mouse and trackpad only) */
     if (brand && finePointer.matches) {
       const g2 = glitch();
-      fonts.apply(brand);
-      await vfx.add(brand, {
+      await add(brand, {
         shader: GLITCH, overlay: true,
         uniforms: { amount: g2.amount, seed: g2.seed, strength: 0.45, bg: () => pageBg, clipTop: -1, dpr: DPR }
       });
@@ -343,8 +409,7 @@ export async function start() {
       const el = stats[i];
       if (el.getBoundingClientRect().top < vh) { continue; }   // already seen: leave it alone
       const rv = { el, start: -1, delay: (i % 5) * 80, done: false };
-      fonts.apply(el);
-      await vfx.add(el, {
+      await add(el, {
         shader: REVEAL,
         uniforms: {
           prog: () => (rv.start < 0 ? 0 : Math.min(1, Math.max(0, (performance.now() - rv.start) / DUR))),

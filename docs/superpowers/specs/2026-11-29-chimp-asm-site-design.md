@@ -178,16 +178,43 @@ dependencias" (§7): la página funciona igual sin ella.
 - **Carga:** `site/assets/fx.js` (módulo de ~1 KB, solo en las dos portadas) espera al evento `load`
   y a `requestIdleCallback`, y solo entonces importa `fx-effects.js` y `vendor/vfx.js`. No carga
   nada con `prefers-reduced-motion: reduce` ni sin WebGL 2; ante cualquier error deshace todo y la
-  página queda como HTML normal. La transferencia inicial de la portada sigue en ~158 KB; la carga
-  diferida suma ~50 KB con gzip.
+  página queda como HTML normal. Si `prefers-reduced-motion` se activa con la página ya abierta,
+  también se deshace todo (canvas, observadores, escuchas y `requestAnimationFrame`) y las cifras
+  quedan visibles. La transferencia inicial de la portada sigue en ~158 KB; la carga diferida suma
+  ~50 KB con gzip.
 - **El HTML manda:** el título, la terminal y el logo siguen visibles, seleccionables y accesibles; el
-  canvas de VFX-JS tiene `pointer-events: none` y solo dibuja encima (el CRT no toca los píxeles del
-  texto, así que su contraste AA no cambia). Las cifras se ocultan solo hasta terminar su barrido y
-  luego se devuelven al HTML. El canvas no dibuja debajo del encabezado fijo.
-- **Fuentes:** VFX-JS fotografía el HTML como imagen SVG, que no ve las fuentes web de la página;
-  se le pasan Geist y Geist Mono como `data:` (leídas de la caché del navegador) con un alias que la
-  página nunca usa.
+  canvas de VFX-JS tiene `pointer-events: none` y solo dibuja encima. Las cifras se ocultan solo
+  hasta terminar su barrido y luego se devuelven al HTML. El canvas no dibuja debajo del encabezado
+  fijo.
+- **Contraste de la terminal:** el CRT oscurece (líneas de barrido, viñeta) solo donde la foto no
+  tiene texto, pero sí toca los píxeles del texto, poco: les suma un resplandor (a lo más 25 % del
+  color vecino, ×0.3 sobre un trazo completo) y una banda que rueda (1.8 %), y el resplandor y las
+  franjas de color aclaran el fondo pegado a las letras. Medido en los cuatro temas (oscuros) a 1x y
+  2x: el texto más tenue (comentarios, 5.0:1 a 5.8:1 en CSS) pierde a lo más ~6 % de contraste y
+  queda arriba de 4.5:1; el texto claro (9:1 o más) pierde hasta ~19 % a 2x.
+- **Impresión:** una regla `@media print` agregada por `fx-effects.js` oculta el canvas y fuerza
+  `opacity: 1` en las cifras, así que se imprime el HTML tal cual.
+- **Fuentes:** VFX-JS fotografía cada elemento clonándolo (`cloneNode(true)`) y dibujando el
+  `outerHTML` del clon como imagen SVG `<foreignObject>`, que no ve las fuentes web de la página. A
+  cada elemento con efecto se le pone un `cloneNode` propio que agrega al clon (nunca al elemento
+  vivo) un `<style>` con Geist y/o Geist Mono como `data:` (leídas de la caché del navegador) con
+  sus nombres reales; el clon se descarta después de cada foto. El DOM vivo no lleva ese CSS y no se
+  acumulan copias. En la foto de la terminal el cursor de escritura se oculta, para que no deje un
+  resplandor fantasma donde estaba.
+- **Fotos de la terminal:** cada foto es una tarea larga (copia los estilos de ~30 nodos y decodifica
+  un SVG con la fuente). Mientras se escribe la sesión se toma una cuando aparece una línea y otra al
+  final (600 ms sin cambios), no una por tecla; al desplazar de lado, como mucho una cada 300 ms; al
+  cambiar de tema, enseguida. Mientras se escribe una línea, el texto nuevo todavía no está en la
+  foto: le caen las líneas de barrido y no brilla hasta la siguiente foto.
+- **Detalles de VFX-JS 1.7.0 que se asumen:** `add()` siempre usa la foto de un clon, nunca la API
+  experimental HTML-in-Canvas (`drawElementImage`), que movería el elemento vivo dentro de un
+  `<canvas>`; si alguna vez pasara, `fx-effects.js` lo detecta (el elemento cambió de padre) y deshace
+  todo. La foto usa `window.devicePixelRatio` sin tope (VFX-JS no tiene opción para limitarlo): a 3x
+  la textura de la terminal en un celular de 390 px (358 × 344 px CSS) mide 1,074 × 1,032 px. Si la
+  imagen SVG no se puede decodificar, VFX-JS no rechaza la promesa: `add`/`update` se quedan
+  pendientes y el elemento sigue como HTML normal (inofensivo, pero no pasa por el `catch`).
 - **Batería:** se dibuja solo mientras el hero está en pantalla o corre un glitch o un barrido, a
-  ~30 fps para el CRT; nada con la pestaña oculta; resolución limitada a `devicePixelRatio` 2.
+  ~30 fps para el CRT; nada con la pestaña oculta; el canvas de WebGL limitado a
+  `devicePixelRatio` 2.
 - **Celular:** sin hover, así que ahí solo hay glitch al cargar, CRT y barrido de cifras; sin
   desbordamiento horizontal a 390 px.
