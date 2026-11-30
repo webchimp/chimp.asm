@@ -137,6 +137,20 @@ def test_saved_file_layout(kvm, tmp_path):
     assert os.listdir(tmp_path) == ["layout.kvc"]               # no temporary file left
 
 
+def test_rewrite_recomputes_the_header_hash(kvm, tmp_path):
+    """The bad-file cases must reach the check they name (count, offsets, ids), not stop at a stale
+    header hash."""
+    tok, a, b, w = kvm
+    src = str(tmp_path / "src.kvc")
+    saved(a, src, [A_TEXT])
+    dst = tmp_path / "dst.kvc"
+    kvcache.rewrite(src, str(dst), count=0)
+    data = dst.read_bytes()
+    assert kvcache.read_kvc(str(dst))["hdr_hash"] == kvcache.fnv1a64(data[:96])
+    kvcache.rewrite(src, str(dst), count=0, hdr_hash=1)                  # explicit hash still wins
+    assert kvcache.read_kvc(str(dst))["hdr_hash"] == 1
+
+
 @pytest.mark.parametrize("ctx,threads", [(None, "3"), ("256", "2"), ("4096", "1")])
 def test_load_with_another_context_and_thread_count(kvm, tmp_path, ctx, threads):
     tok, a, b, w = kvm

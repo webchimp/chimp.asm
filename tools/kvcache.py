@@ -91,6 +91,7 @@ def rewrite(path, dst, ids=None, **changes):
     f = read_kvc(path)
     if ids is not None:
         struct.pack_into(f"<{len(ids)}I", data, f["off_ids"], *ids)
+    f.pop("hdr_hash", None)                            # the old hash would make every rewrite fail on it
     f.update(changes)
     data[:HDR] = pack_header(f)
     with open(dst, "wb") as fh:
