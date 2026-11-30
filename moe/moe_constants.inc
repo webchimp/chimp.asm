@@ -206,3 +206,12 @@
 %define KVFMT               1
 %define FNV_OFFSET          0xCBF29CE484222325
 %define FNV_PRIME           0x100000001B3
+
+; --- .kvc file (moe/kvfile.asm, prefill spec 10.3) ---
+%define KVC_MAGIC           0x43564B43  ; "CKVC"
+%define KVC_VERSION         1
+%define KVC_HDR             4096
+%define KVL_FORMAT          -100000     ; kv_load results that are not -errno
+%define KVL_MODEL           -100001
+%define KVL_CTX             -100002
+%define MAX_PATH            4096        ; bytes of a SAVE / LOAD path

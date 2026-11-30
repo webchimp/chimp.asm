@@ -24,7 +24,9 @@ OK_RE = re.compile(rb"OK (\d+)\n\Z")
 TOK_RE = re.compile(rb"TOK (\d+) (\d+)\n\Z")
 END_RE = re.compile(rb"END (eos|stop|limit|ctx|int) (\d+) (\d+) (\d+)\n\Z")
 TOKS_RE = re.compile(rb"TOKS (\d+)((?: \d+)*)\n\Z")
-ERR_RE = re.compile(rb"ERR (CMD|ARG|STATE|INT|CTX \d+ \d+|BIG \d+)\n\Z")
+ERR_RE = re.compile(rb"ERR (CMD|ARG|STATE|INT|FORMAT|MODEL|IO \d+|CTX \d+ \d+|BIG \d+)\n\Z")
+SAVED_RE = re.compile(rb"SAVED (\d+) (\d+) (\d+)\n\Z")
+LOADED_RE = re.compile(rb"LOADED (\d+) (\d+)\n\Z")
 
 
 class ProtocolError(AssertionError):
@@ -34,11 +36,11 @@ class ProtocolError(AssertionError):
 class Serve:
     """One `asm-moe --serve` process. stderr goes to a temporary file (err())."""
 
-    def __init__(self, model, *args, timeout=600):
+    def __init__(self, model, *args, timeout=600, cwd=None):
         self.timeout = timeout
         self.log = tempfile.TemporaryFile()
         self.p = subprocess.Popen([BIN, "-m", model, "--serve", *args], stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=self.log)
+                                  stdout=subprocess.PIPE, stderr=self.log, cwd=cwd)
         try:
             m = READY_RE.match(self.line())
             if not m:
@@ -102,8 +104,8 @@ class Serve:
         return m
 
     def answer(self):
-        """Next one-line answer: ('ERR', 'CTX 5 3'), ('FED', k, pos), ('OK', pos), ('TOKS', [ids])
-        or ('INFO', dict)."""
+        """Next one-line answer: ('ERR', 'CTX 5 3'), ('FED', k, pos), ('OK', pos), ('TOKS', [ids]),
+        ('INFO', dict), ('SAVED', count, bytes, hash) or ('LOADED', count, hash)."""
         s = self.line()
         if s.startswith(b"ERR "):
             return ("ERR", self.expect(ERR_RE, s).group(1).decode())
@@ -121,6 +123,10 @@ class Serve:
         if s.startswith(b"INFO "):
             g = [int(x) for x in self.expect(INFO_RE, s).groups()]
             return ("INFO", dict(zip(INFO_KEYS, g)))
+        if s.startswith(b"SAVED "):
+            return ("SAVED", *(int(x) for x in self.expect(SAVED_RE, s).groups()))
+        if s.startswith(b"LOADED "):
+            return ("LOADED", *(int(x) for x in self.expect(LOADED_RE, s).groups()))
         raise ProtocolError(f"evento inesperado {s!r}")
 
     def feed(self, data: bytes):
@@ -146,6 +152,16 @@ class Serve:
 
     def reset(self):
         self.send(b"RESET\n")
+        return self.answer()
+
+    def save(self, count, path):
+        p = os.fsencode(path) if not isinstance(path, bytes) else path
+        self.send(b"SAVE %d %d\n" % (count, len(p)) + p)
+        return self.answer()
+
+    def load(self, path):
+        p = os.fsencode(path) if not isinstance(path, bytes) else path
+        self.send(b"LOAD %d\n" % len(p) + p)
         return self.answer()
 
     def info(self):

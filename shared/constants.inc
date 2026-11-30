@@ -12,18 +12,31 @@
 %define SYS_fstat           5
 %define SYS_mmap            9
 %define SYS_munmap          11
+%define SYS_pread64         17
+%define SYS_pwrite64        18
+%define SYS_getpid          39
 %define SYS_clone           56
 %define SYS_exit            60
 %define SYS_futex           202
 %define SYS_clock_gettime   228
 %define SYS_exit_group      231
 %define SYS_openat          257
+%define SYS_unlinkat        263
+%define SYS_renameat        264
 
 ; --- Linux file / mmap / clone / futex constants ---
 %define AT_FDCWD            -100
 %define O_RDONLY            0
+%define O_WRONLY            1
+%define O_CREAT             0x40
+%define O_EXCL              0x80
+%define O_NONBLOCK          0x800
+%define O_CLOEXEC           0x80000
 %define O_WRONLY_CREAT_TR   0x241       ; O_WRONLY | O_CREAT | O_TRUNC
 %define MODE_0644           0o644
+%define MODE_0600           0o600
+%define EIO                 5
+%define EISDIR              21
 %define PROT_READ           1
 %define PROT_RW             3           ; PROT_READ | PROT_WRITE
 %define MAP_PRIVATE         2
@@ -36,9 +49,13 @@
 %define FUTEX_WAKE_PRIVATE  129
 %define FUTEX_WAKE_ALL      0x7FFFFFFF
 
-; struct stat (x86-64 Linux): st_size at offset 48, total size 144
+; struct stat (x86-64 Linux): st_mode (u32) at offset 24, st_size at offset 48, total size 144
 %define STAT_SIZE           144
+%define STAT_ST_MODE        24
 %define STAT_ST_SIZE        48
+%define S_IFMT              0xF000
+%define S_IFDIR             0x4000
+%define S_IFREG             0x8000
 
 ; --- .asmbin magic (all versions) ---
 %define ASMBIN_MAGIC        0x4C4D5341  ; "ASML"

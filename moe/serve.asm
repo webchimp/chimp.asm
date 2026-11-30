@@ -14,6 +14,11 @@
 ;                            token only right after a 0x00 marker, which is dropped
 ;                            (tok_encode_special, marked mode)
 ;   INFO -> INFO pos=<p> ctx=<c> vocab=<v> threads=<t> gen=<0|1> batch=<B> kvfmt=<k> model=<id>
+;   SAVE <count> <n> + n bytes (path) -> SAVED <count> <bytes> <hash> | ERR IO <errno> | ERR ARG
+;   LOAD <n> + n bytes (path)         -> LOADED <count> <hash> | ERR IO <errno> | ERR FORMAT | ERR MODEL
+;                                        | ERR CTX <count> <ctx>
+;   (paths: 1 to 4096 bytes without 0x00, ERR BIG 4096 above; relative to the engine's cwd. SAVE and LOAD
+;   ignore SIGINT. File format and checks: moe/kvfile.asm.)
 ;   QUIT -> exit 0 (also at the end of stdin)
 ; Errors, one line: ERR CMD (unknown or malformed line, or longer than LINE_MAX),
 ; ERR ARG (a value out of range), ERR BIG <max> (payload over MAX_SERVE_TEXT: its bytes
@@ -49,6 +54,8 @@ extern sys_write_all
 extern sys_clock_ns
 extern parse_f32
 extern fail
+extern kv_save
+extern kv_load
 
 %define SYS_rt_sigaction    13
 %define SYS_rt_sigprocmask  14
@@ -966,6 +973,219 @@ cmd_gen:
     pop     rbx
     ret
 
+; int read_path(uint64 n) -> 0: the path is in payload, NUL-terminated; 1: stdin ended; 2: answered
+; ERR BIG (bytes dropped); 3: answered ERR ARG (n = 0 or a 0x00 byte in it)
+read_path:
+    push    rbx                         ; 8 + 8 (ret) = 16: aligned
+    mov     rbx, rdi
+    cmp     rbx, MAX_PATH
+    ja      .big
+    mov     rdi, rbx
+    lea     rsi, [rel payload]
+    call    read_payload
+    test    rax, rax
+    js      .eof
+    test    rbx, rbx
+    jz      .arg
+    lea     rdi, [rel payload]
+    xor     ecx, ecx
+.scan:
+    cmp     byte [rdi + rcx], 0
+    je      .arg
+    inc     rcx
+    cmp     rcx, rbx
+    jb      .scan
+    mov     byte [rdi + rbx], 0
+    xor     eax, eax
+    jmp     .ret
+.big:
+    mov     rdi, rbx
+    xor     esi, esi
+    call    read_payload
+    test    rax, rax
+    js      .eof
+    lea     rdi, [rel s_err_big]
+    call    out_str
+    mov     edi, MAX_PATH
+    call    out_u64
+    lea     rdi, [rel s_nl]
+    call    reply
+    mov     eax, 2
+    jmp     .ret
+.arg:
+    lea     rdi, [rel s_err_arg]
+    call    reply
+    mov     eax, 3
+    jmp     .ret
+.eof:
+    mov     eax, 1
+.ret:
+    pop     rbx
+    ret
+
+; out "ERR IO <rdi>\n"
+reply_io:
+    push    rbx                         ; aligned
+    mov     rbx, rdi
+    lea     rdi, [rel s_err_io]
+    call    out_str
+    mov     rdi, rbx
+    call    out_u64
+    lea     rdi, [rel s_nl]
+    call    reply
+    pop     rbx
+    ret
+
+; SAVE <count> <n> + n bytes
+cmd_save:
+    push    rbx
+    push    r12
+    push    r13                         ; 3 pushes + ret = 32: aligned
+    call    next_num
+    cmp     rax, -1
+    je      .bad
+    mov     r12, rax                    ; count
+    call    next_num
+    cmp     rax, -1
+    je      .bad
+    mov     r13, rax                    ; path bytes
+    call    at_end
+    test    eax, eax
+    jz      .bad
+    mov     rdi, r13
+    call    read_path
+    cmp     eax, 1
+    je      .eof
+    test    eax, eax
+    jnz     .ok
+    lea     rbx, [rel g_ctx]
+    test    r12, r12
+    jz      .arg
+    cmp     r12, [rbx + CTX3_POS]
+    ja      .arg
+    lea     rdi, [rel payload]
+    mov     rsi, r12
+    call    kv_save
+    test    rax, rax
+    js      .io
+    mov     rbx, rax                    ; file bytes
+    mov     r13, rdx                    ; hash
+    lea     rdi, [rel s_saved]
+    call    out_str
+    mov     rdi, r12
+    call    out_u64
+    mov     rdi, rbx
+    call    out_sp_u64
+    mov     rdi, r13
+    call    out_sp_u64
+    lea     rdi, [rel s_nl]
+    call    reply
+    jmp     .ok
+.io:
+    neg     rax
+    mov     rdi, rax
+    call    reply_io
+    jmp     .ok
+.arg:
+    lea     rdi, [rel s_err_arg]
+    call    reply
+    jmp     .ok
+.bad:
+    lea     rdi, [rel s_err_cmd]
+    call    reply
+.ok:
+    xor     eax, eax
+    jmp     .ret
+.eof:
+    mov     eax, 1
+.ret:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; LOAD <n> + n bytes
+cmd_load:
+    push    rbx
+    push    r12
+    push    r13                         ; aligned
+    call    next_num
+    cmp     rax, -1
+    je      .bad
+    mov     r12, rax
+    call    at_end
+    test    eax, eax
+    jz      .bad
+    mov     rdi, r12
+    call    read_path
+    cmp     eax, 1
+    je      .eof
+    test    eax, eax
+    jnz     .ok
+    lea     rdi, [rel payload]
+    call    kv_load
+    mov     r12, rax
+    mov     r13, rdx
+    test    r12, r12
+    jle     .err
+    mov     qword [rel logits_ok], 0    ; the file has no logits: FEED before GEN
+    lea     rdi, [rel s_loaded]
+    call    out_str
+    mov     rdi, r12
+    call    out_u64
+    mov     rdi, r13
+    call    out_sp_u64
+    lea     rdi, [rel s_nl]
+    call    reply
+    jmp     .ok
+.err:
+    cmp     r12, KVL_FORMAT
+    je      .format
+    cmp     r12, KVL_MODEL
+    je      .model
+    cmp     r12, KVL_CTX
+    je      .ctx
+    test    r13, r13                    ; -errno: r13 = 1 if the cache was touched (pos is 0 now)
+    jz      .io
+    mov     qword [rel logits_ok], 0
+.io:
+    mov     rdi, r12
+    neg     rdi
+    call    reply_io
+    jmp     .ok
+.format:
+    lea     rdi, [rel s_err_format]
+    call    reply
+    jmp     .ok
+.model:
+    lea     rdi, [rel s_err_model]
+    call    reply
+    jmp     .ok
+.ctx:
+    lea     rdi, [rel s_err_ctx]        ; "ERR CTX <count> <ctx>"
+    call    out_str
+    mov     rdi, r13
+    call    out_u64
+    lea     rax, [rel g_ctx]
+    mov     rdi, [rax + CTX_MAX_SEQ]
+    call    out_sp_u64
+    lea     rdi, [rel s_nl]
+    call    reply
+    jmp     .ok
+.bad:
+    lea     rdi, [rel s_err_cmd]
+    call    reply
+.ok:
+    xor     eax, eax
+    jmp     .ret
+.eof:
+    mov     eax, 1
+.ret:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
 section .data
 align 8
 ; struct kernel_sigaction: handler, flags, restorer, mask
@@ -981,6 +1201,8 @@ cmd_tab:
     dq k_trunc,    cmd_trunc, 0
     dq k_reset,    cmd_reset, 0
     dq k_info,     cmd_info,  0
+    dq k_save,     cmd_save,  0
+    dq k_load,     cmd_load,  0
     dq k_quit,     cmd_quit,  0
     dq 0, 0, 0
 in_pos:       dq 0
@@ -1000,6 +1222,8 @@ k_gen:        db "GEN", 0
 k_trunc:      db "TRUNC", 0
 k_reset:      db "RESET", 0
 k_info:       db "INFO", 0
+k_save:       db "SAVE", 0
+k_load:       db "LOAD", 0
 k_quit:       db "QUIT", 0
 s_ready:      db "READY ctx=", 0
 s_vocab:      db " vocab=", 0
@@ -1027,6 +1251,11 @@ s_err_state:  db "ERR STATE", 10, 0
 s_err_int:    db "ERR INT", 10, 0
 s_err_ctx:    db "ERR CTX ", 0
 s_err_big:    db "ERR BIG ", 0
+s_err_io:     db "ERR IO ", 0
+s_err_format: db "ERR FORMAT", 10, 0
+s_err_model:  db "ERR MODEL", 10, 0
+s_saved:      db "SAVED ", 0
+s_loaded:     db "LOADED ", 0
 s_sp:         db " ", 0
 s_nl:         db 10, 0
 msg_err_stdout: db "error: no se pudo escribir en la salida estándar", 0

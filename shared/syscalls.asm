@@ -12,6 +12,12 @@ section .text
 
 global sys_openat_ro
 global sys_openat_wr
+global sys_openat_mode
+global sys_pread_all
+global sys_pwrite_all
+global sys_renameat
+global sys_unlinkat
+global sys_getpid
 global sys_close
 global sys_fstat
 global sys_mmap_file
@@ -51,6 +57,136 @@ sys_openat_wr:
     mov     edx, O_WRONLY_CREAT_TR
     mov     r10d, MODE_0644
     mov     eax, SYS_openat
+    syscall
+    ret
+
+; ----------------------------------------------------------------------------
+; int64 sys_openat_mode(const char *path, uint64 flags, uint64 mode) -> fd or -errno
+; ----------------------------------------------------------------------------
+sys_openat_mode:
+    mov     r10, rdx
+    mov     rdx, rsi
+    mov     rsi, rdi
+    mov     rdi, AT_FDCWD
+    mov     eax, SYS_openat
+    syscall
+    ret
+
+; ----------------------------------------------------------------------------
+; int64 sys_pread_all(int fd, void *buf, uint64 n, uint64 off) -> 0, -errno, or -EIO if
+; the file ends first. Retries EINTR and short reads.
+; ----------------------------------------------------------------------------
+sys_pread_all:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    mov     ebx, edi
+    mov     r12, rsi
+    mov     r13, rdx
+    mov     r14, rcx
+.lp:
+    test    r13, r13
+    jz      .ok
+    mov     edi, ebx
+    mov     rsi, r12
+    mov     rdx, r13
+    mov     r10, r14
+    mov     eax, SYS_pread64
+    syscall
+    cmp     rax, -4                     ; EINTR
+    je      .lp
+    test    rax, rax
+    js      .ret
+    jz      .eof
+    add     r12, rax
+    add     r14, rax
+    sub     r13, rax
+    jmp     .lp
+.eof:
+    mov     rax, -EIO
+    jmp     .ret
+.ok:
+    xor     eax, eax
+.ret:
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; int64 sys_pwrite_all(int fd, const void *buf, uint64 n, uint64 off) -> 0, -errno, or
+; -EIO if a write returns 0. Retries EINTR and short writes.
+; ----------------------------------------------------------------------------
+sys_pwrite_all:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    mov     ebx, edi
+    mov     r12, rsi
+    mov     r13, rdx
+    mov     r14, rcx
+.lp:
+    test    r13, r13
+    jz      .ok
+    mov     edi, ebx
+    mov     rsi, r12
+    mov     rdx, r13
+    mov     r10, r14
+    mov     eax, SYS_pwrite64
+    syscall
+    cmp     rax, -4                     ; EINTR
+    je      .lp
+    test    rax, rax
+    js      .ret
+    jz      .eof
+    add     r12, rax
+    add     r14, rax
+    sub     r13, rax
+    jmp     .lp
+.eof:
+    mov     rax, -EIO
+    jmp     .ret
+.ok:
+    xor     eax, eax
+.ret:
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; int64 sys_renameat(const char *old, const char *new) -> 0 or -errno (both relative to
+; the working directory)
+; ----------------------------------------------------------------------------
+sys_renameat:
+    mov     r10, rsi
+    mov     rsi, rdi
+    mov     rdi, AT_FDCWD
+    mov     rdx, AT_FDCWD
+    mov     eax, SYS_renameat
+    syscall
+    ret
+
+; ----------------------------------------------------------------------------
+; int64 sys_unlinkat(const char *path) -> 0 or -errno
+; ----------------------------------------------------------------------------
+sys_unlinkat:
+    mov     rsi, rdi
+    mov     rdi, AT_FDCWD
+    xor     edx, edx
+    mov     eax, SYS_unlinkat
+    syscall
+    ret
+
+; ----------------------------------------------------------------------------
+; uint64 sys_getpid(void)
+; ----------------------------------------------------------------------------
+sys_getpid:
+    mov     eax, SYS_getpid
     syscall
     ret
 
