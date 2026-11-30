@@ -160,3 +160,34 @@ terminada.
    con `actions/upload-pages-artifact` y lo publica con `actions/deploy-pages` (sin compilar).
 3. Activar GitHub Pages con origen "GitHub Actions".
 4. Agregar la dirección del sitio al README y a la descripción del repo.
+
+## 11. Efectos visuales (VFX-JS)
+
+**Decisión (Rodrigo, 2026-11-29):** la portada (`site/en/index.html` y `site/es/index.html`, y solo
+ella) lleva efectos WebGL hechos con [VFX-JS](https://github.com/fand/vfx-js) (`@vfx-js/core`
+1.7.0, MIT). Es la única dependencia de terceros del sitio y es una excepción acotada a "sin
+dependencias" (§7): la página funciona igual sin ella.
+
+- **Dónde:** el título del hero (glitch / desfase RGB breve al cargar y al pasar el mouse, menos de
+  medio segundo, el texto se sigue leyendo); la terminal del hero (look CRT discreto: líneas de
+  barrido, algo de resplandor y de aberración cromática); el logo del encabezado (glitch al pasar el
+  mouse); las cifras clave (aparecen con un barrido al entrar en pantalla).
+- **Copia local:** un solo módulo ES minificado en `site/assets/vendor/vfx.js`, compilado una vez con
+  esbuild (solo exporta `VFX`), con `LICENSE-vfx-js.txt` y un `README.md` con versión, origen, el
+  comando exacto y el SHA-256. Sin `package.json` en el repo ni solicitudes externas.
+- **Carga:** `site/assets/fx.js` (módulo de ~1 KB, solo en las dos portadas) espera al evento `load`
+  y a `requestIdleCallback`, y solo entonces importa `fx-effects.js` y `vendor/vfx.js`. No carga
+  nada con `prefers-reduced-motion: reduce` ni sin WebGL 2; ante cualquier error deshace todo y la
+  página queda como HTML normal. La transferencia inicial de la portada sigue en ~158 KB; la carga
+  diferida suma ~50 KB con gzip.
+- **El HTML manda:** el título, la terminal y el logo siguen visibles, seleccionables y accesibles; el
+  canvas de VFX-JS tiene `pointer-events: none` y solo dibuja encima (el CRT no toca los píxeles del
+  texto, así que su contraste AA no cambia). Las cifras se ocultan solo hasta terminar su barrido y
+  luego se devuelven al HTML. El canvas no dibuja debajo del encabezado fijo.
+- **Fuentes:** VFX-JS fotografía el HTML como imagen SVG, que no ve las fuentes web de la página;
+  se le pasan Geist y Geist Mono como `data:` (leídas de la caché del navegador) con un alias que la
+  página nunca usa.
+- **Batería:** se dibuja solo mientras el hero está en pantalla o corre un glitch o un barrido, a
+  ~30 fps para el CRT; nada con la pestaña oculta; resolución limitada a `devicePixelRatio` 2.
+- **Celular:** sin hover, así que ahí solo hay glitch al cargar, CRT y barrido de cifras; sin
+  desbordamiento horizontal a 390 px.
