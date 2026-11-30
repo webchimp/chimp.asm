@@ -1,9 +1,17 @@
 // Cliente del motor: lanza `asm-moe --serve` (o el motor falso), espera READY y serializa los
 // comandos. Un comando a la vez: así SIGINT siempre interrumpe el GEN/FEED en curso.
 //
-// Una línea mal formada del motor (`protocolError` del parser) es un fallo fatal: el flujo ya no es
-// confiable, así que se rechaza el comando en curso con `EngineProtocolError`, se mata el proceso,
-// el cliente queda muerto (`alive` = false) y se avisa a los `onCrash`.
+// Política de errores:
+// - Una línea mal formada del motor (`protocolError` del parser), un READY sin ctx/vocab, un evento
+//   que llega sin comando en curso (desincronía), una falla del lector de stdout o un error de
+//   escritura en stdin son FATALES: se rechaza el comando en curso, se mata el proceso, el cliente
+//   queda muerto (`alive` = false) y se avisa a los `onCrash`.
+// - Un callback de usuario que lanza (`onToken`) NO es fatal: el motor sigue sano, así que se pide
+//   SIGINT para acabar el GEN pronto, se siguen leyendo eventos hasta el END (la caché y `pos` quedan
+//   consistentes) y entonces el GEN rechaza con el error del usuario. Los comandos siguientes funcionan.
+// - `interrupt()` antes de que el comando llegue al motor (justo después de `gen()`/`feed()`) se
+//   recuerda y el SIGINT se manda (y se reintenta cada 25 ms, por si el motor aún no arrancaba el
+//   comando y reinicia su bandera) en cuanto el comando va en camino, hasta que termine.
 import type { Subprocess } from "bun"
 import {
   EventParser,
@@ -24,6 +32,10 @@ export interface EngineOptions {
   command: string[]
   cwd?: string
   onStderr?: (line: string) => void
+  /** Si el motor no manda READY en este tiempo se mata y `start()` rechaza. */
+  timeoutMs?: number
+  /** Al abortar antes de READY se mata el proceso y `start()` rechaza. */
+  signal?: AbortSignal
 }
 
 export interface ReadyInfo {
@@ -36,6 +48,8 @@ export interface ReadyInfo {
 export interface GenToken {
   id: number
   text: string
+  /** true: bytes UTF-8 pendientes que el decodificador soltó al END (id = el último token). */
+  flush?: boolean
 }
 
 export interface GenResult {
@@ -79,16 +93,30 @@ export class EngineProtocolError extends EngineCrashed {
 
 type Handler = (ev: EngineEvent) => boolean // true = el comando terminó
 
-interface Pending {
+interface Slot {
   kind: string
+  sent: boolean
+  intr: boolean
+  timer: ReturnType<typeof setInterval> | null
+}
+
+interface Pending {
+  slot: Slot
   handler: Handler
   reject: (e: Error) => void
+}
+
+const RESEND_MS = 25
+
+function asError(e: unknown): Error {
+  return e instanceof Error ? e : new Error(String(e))
 }
 
 export class EngineClient {
   readonly specialText = new Map<number, string>()
   pos = 0
   private current: Pending | null = null
+  private outstanding: Slot[] = [] // comandos pedidos y no terminados, en orden (el 0 es el que corre)
   private chain: Promise<unknown> = Promise.resolve()
   private stderrTail: string[] = []
   private exitListeners: ((e: EngineCrashed) => void)[] = []
@@ -105,22 +133,47 @@ export class EngineClient {
     return this._alive
   }
   get busyKind(): string | null {
-    return this.current?.kind ?? null
+    return this.current?.slot.kind ?? null
   }
 
-  static start(opts: EngineOptions): Promise<EngineClient> {
-    const proc = Bun.spawn(opts.command, { cwd: opts.cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+  static async start(opts: EngineOptions): Promise<EngineClient> {
+    const proc = Bun.spawn(opts.command, { cwd: opts.cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe" }) // ENOENT -> rechazo
     const tail: string[] = []
     let client: EngineClient | null = null
     return new Promise<EngineClient>((resolve, reject) => {
       let settled = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const onAbort = () => abort(new EngineCrashed(null, [...tail], "engine start aborted"))
+      const cleanup = () => {
+        if (timer) clearTimeout(timer)
+        opts.signal?.removeEventListener("abort", onAbort)
+      }
+      const abort = (err: EngineCrashed) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        proc.kill("SIGKILL")
+        reject(err)
+      }
+      if (opts.signal?.aborted) return onAbort()
+      opts.signal?.addEventListener("abort", onAbort, { once: true })
+      if (opts.timeoutMs && opts.timeoutMs > 0)
+        timer = setTimeout(
+          () => abort(new EngineCrashed(null, [...tail], `engine not ready after ${opts.timeoutMs} ms`)),
+          opts.timeoutMs,
+        )
+
       const parser = new EventParser()
-      readLines(proc.stderr, (line) => {
+      const stderrDone = readLines(proc.stderr, (line) => {
         tail.push(line)
         if (tail.length > 20) tail.shift()
-        opts.onStderr?.(line)
-      })
-      ;(async () => {
+        try {
+          opts.onStderr?.(line)
+        } catch {
+          // el callback de diagnóstico no debe tumbar al lector
+        }
+      }).catch(() => {})
+      const stdoutDone = (async () => {
         const reader = proc.stdout.getReader()
         for (;;) {
           const r = await reader.read()
@@ -129,24 +182,23 @@ export class EngineClient {
             if (ev.type === "protocolError") {
               const err = new EngineProtocolError(ev.reason, ev.line, [...tail])
               if (client) client.fail(err)
-              else if (!settled) {
-                settled = true
-                proc.kill("SIGKILL")
-                reject(err)
-              }
+              else abort(err)
               return
             }
             if (!client) {
               if (ev.type === "ready") {
                 const f = ev.fields
-                client = new EngineClient(proc, {
-                  ctx: Number(f.ctx ?? 0),
-                  vocab: Number(f.vocab ?? 0),
-                  threads: Number(f.threads ?? 0),
-                  fields: f,
-                })
+                const ctx = Number(f.ctx)
+                const vocab = Number(f.vocab)
+                if (!Number.isSafeInteger(ctx) || ctx <= 0 || !Number.isSafeInteger(vocab) || vocab <= 0) {
+                  abort(new EngineProtocolError("READY without valid ctx and vocab", JSON.stringify(f).slice(0, 200), [...tail]))
+                  return
+                }
+                if (settled) return
+                client = new EngineClient(proc, { ctx, vocab, threads: Number(f.threads ?? 0), fields: f })
                 client.stderrTail = tail
                 settled = true
+                cleanup()
                 resolve(client)
               }
               continue
@@ -154,13 +206,18 @@ export class EngineClient {
             client.dispatch(ev)
           }
         }
-      })().catch(() => {
-        // un fallo al leer stdout se reporta por la salida del proceso
+      })().catch((e) => {
+        const err = new EngineCrashed(null, [...tail], `engine stdout reader failed: ${asError(e).message}`)
+        if (client) client.fail(err)
+        else abort(err)
       })
-      proc.exited.then((code) => {
+      proc.exited.then(async (code) => {
+        // dejar drenar las tuberías: el END/ERR final y el stderr pueden llegar después del exit
+        await Promise.race([Promise.all([stdoutDone, stderrDone]), Bun.sleep(300)])
         const err = new EngineCrashed(code, [...tail])
         if (!settled) {
           settled = true
+          cleanup()
           reject(err)
         }
         client?.onExit(err)
@@ -172,15 +229,27 @@ export class EngineClient {
     this.exitListeners.push(cb)
   }
 
-  private onExit(err: EngineCrashed) {
-    if (this.fatal) return // ya se declaró muerto por un error de protocolo
-    this._alive = false
-    this.current?.reject(err)
-    this.current = null
-    if (!this.quitting) for (const cb of this.exitListeners) cb(err)
+  private notifyCrash(err: EngineCrashed) {
+    if (this.quitting) return
+    for (const cb of this.exitListeners) {
+      try {
+        cb(err)
+      } catch {
+        // un listener roto no debe impedir avisar a los demás
+      }
+    }
   }
 
-  /** Error fatal de protocolo: rechaza lo pendiente, mata el proceso y avisa. */
+  private onExit(err: EngineCrashed) {
+    if (this.fatal) return // ya se declaró muerto por un error fatal
+    this._alive = false
+    const cur = this.current
+    this.current = null
+    cur?.reject(err)
+    this.notifyCrash(err)
+  }
+
+  /** Error fatal: rechaza lo pendiente, mata el proceso y avisa. */
   private fail(err: EngineCrashed) {
     if (this.fatal) return
     this.fatal = err
@@ -189,13 +258,42 @@ export class EngineClient {
     this.current = null
     cur?.reject(err)
     this.proc.kill("SIGKILL")
-    if (!this.quitting) for (const cb of this.exitListeners) cb(err)
+    this.notifyCrash(err)
   }
 
   private dispatch(ev: EngineEvent) {
+    if (this.fatal || this.quitting) return
     const cur = this.current
-    if (!cur) return
-    if (cur.handler(ev)) this.current = null
+    if (!cur) {
+      if (!this._alive) return
+      this.fail(new EngineProtocolError(`unexpected "${ev.type}" event with no command in flight`, "", [...this.stderrTail]))
+      return
+    }
+    let finished: boolean
+    try {
+      finished = cur.handler(ev)
+    } catch (e) {
+      this.fail(new EngineCrashed(null, [...this.stderrTail], `engine event handler failed: ${asError(e).message}`))
+      return
+    }
+    if (finished && this.current === cur) this.current = null
+  }
+
+  private release(slot: Slot) {
+    if (slot.timer) clearInterval(slot.timer)
+    slot.timer = null
+    const i = this.outstanding.indexOf(slot)
+    if (i >= 0) this.outstanding.splice(i, 1)
+  }
+
+  private sigint() {
+    if (this._alive) this.proc.kill("SIGINT")
+  }
+
+  /** Escribe el comando; los errores (EPIPE, promesas rechazadas) vuelven como excepción. */
+  private async send(bytes: Uint8Array) {
+    await this.proc.stdin.write(bytes)
+    await this.proc.stdin.flush()
   }
 
   private run<T>(
@@ -203,24 +301,43 @@ export class EngineClient {
     encode: () => Uint8Array,
     make: (resolve: (v: T) => void, reject: (e: Error) => void) => Handler,
   ): Promise<T> {
+    const slot: Slot = { kind, sent: false, intr: false, timer: null }
+    this.outstanding.push(slot)
     const p = this.chain.then(
       () =>
         new Promise<T>((resolve, reject) => {
-          if (!this._alive) return reject(this.fatal ?? new EngineCrashed(null, this.stderrTail))
+          const res = (v: T) => {
+            this.release(slot)
+            resolve(v)
+          }
+          const rej = (e: Error) => {
+            this.release(slot)
+            reject(e)
+          }
+          if (!this._alive) return rej(this.fatal ?? new EngineCrashed(null, this.stderrTail))
           let bytes: Uint8Array
           try {
             bytes = encode() // los encoders lanzan con parámetros inválidos
           } catch (e) {
-            return reject(e as Error)
+            return rej(asError(e))
           }
-          this.current = { kind, handler: make(resolve, reject), reject }
-          try {
-            this.proc.stdin.write(bytes)
-            this.proc.stdin.flush()
-          } catch (e) {
-            this.current = null
-            reject(new EngineCrashed(null, this.stderrTail, `engine stdin closed: ${(e as Error).message}`))
-          }
+          const cur: Pending = { slot, handler: make(res, rej), reject: rej }
+          this.current = cur
+          this.send(bytes).then(
+            () => {
+              slot.sent = true
+              if (slot.intr && this.current === cur) {
+                this.sigint()
+                slot.timer = setInterval(() => this.sigint(), RESEND_MS)
+              }
+            },
+            async (e) => {
+              // el proceso probablemente murió: darle un momento para dar su código de salida
+              const code = await Promise.race([this.proc.exited, Bun.sleep(250).then(() => null)])
+              if (this.current !== cur) return // onExit/fail ya rechazó el comando
+              this.fail(new EngineCrashed(code, [...this.stderrTail], `engine stdin closed: ${asError(e).message}`))
+            },
+          )
         }),
     )
     this.chain = p.catch(() => undefined)
@@ -238,27 +355,46 @@ export class EngineClient {
     })
   }
 
+  /**
+   * Si `onToken` lanza, el GEN se interrumpe (SIGINT), se lee hasta el END y rechaza con ese error;
+   * la caché del motor conserva lo generado y `pos` se actualiza. El cliente sigue usable.
+   */
   gen(params: GenParams, onToken?: (t: GenToken) => void): Promise<GenResult> {
     const decoder = new TextDecoder()
     const ids: number[] = []
     let text = ""
+    let userErr: Error | null = null
+    const deliver = (t: GenToken) => {
+      if (!onToken || userErr) return
+      try {
+        onToken(t)
+      } catch (e) {
+        userErr = asError(e)
+        this.interrupt()
+      }
+    }
     return this.run("gen", () => encodeGen(params), (resolve, reject) => (ev) => {
       if (ev.type === "tok") {
         ids.push(ev.id)
         const special = this.specialText.get(ev.id)
         const piece = special !== undefined ? special : decoder.decode(ev.bytes, { stream: true })
         text += piece
-        onToken?.({ id: ev.id, text: piece })
+        deliver({ id: ev.id, text: piece })
         return false
       }
       if (ev.type === "end") {
-        text += decoder.decode()
+        const rest = decoder.decode()
+        if (rest) {
+          text += rest
+          deliver({ id: ids.at(-1) ?? -1, text: rest, flush: true })
+        }
         this.pos = ev.pos
-        resolve({ reason: ev.reason, tokens: ev.tokens, pos: ev.pos, ms: ev.ms, ids, text })
+        if (userErr) reject(userErr)
+        else resolve({ reason: ev.reason, tokens: ev.tokens, pos: ev.pos, ms: ev.ms, ids, text })
         return true
       }
       if (ev.type === "err") {
-        reject(new EngineError(ev.code, ev.args))
+        reject(userErr ?? new EngineError(ev.code, ev.args))
         return true
       }
       return false
@@ -313,11 +449,16 @@ export class EngineClient {
     })
   }
 
-  /** SIGINT solo si hay un GEN o FEED en curso (fuera de ellos el motor lo ignora). */
+  /**
+   * SIGINT al GEN o FEED más antiguo sin terminar (fuera de ellos el motor lo ignora). Si el comando
+   * aún no se escribió, la petición queda anotada y el SIGINT sale en cuanto va en camino.
+   */
   interrupt(): boolean {
-    const k = this.current?.kind
-    if (k !== "gen" && k !== "feed") return false
-    this.proc.kill("SIGINT")
+    if (!this._alive) return false
+    const s = this.outstanding[0]
+    if (!s || (s.kind !== "gen" && s.kind !== "feed")) return false
+    if (s.sent) this.sigint()
+    else s.intr = true
     return true
   }
 
@@ -325,9 +466,9 @@ export class EngineClient {
     if (!this._alive) return
     this.quitting = true
     try {
-      this.proc.stdin.write(encodeQuit())
-      this.proc.stdin.flush()
-      this.proc.stdin.end()
+      await this.proc.stdin.write(encodeQuit())
+      await this.proc.stdin.flush()
+      await this.proc.stdin.end()
     } catch {
       // el proceso ya cerró su entrada
     }

@@ -1,7 +1,11 @@
 #!/usr/bin/env bun
 // Motor falso: habla el protocolo de `asm-moe --serve` con respuestas guionizadas.
 // Uso: bun src/engine/fake-engine.ts [--script F.json] [--ctx N] [--load-ms N] [--tok-delay-ms N]
-//        [--crash-on-gen K] [--log F] [--bad-line-on-gen]
+//        [--feed-delay-ms N] [--crash-on-gen K] [--log F] [--bad-line-on-gen]
+// `--feed-delay-ms N`: el FEED "procesa" un token cada N ms y revisa SIGINT entre tokens (ERR INT).
+// Errores como el plan serve: ERR CMD (sintaxis, línea > 4096 o con NUL), ERR ARG (rango, TRUNC más
+// allá de pos), ERR BIG 1048576, ERR STATE (GEN sin logits: antes del primer FEED, tras RESET o tras
+// un TRUNC hacia atrás), ERR CTX, ERR INT.
 // Guion: {"responses": ["texto", {"text": "...", "stop": "eos" | "limit"}]}. Cada GEN consume una
 // respuesta; con "eos" (por omisión) se emite además <|im_end|>. Comando extra solo de prueba: DUMP.
 // `--bad-line-on-gen` (solo prueba): el primer GEN termina con una línea END mal formada.
@@ -18,6 +22,7 @@ function arg(name: string): string | undefined {
 const ctx = Number(arg("--ctx") ?? 4096)
 const loadMs = Number(arg("--load-ms") ?? 0)
 const tokDelay = Number(arg("--tok-delay-ms") ?? 0)
+const feedDelay = Number(arg("--feed-delay-ms") ?? 0)
 const crashOnGen = Number(arg("--crash-on-gen") ?? 0)
 const badLineOnGen = process.argv.includes("--bad-line-on-gen")
 const logFile = arg("--log")
@@ -33,12 +38,24 @@ const ENDOFTEXT = 151643
 const enc = new TextEncoder()
 let kv: number[] = []
 let genCount = 0
-let generating = false
+let busy = false // GEN o FEED en curso: solo entonces cuenta SIGINT (fuera de ellos se ignora)
 let interrupted = false
+let hasLogits = false // como el motor real: sin logits no hay GEN (ERR STATE)
+const MAX_TEXT = 1048576
+const VOCAB = 151936
 
 process.on("SIGINT", () => {
-  if (generating) interrupted = true
+  if (busy) interrupted = true
 })
+
+/** Entero decimal de 1 a 18 dígitos (como el motor real) o null. */
+function num(s: string | undefined): number | null {
+  return s !== undefined && /^\d{1,18}$/.test(s) ? Number(s) : null
+}
+/** dígitos[.dígitos] o null. */
+function dec(s: string | undefined): number | null {
+  return s !== undefined && /^\d+(\.\d+)?$/.test(s) ? Number(s) : null
+}
 
 function out(s: string | Uint8Array) {
   process.stdout.write(typeof s === "string" ? enc.encode(s) : s)
@@ -89,7 +106,7 @@ async function gen(max: number, stops: Set<number>) {
   const ids = fakeTokenize(r.text)
   if ((r.stop ?? "eos") === "eos") ids.push(IM_END)
   const t0 = Date.now()
-  generating = true
+  busy = true
   interrupted = false
   let n = 0
   let reason = "limit"
@@ -123,7 +140,7 @@ async function gen(max: number, stops: Set<number>) {
     await Bun.sleep(tokDelay)
   }
   if (interrupted && reason !== "int") reason = "int"
-  generating = false
+  busy = false
   if (badLineOnGen && genCount === 1) {
     out(`END ${reason} muchos ${kv.length} 0\n`) // deliberadamente inválida (solo prueba)
     return
@@ -142,47 +159,113 @@ async function main() {
   out(`READY ctx=${ctx} vocab=151936 threads=1\n`)
   const rd = new ByteReader(Bun.stdin.stream().getReader())
   for (;;) {
-    const line = await rd.line()
-    if (line === null) process.exit(0)
-    log(line)
-    const p = line.trim().split(/\s+/)
+    const raw = await rd.line()
+    if (raw === null) process.exit(0)
+    log(raw)
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw
+    if (line.length > 4096 || line.includes("\0")) {
+      out("ERR CMD\n")
+      continue
+    }
+    const p = line.split(" ")
     switch (p[0]) {
       case "FEED": {
-        const data = await rd.bytes(Number(p[1]))
+        const n = p.length === 2 ? num(p[1]) : null
+        if (n === null) {
+          out("ERR CMD\n")
+          break
+        }
+        const data = await rd.bytes(n)
         if (!data) process.exit(0)
+        if (n > MAX_TEXT) {
+          out(`ERR BIG ${MAX_TEXT}\n`)
+          break
+        }
         const ids = fakeTokenize(new TextDecoder().decode(data))
         if (kv.length + ids.length > ctx) {
           out(`ERR CTX ${ids.length} ${ctx - kv.length}\n`)
           break
         }
+        // prefill token por token: SIGINT entre tokens -> se deshace todo (la caché no cambió aún)
+        busy = true
+        interrupted = false
+        let aborted = false
+        for (let i = 0; i < ids.length; i++) {
+          if (interrupted) {
+            aborted = true
+            break
+          }
+          if (feedDelay > 0) await Bun.sleep(feedDelay)
+        }
+        if (interrupted) aborted = true
+        busy = false
+        if (aborted) {
+          out("ERR INT\n")
+          break
+        }
         kv.push(...ids)
+        if (ids.length > 0) hasLogits = true
         out(`FED ${ids.length} ${kv.length}\n`)
         break
       }
       case "TOKENIZE": {
-        const data = await rd.bytes(Number(p[1]))
+        const n = p.length === 2 ? num(p[1]) : null
+        if (n === null) {
+          out("ERR CMD\n")
+          break
+        }
+        const data = await rd.bytes(n)
         if (!data) process.exit(0)
+        if (n > MAX_TEXT) {
+          out(`ERR BIG ${MAX_TEXT}\n`)
+          break
+        }
         const ids = fakeTokenize(new TextDecoder().decode(data))
         out(`TOKS ${ids.length}${ids.map((i) => " " + i).join("")}\n`)
         break
       }
       case "GEN": {
-        const nstop = Number(p[5])
-        await gen(Number(p[1]), new Set(p.slice(6, 6 + nstop).map(Number)))
+        // sintaxis primero (ERR CMD), luego rango (ERR ARG), luego estado (ERR STATE)
+        const max = p.length >= 6 ? num(p[1]) : null
+        const seed = p.length >= 6 ? num(p[4]) : null
+        const nstop = p.length >= 6 ? num(p[5]) : null
+        const ok = max !== null && seed !== null && nstop !== null && p.length === 6 + nstop && dec(p[2]) !== null && dec(p[3]) !== null
+        const stopIds = ok ? p.slice(6).map(num) : []
+        if (!ok || stopIds.some((x) => x === null)) {
+          out("ERR CMD\n")
+          break
+        }
+        const temp = dec(p[2])!
+        const topP = dec(p[3])!
+        if (temp > 10 || topP <= 0 || topP > 1 || nstop! > 16 || (stopIds as number[]).some((x) => x >= VOCAB)) {
+          out("ERR ARG\n")
+          break
+        }
+        if (!hasLogits) {
+          out("ERR STATE\n")
+          break
+        }
+        await gen(max!, new Set(stopIds as number[]))
         break
       }
       case "TRUNC": {
-        const pos = Number(p[1])
-        if (!(pos >= 0 && pos <= kv.length)) {
-          out(`ERR RANGE ${pos} ${kv.length}\n`)
+        const pos = p.length === 2 ? num(p[1]) : null
+        if (pos === null) {
+          out("ERR CMD\n")
           break
         }
+        if (pos > kv.length) {
+          out("ERR ARG\n")
+          break
+        }
+        if (pos < kv.length) hasLogits = false // un TRUNC hacia atrás deja sin logits
         kv = kv.slice(0, pos)
         out(`OK ${pos}\n`)
         break
       }
       case "RESET":
         kv = []
+        hasLogits = false
         out("OK 0\n")
         break
       case "INFO":
@@ -197,7 +280,7 @@ async function main() {
       case "QUIT":
         process.exit(0)
       default:
-        out(`ERR UNKNOWN ${p[0] ?? ""}\n`)
+        out("ERR CMD\n")
     }
   }
 }

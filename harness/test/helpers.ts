@@ -12,6 +12,7 @@ export interface FakeOpts {
   ctx?: number
   loadMs?: number
   tokDelayMs?: number
+  feedDelayMs?: number
   crashOnGen?: number
   log?: string
   /** Solo prueba: el motor emite una línea de protocolo inválida en el primer GEN. */
@@ -30,6 +31,7 @@ export function fakeCommand(o: FakeOpts = {}): string[] {
   const cmd = [process.execPath, FAKE_ENGINE, "--script", script, "--ctx", String(o.ctx ?? 4096)]
   if (o.loadMs) cmd.push("--load-ms", String(o.loadMs))
   if (o.tokDelayMs) cmd.push("--tok-delay-ms", String(o.tokDelayMs))
+  if (o.feedDelayMs) cmd.push("--feed-delay-ms", String(o.feedDelayMs))
   if (o.crashOnGen) cmd.push("--crash-on-gen", String(o.crashOnGen))
   if (o.log) cmd.push("--log", o.log)
   if (o.badLineOnGen) cmd.push("--bad-line-on-gen")

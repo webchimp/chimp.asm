@@ -4,9 +4,11 @@ import { fakeCommand, startFake } from "./helpers"
 
 const GREEDY = { max: 0, temp: 0, topP: 1, seed: 1, stop: [] as number[] }
 let open: EngineClient[] = []
-async function start(o: Parameters<typeof startFake>[0] = {}) {
+/** Arranca el motor falso y alimenta un prompt: sin logits el GEN responde ERR STATE. */
+async function start(o: Parameters<typeof startFake>[0] = {}, prime = true) {
   const c = await startFake(o)
   open.push(c)
+  if (prime) await c.feed("hi")
   return c
 }
 afterEach(async () => {
@@ -16,7 +18,7 @@ afterEach(async () => {
 
 describe("EngineClient with the fake engine", () => {
   test("READY, FEED, TOKENIZE, INFO", async () => {
-    const c = await start({ ctx: 512 })
+    const c = await start({ ctx: 512 }, false)
     expect(c.ready.ctx).toBe(512)
     expect(c.ready.vocab).toBe(151936)
     const fed = await c.feed("<|im_start|>user\nhi<|im_end|>\n")
@@ -47,7 +49,7 @@ describe("EngineClient with the fake engine", () => {
   })
 
   test("TRUNC, RESET and DUMP", async () => {
-    const c = await start({ responses: ["xyz"] })
+    const c = await start({ responses: ["xyz"] }, false)
     await c.feed("hello ")
     await c.gen(GREEDY)
     expect(await c.dump()).toBe("hello xyz<|im_end|>")
@@ -58,7 +60,7 @@ describe("EngineClient with the fake engine", () => {
   })
 
   test("ERR CTX rejects with EngineError and processes nothing", async () => {
-    const c = await start({ ctx: 8 })
+    const c = await start({ ctx: 8 }, false)
     const e = await c.feed("0123456789").catch((x) => x)
     expect(e).toBeInstanceOf(EngineError)
     expect((e as EngineError).code).toBe("CTX")
@@ -109,7 +111,7 @@ describe("EngineClient with the fake engine", () => {
     const lines: string[] = []
     const c = await EngineClient.start({ command: fakeCommand({ loadMs: 40 }), onStderr: (l) => lines.push(l) })
     open.push(c)
-    await Bun.sleep(30) // stderr y stdout son tuberías distintas
+    for (let i = 0; i < 100 && lines.length < 4; i++) await Bun.sleep(20) // stderr y stdout son tuberías distintas: sondear
     expect(lines).toEqual(["precarga 25%", "precarga 50%", "precarga 75%", "precarga 100%"])
   })
 
