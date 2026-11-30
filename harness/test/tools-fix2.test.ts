@@ -1,6 +1,6 @@
 // Pruebas de la ronda 2 de correcciones de las herramientas (tarea 4). Solo directorios temporales.
-import { beforeAll, beforeEach, describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { normalizeGlob } from "../src/tools/fs"
 import { ToolRegistry } from "../src/tools/registry"
@@ -219,6 +219,8 @@ describe("fix round 2: glob on a big tree (I-B)", () => {
     mkdirSync(join(big, "src"))
     for (let k = 0; k < 10; k++) writeFileSync(join(big, "src", `m${k}.ts`), "")
   })
+  // 20 000 archivos: no se dejan en /tmp.
+  afterAll(() => rmSync(big, { recursive: true, force: true }))
   test("literal-prefix patterns take milliseconds (pruned, not a full walk)", async () => {
     const c = mk(big)
     const t0 = performance.now()
