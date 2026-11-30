@@ -58,6 +58,9 @@ export type AgentEvent =
       total: number
       /** El prompt de sistema se está cargando de la caché de prefijo (LOAD), no leyendo con MFEED. */
       cached?: boolean
+      /** Con `cached`: los tokens del prompt de sistema (`total` es toda la lectura, que en /resume o tras una caída
+       * incluye la conversación). */
+      cachedTokens?: number
     }
   /** `engineStopped`: el aviso de que el turno falló porque el motor se cayó (el controlador, que ya avisa de
    * la caída y reinicia el motor, no lo repite). */

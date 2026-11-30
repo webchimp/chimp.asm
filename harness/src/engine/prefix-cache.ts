@@ -11,7 +11,7 @@
 // motor con modo 0600 (temporal + rename). Un archivo `.kvc` cuyo encabezado dice otro modelo u otro kvfmt no se
 // manda a LOAD (el motor también lo rechazaría con ERR MODEL).
 import { createHash } from "node:crypto"
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, utimesSync } from "node:fs"
+import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, utimesSync } from "node:fs"
 import { isAbsolute, join } from "node:path"
 import { splitForFeed, type PrefixLoadHooks, type PrefixStore } from "../agent/agent"
 import { EngineCrashed, EngineError, type EngineClient } from "./client"
@@ -33,8 +33,9 @@ export interface PrefixCacheOptions {
   dir: string
   /** Tope de la carpeta en bytes. */
   maxBytes: number
-  /** SHA-256 del binario del motor (o un nombre fijo para el motor falso). */
-  engineId: string
+  /** SHA-256 del binario del motor (o un nombre fijo para el motor falso). Una función se llama una vez por motor
+   * lanzado (ver engineHasher): un motor recompilado tras una caída da otra clave. */
+  engineId: string | (() => string)
   /** Registro de depuración (fallas de SAVE/LOAD); por omisión no se registra nada. */
   log?: (line: string) => void
   now?: () => number
@@ -43,6 +44,8 @@ export interface PrefixCacheOptions {
 interface EngineId {
   model: string
   kvfmt: string
+  /** Hash del binario de ESTE motor; sin él se usa el de las opciones. */
+  engine?: string
 }
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e))
@@ -52,7 +55,10 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e))
 function headerMismatch(path: string, id: EngineId): boolean {
   let fd: number
   try {
-    fd = openSync(path, "r")
+    // un FIFO con el nombre de una entrada bloquearía el open: solo archivos regulares, y sin esperar
+    const st = lstatSync(path)
+    if (!st.isFile()) return false
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK)
   } catch {
     return false
   }
@@ -68,12 +74,46 @@ function headerMismatch(path: string, id: EngineId): boolean {
   }
 }
 
+/** La carpeta no sirve para la caché (no es absoluta, no es carpeta o es de otro usuario); null si está bien o no existe
+ * todavía (se crea al guardar). Para `chimp --doctor`. */
+export function dirProblem(dir: string): string | null {
+  if (!isAbsolute(dir)) return `${dir} is not an absolute path`
+  try {
+    const st = statSync(dir)
+    if (!st.isDirectory()) return `${dir} is not a directory`
+    const uid = process.getuid?.()
+    if (uid !== undefined && st.uid !== uid) return `${dir} belongs to another user (uid ${st.uid})`
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") return `${dir}: ${errText(e)}`
+  }
+  return null
+}
+
+/** El hash del binario del motor, recalculado si su tamaño o fecha cambian (se recompiló). Lanza si no se puede leer. */
+export function engineHasher(path: string): () => string {
+  let last: { size: number; mtime: number; hash: string } | null = null
+  return () => {
+    const st = statSync(path)
+    if (!last || last.size !== st.size || last.mtime !== st.mtimeMs) last = { size: st.size, mtime: st.mtimeMs, hash: sha256File(path) }
+    return last.hash
+  }
+}
+
 export class PrefixCache implements PrefixStore {
   private ids = new WeakMap<EngineClient, EngineId | null>()
+  private reason: string | null = null
   constructor(private o: PrefixCacheOptions) {}
 
   private now(): number {
     return this.o.now ? this.o.now() : Date.now()
+  }
+  /** Por qué la caché no sirve ahora (la última falla de carpeta, INFO, hash del motor o SAVE); null si va bien. */
+  problem(): string | null {
+    return this.reason
+  }
+  private fail(reason: string) {
+    this.reason = reason
+    this.log(`prefix cache: ${reason}`)
   }
   private log(line: string) {
     try {
@@ -84,7 +124,12 @@ export class PrefixCache implements PrefixStore {
   }
 
   key(id: EngineId, text: string): string {
-    return createHash("sha256").update(`${PREFIX_VERSION}\0${this.o.engineId}\0${id.model}\0${id.kvfmt}\0`).update(text, "utf8").digest("hex")
+    return createHash("sha256").update(`${PREFIX_VERSION}\0${id.engine ?? this.engineHash()}\0${id.model}\0${id.kvfmt}\0`).update(text, "utf8").digest("hex")
+  }
+
+  private engineHash(): string {
+    const e = this.o.engineId
+    return typeof e === "function" ? e() : e
   }
 
   pathFor(key: string): string {
@@ -103,21 +148,28 @@ export class PrefixCache implements PrefixStore {
   private secureDir(create: boolean): boolean {
     const dir = this.o.dir
     try {
-      if (create) mkdirSync(dir, { recursive: true, mode: 0o700 })
+      if (create) {
+        try {
+          mkdirSync(dir, { recursive: true, mode: 0o700 })
+        } catch (e) {
+          // EEXIST: ya hay algo con ese nombre; el stat de abajo dice si es una carpeta
+          if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e
+        }
+      }
       const st = statSync(dir)
       if (!st.isDirectory()) {
-        this.log(`prefix cache: ${dir} is not a directory`)
+        this.fail(`${dir} is not a directory`)
         return false
       }
       const uid = process.getuid?.()
       if (uid !== undefined && st.uid !== uid) {
-        this.log(`prefix cache: ${dir} belongs to another user (uid ${st.uid})`)
+        this.fail(`${dir} belongs to another user (uid ${st.uid})`)
         return false
       }
       if ((st.mode & 0o077) !== 0) chmodSync(dir, 0o700)
       return true
     } catch (e) {
-      if (create || existsSync(dir)) this.log(`prefix cache: ${dir}: ${errText(e)}`)
+      if (create || existsSync(dir)) this.fail(`${dir}: ${errText(e)}`)
       return false
     }
   }
@@ -130,10 +182,18 @@ export class PrefixCache implements PrefixStore {
       f = await engine.info()
     } catch (e) {
       if (!(e instanceof EngineError)) throw e
-      this.log(`prefix cache: INFO: ${e.message}`)
+      this.fail(`INFO: ${e.message}`)
       return null
     }
-    const v = f.model !== undefined && /^[0-9]+$/.test(f.model) && f.kvfmt !== undefined && /^[0-9]+$/.test(f.kvfmt) ? { model: f.model, kvfmt: f.kvfmt } : null
+    let v: EngineId | null = null
+    if (f.model !== undefined && /^[0-9]+$/.test(f.model) && f.kvfmt !== undefined && /^[0-9]+$/.test(f.kvfmt)) {
+      try {
+        // el hash del binario que se lanzó ahora (no el de cuando arrancó chimp)
+        v = { model: f.model, kvfmt: f.kvfmt, engine: this.engineHash() }
+      } catch (e) {
+        this.fail(`cannot hash the engine binary: ${errText(e)}`)
+      }
+    } else this.fail("the engine does not report model/kvfmt in INFO (an old engine?)")
     this.ids.set(engine, v)
     return v
   }
@@ -173,6 +233,17 @@ export class PrefixCache implements PrefixStore {
         // el aviso de la UI no importa aquí
       }
     }
+    try {
+      const st = lstatSync(path)
+      if (!st.isFile()) {
+        // un FIFO, un enlace o una carpeta: LOAD (o el open del encabezado) podría quedarse esperando
+        reject("it is not a regular file")
+        if (!st.isDirectory()) this.drop(path)
+        return null
+      }
+    } catch {
+      return null
+    }
     if (headerMismatch(path, id)) {
       reject("the file is for another model or kvfmt")
       this.drop(path)
@@ -191,7 +262,7 @@ export class PrefixCache implements PrefixStore {
     }
     const want = idsHash(ids)
     try {
-      hooks.loading?.()
+      hooks.loading?.(ids.length)
     } catch {
       // el aviso de la UI no importa aquí
     }
@@ -233,9 +304,21 @@ export class PrefixCache implements PrefixStore {
       await engine.save(engine.pos, path)
     } catch (e) {
       if (!(e instanceof EngineError)) throw e
-      this.log(`prefix cache: SAVE ${path}: ${e.message}`)
+      this.fail(`SAVE ${path}: ${e.message}`)
       return false
     }
+    // una entrada más grande que el tope se desalojaría de inmediato (y con ella todo lo demás): no se queda
+    try {
+      const size = statSync(path).size
+      if (size > this.o.maxBytes) {
+        this.drop(path)
+        this.fail(`the entry is ${size} bytes, over the ${this.o.maxBytes} byte limit (prefixCacheMaxMB)`)
+        return false
+      }
+    } catch {
+      return false
+    }
+    this.reason = null
     this.evict()
     return true
   }

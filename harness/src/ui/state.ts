@@ -61,6 +61,8 @@ export interface Prefill {
   at: number
   /** El prompt de sistema se carga de la caché de prefijo (LOAD): sin velocidad ni tiempo restante. */
   cached?: boolean
+  /** Los tokens del prompt de sistema que se cargan de la caché (total puede incluir la conversación). */
+  cachedTokens?: number
 }
 
 export interface UiState {
@@ -198,9 +200,9 @@ function closeThinking(it: Extract<Item, { kind: "assistant" }>, tokens: number)
 }
 
 /** El avance tras un prefill-progress: una lectura nueva (done 0, otro total o ninguna antes) reinicia el reloj. */
-function nextPrefill(prev: Prefill | null, done: number, total: number, now: number, cached = false): Prefill {
+function nextPrefill(prev: Prefill | null, done: number, total: number, now: number, cached = false, cachedTokens?: number): Prefill {
   const fresh = !prev || done === 0 || prev.total !== total || done < prev.done || (prev.cached ?? false) !== cached
-  return { done, total, startedAt: fresh ? now : prev.startedAt, at: now, ...(cached ? { cached: true } : {}) }
+  return { done, total, startedAt: fresh ? now : prev.startedAt, at: now, ...(cached ? { cached: true, ...(cachedTokens !== undefined ? { cachedTokens } : {}) } : {}) }
 }
 
 /**
@@ -228,8 +230,8 @@ export function reduce(s: UiState, a: UiAction): UiState {
       const now = Date.now()
       // en el arranque es la lectura del prompt de sistema (el splash); después, la fila de estado
       const cached = a.cached === true
-      if (s.phase === "loading") return { ...s, loading: { ...s.loading, prefill: nextPrefill(s.loading.prefill, a.done, a.total, now, cached) } }
-      return { ...s, prefill: a.done >= a.total ? null : nextPrefill(s.prefill, a.done, a.total, now, cached) }
+      if (s.phase === "loading") return { ...s, loading: { ...s.loading, prefill: nextPrefill(s.loading.prefill, a.done, a.total, now, cached, a.cachedTokens) } }
+      return { ...s, prefill: a.done >= a.total ? null : nextPrefill(s.prefill, a.done, a.total, now, cached, a.cachedTokens) }
     }
     case "status": {
       const busySince = a.status === "idle" ? 0 : s.busySince || Date.now()

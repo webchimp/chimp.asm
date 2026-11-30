@@ -21,7 +21,7 @@ const num = (n: number) => n.toLocaleString("en-US")
 export function statusLabel(status: AgentStatus, cacheValid: boolean, prefill: Prefill | null = null): string {
   const rebuilding = status === "reading" && !cacheValid
   if (prefill) {
-    if (prefill.cached) return `loading the system prompt from cache · ${num(prefill.total)} tokens`
+    if (prefill.cached) return `loading the system prompt from cache${prefill.cachedTokens !== undefined ? ` · ${num(prefill.cachedTokens)} tokens` : ""}`
     const what = rebuilding ? "rebuilding the engine cache" : status === "compacting" ? "compacting" : "reading"
     return `${what} · ${num(prefill.done)} / ${num(prefill.total)} tokens`
   }

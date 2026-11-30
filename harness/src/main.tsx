@@ -4,12 +4,12 @@
 // repositorio ajeno inyectarían variables o código) y pasa la carpeta del usuario en CHIMP_CWD.
 import { createCliRenderer } from "@opentui/core"
 import { createRoot } from "@opentui/react"
-import { existsSync, statSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, statSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { Controller, EXIT_SIGNALS, installProcessHandlers, readPersisted, readyTimeoutFor } from "./app/controller"
 import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, prefixLine, USAGE, type Check, type CliArgs } from "./cli"
 import { cacheDir, configPath, ConfigError, dataDir, loadConfig, saveConfigPatch, type ChimpConfig } from "./config"
-import { PrefixCache, sha256File } from "./engine/prefix-cache"
+import { engineHasher, PrefixCache } from "./engine/prefix-cache"
 import { SessionStore } from "./sessions"
 import { App } from "./ui/App"
 import { HistoryFile } from "./ui/history-store"
@@ -140,10 +140,21 @@ async function main() {
   activeRenderer = renderer
   // caché de prefijo: solo con el motor real (la clave incluye el hash de su binario). Si el binario no se puede
   // leer, sin caché: chimp arranca igual
+  // las fallas de la caché van a un registro (también se avisa una vez en pantalla y en --doctor)
+  const prefixLog = (line: string) => {
+    try {
+      const f = join(dataDir(), "prefix-cache.log")
+      mkdirSync(dataDir(), { recursive: true })
+      if (existsSync(f) && statSync(f).size > 1 << 20) return
+      appendFileSync(f, `${new Date().toISOString()} ${line}\n`)
+    } catch {
+      // sin registro
+    }
+  }
   let prefixCache: PrefixCache | undefined
   if (!fake && config.prefixCache) {
     try {
-      prefixCache = new PrefixCache({ dir: cacheDir(), maxBytes: config.prefixCacheMaxMB * 1048576, engineId: sha256File(config.enginePath) })
+      prefixCache = new PrefixCache({ dir: cacheDir(), maxBytes: config.prefixCacheMaxMB * 1048576, engineId: engineHasher(config.enginePath), log: prefixLog })
     } catch {
       prefixCache = undefined
     }

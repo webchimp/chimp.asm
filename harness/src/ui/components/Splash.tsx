@@ -49,7 +49,7 @@ export function prefillBar(p: Prefill | null, now: number): { bar: string; label
   const bar = "█".repeat(filled) + "░".repeat(BAR - filled)
   if (!p) return { bar, label: "0%", caption: "reading the system prompt…" }
   // de la caché de prefijo (LOAD): un solo paso, sin velocidad ni tiempo restante
-  if (p.cached) return { bar, label: `${Math.floor(frac * 100)}%`, caption: `loading the system prompt from cache · ${num(p.total)} tokens` }
+  if (p.cached) return { bar, label: `${Math.floor(frac * 100)}%`, caption: `loading the system prompt from cache${p.cachedTokens !== undefined ? ` · ${num(p.cachedTokens)} tokens` : ""}` }
   const eta = p.done >= p.total ? undefined : prefillEtaMs(p, now)
   const left = eta !== undefined ? ` · ${fmtLeft(eta)}` : ""
   return { bar, label: `${Math.floor(frac * 100)}%`, caption: `reading the system prompt · ${num(p.done)} / ${num(p.total)} tokens${left}` }

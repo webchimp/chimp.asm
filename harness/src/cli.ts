@@ -2,7 +2,7 @@
 import { accessSync, closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
 import { THEME_NAMES, type ChimpConfig, type ThemeName } from "./config"
-import { cacheStats } from "./engine/prefix-cache"
+import { cacheStats, dirProblem } from "./engine/prefix-cache"
 
 export interface CliArgs {
   help: boolean
@@ -218,6 +218,8 @@ export function checkModel(path: string): Check {
 export function prefixLine(cfg: ChimpConfig, dir: string): string {
   if (!cfg.prefixCache) return `  prefix    ${dir} (off)`
   const s = cacheStats(dir)
+  const bad = dirProblem(dir)
+  if (bad) return `  prefix    ${dir} (DISABLED: ${bad})`
   return `  prefix    ${dir} (${s.entries} entries, ${Math.round(s.bytes / 1048576)} MB of ${cfg.prefixCacheMaxMB} MB)`
 }
 

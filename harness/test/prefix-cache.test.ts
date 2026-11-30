@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process"
 import { afterEach, describe, expect, test } from "bun:test"
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
@@ -5,7 +6,7 @@ import type { PrefixStore } from "../src/agent/agent"
 import { envNote, systemPrompt } from "../src/agent/prompt"
 import { prefixLine } from "../src/cli"
 import { cacheDir, ConfigError, defaultConfig, loadConfig } from "../src/config"
-import { cacheStats, evictDir, PrefixCache } from "../src/engine/prefix-cache"
+import { cacheStats, engineHasher, evictDir, PrefixCache } from "../src/engine/prefix-cache"
 import { prefillBar } from "../src/ui/components/Splash"
 import { statusLabel } from "../src/ui/components/StatusRow"
 import { initialState, reduce } from "../src/ui/state"
@@ -173,13 +174,94 @@ describe("prefix cache with the fake engine", () => {
     const b = await rig({ responses: [], system: sys, modelId: "5", prefixCache: cache(dir) })
     const p = progress(b)
     expect(p.some((e) => e.cached && e.done === 0)).toBe(true)
-    expect(p.at(-1)).toEqual({ type: "prefill-progress", done: b.engine.pos, total: b.engine.pos, cached: true })
+    expect(p.at(-1)).toEqual({ type: "prefill-progress", done: b.engine.pos, total: b.engine.pos, cached: true, cachedTokens: b.engine.pos })
     // la UI: el splash y la fila de estado
     let s = reduce(initialState({ cwd: "/", model: "m", theme: "tokyo-night", think: true, expectedLoadMs: 0 }), { type: "loaded", ms: 1 })
     s = reduce(s, p.find((e) => e.cached)!)
     expect(s.loading.prefill?.cached).toBe(true)
     expect(prefillBar(s.loading.prefill, Date.now()).caption).toBe(`loading the system prompt from cache · ${b.engine.pos.toLocaleString("en-US")} tokens`)
-    expect(statusLabel("reading", true, { done: 0, total: 1361, startedAt: 0, at: 0, cached: true })).toBe("loading the system prompt from cache · 1,361 tokens")
+    expect(statusLabel("reading", true, { done: 0, total: 1361, startedAt: 0, at: 0, cached: true, cachedTokens: 1361 })).toBe("loading the system prompt from cache · 1,361 tokens")
+  })
+
+  test("after /resume the cached event carries the system prompt's tokens, not the whole re-read", async () => {
+    const dir = join(tempDir(), "prefix")
+    await rig({ responses: [], system: sys, modelId: "5", prefixCache: cache(dir) })
+    const b = await rig({ responses: [reply({ think: "Greet.", text: "Hi." })], system: sys, modelId: "5", prefixCache: cache(dir) })
+    const preamble = b.engine.pos
+    expect(await b.agent.send("hello")).toBe("done")
+    b.events.length = 0
+    await b.agent.restore(b.agent.messages)
+    const cached = b.events.flatMap((e) => (e.type === "prefill-progress" && e.cached ? [e] : []))
+    expect(cached.length).toBeGreaterThan(0)
+    for (const e of cached) {
+      expect(e.cachedTokens).toBe(preamble)
+      expect(e.total).toBeGreaterThan(preamble)
+    }
+    let s = reduce(initialState({ cwd: "/", model: "m", theme: "tokyo-night", think: true, expectedLoadMs: 0 }), { type: "loaded", ms: 1 })
+    s = reduce(s, cached[0]!)
+    expect(prefillBar(s.loading.prefill, Date.now()).caption).toBe(`loading the system prompt from cache · ${preamble.toLocaleString("en-US")} tokens`)
+    expect(statusLabel("reading", true, { done: 0, total: 9000, startedAt: 0, at: 0, cached: true })).toBe("loading the system prompt from cache")
+  })
+
+  test("a FIFO named like the entry does not freeze startup", async () => {
+    const dir = join(tempDir(), "prefix")
+    await rig({ responses: [], system: sys, modelId: "5", prefixCache: cache(dir) })
+    const file = join(dir, kvcs(dir)[0]!)
+    rmSync(file)
+    execFileSync("mkfifo", [file])
+    const b = await Promise.race([
+      rig({ responses: [], system: sys, modelId: "5", prefixCache: cache(dir) }),
+      new Promise<never>((_, no) => setTimeout(() => no(new Error("startup froze on the FIFO")), 8000)),
+    ])
+    expect(b.feeds[0]!.startsWith("<|im_start|>system\n")).toBe(true)
+    expect(notices(b).some((t) => /could not be used \(it is not a regular file\)/.test(t))).toBe(true)
+    expect(statSync(file).isFile()).toBe(true)
+  })
+
+  test("an entry larger than the limit is not kept and the notice does not say saved", async () => {
+    const dir = join(tempDir(), "prefix")
+    const old = `${"0".repeat(64)}.kvc`
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    writeFileSync(join(dir, old), "x")
+    const small = () => new PrefixCache({ dir, maxBytes: 1, engineId: "fake-engine" })
+    const a = await rig({ responses: [], system: sys, modelId: "5", prefixCache: small() })
+    expect(kvcs(dir)).toEqual([old])
+    expect(notices(a).some((t) => /^System prompt read in [^;]*\.$/.test(t))).toBe(true)
+    expect(notices(a).some((t) => /^prefix cache disabled: the entry is \d+ bytes, over the 1 byte limit/.test(t))).toBe(true)
+    expect(await small().save(a.engine, sys)).toBe(false)
+  })
+
+  test("the engine hash is taken per launched engine: a rebuilt binary gives another key", async () => {
+    const bin = join(tempDir(), "engine")
+    writeFileSync(bin, "one")
+    const h = engineHasher(bin)
+    const first = h()
+    expect(h()).toBe(first)
+    writeFileSync(bin, "three")
+    expect(h()).not.toBe(first)
+    let n = 0
+    const dir = join(tempDir(), "prefix")
+    const pc = new PrefixCache({ dir, maxBytes: 1 << 30, engineId: () => `engine-${++n}` })
+    const a = await rig({ responses: [], system: sys, modelId: "5", prefixCache: pc })
+    const b = await rig({ responses: [], system: sys, modelId: "5", prefixCache: pc })
+    // dos motores lanzados, dos hashes: no comparten entrada
+    expect(n).toBe(2)
+    expect(kvcs(dir).length).toBe(2)
+    expect(b.feeds[0]!.startsWith("<|im_start|>system\n")).toBe(true)
+    expect(a.engine.pos).toBe(b.engine.pos)
+  })
+
+  test("a cache directory that is a file: one 'prefix cache disabled' notice, the log, and chimp --doctor says so", async () => {
+    const dir = join(tempDir(), "prefix")
+    writeFileSync(dir, "not a directory")
+    const logged: string[] = []
+    const pc = new PrefixCache({ dir, maxBytes: 1 << 30, engineId: "fake-engine", log: (l) => logged.push(l) })
+    const a = await rig({ responses: [reply({ think: "Greet.", text: "Hi." })], system: sys, modelId: "5", prefixCache: pc })
+    expect(notices(a).filter((t) => /^prefix cache disabled: .* is not a directory$/.test(t)).length).toBe(1)
+    expect(logged.some((l) => /is not a directory/.test(l))).toBe(true)
+    expect(await a.agent.send("hi")).toBe("done")
+    expect(notices(a).filter((t) => t.startsWith("prefix cache disabled")).length).toBe(1)
+    expect(prefixLine(defaultConfig({ HOME: dir }), dir)).toBe(`  prefix    ${dir} (DISABLED: ${dir} is not a directory)`)
   })
 })
 

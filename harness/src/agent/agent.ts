@@ -101,7 +101,7 @@ export interface AgentOptions {
 /** Avisos de PrefixStore.load para la UI. */
 export interface PrefixLoadHooks {
   /** Justo antes del LOAD: hay una entrada para este preámbulo y se va a cargar. */
-  loading?: () => void
+  loading?: (tokens: number) => void
   /** La entrada existía pero no sirvió (el motor la rechazó o no coincide); la caché del motor quedó vacía. */
   rejected?: (reason: string) => void
 }
@@ -110,6 +110,8 @@ export interface PrefixLoadHooks {
 export interface PrefixStore {
   load(engine: EngineClient, text: string, hooks?: PrefixLoadHooks): Promise<{ tokens: number; ms: number; loadMs: number } | null>
   save(engine: EngineClient, text: string): Promise<boolean>
+  /** Por qué la caché no sirve (carpeta de otro usuario, no es carpeta…); null si va bien. Se avisa una vez. */
+  problem?(): string | null
 }
 
 export const SAMPLING = {
@@ -433,7 +435,9 @@ export class Agent {
   private turnQ: TurnQuestion | undefined
   /** La lectura larga en curso (prefill-progress): desde qué posición de la caché y cuántos tokens en total.
    * La abre refeedFrom (con el total ya contado) o feed() con un texto de varios pedazos. */
-  private reading: { start: number; total: number; cached?: boolean } | null = null
+  private reading: { start: number; total: number; cached?: boolean; cachedTokens?: number } | null = null
+  /** Ya se avisó "prefix cache disabled: …" en este agente. */
+  private prefixWarned = false
 
   constructor(private o: AgentOptions) {
     this.think = o.config.think
@@ -618,7 +622,10 @@ export class Agent {
         this.staleAt = this.pos
         this.emitProgress()
         // solo el preámbulo pudo venir de la caché de prefijo: lo que sigue se lee
-        if (this.reading?.cached) this.reading.cached = false
+        if (this.reading?.cached) {
+          this.reading.cached = false
+          this.reading.cachedTokens = undefined
+        }
       }
       if (own && this.pos - this.reading!.start < total) this.emitProgress(total)
     } finally {
@@ -691,7 +698,7 @@ export class Agent {
       type: "prefill-progress",
       done: done ?? Math.max(0, Math.min(r.total, this.pos - r.start)),
       total: r.total,
-      ...(r.cached ? { cached: true } : {}),
+      ...(r.cached ? { cached: true, ...(r.cachedTokens !== undefined ? { cachedTokens: r.cachedTokens } : {}) } : {}),
     })
   }
 
@@ -761,10 +768,11 @@ export class Agent {
     let failed = false
     try {
       hit = await pc.load(engine, text, {
-        loading: () => {
+        loading: (tokens) => {
           // la UI (splash, fila de estado) muestra "cargando de la caché" en vez del avance del MFEED
           if (this.reading) {
             this.reading.cached = true
+            this.reading.cachedTokens = tokens
             this.emitProgress(0)
           }
         },
@@ -778,6 +786,7 @@ export class Agent {
     }
     if (this.reading?.cached && !hit) {
       this.reading.cached = false
+      this.reading.cachedTokens = undefined
       this.emitProgress(0)
     }
     if (hit) {
@@ -794,7 +803,21 @@ export class Agent {
     } catch (e) {
       if (e instanceof EngineCrashed) throw e
     }
+    this.warnDisabled(pc)
     if (announce) this.notice("info", `System prompt read in ${((performance.now() - t0) / 1000).toFixed(1)} s (${this.pos} tokens)${saved ? "; saved to the prefix cache" : ""}.`)
+  }
+
+  /** Un aviso, una sola vez, de por qué la caché de prefijo no sirve (carpeta de otro usuario, no es carpeta…). */
+  private warnDisabled(pc: PrefixStore) {
+    let why: string | null = null
+    try {
+      why = pc.problem?.() ?? null
+    } catch {
+      // el aviso no importa aquí
+    }
+    if (!why || this.prefixWarned) return
+    this.prefixWarned = true
+    this.safeEmit({ type: "notice", level: "warn", text: `prefix cache disabled: ${why}` })
   }
 
   /** MTOKENIZE; el motor real contesta ERR INT si le llega un SIGINT perdido: se reintenta, salvo Esc. */
