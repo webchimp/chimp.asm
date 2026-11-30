@@ -3,6 +3,7 @@ import { mkdirSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { envNote } from "../src/agent/prompt"
 import { helpText, matchCommands, parseCommand } from "../src/app/commands"
+import { localDate } from "../src/app/controller"
 import { itemsFromMessages } from "../src/app/history"
 import { expandMentions, FileIndex, mentionQuery, rankPaths, replaceMention } from "../src/app/mentions"
 import { tempDir } from "./helpers"
@@ -284,5 +285,12 @@ describe("fix round 1: commands and history", () => {
       { role: "tool", content: "x", status: "bogus" } as never,
     ])
     expect(items.filter((i) => i.kind === "tool").map((t) => (t as { status: string }).status)).toEqual(["error", "ok", "skipped", "skipped", "ok"])
+  })
+})
+
+describe("local date for the environment note", () => {
+  test("uses the local calendar day, zero-padded", () => {
+    expect(localDate(new Date(2026, 10, 30, 23, 59))).toBe("2026-11-30")
+    expect(localDate(new Date(2027, 0, 5, 0, 1))).toBe("2027-01-05")
   })
 })

@@ -1636,10 +1636,11 @@ export class Agent {
       // el mensaje de sistema guardado se descarta: va el de este proceso (estático desde la nota de entorno),
       // así una sesión vieja también empieza con el preámbulo de siempre
       const body = clean[0]?.role === "system" ? clean.slice(1) : clean
-      // una sesión guardada antes de la nota de entorno la recibe en su primer mensaje del usuario (una sola vez;
-      // una nota ya guardada se conserva tal cual: es la que el modelo vio en esa conversación)
+      // el primer mensaje del usuario lleva siempre la nota de ESTE proceso (fecha de hoy): la guardada, si hay, se
+      // reemplaza. Se relee desde 0 de todos modos y la nota queda fuera del preámbulo cacheado; con la misma nota
+      // (reinicio tras una caída) el contenido no cambia
       const first = body.findIndex((m) => m.role === "user")
-      if (this.env && first >= 0 && !hasEnvNote(body[first]!.content)) body[first] = { ...body[first]!, content: this.env + body[first]!.content } as Msg
+      if (this.env && first >= 0) body[first] = { ...body[first]!, content: this.env + stripEnvNote(body[first]!.content) } as Msg
       this.setConversation([this.systemMsg(), ...body])
       await this.rebuild()
     } catch (e) {
@@ -1654,9 +1655,13 @@ export class Agent {
  * llana de cada mensaje (sin marcadores) y va como contenido sin marcar. */
 export function transcript(msgs: Msg[], maxChars: number): string {
   const lines: string[] = []
+  let seenUser = false
   for (const m of msgs) {
     if (m.role === "system") continue
-    if (m.role === "user") lines.push(`USER: ${stripEnvNote(m.content)}`)
+    if (m.role === "user") {
+      lines.push(`USER: ${seenUser ? m.content : stripEnvNote(m.content)}`)
+      seenUser = true
+    }
     else if (m.role === "tool") lines.push(`TOOL RESULT: ${clip(m.content, 600)}`)
     else {
       if (m.content) lines.push(`ASSISTANT: ${m.content}`)

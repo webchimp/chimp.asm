@@ -39,10 +39,12 @@ export function itemsFromMessages(msgs: Msg[]): Item[] {
   const items: Item[] = []
   let n = 0
   let pending: { name: string; icon: string; summary: string }[] = []
+  let seenUser = false
   for (const m of msgs) {
     if (m.role === "system") continue
     if (m.role === "user") {
-      items.push({ kind: "user", id: `h${++n}`, text: stripEnvNote(m.content) })
+      items.push({ kind: "user", id: `h${++n}`, text: seenUser ? m.content : stripEnvNote(m.content) })
+      seenUser = true
     } else if (m.role === "assistant") {
       items.push({
         kind: "assistant",

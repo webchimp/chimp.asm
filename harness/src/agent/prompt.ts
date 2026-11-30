@@ -66,12 +66,17 @@ export function envNote(e: PromptEnv): string {
   return `${ENV_OPEN}Working directory: ${JSON.stringify(e.cwd)}\nPlatform: ${e.platform}\nDate: ${e.date}\nGit repository: ${e.gitRepo ? "yes" : "no"}\n${ENV_CLOSE}`
 }
 
+/** El formato EXACTO de envNote(): un texto del usuario que solo se le parece no cuenta. El directorio es una
+ * cadena JSON (sin saltos de línea sin escapar). */
+const ENV_NOTE_RE = /^<environment>\nWorking directory: "(?:[^"\\\n]|\\.)*"\nPlatform: [^\n]*\nDate: \d{4}-\d{2}-\d{2}\nGit repository: (?:yes|no)\n<\/environment>\n\n/
+
 export function hasEnvNote(content: string): boolean {
-  return content.startsWith(ENV_OPEN) && content.includes(ENV_CLOSE)
+  return ENV_NOTE_RE.test(content)
 }
 
-/** El mensaje sin la nota de entorno (para mostrarlo, titular la sesión o resumir). */
+/** El mensaje sin la nota de entorno (para mostrarlo, titular la sesión o resumir). Solo se llama con el PRIMER
+ * mensaje del usuario: la nota vive únicamente ahí. */
 export function stripEnvNote(content: string): string {
-  if (!hasEnvNote(content)) return content
-  return content.slice(content.indexOf(ENV_CLOSE) + ENV_CLOSE.length)
+  const m = ENV_NOTE_RE.exec(content)
+  return m ? content.slice(m[0].length) : content
 }

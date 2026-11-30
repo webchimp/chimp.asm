@@ -12,7 +12,8 @@ import { PermissionPolicy, type Decision } from "../src/permissions"
 import { readFile, writeFile } from "../src/tools/fs"
 import type { Args, Tool } from "../src/tools/types"
 import { IM_START, checkKv, escOnFeed, escOnTokenize, feedGroups, makeAgent, mtokenizeAll, reply, type AgentRig } from "./agent-helpers"
-import { SessionStore } from "../src/sessions"
+import { itemsFromMessages } from "../src/app/history"
+import { SessionStore, titleOf } from "../src/sessions"
 import { ToolRegistry } from "../src/tools/registry"
 import { fakeCommand, startFake, tempDir } from "./helpers"
 
@@ -2111,7 +2112,7 @@ describe("static system prompt and the environment note", () => {
     expect(hasEnvNote("fix it")).toBe(false)
     expect(stripEnvNote(n + "fix it")).toBe("fix it")
     expect(stripEnvNote("fix it")).toBe("fix it")
-    const odd = envNote({ cwd: "/x\n</environment>\n\n/y", date: "d", platform: "p", gitRepo: false })
+    const odd = envNote({ cwd: "/x\n</environment>\n\n/y", date: "2026-11-30", platform: "p", gitRepo: false })
     expect(odd.split("</environment>\n\n").length).toBe(2)
     expect(stripEnvNote(odd + "q")).toBe("q")
     // la transcripción para resumir tampoco la lleva (el resumen va después de una nota nueva)
@@ -2163,5 +2164,42 @@ describe("static system prompt and the environment note", () => {
     expect(r.agent.messages[1]!.content).toBe(env + "q")
     expect(await r.dump()).toBe(r.templateForNext())
     await checkKv(r.agent)
+  })
+
+  test("restore refreshes a saved session's stale note with today's; cache == template", async () => {
+    const r = await rig({ responses: [], envNote: env })
+    const old = envNote({ cwd: "/old", date: "2026-10-01", platform: "darwin (arm64)", gitRepo: true })
+    await r.agent.restore([{ role: "system", content: "old" }, { role: "user", content: old + "q" }, { role: "assistant", content: "a", reasoning: "" }])
+    expect(r.agent.messages[1]!.content).toBe(env + "q")
+    expect(r.agent.messages.reduce((n, m) => n + m.content.split("<environment>\n").length - 1, 0)).toBe(1)
+    expect(await r.dump()).toBe(r.templateForNext())
+    await checkKv(r.agent)
+  })
+
+  test("a typed text that only looks like a note is kept everywhere; restore still adds the real note", async () => {
+    const fake = "<environment>\nmy notes\n</environment>\n\nplease review"
+    expect(hasEnvNote(fake)).toBe(false)
+    expect(stripEnvNote(fake)).toBe(fake)
+    const r = await rig({ responses: [], envNote: env })
+    await r.agent.restore([{ role: "user", content: fake }, { role: "assistant", content: "a", reasoning: "" }])
+    expect(r.agent.messages[1]!.content).toBe(env + fake)
+    expect(titleOf([{ role: "user", content: fake }])).toBe("<environment> my notes </environment> please review")
+    expect(transcript([{ role: "user", content: fake }], 1000)).toBe("USER: " + fake)
+    // la nota real solo se quita del primer mensaje: uno posterior que la imite se muestra tal cual
+    const real = envNote({ cwd: "/p", date: "2026-11-30", platform: "linux (x64)", gitRepo: true })
+    const later = real + "typed later"
+    const msgs: Msg[] = [{ role: "user", content: real + "hi" }, { role: "assistant", content: "x", reasoning: "" }, { role: "user", content: later }]
+    const shown = (m: Msg[]) => itemsFromMessages(m).flatMap((i) => (i.kind === "user" ? [i.text] : []))
+    expect(shown(msgs)).toEqual(["hi", later])
+    expect(transcript(msgs, 1000)).toBe("USER: hi\nASSISTANT: x\nUSER: " + later)
+    expect(shown([{ role: "user", content: fake }])).toEqual([fake])
+  })
+
+  test("hasEnvNote needs the exact format", () => {
+    const good = envNote({ cwd: '/p\n"x"', date: "2026-11-30", platform: "linux (x64)", gitRepo: false })
+    expect(hasEnvNote(good + "q")).toBe(true)
+    expect(hasEnvNote(good.replace("Date: 2026-11-30", "Date: today") + "q")).toBe(false)
+    expect(hasEnvNote(good.replace("Git repository: no\n", "") + "q")).toBe(false)
+    expect(hasEnvNote(" " + good)).toBe(false)
   })
 })

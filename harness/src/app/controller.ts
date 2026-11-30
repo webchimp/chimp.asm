@@ -20,6 +20,12 @@ import { THEME_NAMES, type ChimpConfig, type ThemeName } from "../config"
 import { EngineClient, type EngineCrashed } from "../engine/client"
 import { PermissionPolicy, type PermissionAnswer } from "../permissions"
 import { newSessionId, titleOf, type SessionStore } from "../sessions"
+
+/** La fecha de HOY en el calendario local (AAAA-MM-DD), no la UTC: de noche en México ya sería "mañana". */
+export function localDate(d = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, "0")
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
 import { ToolRegistry } from "../tools/registry"
 import type { AppActions } from "../ui/App"
 import type { FileMatches } from "../ui/components/InputBar"
@@ -239,7 +245,7 @@ export class Controller implements AppActions {
       config: this.o.config,
       cwd: this.o.cwd,
       system: systemPrompt(),
-      envNote: envNote({ cwd: this.o.cwd, date: new Date().toISOString().slice(0, 10), platform: `${process.platform} (${process.arch})`, gitRepo }),
+      envNote: envNote({ cwd: this.o.cwd, date: localDate(), platform: `${process.platform} (${process.arch})`, gitRepo }),
       ask: (r, signal) => this.ask(r, signal),
       emit: (e) => this.onAgentEvent(e),
     })
