@@ -436,7 +436,8 @@ def test_text_encoding():
 KNOWN_TAGS = set("""a abbr article aside b blockquote body br button caption circle code col colgroup dd defs details
 dialog div dl dt ellipse em figcaption figure footer form g h1 h2 h3 h4 h5 h6 head header hr html i input kbd li line
 link main mark marker meta nav ol p path polygon polyline pre rect script section small span strong style sub summary
-sup svg table tbody td text textpath tfoot th thead title tr tspan u ul use""".split())
+sup svg table tbody td text textpath tfoot th thead title tr tspan u ul use
+desc img lineargradient radialgradient stop clippath symbol noscript time cite samp var del ins q s label""".split())
 
 
 class TextAudit(HTMLParser):
@@ -507,6 +508,11 @@ def test_search_button_has_accessible_name():
                 bad.append(f"{rel(path)}: falta el botón [data-search-open]")
         elif not (btn["aria-label"] or btn["text"].strip()):
             bad.append(f"{rel(path)}: el botón de búsqueda no tiene nombre accesible")
+    # La etiqueta se oculta solo a la vista en móvil; con display:none el botón se quedaría sin nombre.
+    css = (SITE / "assets" / "site.css").read_text(encoding="utf-8")
+    for m in re.finditer(r"\.search-label\s*\{([^}]*)\}", css):
+        if re.search(r"display\s*:\s*none", m.group(1)):
+            bad.append("site.css: .search-label usa display:none (el botón pierde su nombre accesible)")
     assert not bad, "\n".join(bad)
 
 
@@ -523,3 +529,8 @@ def test_saved_theme_is_applied_before_paint():
         assert head.index(m.group(0)) < head.index('<script src="'), f"{rel(path)}: el script del tema va antes de site.js"
         snippets.add(m.group(1))
     assert len(snippets) == 1, "el script del tema guardado debe ser idéntico en todas las páginas"
+    # Los temas del script en línea deben ser los mismos que THEMES en site.js.
+    js = (SITE / "assets" / "site.js").read_text(encoding="utf-8")
+    themes_js = re.findall(r'"([a-z-]+)"', re.search(r"const THEMES = \[([^\]]*)\]", js).group(1))
+    themes_inline = re.findall(r'"([a-z-]+)"', re.search(r"if\(\[([^\]]*)\]", snippets.pop()).group(1))
+    assert themes_inline == themes_js, f"temas del script en línea {themes_inline} != THEMES de site.js {themes_js}"
