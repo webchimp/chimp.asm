@@ -129,7 +129,7 @@ error: no hay memoria para el contexto pedido; prueba con un --ctx menor</span><
       <p><strong>Causa.</strong> El motor necesita unos 20&nbsp;GB libres: los 18.6&nbsp;GB del modelo, que viven en la page cache, más la caché KV, de 196,608 bytes por token (48 · 2 · 512 · 4 B), es decir, 1.5&nbsp;GiB con 8,192 tokens. El primer mensaje sale cuando no se puede mapear o pre-cargar el modelo; el segundo, cuando no se puede reservar la arena de las activaciones y la caché KV para el <code>--ctx</code> pedido.</p>
       <p><strong>Solución.</strong> Liberar memoria o bajar <code>--ctx</code>. En WSL, subir <code>memory=</code> en <code>.wslconfig</code> (así se midió: <code>memory=40GB</code>) y reiniciar con <code>wsl --shutdown</code> (<a href="install.html#wsl">WSL2</a>).</p>
       <div class="callout warn">
-        <p>Si el modelo no cabe en la page cache no hay mensaje de error, pero cada token vuelve a leer pesos del disco y la generación se vuelve muy lenta. Lo mismo pasa, en menor medida, con el modelo en <code>/mnt/c</code> o <code>/mnt/d</code>: <code>mmap</code> sobre esas rutas es lento.</p>
+        <p>Si el modelo no cabe en la page cache no hay mensaje de error, pero cada token vuelve a leer pesos del disco y la generación se vuelve muy lenta. Con el modelo en <code>/mnt/c</code> o <code>/mnt/d</code>, <code>mmap</code> sobre esas rutas también es lento.</p>
       </div>
       <p>La pre-carga usa <code>madvise(MADV_POPULATE_READ)</code>; en kernels anteriores a 5.14, que no lo tienen, cae a <code>MADV_WILLNEED</code>, que solo es una sugerencia al kernel.</p>
 

@@ -132,14 +132,14 @@ La capital de Italia es **Roma**.
         <table>
           <thead><tr><th scope="col">Comando</th><th scope="col">Qué hace</th><th scope="col">Responde (stderr)</th></tr></thead>
           <tbody>
-            <tr><td><code>/clear</code></td><td>Vacía la conversación (la caché vuelve a la posición 0) y conserva el modo y el muestreo. Con <code>--dump</code>, vuelve a empezar el archivo.</td><td><code>(conversación reiniciada)</code></td></tr>
-            <tr><td><code>/think</code></td><td>Activa el pensamiento en los turnos siguientes y pasa la temperatura y el top-p a 0.6 y 0.95, salvo los que se dieron con <code>--temp</code> o <code>--top-p</code>.</td><td><code>(pensamiento activado; temp 0.60, top-p 0.95)</code></td></tr>
-            <tr><td><code>/no_think</code></td><td>Lo desactiva y pasa a 0.7 y 0.8, con la misma salvedad.</td><td><code>(pensamiento desactivado; temp 0.70, top-p 0.80)</code></td></tr>
+            <tr><td><code>/clear</code></td><td>Vacía la conversación (la caché vuelve a la posición 0) y conserva el modo y el muestreo. Con <code>--dump</code>, vuelve a empezar el archivo.</td><td><code class="msg">(conversación reiniciada)</code></td></tr>
+            <tr><td><code>/think</code></td><td>Activa el pensamiento en los turnos siguientes y pasa la temperatura y el top-p a 0.6 y 0.95, salvo los que se dieron con <code>--temp</code> o <code>--top-p</code>.</td><td><code class="msg">(pensamiento activado; temp 0.60, top-p 0.95)</code></td></tr>
+            <tr><td><code>/no_think</code></td><td>Lo desactiva y pasa a 0.7 y 0.8, con la misma salvedad.</td><td><code class="msg">(pensamiento desactivado; temp 0.70, top-p 0.80)</code></td></tr>
             <tr><td><code>/exit</code> o Ctrl-D</td><td>Termina el chat (Ctrl-D es el fin de la entrada); el programa sale con código 0.</td><td>—</td></tr>
           </tbody>
         </table>
       </div>
-      <p>Si la temperatura queda en 0 (por ejemplo, con <code>--temp 0</code>), <code>/think</code> y <code>/no_think</code> responden <code>(pensamiento activado; greedy)</code> o <code>(pensamiento desactivado; greedy)</code>. Escritos dentro de un mensaje, <code>/think</code> y <code>/no_think</code> van como texto: son los "soft switches" de Qwen3 y el modelo los interpreta.</p>
+      <p>Si la temperatura queda en 0 (por ejemplo, con <code>--temp 0</code>), <code>/think</code> y <code>/no_think</code> responden <code class="msg">(pensamiento activado; greedy)</code> o <code class="msg">(pensamiento desactivado; greedy)</code>. Escritos dentro de un mensaje, <code>/think</code> y <code>/no_think</code> van como texto: son los "soft switches" de Qwen3 y el modelo los interpreta.</p>
       <p>El ejemplo del README, con la respuesta del modelo omitida:</p>
       <figure class="code-block">
         <figcaption>README · Chat</figcaption>
@@ -196,10 +196,10 @@ Hola<span class="f">&lt;|im_end|&gt;</span>
         <table>
           <thead><tr><th scope="col">Situación</th><th scope="col">Aviso</th><th scope="col">Qué hacer</th></tr></thead>
           <tbody>
-            <tr><td>Una línea de más de 65,536 bytes</td><td><code>aviso: el mensaje pasa de 65536 bytes; se ignora</code></td><td>Mandar un mensaje más corto.</td></tr>
-            <tr><td>El mensaje no cabe en lo que queda del contexto</td><td><code>aviso: el mensaje no cabe en el contexto (N de C tokens usados); escribe /clear para empezar de nuevo</code></td><td><code>/clear</code>; el mensaje no se procesó.</td></tr>
-            <tr><td>El mensaje no cabe ni con la caché vacía</td><td><code>aviso: el mensaje es demasiado largo para el contexto (C tokens) aun vacío; usa un --ctx mayor</code></td><td>Volver a abrir el chat con un <code>--ctx</code> mayor; <code>/clear</code> no ayudaría.</td></tr>
-            <tr><td>Se llena el contexto durante la respuesta</td><td><code>aviso: se llenó el contexto (C tokens); escribe /clear para empezar de nuevo</code></td><td><code>/clear</code>; la respuesta quedó cortada.</td></tr>
+            <tr><td>Una línea de más de 65,536 bytes</td><td><code class="msg">aviso: el mensaje pasa de 65536 bytes; se ignora</code></td><td>Mandar un mensaje más corto.</td></tr>
+            <tr><td>El mensaje no cabe en lo que queda del contexto</td><td><code class="msg">aviso: el mensaje no cabe en el contexto (N de C tokens usados); escribe /clear para empezar de nuevo</code></td><td><code>/clear</code>; el mensaje no se procesó.</td></tr>
+            <tr><td>El mensaje no cabe ni con la caché vacía</td><td><code class="msg">aviso: el mensaje es demasiado largo para el contexto (C tokens) aun vacío; usa un --ctx mayor</code></td><td>Volver a abrir el chat con un <code>--ctx</code> mayor; <code>/clear</code> no ayudaría.</td></tr>
+            <tr><td>Se llena el contexto durante la respuesta</td><td><code class="msg">aviso: se llenó el contexto (C tokens); escribe /clear para empezar de nuevo</code></td><td><code>/clear</code>; la respuesta quedó cortada.</td></tr>
           </tbody>
         </table>
       </div>

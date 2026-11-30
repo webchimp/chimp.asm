@@ -133,7 +133,7 @@
         <pre data-copy><code><span class="p">$ </span><span class="k">mkdir</span> -p ~/.local/nasm-pkg &amp;&amp; <span class="k">cd</span> ~/.local/nasm-pkg &amp;&amp; apt-get download nasm &amp;&amp; dpkg -x nasm_*.deb root
 <span class="p">$ </span><span class="k">cd</span> -   <span class="c"># back to the repo; ~/.local/nasm-pkg/root/usr/bin/nasm -v should say 2.16</span></code></pre>
       </figure>
-      <p><code>tools/env.sh</code> exports <code>NASM</code> only if it was not already set and <code>~/.local/nasm-pkg/root/usr/bin/nasm</code> exists; otherwise <code>make</code> uses the <code>nasm</code> on the <code>PATH</code> (<code>NASM ?= nasm</code> in the <code>Makefile</code>). To use any other one: <code>make NASM=/path/to/nasm</code>.</p>
+      <p><code>tools/env.sh</code> exports <code>NASM</code> only if it was not already set and <code class="msg">~/.local/nasm-pkg/root/usr/bin/nasm</code> exists; otherwise <code>make</code> uses the <code>nasm</code> on the <code>PATH</code> (<code>NASM ?= nasm</code> in the <code>Makefile</code>). To use any other one: <code>make NASM=/path/to/nasm</code>.</p>
 
       <h2 id="python-env">Python environment<a class="anchor" href="#python-env" aria-label="Link to this section">#</a></h2>
       <p>The venv lives in <code>~/venvs/llm-asm-moe</code>; for another path, <code>export VENV=...</code> before loading <code>tools/env.sh</code>. On Ubuntu, <code>python3 -m venv</code> needs the <code>python3-venv</code> package.</p>
@@ -142,7 +142,7 @@
         <pre data-copy><code><span class="p">$ </span><span class="k">python3</span> -m venv ~/venvs/llm-asm-moe
 <span class="p">$ </span>~/venvs/llm-asm-moe/bin/pip install -r requirements.txt   <span class="c"># numpy, gguf==0.19.0, pytest</span></code></pre>
       </figure>
-      <p><code>requirements.txt</code> has three lines: <code>numpy</code>, <code>gguf==0.19.0</code> and <code>pytest</code>. When loaded, <code>tools/env.sh</code> activates the venv; if it cannot find it, it prints <code>aviso: no existe el venv $VENV (ver README: python3 -m venv ...)</code> ("warning: the venv $VENV does not exist (see the README: python3 -m venv ...)").</p>
+      <p><code>requirements.txt</code> has three lines: <code>numpy</code>, <code>gguf==0.19.0</code> and <code>pytest</code>. When loaded, <code>tools/env.sh</code> activates the venv; if it cannot find it, it prints <code class="msg">aviso: no existe el venv $VENV (ver README: python3 -m venv ...)</code> ("warning: the venv $VENV does not exist (see the README: python3 -m venv ...)").</p>
 
       <h2 id="model">The model<a class="anchor" href="#model" aria-label="Link to this section">#</a></h2>
       <p>You need the Q4_K_M GGUF from <a href="https://huggingface.co/unsloth/Qwen3-30B-A3B-GGUF">unsloth/Qwen3-30B-A3B-GGUF</a> and the <code>tokenizer.json</code> from <a href="https://huggingface.co/Qwen/Qwen3-30B-A3B">Qwen/Qwen3-30B-A3B</a>, with these names and in this folder (for another one, <code>export MODELS=...</code> before loading <code>tools/env.sh</code>):</p>
@@ -179,7 +179,7 @@
 <span class="p">$ </span><span class="k">tar</span> -xzf llama-b12818.tar.gz -C llama-b12818
 <span class="p">$ </span><span class="k">cd</span> -</code></pre>
       </figure>
-      <p><code>tools/env.sh</code> keeps an existing <code>$LLAMA_BIN</code> if it holds an executable <code>llama-server</code>; otherwise it searches <code>~/opt/llama-b12818</code> for <code>llama-server</code> at any depth and sets <code>$LLAMA_BIN</code> to its folder. If it finds nothing, it leaves the variable unset and prints <code>aviso: no se encontró llama.cpp en ~/opt/llama-b12818 (LLAMA_BIN sin definir)</code> ("warning: llama.cpp not found in ~/opt/llama-b12818 (LLAMA_BIN not set)").</p>
+      <p><code>tools/env.sh</code> keeps an existing <code>$LLAMA_BIN</code> if it holds an executable <code>llama-server</code>; otherwise it searches <code>~/opt/llama-b12818</code> for <code>llama-server</code> at any depth and sets <code>$LLAMA_BIN</code> to its folder. If it finds nothing, it leaves the variable unset and prints <code class="msg">aviso: no se encontró llama.cpp en ~/opt/llama-b12818 (LLAMA_BIN sin definir)</code> ("warning: llama.cpp not found in ~/opt/llama-b12818 (LLAMA_BIN not set)").</p>
 
       <h2 id="build-and-convert">Build and convert<a class="anchor" href="#build-and-convert" aria-label="Link to this section">#</a></h2>
       <p><code>tools/env.sh</code> works out the repository folder from its own location (under bash or zsh), sets these variables and activates the venv. Except for <code>REPO</code>, each one can be set before loading it.</p>
@@ -234,7 +234,7 @@
           <tbody>
             <tr><td><code>MOE_SKIP_REAL=1</code></td><td>Everything that uses the real model is skipped; works without downloading it.</td></tr>
             <tr><td><code>MOE_SKIP_HEAVY=1</code></td><td>Only the 3 heavy tests are skipped (pre-faulting ~18.6&nbsp;GB and minutes of NumPy).</td></tr>
-            <tr><td>The variable is empty or unset</td><td>The test <strong>fails</strong>, on purpose, so it cannot pass green without having run: <code>falta la variable $X: corre 'source tools/env.sh' antes de pytest</code> ("missing variable $X: run 'source tools/env.sh' before pytest").</td></tr>
+            <tr><td>The variable is empty or unset</td><td>The test <strong>fails</strong>, on purpose, so it cannot pass green without having run: <code class="msg">falta la variable $X: corre 'source tools/env.sh' antes de pytest</code> ("missing variable $X: run 'source tools/env.sh' before pytest").</td></tr>
             <tr><td>The variable points to a file that does not exist</td><td>The test is skipped.</td></tr>
           </tbody>
         </table>

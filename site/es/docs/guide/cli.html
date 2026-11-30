@@ -185,15 +185,15 @@ aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
         <table>
           <thead><tr><th scope="col">Caso</th><th scope="col">Mensaje</th></tr></thead>
           <tbody>
-            <tr><td>Opciones de generación sin <code>-p</code> ni <code>--chat</code></td><td><code>error: -n, --ctx, -t, --dump, --bench, --temp, --top-p, --seed, --raw y --no-think requieren -p o --chat</code></td></tr>
-            <tr><td><code>--chat</code> con <code>-p</code></td><td><code>error: --chat no se combina con -p (en --chat los mensajes llegan por la entrada estándar)</code></td></tr>
-            <tr><td><code>--chat</code> con <code>--bench</code></td><td><code>error: --bench solo se usa con -p</code></td></tr>
-            <tr><td><code>--chat</code> con <code>--raw</code></td><td><code>error: --raw solo se usa con -p</code></td></tr>
-            <tr><td><code>--raw</code> con <code>--no-think</code></td><td><code>error: --no-think no tiene efecto con --raw (no hay plantilla de chat)</code></td></tr>
-            <tr><td><code>--top-p</code> o <code>--seed</code> con temperatura 0 (<code>--temp 0</code>, o <code>--raw</code> sin <code>--temp</code>)</td><td><code>error: --top-p y --seed solo tienen efecto con --temp mayor que 0</code></td></tr>
-            <tr><td>Prompt vacío</td><td><code>error: el prompt está vacío</code></td></tr>
-            <tr><td>Prompt de más de 65,536 bytes</td><td><code>error: el prompt es demasiado largo (máximo 65536 bytes)</code></td></tr>
-            <tr><td>Texto de <code>--tokenize</code> de más de 65,536 bytes</td><td><code>error: el texto de --tokenize es demasiado largo (máximo 65536 bytes)</code></td></tr>
+            <tr><td>Opciones de generación sin <code>-p</code> ni <code>--chat</code></td><td><code class="msg">error: -n, --ctx, -t, --dump, --bench, --temp, --top-p, --seed, --raw y --no-think requieren -p o --chat</code></td></tr>
+            <tr><td><code>--chat</code> con <code>-p</code></td><td><code class="msg">error: --chat no se combina con -p (en --chat los mensajes llegan por la entrada estándar)</code></td></tr>
+            <tr><td><code>--chat</code> con <code>--bench</code></td><td><code class="msg">error: --bench solo se usa con -p</code></td></tr>
+            <tr><td><code>--chat</code> con <code>--raw</code></td><td><code class="msg">error: --raw solo se usa con -p</code></td></tr>
+            <tr><td><code>--raw</code> con <code>--no-think</code></td><td><code class="msg">error: --no-think no tiene efecto con --raw (no hay plantilla de chat)</code></td></tr>
+            <tr><td><code>--top-p</code> o <code>--seed</code> con temperatura 0 (<code>--temp 0</code>, o <code>--raw</code> sin <code>--temp</code>)</td><td><code class="msg">error: --top-p y --seed solo tienen efecto con --temp mayor que 0</code></td></tr>
+            <tr><td>Prompt vacío</td><td><code class="msg">error: el prompt está vacío</code></td></tr>
+            <tr><td>Prompt de más de 65,536 bytes</td><td><code class="msg">error: el prompt es demasiado largo (máximo 65536 bytes)</code></td></tr>
+            <tr><td>Texto de <code>--tokenize</code> de más de 65,536 bytes</td><td><code class="msg">error: el texto de --tokenize es demasiado largo (máximo 65536 bytes)</code></td></tr>
           </tbody>
         </table>
       </div>
@@ -207,16 +207,16 @@ aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
           <tbody>
             <tr><td class="num">0</td><td>—</td><td>Terminó bien: la respuesta de <code>-p</code>, <code>--info</code>, <code>--tokenize</code> o el chat cerrado con <code>/exit</code> o Ctrl-D.</td></tr>
             <tr><td class="num">1</td><td><code>EXIT_USAGE</code></td><td>Mensaje de uso y las <a href="#validation-rules">reglas de validación</a>.</td></tr>
-            <tr><td class="num">1</td><td><code>EXIT_USAGE</code></td><td><code>error: el prompt no cabe en el contexto; usa un --ctx mayor</code></td></tr>
-            <tr><td class="num">1</td><td><code>EXIT_USAGE</code></td><td><code>error: el vocabulario no tiene los tokens de la plantilla de chat de Qwen3 (&lt;|im_start|&gt;, &lt;|im_end|&gt;, &lt;think&gt;, &lt;/think&gt;); con -p usa --raw</code></td></tr>
-            <tr><td class="num">2</td><td><code>EXIT_CPU</code></td><td><code>error: este CPU no tiene AVX2 + FMA + F16C + POPCNT</code></td></tr>
-            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code>error: no se pudo abrir RUTA</code></td></tr>
-            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code>error: no se pudo escribir en la salida estándar</code></td></tr>
-            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code>error: no se pudo crear el archivo de --dump: RUTA</code></td></tr>
-            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code>error: falló la escritura del archivo de --dump</code></td></tr>
-            <tr><td class="num">4</td><td><code>EXIT_HEADER</code></td><td><code>error: no es un .asmbin v3 válido o está truncado: RUTA</code></td></tr>
-            <tr><td class="num">5</td><td><code>EXIT_MMAP</code></td><td><code>error: falló mmap (¿falta memoria? revisa .wslconfig): RUTA</code></td></tr>
-            <tr><td class="num">5</td><td><code>EXIT_MMAP</code></td><td><code>error: no hay memoria para el contexto pedido; prueba con un --ctx menor</code></td></tr>
+            <tr><td class="num">1</td><td><code>EXIT_USAGE</code></td><td><code class="msg">error: el prompt no cabe en el contexto; usa un --ctx mayor</code></td></tr>
+            <tr><td class="num">1</td><td><code>EXIT_USAGE</code></td><td><code class="msg">error: el vocabulario no tiene los tokens de la plantilla de chat de Qwen3 (&lt;|im_start|&gt;, &lt;|im_end|&gt;, &lt;think&gt;, &lt;/think&gt;); con -p usa --raw</code></td></tr>
+            <tr><td class="num">2</td><td><code>EXIT_CPU</code></td><td><code class="msg">error: este CPU no tiene AVX2 + FMA + F16C + POPCNT</code></td></tr>
+            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code class="msg">error: no se pudo abrir RUTA</code></td></tr>
+            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code class="msg">error: no se pudo escribir en la salida estándar</code></td></tr>
+            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code class="msg">error: no se pudo crear el archivo de --dump: RUTA</code></td></tr>
+            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code class="msg">error: falló la escritura del archivo de --dump</code></td></tr>
+            <tr><td class="num">4</td><td><code>EXIT_HEADER</code></td><td><code class="msg">error: no es un .asmbin v3 válido o está truncado: RUTA</code></td></tr>
+            <tr><td class="num">5</td><td><code>EXIT_MMAP</code></td><td><code class="msg">error: falló mmap (¿falta memoria? revisa .wslconfig): RUTA</code></td></tr>
+            <tr><td class="num">5</td><td><code>EXIT_MMAP</code></td><td><code class="msg">error: no hay memoria para el contexto pedido; prueba con un --ctx menor</code></td></tr>
           </tbody>
         </table>
       </div>
@@ -241,7 +241,7 @@ aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
             <tr><td><code>max_seq_len=</code></td><td>contexto por omisión</td><td><code>8192</code></td></tr>
             <tr><td><code>eos_1=</code></td><td>primer token de fin (<code>&lt;|im_end|&gt;</code>)</td><td><code>151645</code></td></tr>
             <tr><td><code>eos_2=</code></td><td>segundo token de fin (<code>&lt;|endoftext|&gt;</code>)</td><td><code>151643</code></td></tr>
-            <tr><td><code>flags=</code></td><td>bit 1: QK-Norm; bit 2: <code>norm_topk_prob</code></td><td><code>3</code></td></tr>
+            <tr><td><code>flags=</code></td><td>bit 0 (valor 1): QK-Norm; bit 1 (valor 2): <code>norm_topk_prob</code></td><td><code>3</code></td></tr>
             <tr><td><code>token_embd_type=</code></td><td>tipo GGML de <code>token_embd</code> (12 = Q4_K)</td><td><code>12</code></td></tr>
             <tr><td><code>output_type=</code></td><td>tipo GGML de <code>output</code> (14 = Q6_K)</td><td><code>14</code></td></tr>
             <tr><td><code>file_size=</code></td><td>bytes del archivo</td><td>—</td></tr>

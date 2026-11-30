@@ -132,14 +132,14 @@ The capital of Italy is **Rome**.
         <table>
           <thead><tr><th scope="col">Command</th><th scope="col">What it does</th><th scope="col">Reply (stderr)</th></tr></thead>
           <tbody>
-            <tr><td><code>/clear</code></td><td>Empties the conversation (the cache goes back to position 0) and keeps the mode and the sampling settings. With <code>--dump</code>, it starts the file over.</td><td><code>(conversación reiniciada)</code><br>"(conversation reset)"</td></tr>
-            <tr><td><code>/think</code></td><td>Turns thinking on for the following turns and sets temperature and top-p to 0.6 and 0.95, except the ones given with <code>--temp</code> or <code>--top-p</code>.</td><td><code>(pensamiento activado; temp 0.60, top-p 0.95)</code><br>"(thinking on; …)"</td></tr>
-            <tr><td><code>/no_think</code></td><td>Turns it off and switches to 0.7 and 0.8, with the same exception.</td><td><code>(pensamiento desactivado; temp 0.70, top-p 0.80)</code><br>"(thinking off; …)"</td></tr>
+            <tr><td><code>/clear</code></td><td>Empties the conversation (the cache goes back to position 0) and keeps the mode and the sampling settings. With <code>--dump</code>, it starts the file over.</td><td><code class="msg">(conversación reiniciada)</code><br>"(conversation reset)"</td></tr>
+            <tr><td><code>/think</code></td><td>Turns thinking on for the following turns and sets temperature and top-p to 0.6 and 0.95, except the ones given with <code>--temp</code> or <code>--top-p</code>.</td><td><code class="msg">(pensamiento activado; temp 0.60, top-p 0.95)</code><br>"(thinking on; …)"</td></tr>
+            <tr><td><code>/no_think</code></td><td>Turns it off and switches to 0.7 and 0.8, with the same exception.</td><td><code class="msg">(pensamiento desactivado; temp 0.70, top-p 0.80)</code><br>"(thinking off; …)"</td></tr>
             <tr><td><code>/exit</code> or Ctrl-D</td><td>Ends the chat (Ctrl-D is end of input); the program exits with code 0.</td><td>—</td></tr>
           </tbody>
         </table>
       </div>
-      <p>If the temperature is 0 (for example, with <code>--temp 0</code>), <code>/think</code> and <code>/no_think</code> reply <code>(pensamiento activado; greedy)</code> or <code>(pensamiento desactivado; greedy)</code>. Written inside a message, <code>/think</code> and <code>/no_think</code> are sent as text: they are Qwen3's "soft switches", and the model interprets them.</p>
+      <p>If the temperature is 0 (for example, with <code>--temp 0</code>), <code>/think</code> and <code>/no_think</code> reply <code class="msg">(pensamiento activado; greedy)</code> or <code class="msg">(pensamiento desactivado; greedy)</code>. Written inside a message, <code>/think</code> and <code>/no_think</code> are sent as text: they are Qwen3's "soft switches", and the model interprets them.</p>
       <p>The README example, with the model's answer left out:</p>
       <figure class="code-block">
         <figcaption>README · Chat</figcaption>
@@ -196,10 +196,10 @@ Hello<span class="f">&lt;|im_end|&gt;</span>
         <table>
           <thead><tr><th scope="col">Situation</th><th scope="col">Notice and translation</th><th scope="col">What to do</th></tr></thead>
           <tbody>
-            <tr><td>A line longer than 65,536 bytes</td><td><code>aviso: el mensaje pasa de 65536 bytes; se ignora</code><br>"the message is over 65536 bytes; ignored"</td><td>Send a shorter message.</td></tr>
-            <tr><td>The message does not fit in what is left of the context</td><td><code>aviso: el mensaje no cabe en el contexto (N de C tokens usados); escribe /clear para empezar de nuevo</code><br>"the message does not fit in the context (N of C tokens used); type /clear to start over"</td><td><code>/clear</code>; the message was not processed.</td></tr>
-            <tr><td>The message does not fit even in an empty cache</td><td><code>aviso: el mensaje es demasiado largo para el contexto (C tokens) aun vacío; usa un --ctx mayor</code><br>"the message is too long for the context (C tokens) even when empty; use a larger --ctx"</td><td>Restart the chat with a larger <code>--ctx</code>; <code>/clear</code> would not help.</td></tr>
-            <tr><td>The context fills up during the answer</td><td><code>aviso: se llenó el contexto (C tokens); escribe /clear para empezar de nuevo</code><br>"the context is full (C tokens); type /clear to start over"</td><td><code>/clear</code>; the answer was cut short.</td></tr>
+            <tr><td>A line longer than 65,536 bytes</td><td><code class="msg">aviso: el mensaje pasa de 65536 bytes; se ignora</code><br>"the message is over 65536 bytes; ignored"</td><td>Send a shorter message.</td></tr>
+            <tr><td>The message does not fit in what is left of the context</td><td><code class="msg">aviso: el mensaje no cabe en el contexto (N de C tokens usados); escribe /clear para empezar de nuevo</code><br>"the message does not fit in the context (N of C tokens used); type /clear to start over"</td><td><code>/clear</code>; the message was not processed.</td></tr>
+            <tr><td>The message does not fit even in an empty cache</td><td><code class="msg">aviso: el mensaje es demasiado largo para el contexto (C tokens) aun vacío; usa un --ctx mayor</code><br>"the message is too long for the context (C tokens) even when empty; use a larger --ctx"</td><td>Restart the chat with a larger <code>--ctx</code>; <code>/clear</code> would not help.</td></tr>
+            <tr><td>The context fills up during the answer</td><td><code class="msg">aviso: se llenó el contexto (C tokens); escribe /clear para empezar de nuevo</code><br>"the context is full (C tokens); type /clear to start over"</td><td><code>/clear</code>; the answer was cut short.</td></tr>
           </tbody>
         </table>
       </div>

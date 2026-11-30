@@ -132,7 +132,7 @@ error: no hay memoria para el contexto pedido; prueba con un --ctx menor</span><
       <p><strong>Cause.</strong> The engine needs about 20&nbsp;GB free: the 18.6&nbsp;GB of the model, which live in the page cache, plus the KV cache at 196,608 bytes per token (48 · 2 · 512 · 4 B), that is, 1.5&nbsp;GiB for 8,192 tokens. The first message appears when the model cannot be mapped or pre-faulted; the second, when the arena for the activations and the KV cache cannot be allocated for the requested <code>--ctx</code>.</p>
       <p><strong>Fix.</strong> Free some memory or lower <code>--ctx</code>. On WSL, raise <code>memory=</code> in <code>.wslconfig</code> (the measurements used <code>memory=40GB</code>) and restart with <code>wsl --shutdown</code> (<a href="install.html#wsl">WSL2</a>).</p>
       <div class="callout warn">
-        <p>If the model does not fit in the page cache there is no error message, but every token reads weights from disk again and generation becomes very slow. Something similar, to a lesser degree, happens with the model on <code>/mnt/c</code> or <code>/mnt/d</code>: <code>mmap</code> over those paths is slow.</p>
+        <p>If the model does not fit in the page cache there is no error message, but every token reads weights from disk again and generation becomes very slow. With the model on <code>/mnt/c</code> or <code>/mnt/d</code>, <code>mmap</code> over those paths is slow too.</p>
       </div>
       <p>Pre-faulting uses <code>madvise(MADV_POPULATE_READ)</code>; on kernels older than 5.14, which lack it, it falls back to <code>MADV_WILLNEED</code>, which is only a hint to the kernel.</p>
 

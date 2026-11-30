@@ -201,15 +201,15 @@ aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
         <table>
           <thead><tr><th scope="col">Case</th><th scope="col">Message and translation</th></tr></thead>
           <tbody>
-            <tr><td>Generation options without <code>-p</code> or <code>--chat</code></td><td><code>error: -n, --ctx, -t, --dump, --bench, --temp, --top-p, --seed, --raw y --no-think requieren -p o --chat</code><br>"… require -p or --chat"</td></tr>
-            <tr><td><code>--chat</code> with <code>-p</code></td><td><code>error: --chat no se combina con -p (en --chat los mensajes llegan por la entrada estándar)</code><br>"--chat does not combine with -p (in --chat the messages come from standard input)"</td></tr>
-            <tr><td><code>--chat</code> with <code>--bench</code></td><td><code>error: --bench solo se usa con -p</code><br>"--bench is only used with -p"</td></tr>
-            <tr><td><code>--chat</code> with <code>--raw</code></td><td><code>error: --raw solo se usa con -p</code><br>"--raw is only used with -p"</td></tr>
-            <tr><td><code>--raw</code> with <code>--no-think</code></td><td><code>error: --no-think no tiene efecto con --raw (no hay plantilla de chat)</code><br>"--no-think has no effect with --raw (there is no chat template)"</td></tr>
-            <tr><td><code>--top-p</code> or <code>--seed</code> at temperature 0 (<code>--temp 0</code>, or <code>--raw</code> without <code>--temp</code>)</td><td><code>error: --top-p y --seed solo tienen efecto con --temp mayor que 0</code><br>"--top-p and --seed only have an effect with --temp above 0"</td></tr>
-            <tr><td>Empty prompt</td><td><code>error: el prompt está vacío</code><br>"the prompt is empty"</td></tr>
-            <tr><td>Prompt longer than 65,536 bytes</td><td><code>error: el prompt es demasiado largo (máximo 65536 bytes)</code><br>"the prompt is too long (at most 65536 bytes)"</td></tr>
-            <tr><td><code>--tokenize</code> text longer than 65,536 bytes</td><td><code>error: el texto de --tokenize es demasiado largo (máximo 65536 bytes)</code><br>"the --tokenize text is too long (at most 65536 bytes)"</td></tr>
+            <tr><td>Generation options without <code>-p</code> or <code>--chat</code></td><td><code class="msg">error: -n, --ctx, -t, --dump, --bench, --temp, --top-p, --seed, --raw y --no-think requieren -p o --chat</code><br>"… require -p or --chat"</td></tr>
+            <tr><td><code>--chat</code> with <code>-p</code></td><td><code class="msg">error: --chat no se combina con -p (en --chat los mensajes llegan por la entrada estándar)</code><br>"--chat does not combine with -p (in --chat the messages come from standard input)"</td></tr>
+            <tr><td><code>--chat</code> with <code>--bench</code></td><td><code class="msg">error: --bench solo se usa con -p</code><br>"--bench is only used with -p"</td></tr>
+            <tr><td><code>--chat</code> with <code>--raw</code></td><td><code class="msg">error: --raw solo se usa con -p</code><br>"--raw is only used with -p"</td></tr>
+            <tr><td><code>--raw</code> with <code>--no-think</code></td><td><code class="msg">error: --no-think no tiene efecto con --raw (no hay plantilla de chat)</code><br>"--no-think has no effect with --raw (there is no chat template)"</td></tr>
+            <tr><td><code>--top-p</code> or <code>--seed</code> at temperature 0 (<code>--temp 0</code>, or <code>--raw</code> without <code>--temp</code>)</td><td><code class="msg">error: --top-p y --seed solo tienen efecto con --temp mayor que 0</code><br>"--top-p and --seed only have an effect with --temp above 0"</td></tr>
+            <tr><td>Empty prompt</td><td><code class="msg">error: el prompt está vacío</code><br>"the prompt is empty"</td></tr>
+            <tr><td>Prompt longer than 65,536 bytes</td><td><code class="msg">error: el prompt es demasiado largo (máximo 65536 bytes)</code><br>"the prompt is too long (at most 65536 bytes)"</td></tr>
+            <tr><td><code>--tokenize</code> text longer than 65,536 bytes</td><td><code class="msg">error: el texto de --tokenize es demasiado largo (máximo 65536 bytes)</code><br>"the --tokenize text is too long (at most 65536 bytes)"</td></tr>
           </tbody>
         </table>
       </div>
@@ -223,16 +223,16 @@ aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
           <tbody>
             <tr><td class="num">0</td><td>—</td><td>Success: the <code>-p</code> answer, <code>--info</code>, <code>--tokenize</code>, or a chat closed with <code>/exit</code> or Ctrl-D.</td></tr>
             <tr><td class="num">1</td><td><code>EXIT_USAGE</code></td><td>The usage message and the <a href="#validation-rules">validation rules</a>.</td></tr>
-            <tr><td class="num">1</td><td><code>EXIT_USAGE</code></td><td><code>error: el prompt no cabe en el contexto; usa un --ctx mayor</code><br>"the prompt does not fit in the context; use a larger --ctx"</td></tr>
-            <tr><td class="num">1</td><td><code>EXIT_USAGE</code></td><td><code>error: el vocabulario no tiene los tokens de la plantilla de chat de Qwen3 (&lt;|im_start|&gt;, &lt;|im_end|&gt;, &lt;think&gt;, &lt;/think&gt;); con -p usa --raw</code><br>"the vocabulary lacks the Qwen3 chat template tokens (…); with -p use --raw"</td></tr>
-            <tr><td class="num">2</td><td><code>EXIT_CPU</code></td><td><code>error: este CPU no tiene AVX2 + FMA + F16C + POPCNT</code><br>"this CPU does not have AVX2 + FMA + F16C + POPCNT"</td></tr>
-            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code>error: no se pudo abrir RUTA</code><br>"could not open PATH"</td></tr>
-            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code>error: no se pudo escribir en la salida estándar</code><br>"could not write to standard output"</td></tr>
-            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code>error: no se pudo crear el archivo de --dump: RUTA</code><br>"could not create the --dump file: PATH"</td></tr>
-            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code>error: falló la escritura del archivo de --dump</code><br>"writing the --dump file failed"</td></tr>
-            <tr><td class="num">4</td><td><code>EXIT_HEADER</code></td><td><code>error: no es un .asmbin v3 válido o está truncado: RUTA</code><br>"not a valid .asmbin v3, or truncated: PATH"</td></tr>
-            <tr><td class="num">5</td><td><code>EXIT_MMAP</code></td><td><code>error: falló mmap (¿falta memoria? revisa .wslconfig): RUTA</code><br>"mmap failed (out of memory? check .wslconfig): PATH"</td></tr>
-            <tr><td class="num">5</td><td><code>EXIT_MMAP</code></td><td><code>error: no hay memoria para el contexto pedido; prueba con un --ctx menor</code><br>"not enough memory for the requested context; try a smaller --ctx"</td></tr>
+            <tr><td class="num">1</td><td><code>EXIT_USAGE</code></td><td><code class="msg">error: el prompt no cabe en el contexto; usa un --ctx mayor</code><br>"the prompt does not fit in the context; use a larger --ctx"</td></tr>
+            <tr><td class="num">1</td><td><code>EXIT_USAGE</code></td><td><code class="msg">error: el vocabulario no tiene los tokens de la plantilla de chat de Qwen3 (&lt;|im_start|&gt;, &lt;|im_end|&gt;, &lt;think&gt;, &lt;/think&gt;); con -p usa --raw</code><br>"the vocabulary lacks the Qwen3 chat template tokens (…); with -p use --raw"</td></tr>
+            <tr><td class="num">2</td><td><code>EXIT_CPU</code></td><td><code class="msg">error: este CPU no tiene AVX2 + FMA + F16C + POPCNT</code><br>"this CPU does not have AVX2 + FMA + F16C + POPCNT"</td></tr>
+            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code class="msg">error: no se pudo abrir RUTA</code><br>"could not open PATH"</td></tr>
+            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code class="msg">error: no se pudo escribir en la salida estándar</code><br>"could not write to standard output"</td></tr>
+            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code class="msg">error: no se pudo crear el archivo de --dump: RUTA</code><br>"could not create the --dump file: PATH"</td></tr>
+            <tr><td class="num">3</td><td><code>EXIT_OPEN</code></td><td><code class="msg">error: falló la escritura del archivo de --dump</code><br>"writing the --dump file failed"</td></tr>
+            <tr><td class="num">4</td><td><code>EXIT_HEADER</code></td><td><code class="msg">error: no es un .asmbin v3 válido o está truncado: RUTA</code><br>"not a valid .asmbin v3, or truncated: PATH"</td></tr>
+            <tr><td class="num">5</td><td><code>EXIT_MMAP</code></td><td><code class="msg">error: falló mmap (¿falta memoria? revisa .wslconfig): RUTA</code><br>"mmap failed (out of memory? check .wslconfig): PATH"</td></tr>
+            <tr><td class="num">5</td><td><code>EXIT_MMAP</code></td><td><code class="msg">error: no hay memoria para el contexto pedido; prueba con un --ctx menor</code><br>"not enough memory for the requested context; try a smaller --ctx"</td></tr>
           </tbody>
         </table>
       </div>
@@ -257,7 +257,7 @@ aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
             <tr><td><code>max_seq_len=</code></td><td>default context</td><td><code>8192</code></td></tr>
             <tr><td><code>eos_1=</code></td><td>first end token (<code>&lt;|im_end|&gt;</code>)</td><td><code>151645</code></td></tr>
             <tr><td><code>eos_2=</code></td><td>second end token (<code>&lt;|endoftext|&gt;</code>)</td><td><code>151643</code></td></tr>
-            <tr><td><code>flags=</code></td><td>bit 1: QK-Norm; bit 2: <code>norm_topk_prob</code></td><td><code>3</code></td></tr>
+            <tr><td><code>flags=</code></td><td>bit 0 (value 1): QK-Norm; bit 1 (value 2): <code>norm_topk_prob</code></td><td><code>3</code></td></tr>
             <tr><td><code>token_embd_type=</code></td><td>GGML type of <code>token_embd</code> (12 = Q4_K)</td><td><code>12</code></td></tr>
             <tr><td><code>output_type=</code></td><td>GGML type of <code>output</code> (14 = Q6_K)</td><td><code>14</code></td></tr>
             <tr><td><code>file_size=</code></td><td>file size in bytes</td><td>—</td></tr>

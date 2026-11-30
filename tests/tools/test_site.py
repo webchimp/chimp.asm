@@ -485,7 +485,7 @@ class TextAudit(HTMLParser):
         if self._skip:
             return
         if "<" in data:
-            self.lt_in_text.append(data.strip()[:60])
+            self.lt_in_text.append(f"{self.getpos()}: {data.strip()[:60]}")
         if self._in_btn:
             self.search_btn["text"] += data
 
