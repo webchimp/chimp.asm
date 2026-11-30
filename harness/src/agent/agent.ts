@@ -40,14 +40,14 @@
 //   tenga. Es parte del contenido guardado; los eventos (`user`, `user-returned`) llevan el texto sin ella.
 import type { ChimpConfig } from "../config"
 import { sanitizeMsg, transcript } from "../core/conversation"
+import { CANCELLED_NOTE, DENIED_SKIP_NOTE, SKIPPED_NOTE, ToolRunner } from "../core/tool-runner"
 import { EngineCrashed, EngineError, type EngineClient, type GenResult } from "../engine/client"
 import type { EndReason } from "../engine/protocol"
-import { runOptionsFor, type Decision, type PermissionPolicy } from "../permissions"
+import type { PermissionPolicy } from "../permissions"
+import type { CallResult } from "../providers/types"
 import type { ToolRegistry } from "../tools/registry"
-import type { Preview, ToolContext } from "../tools/types"
-import { displayPath, validateArgs } from "../tools/util"
 import type { AgentEvent, AgentStatus, PermissionReply, PermissionRequest, TurnEndReason } from "./events"
-import { parseAssistant, parseAssistantTokens, type ParsedAssistant, type ParsedCall } from "./parse"
+import { parseAssistant, parseAssistantTokens, type ParsedAssistant } from "./parse"
 import {
   CONTINUE_TASK,
   PENDING_RESULTS_HEADER,
@@ -77,6 +77,7 @@ import {
   type ToolResultStatus,
 } from "./template"
 export { sanitizeMsg, transcript }
+export { CANCELLED_NOTE, DENIED_SKIP_NOTE, SKIPPED_NOTE }
 
 export interface AgentOptions {
   engine: EngineClient
@@ -156,27 +157,11 @@ const MAX_CHARS_PER_TOKEN = 6
 /** Mínimo de caracteres por resultado al recortar; con menos se compacta. */
 const MIN_RESULT_CHARS = 400
 export const CUT_NOTE = "\n… [output cut to fit the context]"
-/** Resultado de una llamada que no corrió por Esc. */
-export const SKIPPED_NOTE = "Error: interrupted by the user before this call ran."
 /** Motivo de la pérdida de resultados cuando el Esc llega mientras se leían. */
 export const LOST_BY_ESC = "interrupted by the user before this result was read"
-/** Resultado de las llamadas que siguen, en la misma respuesta, a una que el usuario negó (p. ej. "editar y
- * luego correr las pruebas": si se niega la edición, las pruebas no corren). */
-export const DENIED_SKIP_NOTE = "Error: not run: an earlier call in this turn was denied by the user."
-/** Resultado de una llamada cuyo diálogo de permiso se canceló sin respuesta (el motor se cayó o chimp salió)
- * y de las que la siguen en la misma respuesta: no es una negación del usuario. */
-export const CANCELLED_NOTE = "Error: did not run: the engine stopped or chimp exited before the user answered."
 /** Tamaño de cada MFEED de un texto largo: ~60-80 tokens, unos 10 s a ~7 tok/s (prefill token por token);
  * cada pedazo es un evento prefill-progress. */
 export const FEED_PIECE_BYTES = 256
-
-/** El resultado de una llamada que ya pasó por runCalls (corrió o no). */
-interface CallResult {
-  content: string
-  status: ToolResultStatus
-  /** La herramienta llegó a ejecutarse. */
-  ran: boolean
-}
 
 /** La pregunta del turno en curso (para devolverla a la entrada si el turno termina sin respuesta). */
 interface TurnQuestion {
@@ -366,9 +351,30 @@ export class Agent {
   private reading: { start: number; total: number; cached?: boolean; cachedTokens?: number } | null = null
   /** Ya se avisó "prefix cache disabled: …" en este agente. */
   private prefixWarned = false
+  /** Ejecuta las llamadas de cada respuesta (permisos, diálogos, omitidas, guardias). */
+  private runner: ToolRunner
 
   constructor(private o: AgentOptions) {
     this.think = o.config.think
+    const self = this
+    this.runner = new ToolRunner({
+      cwd: o.cwd,
+      config: o.config,
+      tools: o.tools,
+      policy: o.policy,
+      ask: (r, s) => o.ask(r, s),
+      emit: (e) => self.emit(e),
+      safeEmit: (e) => self.safeEmit(e),
+      id: (p) => self.id(p),
+      // `interrupted` y `abort` cambian en cada operación (begin): se leen en cada llamada
+      get interrupted() {
+        return self.interrupted
+      },
+      get signal() {
+        return self.abort.signal
+      },
+      maxOutputChars: () => o.config.toolOutputMaxChars,
+    })
   }
 
   get engine(): EngineClient {
@@ -968,7 +974,7 @@ export class Agent {
         this.warnIfFull()
         return "done"
       }
-      const results = await this.runCalls(g.parsed.calls)
+      const results = await this.runner.run(g.parsed.calls)
       this.pendingResults = results
       await this.feedToolResults(results)
       if (this.interrupted) return "interrupted"
@@ -1214,203 +1220,9 @@ export class Agent {
     return { parsed, reason: full ? "ctx" : r.reason, tokens: r.tokens, full, kept: true }
   }
 
-  private toolCtx(): ToolContext {
-    return {
-      cwd: this.o.cwd,
-      signal: this.abort.signal,
-      maxOutputChars: this.o.config.toolOutputMaxChars,
-      bashTimeoutMs: this.o.config.bashTimeoutMs,
-    }
-  }
-
-  /** Pregunta al usuario; null si llega un Esc antes de la respuesta (la señal se aborta para la UI). */
-  private askUser(req: PermissionRequest): Promise<PermissionReply | null> {
-    const signal = this.abort.signal
-    if (signal.aborted) return Promise.resolve(null)
-    return new Promise((resolve, reject) => {
-      const onAbort = () => resolve(null)
-      signal.addEventListener("abort", onAbort, { once: true })
-      const done = () => signal.removeEventListener("abort", onAbort)
-      let p: Promise<PermissionReply>
-      try {
-        p = Promise.resolve(this.o.ask(req, signal))
-      } catch (e) {
-        done()
-        reject(e)
-        return
-      }
-      p.then(
-        (a) => {
-          done()
-          resolve(a)
-        },
-        (e) => {
-          done()
-          reject(e)
-        },
-      )
-    })
-  }
-
-  private async runCalls(calls: ParsedCall[]): Promise<CallResult[]> {
-    const results: CallResult[] = []
-    /** Por qué las llamadas que quedan de esta respuesta no corren: el usuario negó una (pueden depender de
-     * ella) o un diálogo se canceló sin respuesta (el motor se cayó o chimp sale; no es una negación). */
-    let skipRest: string | null = null
-    for (const c of calls) {
-      const id = this.id("t")
-      let tRun: number | undefined
-      let waitMs: number | undefined
-      let finished = false
-      const finish = (ok: boolean, output0: string, extra: { denied?: boolean; skipped?: boolean; display?: Preview } = {}) => {
-        if (finished) return
-        finished = true
-        const output = noNul(output0) // el resultado no trae 0x00 (sería un marcador falso)
-        this.safeEmit({
-          type: "tool-end",
-          id,
-          ok,
-          denied: extra.denied ?? false,
-          ...(extra.skipped ? { skipped: true } : {}),
-          output,
-          display: extra.display,
-          durationMs: tRun === undefined ? 0 : performance.now() - tRun,
-          ...(waitMs !== undefined ? { waitMs } : {}),
-        })
-        results.push({ content: output, status: ok ? "ok" : extra.skipped ? "skipped" : extra.denied ? "denied" : "error", ran: tRun !== undefined })
-      }
-      if (this.interrupted) {
-        this.safeEmit({ type: "tool-start", id, name: c.ok ? c.name : "invalid", icon: "!", summary: "", args: c.ok ? c.arguments : {} })
-        finish(false, SKIPPED_NOTE, { skipped: true })
-        continue
-      }
-      if (skipRest !== null) {
-        const tool = c.ok ? this.o.tools.get(c.name) : undefined
-        let summary = ""
-        try {
-          summary = c.ok && tool ? tool.summary(c.arguments) : ""
-        } catch {
-          // un resumen roto no importa aquí
-        }
-        this.safeEmit({ type: "tool-start", id, name: c.ok ? c.name : "invalid", icon: tool?.icon ?? "!", summary, args: c.ok ? c.arguments : {} })
-        finish(false, skipRest, { skipped: true })
-        continue
-      }
-      try {
-        const outcome = await this.runCall(c, id, finish, {
-          started: () => {
-            tRun = performance.now()
-          },
-          waited: (ms) => {
-            waitMs = ms
-          },
-        })
-        if (outcome === "user-denied") skipRest = DENIED_SKIP_NOTE
-        else if (outcome === "cancelled") skipRest = CANCELLED_NOTE
-      } catch (e) {
-        finish(false, `Error: ${errMsg(e)}`)
-      }
-    }
-    return results
-  }
-
-  private async runCall(
-    c: ParsedCall,
-    id: string,
-    finish: (ok: boolean, output: string, extra?: { denied?: boolean; skipped?: boolean; display?: Preview }) => void,
-    timing: { started: () => void; waited: (ms: number) => void },
-  ): Promise<"user-denied" | "cancelled" | void> {
-    if (!c.ok) {
-      this.emit({ type: "tool-start", id, name: "invalid", icon: "!", summary: c.raw.slice(0, 80), args: {} })
-      finish(false, `Error: ${c.error}. Write the call again as <tool_call>\n{"name": "<tool>", "arguments": {...}}\n</tool_call> with valid JSON.`)
-      return
-    }
-    const tool = this.o.tools.get(c.name)
-    const args = c.arguments
-    let summary = ""
-    try {
-      summary = tool ? tool.summary(args) : ""
-    } catch {
-      // un resumen roto no detiene la llamada
-    }
-    this.emit({ type: "tool-start", id, name: c.name, icon: tool?.icon ?? "?", summary, args })
-    if (!tool) {
-      const r = await this.o.tools.run(c.name, args, this.toolCtx())
-      finish(false, r.output)
-      return
-    }
-    // Argumentos inválidos: el error va al modelo sin preguntarle al usuario por una llamada que fallaría.
-    // decide() es asíncrona (verifica el repositorio para un git de solo lectura).
-    let d: Decision
-    try {
-      validateArgs(tool.spec, args)
-      d = await this.o.policy.decide(tool, args)
-    } catch (e) {
-      finish(false, `Error: ${errMsg(e)}`)
-      return
-    }
-    if (this.interrupted) {
-      finish(false, SKIPPED_NOTE, { skipped: true })
-      return
-    }
-    if (d.kind === "deny") {
-      finish(false, `Error: permission denied (${d.reason}).`, { denied: true })
-      return
-    }
-    let expectedHash: string | undefined
-    if (d.kind === "ask") {
-      this.status("asking")
-      this.emit({ type: "tool-status", id, status: "asking" })
-      let preview: Preview
-      try {
-        preview = tool.preview
-          ? await tool.preview(args, this.toolCtx())
-          : { kind: "path", path: displayPath(tool.paths(args, this.o.cwd)[0] ?? this.o.cwd, this.o.cwd) }
-      } catch (e) {
-        preview = { kind: "error", message: errMsg(e) }
-      }
-      // La vista previa falla con lo mismo que fallaría la ejecución (old_string no está, ruta con ~…).
-      if (preview.kind === "error") {
-        finish(false, `Error: ${preview.message}`)
-        return
-      }
-      const note = preview.kind === "diff" ? preview.note : undefined
-      const t0 = performance.now()
-      let ans: PermissionReply | null
-      try {
-        ans = await this.askUser({ id, tool: c.name, icon: tool.icon, summary, preview, ...(note ? { note } : {}), rule: d.rule })
-      } finally {
-        timing.waited(performance.now() - t0)
-      }
-      if (ans === null || this.interrupted) {
-        finish(false, "Error: interrupted by the user; this call did not run.", { denied: true })
-        return
-      }
-      if (ans === "cancelled") {
-        finish(false, CANCELLED_NOTE, { skipped: true })
-        return "cancelled"
-      }
-      if (ans === "deny") {
-        finish(false, "Error: the user denied this tool call. Do not retry it; ask the user how to continue.", { denied: true })
-        return "user-denied"
-      }
-      if (ans === "session") this.o.policy.remember(d.rule)
-      // lo aprobado obliga: si el archivo cambió desde la vista previa, la herramienta falla
-      if (preview.kind === "diff") expectedHash = preview.baseHash
-    }
-    this.status("tool")
-    this.emit({ type: "tool-status", id, status: "running" })
-    timing.started()
-    const r = await this.o.tools.run(c.name, args, this.toolCtx(), {
-      ...runOptionsFor(d),
-      ...(expectedHash !== undefined ? { expectedHash } : {}),
-    })
-    finish(r.ok, r.output, { display: r.display })
-  }
-
   /** Si el último mensaje es un asistente con llamadas sin respuesta, las contesta con `note` (por omisión
    * como omitidas; con `emitEvents` la UI recibe una tarjeta "omitida" por llamada). Solo para llamadas que
-   * nunca pasaron por runCalls (las que sí pasaron van por answerLost). */
+   * nunca pasaron por el ToolRunner (las que sí pasaron van por answerLost). */
   private async closeUnansweredCalls(note: string, emitEvents: boolean, status: ToolResultStatus = "skipped") {
     const last = this.messages.at(-1)
     if (last?.role !== "assistant" || !last.toolCalls?.length) return
@@ -1430,7 +1242,7 @@ export class Agent {
   }
 
   /**
-   * Los resultados de llamadas que ya pasaron por runCalls no llegaron a la conversación (Esc, error o caída
+   * Los resultados de llamadas que ya pasaron por el ToolRunner no llegaron a la conversación (Esc, error o caída
    * al alimentarlos o al hacerles espacio): cada una se contesta con su estado real. Las que corrieron dicen
    * que corrieron y que su salida se perdió; las que no corrieron (negadas, omitidas, inválidas) llevan su
    * propio resultado, que es corto. Sin tarjetas nuevas: la UI ya recibió su tool-end.
