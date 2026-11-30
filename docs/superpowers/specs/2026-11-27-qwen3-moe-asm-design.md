@@ -140,8 +140,9 @@ de `shared/` quedan `syscalls`, `tokenizer`, `math` y `matmul`, que `asm-moe` en
 
 ## 4. Formato `.asmbin` v3
 
-Un solo archivo (~18.7 GB) pensado para `mmap` de solo lectura. Todos los offsets son
-absolutos desde el inicio del archivo, y cada sección y tensor está alineado a 64 bytes.
+Un solo archivo (18,560,699,712 bytes, ~18.6 GB, con el GGUF Q4_K_M de unsloth) pensado para
+`mmap` de solo lectura. Todos los offsets son absolutos desde el inicio del archivo, y cada
+sección y tensor está alineado a 64 bytes.
 
 ### 4.1 Encabezado (256 bytes)
 
@@ -246,7 +247,9 @@ Estado: `x` (f32[2048]), caché KV f32 con layout `[capa][kv_head][pos][head_dim
 3. `xb = RMSNorm(x, output_norm)`; `xq = quantize_q8_k(xb)`; `logits = Wout·xq` (Q6_K,
    151,936 filas).
 4. Muestreo (`moe/sample.asm`): argmax con temperatura 0; si no, `softmax(logits / T)` y top-p
-   exacto (el núcleo es el menor conjunto de los tokens más probables con masa ≥ p), sorteado
+   exacto con los empates del umbral incluidos (el núcleo es {i : p_i ≥ u}, con u la mayor
+   probabilidad cuya cola Σ_{p_j ≥ u} p_j todavía suma ≥ p: el menor conjunto de los tokens más
+   probables con masa ≥ p, más todos los empatados con la menor probabilidad incluida), sorteado
    con xorshift64* sembrado con `--seed` (o con el reloj).
 
 Lectura de memoria por token: ~1.9 GB (≈33 MB por capa + 255 MB de `output`).
@@ -305,8 +308,7 @@ físicos del 5700G. Se puede cambiar con `-t`.
 |---|---|
 | CPU sin AVX2/FMA/F16C/POPCNT (`cpuid`) | Mensaje y salida con código 2 |
 | Archivo inexistente o ilegible | Mensaje con la ruta, código 3 |
-| Magic o versión incorrectos | Mensaje "no es .asmbin v3", código 4 |
-| `file_size` del encabezado ≠ tamaño real | Mensaje "archivo truncado", código 4 |
+| Magic o versión incorrectos, `file_size` del encabezado ≠ tamaño real, o cualquier otra revisión del cargador | Un solo mensaje, "error: no es un .asmbin v3 válido o está truncado: RUTA" (`msg_err_hdr` de `moe/main.asm`), código 4 |
 | Falla `mmap` (memoria) | Mensaje sugiriendo revisar `.wslconfig`, código 5 |
 | Se llena el contexto | Deja de generar, avisa en stderr y en chat sugiere `/clear` |
 | En `--chat`, el mensaje no cabe en lo que queda del contexto | Aviso que sugiere `/clear`; no sale |
@@ -327,7 +329,8 @@ Python extrae bloques reales Q4_K y Q6_K del GGUF y genera vectores f32 de entra
 binario de prueba corre los kernels y escribe sus salidas. Python calcula la referencia
 con `gguf.quants.dequantize` (productos punto acumulados en float64) y una implementación NumPy
 en float32 que replica `quantize_row_q8_K_ref` de llama.cpp.
-**Criterio:** error relativo < 1e-5 en productos punto y dequantización; Q8_K idéntico byte a byte.
+**Criterio:** error relativo < 1e-5 en productos punto (relativo a Σ|w|·|x| de cada fila);
+dequantización Q4_K con error < 1e-6 del máximo de la fila; Q8_K idéntico byte a byte.
 
 ### Nivel 2 — capa por capa (`--dump` + `tools/ref_numpy.py`)
 - `--dump FILE` escribe por token y por capa: `x` después de la atención, los 8 índices y
@@ -338,8 +341,8 @@ en float32 que replica `quantize_row_q8_K_ref` de llama.cpp.
   expertos que se usan. Corre dos modos: *forced* (cada capa parte de la entrada que escribió
   el motor) y *free* (la referencia corre sola desde los embeddings).
 - **Criterio:** en modo forced, coseno > 0.9999 en todos los vectores y en los logits y los
-  mismos 8 expertos en cada capa durante 16 tokens; si el margen entre el 8.º y el 9.º puntaje
-  es < 1e-4, una diferencia en la selección cuenta como aviso y no como falla. En modo free, en
+  mismos 8 expertos en cada capa durante 16 tokens; si el margen entre la 8.ª y la 9.ª
+  probabilidad del enrutador es < 1e-4 (`SEL_MARGIN` de `tools/ref_numpy.py`), una diferencia en la selección cuenta como aviso y no como falla. En modo free, en
   el modelo real: coseno de logits > 0.9 y el mismo primer token generado (el redondeo Q8_K se
   amplifica a lo largo de 48 capas; con un motor correcto se midió 0.98). En el modelo
   sintético de las pruebas se exige el criterio completo también en modo free.

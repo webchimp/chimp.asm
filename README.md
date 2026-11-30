@@ -5,6 +5,8 @@ Motor de inferencia de **Qwen3-30B-A3B** (mezcla de expertos, cuantizado **Q4_K_
 Un binario ELF estático de ~34 KB (`build/asm-moe`) que mapea el modelo, corre las 48 capas con
 sus 128 expertos (8 activos por token) en todos los núcleos y conversa por la terminal.
 
+**Sitio y documentación** (español e inglés): https://webchimp.github.io/chimp.asm/
+
 - Respuesta única (`-p`) y chat de varios turnos (`--chat`) sobre una caché KV persistente.
 - Modo de pensamiento de Qwen3 (`<think>…</think>`), activado por omisión; se apaga con
   `--no-think` o, en el chat, con `/no_think`.
@@ -201,7 +203,7 @@ asm-moe --chat: escribe un mensaje y presiona Enter. /clear reinicia la conversa
 
 | Nivel | Qué compara | Dónde |
 |---|---|---|
-| 1 | Kernels Q8_K / Q4_K / Q6_K contra `gguf.quants` y una réplica NumPy de llama.cpp (error < 1e-5, Q8_K byte a byte) | `tests/test_kernels.asm`, `tests/tools/test_kernels.py` |
+| 1 | Kernels Q8_K / Q4_K / Q6_K contra `gguf.quants` y una réplica NumPy de llama.cpp (productos punto con error relativo < 1e-5, Q8_K byte a byte) | `tests/test_kernels.asm`, `tests/tools/test_kernels.py` |
 | 2 | Cada capa (atención, enrutador, MoE) y los logits contra un forward NumPy en float64 que lee los pesos del GGUF, en las 48 capas | `tools/ref_numpy.py`, `tests/tools/test_real_forward.py` |
 | 3 | La tokenización (cruda y con plantilla) y 32 tokens greedy de 5 prompts contra llama.cpp con el mismo GGUF | `tools/compare.py` |
 
@@ -213,7 +215,8 @@ python -m pytest -q tests/tools                    # además las 3 pesadas del m
 python tools/compare.py --model $ASMBIN --gguf $GGUF -t 8 --bench   # nivel 3 y benchmark
 ```
 
-La suite completa da 427 pruebas (424 rápidas y 3 pesadas). Nivel 2 en el modelo real, modo
+La suite completa da 444 pruebas (441 rápidas y 3 pesadas); 17 de ellas revisan el sitio
+(`tests/tools/test_site.py`). Nivel 2 en el modelo real, modo
 *forced* (cada capa parte de la entrada que escribió el motor): coseno mínimo 0.99999969 y los
 mismos 8 expertos en cada una de las 48 capas (con índices hasta el 127). En modo *free* (la
 referencia corre sola) el redondeo Q8_K se amplifica a lo largo de las capas y se exige coseno de
@@ -303,6 +306,7 @@ Valores de cada corrida y el entorno de cada medición en `docs/benchmarks/llama
 - `moe/chat.asm`, `moe/session.asm`, `moe/sample.asm`: plantilla y ciclo del chat, sesión sobre la
   caché KV y muestreo (top-p exacto, xorshift64*). `moe/model.asm`: cargador del `.asmbin` y arena.
   `moe/main.asm`: la línea de comandos.
+- Documentación por dentro (forward, MoE, atención, hilos, kernels, formato): https://webchimp.github.io/chimp.asm/es/docs/index.html
 - Diseño completo: `docs/superpowers/specs/2026-11-27-qwen3-moe-asm-design.md`.
 
 ```text
@@ -310,7 +314,8 @@ moe/       el motor (NASM)
 shared/    módulos de llm.asm que el motor enlaza: syscalls, BPE, math, matmul
 tests/     test_kernels.asm (kernels) y tests/tools/ (pytest)
 tools/     conversor, referencia NumPy, comparación con llama.cpp, benchmarks (Python)
-docs/      spec, planes y benchmarks
+docs/      spec y benchmarks
+site/      sitio web y documentación (GitHub Pages, HTML/CSS/JS a mano)
 ```
 
 ## Procedencia y licencia

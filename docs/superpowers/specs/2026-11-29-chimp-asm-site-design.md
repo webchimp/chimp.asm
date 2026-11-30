@@ -139,7 +139,8 @@ si algo no se puede verificar, no se escribe.
 - **Peso:** portada < ~200 KB transferidos; sitio completo < 1 MB con fuentes (se subconjuntan si
   hace falta).
 - **SEO / compartir:** `<title>` y `description` por página, `hreflang` en/es, Open Graph con
-  `og.png`, `sitemap.xml`.
+  `og.png`, `sitemap.xml`. Al cerrar se agregaron `twitter:image` y `robots.txt` (con la línea
+  `Sitemap:`), y el workflow también corre `test_site.py` antes de publicar.
 
 ## 9. Pruebas
 
