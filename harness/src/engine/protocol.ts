@@ -1,6 +1,11 @@
 // Codec del protocolo de `asm-moe --serve` (spec §3.3).
 // Entrada: líneas ASCII terminadas en "\n"; FEED y TOKENIZE llevan "<n>\n" y luego n bytes exactos.
 // Salida: eventos de una línea; TOK (y DUMP, solo del motor falso) llevan "<n>\n" y luego n bytes.
+//
+// Política de errores del parser: una línea de cabecera mal formada NUNCA se pierde en silencio ni
+// produce NaN; se emite `{ type: "protocolError", reason, line }` y se descarta solo esa línea.
+// Si la cabecera de un TOK/DUMP es inválida, no se espera payload (el parser no puede saber
+// cuántos bytes seguirían), así que el resto del flujo se interpreta como líneas normales.
 
 export type EndReason = "eos" | "stop" | "limit" | "ctx" | "int"
 
@@ -15,6 +20,8 @@ export type EngineEvent =
   | { type: "err"; code: string; args: string[] }
   | { type: "dump"; text: string }
   | { type: "unknown"; line: string }
+  /** Línea conocida pero mal formada (o demasiado larga). `line` va truncada a 200 caracteres. */
+  | { type: "protocolError"; reason: string; line: string }
 
 export interface GenParams {
   max: number
@@ -24,8 +31,20 @@ export interface GenParams {
   stop: number[]
 }
 
+/** Máximo de bytes de una línea de cabecera (sin contar el "\n"). */
+export const MAX_LINE_BYTES = 64 * 1024
+/** Máximo de bytes de un payload TOK/DUMP. */
+export const MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
+
 const enc = new TextEncoder()
 const dec = new TextDecoder()
+
+// ---------- encoders ----------
+
+function uint(name: string, v: number): number {
+  if (!Number.isSafeInteger(v) || v < 0) throw new Error(`${name} debe ser un entero no negativo seguro: ${v}`)
+  return v
+}
 
 function withPayload(name: string, payload: string | Uint8Array): Uint8Array {
   const body = typeof payload === "string" ? enc.encode(payload) : payload
@@ -36,30 +55,63 @@ function withPayload(name: string, payload: string | Uint8Array): Uint8Array {
   return out
 }
 
-/** Número sin notación exponencial y con a lo más 4 decimales ("0.6", "0.95", "0"). */
+/**
+ * Número decimal fijo (nunca exponente), hasta 6 decimales sin ceros sobrantes ("0.6", "0.95", "0").
+ * Lanza si x no es finito, es negativo, es demasiado grande, o es positivo pero se imprimiría como 0.
+ */
 export function fmtFloat(x: number): string {
-  if (!Number.isFinite(x) || x < 0) throw new Error(`valor inválido: ${x}`)
-  return String(Number(x.toFixed(4)))
+  if (!Number.isFinite(x) || x < 0 || x > 1e15) throw new Error(`valor inválido: ${x}`)
+  let s = x.toFixed(6)
+  s = s.includes(".") ? s.replace(/0+$/, "").replace(/\.$/, "") : s
+  if (x > 0 && s === "0") throw new Error(`valor demasiado pequeño para el protocolo: ${x}`)
+  return s
 }
 
 export const encodeFeed = (text: string | Uint8Array) => withPayload("FEED", text)
 export const encodeTokenize = (text: string | Uint8Array) => withPayload("TOKENIZE", text)
-export const encodeTrunc = (pos: number) => enc.encode(`TRUNC ${pos}\n`)
+export const encodeTrunc = (pos: number) => enc.encode(`TRUNC ${uint("pos", pos)}\n`)
 export const encodeReset = () => enc.encode("RESET\n")
 export const encodeInfo = () => enc.encode("INFO\n")
 export const encodeQuit = () => enc.encode("QUIT\n")
 export const encodeDump = () => enc.encode("DUMP\n")
 
 export function encodeGen(p: GenParams): Uint8Array {
-  const stops = p.stop.map((s) => ` ${s}`).join("")
-  return enc.encode(`GEN ${p.max} ${fmtFloat(p.temp)} ${fmtFloat(p.topP)} ${p.seed} ${p.stop.length}${stops}\n`)
+  const max = uint("max", p.max)
+  const seed = uint("seed", p.seed)
+  const stop = p.stop.map((s, i) => uint(`stop[${i}]`, s))
+  if (!Number.isFinite(p.temp) || p.temp < 0) throw new Error(`temp debe ser finito y >= 0: ${p.temp}`)
+  if (!Number.isFinite(p.topP) || p.topP <= 0 || p.topP > 1) throw new Error(`topP debe estar en (0, 1]: ${p.topP}`)
+  const stops = stop.map((s) => ` ${s}`).join("")
+  return enc.encode(`GEN ${max} ${fmtFloat(p.temp)} ${fmtFloat(p.topP)} ${seed} ${stop.length}${stops}\n`)
 }
 
-function kv(parts: string[]): Record<string, string> {
+// ---------- parser ----------
+
+/** Entero decimal no negativo y seguro, estricto ("12" sí; "-2", "1e3", "0x1", "1.5", "" no). */
+function parseUint(s: string | undefined): number | null {
+  if (s === undefined || !/^[0-9]+$/.test(s)) return null
+  const n = Number(s)
+  return Number.isSafeInteger(n) ? n : null
+}
+
+/** Decimal no negativo estricto, sin exponente ni signo ("130", "12.5"). */
+function parseUFloat(s: string | undefined): number | null {
+  if (s === undefined || !/^[0-9]+(\.[0-9]+)?$/.test(s)) return null
+  const n = Number(s)
+  return Number.isFinite(n) ? n : null
+}
+
+/** Pares clave=valor; null si algún token no tiene forma `clave=valor` o una clave numérica conocida no es entera. */
+const NUMERIC_KEYS = new Set(["ctx", "vocab", "threads", "pos"])
+function kv(parts: string[]): Record<string, string> | null {
   const out: Record<string, string> = {}
   for (const p of parts) {
     const i = p.indexOf("=")
-    if (i > 0) out[p.slice(0, i)] = p.slice(i + 1)
+    if (i <= 0) return null
+    const k = p.slice(0, i)
+    const v = p.slice(i + 1)
+    if (NUMERIC_KEYS.has(k) && parseUint(v) === null) return null
+    out[k] = v
   }
   return out
 }
@@ -68,77 +120,141 @@ const REASONS = new Set(["eos", "stop", "limit", "ctx", "int"])
 
 /** Parser incremental: recibe pedazos de stdout y devuelve los eventos completos. */
 export class EventParser {
-  private buf = new Uint8Array(0)
+  // Buffer creciente con offsets de lectura/escritura: push es O(chunk) amortizado.
+  private buf = new Uint8Array(4096)
+  private rd = 0
+  private wr = 0
+  private scanned = 0 // bytes de la línea actual ya revisados buscando "\n"
+  private discarding = false // descartando una línea demasiado larga hasta su "\n"
   private pending: { kind: "tok"; id: number; n: number } | { kind: "dump"; n: number } | null = null
 
-  push(chunk: Uint8Array): EngineEvent[] {
-    if (chunk.length) {
-      const b = new Uint8Array(this.buf.length + chunk.length)
-      b.set(this.buf, 0)
-      b.set(chunk, this.buf.length)
-      this.buf = b
+  private append(chunk: Uint8Array): void {
+    if (this.rd === this.wr) this.rd = this.wr = 0
+    if (this.wr + chunk.length > this.buf.length) {
+      const live = this.wr - this.rd
+      const need = live + chunk.length
+      // Crece al doble si hace falta; si no, solo compacta (mueve lo vivo al inicio).
+      const nb = need > this.buf.length / 2 ? new Uint8Array(Math.max(need, this.buf.length * 2)) : this.buf
+      nb.set(this.buf.subarray(this.rd, this.wr), 0) // set maneja el solape (mismo buffer) correctamente
+      this.buf = nb
+      this.rd = 0
+      this.wr = live
     }
+    this.buf.set(chunk, this.wr)
+    this.wr += chunk.length
+  }
+
+  push(chunk: Uint8Array): EngineEvent[] {
+    if (chunk.length) this.append(chunk)
     const out: EngineEvent[] = []
     for (;;) {
       if (this.pending) {
-        if (this.buf.length < this.pending.n) break
-        const bytes = this.buf.slice(0, this.pending.n)
-        this.buf = this.buf.subarray(this.pending.n)
+        if (this.wr - this.rd < this.pending.n) break
+        const bytes = this.buf.slice(this.rd, this.rd + this.pending.n)
+        this.rd += this.pending.n
         if (this.pending.kind === "tok") out.push({ type: "tok", id: this.pending.id, bytes })
         else out.push({ type: "dump", text: dec.decode(bytes) })
         this.pending = null
         continue
       }
-      const nl = this.buf.indexOf(10)
-      if (nl < 0) break
-      let line = dec.decode(this.buf.subarray(0, nl))
-      this.buf = this.buf.subarray(nl + 1)
-      if (line.endsWith("\r")) line = line.slice(0, -1)
+      const view = this.buf.subarray(this.rd, this.wr)
+      const nl = view.indexOf(10, this.scanned)
+      if (nl < 0) {
+        if (this.discarding) {
+          this.rd = this.wr
+          this.scanned = 0
+        } else if (view.length > MAX_LINE_BYTES) {
+          out.push({ type: "protocolError", reason: "línea demasiado larga", line: "" })
+          this.discarding = true
+          this.rd = this.wr
+          this.scanned = 0
+        } else {
+          this.scanned = view.length
+        }
+        break
+      }
+      this.scanned = 0
+      const raw = view.subarray(0, nl)
+      this.rd += nl + 1
+      if (this.discarding) {
+        this.discarding = false
+        continue
+      }
+      if (nl > MAX_LINE_BYTES) {
+        out.push({ type: "protocolError", reason: "línea demasiado larga", line: "" })
+        continue
+      }
+      let line = dec.decode(raw)
+      if (line.endsWith("\r")) line = line.slice(0, -1) // CRLF: el \r final no es parte de la línea
       if (line === "") continue
       const ev = this.parseLine(line)
       if (ev) out.push(ev)
     }
+    if (this.rd === this.wr) this.rd = this.wr = 0
     return out
   }
 
   private parseLine(line: string): EngineEvent | null {
     const parts = line.split(" ").filter((p) => p !== "")
-    const head = parts[0]
-    const num = (i: number) => Number.parseInt(parts[i] ?? "", 10)
-    switch (head) {
+    const bad = (reason: string): EngineEvent => ({ type: "protocolError", reason, line: line.slice(0, 200) })
+    switch (parts[0]) {
       case "READY":
-        return { type: "ready", fields: kv(parts.slice(1)) }
-      case "INFO":
-        return { type: "info", fields: kv(parts.slice(1)) }
-      case "FED":
-        return { type: "fed", tokens: num(1), pos: num(2) }
-      case "OK":
-        return { type: "ok", pos: num(1) }
+      case "INFO": {
+        const fields = kv(parts.slice(1))
+        if (!fields) return bad(`${parts[0]}: campo inválido`)
+        return { type: parts[0] === "READY" ? "ready" : "info", fields }
+      }
+      case "FED": {
+        const tokens = parseUint(parts[1])
+        const pos = parseUint(parts[2])
+        if (parts.length !== 3 || tokens === null || pos === null) return bad("FED mal formado")
+        return { type: "fed", tokens, pos }
+      }
+      case "OK": {
+        const pos = parseUint(parts[1])
+        if (parts.length !== 2 || pos === null) return bad("OK mal formado")
+        return { type: "ok", pos }
+      }
       case "TOKS": {
-        const k = num(1)
-        const ids = parts.slice(2, 2 + k).map((s) => Number.parseInt(s, 10))
+        const k = parseUint(parts[1])
+        if (k === null || parts.length !== 2 + k) return bad("TOKS mal formado")
+        const ids: number[] = []
+        for (const s of parts.slice(2)) {
+          const id = parseUint(s)
+          if (id === null) return bad("TOKS: id inválido")
+          ids.push(id)
+        }
         return { type: "toks", ids }
       }
       case "TOK": {
-        const id = num(1)
-        const n = num(2)
+        const id = parseUint(parts[1])
+        const n = parseUint(parts[2])
+        if (parts.length !== 3 || id === null || n === null) return bad("TOK mal formado")
+        if (n > MAX_PAYLOAD_BYTES) return bad("TOK: longitud excede el máximo")
         if (n === 0) return { type: "tok", id, bytes: new Uint8Array(0) }
         this.pending = { kind: "tok", id, n }
         return null
       }
       case "DUMP": {
-        const n = num(1)
+        const n = parseUint(parts[1])
+        if (parts.length !== 2 || n === null) return bad("DUMP mal formado")
+        if (n > MAX_PAYLOAD_BYTES) return bad("DUMP: longitud excede el máximo")
         if (n === 0) return { type: "dump", text: "" }
         this.pending = { kind: "dump", n }
         return null
       }
       case "END": {
         const reason = parts[1] ?? ""
-        if (!REASONS.has(reason)) return { type: "unknown", line }
-        return { type: "end", reason: reason as EndReason, tokens: num(2), pos: num(3), ms: num(4) }
+        if (!REASONS.has(reason)) return bad("END: razón inválida")
+        const tokens = parseUint(parts[2])
+        const pos = parseUint(parts[3])
+        const ms = parseUFloat(parts[4])
+        if (parts.length !== 5 || tokens === null || pos === null || ms === null) return bad("END mal formado")
+        return { type: "end", reason: reason as EndReason, tokens, pos, ms }
       }
       case "ERR":
-        return { type: "err", code: parts[1] ?? "", args: parts.slice(2) }
+        if (parts.length < 2) return bad("ERR sin código")
+        return { type: "err", code: parts[1], args: parts.slice(2) }
       default:
         return { type: "unknown", line }
     }

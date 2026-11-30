@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import {
   EventParser,
+  MAX_LINE_BYTES,
   encodeFeed,
   encodeGen,
   encodeTokenize,
@@ -24,10 +25,42 @@ describe("encode", () => {
     expect(dec.decode(encodeGen({ max: 5, temp: 0, topP: 1, seed: 0, stop: [] }))).toBe("GEN 5 0 1 0 0\n")
   })
   test("TRUNC", () => expect(dec.decode(encodeTrunc(42))).toBe("TRUNC 42\n"))
-  test("fmtFloat has no exponent", () => {
-    expect(fmtFloat(0.00001)).toBe("0")
+  test("fmtFloat has no exponent and never rounds a positive value to 0", () => {
+    expect(fmtFloat(0.00001)).toBe("0.00001")
+    expect(fmtFloat(0.000001)).toBe("0.000001")
     expect(fmtFloat(0.7)).toBe("0.7")
+    expect(fmtFloat(0)).toBe("0")
+    expect(fmtFloat(1)).toBe("1")
+    expect(fmtFloat(1e-7 * 10)).toBe("0.000001")
+    expect(fmtFloat(123456789.5)).toBe("123456789.5")
+    expect(() => fmtFloat(1e-7)).toThrow()
     expect(() => fmtFloat(-1)).toThrow()
+    expect(() => fmtFloat(Number.NaN)).toThrow()
+    expect(() => fmtFloat(Number.POSITIVE_INFINITY)).toThrow()
+    expect(() => fmtFloat(1e21)).toThrow()
+  })
+  test("encodeFeed accepts a Uint8Array and counts its bytes", () => {
+    const out = encodeFeed(new Uint8Array([0xff, 0x0a, 0x41]))
+    expect([...out]).toEqual([...enc.encode("FEED 3\n"), 0xff, 0x0a, 0x41])
+  })
+  test("encoders reject invalid numbers", () => {
+    const ok = { max: 1, temp: 0.5, topP: 0.9, seed: 1, stop: [1] }
+    expect(() => encodeGen({ ...ok, max: -1 })).toThrow()
+    expect(() => encodeGen({ ...ok, max: 1.5 })).toThrow()
+    expect(() => encodeGen({ ...ok, max: Number.NaN })).toThrow()
+    expect(() => encodeGen({ ...ok, seed: -3 })).toThrow()
+    expect(() => encodeGen({ ...ok, seed: 2 ** 60 })).toThrow()
+    expect(() => encodeGen({ ...ok, stop: [1, -2] })).toThrow()
+    expect(() => encodeGen({ ...ok, stop: [1.5] })).toThrow()
+    expect(() => encodeGen({ ...ok, temp: -0.1 })).toThrow()
+    expect(() => encodeGen({ ...ok, temp: Number.NaN })).toThrow()
+    expect(() => encodeGen({ ...ok, topP: 0 })).toThrow()
+    expect(() => encodeGen({ ...ok, topP: 1.01 })).toThrow()
+    expect(() => encodeGen({ ...ok, temp: 1e-9 })).toThrow()
+    expect(() => encodeTrunc(-1)).toThrow()
+    expect(() => encodeTrunc(1.5)).toThrow()
+    expect(() => encodeTrunc(Number.NaN)).toThrow()
+    expect(dec.decode(encodeGen({ ...ok, temp: 0.00001 }))).toBe("GEN 1 0.00001 0.9 1 1 1\n")
   })
 })
 
@@ -69,5 +102,103 @@ describe("EventParser", () => {
     const td = new TextDecoder()
     const text = td.decode(evs[0].bytes, { stream: true }) + td.decode(evs[1].bytes, { stream: true })
     expect(text).toBe("ñ")
+  })
+
+  const feed = (s: string | Uint8Array) => new EventParser().push(typeof s === "string" ? enc.encode(s) : s)
+  const isErr = (e: unknown) => (e as { type: string }).type === "protocolError"
+
+  test("TOK payload keeps invalid UTF-8 and 0x0A bytes exactly", () => {
+    const body = [0xff, 0x0a, 0xfe, 0x0a]
+    const evs = feed(new Uint8Array([...enc.encode("TOK 7 4\n"), ...body, ...enc.encode("OK 1\n")]))
+    expect(evs.map((e) => e.type)).toEqual(["tok", "ok"])
+    expect([...(evs[0] as { bytes: Uint8Array }).bytes]).toEqual(body)
+  })
+
+  test("DUMP split across chunks", () => {
+    const p = new EventParser()
+    const evs = [...p.push(enc.encode("DUMP 6\nab")), ...p.push(enc.encode("c\nd")), ...p.push(enc.encode("e\nOK 2\n"))]
+    // "DUMP 6" payload = "abc\nde" then "\n" ends an empty line, then OK
+    expect(evs).toEqual([{ type: "dump", text: "abc\nde" }, { type: "ok", pos: 2 }])
+  })
+
+  test("CRLF line endings: trailing \\r is stripped, also on payload headers", () => {
+    const evs = feed("FED 1 2\r\nOK 3\r\nTOK 4 2\r\nhiEND eos 1 2 3\r\nERR INT\r\n")
+    expect(evs).toEqual([
+      { type: "fed", tokens: 1, pos: 2 },
+      { type: "ok", pos: 3 },
+      { type: "tok", id: 4, bytes: enc.encode("hi") },
+      { type: "end", reason: "eos", tokens: 1, pos: 2, ms: 3 },
+      { type: "err", code: "INT", args: [] },
+    ])
+  })
+
+  test("ERR INT with no args; ERR with no code is a protocol error", () => {
+    expect(feed("ERR INT\n")).toEqual([{ type: "err", code: "INT", args: [] }])
+    expect(feed("ERR\n").map((e) => e.type)).toEqual(["protocolError"])
+  })
+
+  test("END with invalid reason or fields is a protocol error", () => {
+    for (const l of ["END bogus 1 2 3", "END", "END eos 1 2", "END eos x 2 3", "END eos 1 -2 3", "END eos 1 2 3 4", "END eos 1 2 NaN"]) {
+      const evs = feed(`${l}\nOK 1\n`)
+      expect(evs.length).toBe(2)
+      expect(isErr(evs[0])).toBe(true)
+      expect(evs[1]).toEqual({ type: "ok", pos: 1 })
+    }
+  })
+
+  test("invalid TOK/DUMP lengths do not desync: only the header is dropped", () => {
+    const huge = String(64 * 1024 * 1024 + 1)
+    for (const l of ["TOK 1 -2", "TOK x y", "TOK 1 1.5", "TOK 1 1e3", "TOK 1", "TOK 1 2 3", `TOK 1 ${huge}`, "TOK 1 99999999999999999999", "DUMP -1", "DUMP x", "DUMP", `DUMP ${huge}`]) {
+      const evs = feed(`${l}\nOK 5\n`)
+      expect(evs.length).toBe(2)
+      expect(isErr(evs[0])).toBe(true)
+      expect(evs[1]).toEqual({ type: "ok", pos: 5 })
+    }
+  })
+
+  test("malformed numeric fields become protocol errors, never NaN", () => {
+    const bad = ["FED x 2", "FED 1", "FED 1 2 3", "FED -1 2", "OK", "OK x", "OK 1 2", "TOKS", "TOKS x", "TOKS 2 1", "TOKS 1 1 2", "TOKS 2 1 x", "TOKS 1 -4",
+      "READY ctx=abc", "READY junk", "INFO pos=-1", "INFO =3"]
+    for (const l of bad) {
+      const evs = feed(`${l}\n`)
+      expect(evs.length).toBe(1)
+      expect(isErr(evs[0])).toBe(true)
+    }
+    expect(feed("TOKS 0\n")).toEqual([{ type: "toks", ids: [] }])
+    expect(feed("INFO model=qwen pos=3\n")).toEqual([{ type: "info", fields: { model: "qwen", pos: "3" } }])
+  })
+
+  test("unknown lines are still reported as unknown", () => {
+    expect(feed("WHAT is this\n")).toEqual([{ type: "unknown", line: "WHAT is this" }])
+  })
+
+  test("a header line without newline over the cap is a protocol error and resyncs at the next newline", () => {
+    const p = new EventParser()
+    const evs = [
+      ...p.push(new Uint8Array(MAX_LINE_BYTES + 10).fill(65)),
+      ...p.push(new Uint8Array(5000).fill(66)), // still discarding, no second error
+      ...p.push(enc.encode("tail\nOK 9\n")),
+    ]
+    expect(evs.map((e) => e.type)).toEqual(["protocolError", "ok"])
+    expect(evs[1]).toEqual({ type: "ok", pos: 9 })
+  })
+
+  test("an over-long line that arrives with its newline in one chunk is also dropped", () => {
+    const body = new Uint8Array(MAX_LINE_BYTES + 1).fill(65)
+    const evs = feed(new Uint8Array([...body, 10, ...enc.encode("OK 2\n")]))
+    expect(evs.map((e) => e.type)).toEqual(["protocolError", "ok"])
+  })
+
+  test("large payload in many chunks and many small lines stay correct", () => {
+    const p = new EventParser()
+    const n = 300_000
+    const payload = new Uint8Array(n).map((_, i) => i % 251)
+    const all = new Uint8Array([...enc.encode(`TOK 3 ${n}\n`), ...payload, ...enc.encode("OK 1\n")])
+    const evs = []
+    for (let i = 0; i < all.length; i += 997) evs.push(...p.push(all.subarray(i, i + 997)))
+    expect(evs.length).toBe(2)
+    expect((evs[0] as { bytes: Uint8Array }).bytes).toEqual(payload)
+    const many = new EventParser().push(enc.encode("OK 1\n".repeat(20000)))
+    expect(many.length).toBe(20000)
   })
 })
