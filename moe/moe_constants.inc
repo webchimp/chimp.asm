@@ -101,6 +101,8 @@
 %define CTX3_OUT_DESC       (CTX_SIZE + 88)     ; 16 B, TD_* layout: output as a table entry
 %define CTX3_PROF           (CTX_SIZE + 232)    ; u64 1 = --profile (moe/prof.asm)
 %define CTX3_BATCH          (CTX_SIZE + 240)    ; u64 tokens per prefill block (1 = token by token)
+%define CTX3_TOKS           (CTX_SIZE + 248)    ; u32[max_seq]: token id of every cache position
+%define CTX3_MODEL_ID       (CTX_SIZE + 256)    ; u64 model identity (model3_identity)
 %define CTX3_SIZE           (CTX_SIZE + 512)
 
 ; --- model3_init error codes and process exit codes ---
@@ -197,3 +199,10 @@
 ; --- --bench-pp ids: xorshift64* (12, 25, 27) from a fixed seed ---
 %define PP_SEED             0x9E3779B97F4A7C15
 %define PP_MULT             0x2545F4914F6CDD1D
+
+; --- KV cache arithmetic version and FNV-1a 64 (moe/kvfile.asm, prefill spec 10.1 and 10.3) ---
+; KVFMT goes up whenever anything that changes a bit of the cached k / v changes (embedding, kernels,
+; norms, RoPE, f16 rounding): tests/tools/test_kvfile.py keeps a fingerprint of it.
+%define KVFMT               1
+%define FNV_OFFSET          0xCBF29CE484222325
+%define FNV_PRIME           0x100000001B3

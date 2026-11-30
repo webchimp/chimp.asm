@@ -78,6 +78,10 @@ moe_forward:
     mov     [rsp + 16], rdx
     call    dump_token_begin
     MARK    EMB
+    mov     rax, [rbx + CTX3_TOKS]      ; token history (SAVE writes it to the .kvc)
+    mov     ecx, [rsp]
+    mov     rdx, [rsp + 8]
+    mov     [rax + rdx * 4], ecx
 
     ; x = dequant(token_embd[token])
     mov     rdi, [rsp]

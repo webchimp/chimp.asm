@@ -44,6 +44,7 @@ extern mode_sampling
 extern special_init
 extern serve_block_sigint
 extern serve_run
+extern model3_identity
 extern prof_mark
 extern prof_reset
 extern prof_report
@@ -630,6 +631,7 @@ run_serve:
     mov     rdi, rax
     call    report_load_error
 .populated:
+    call    model3_identity
     call    serve_block_sigint          ; the workers inherit the blocked SIGINT
     mov     rdi, [rel n_threads]
     call    pool_init

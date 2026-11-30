@@ -41,6 +41,7 @@ MOE_OBJS := \
 	$(MOE_BUILD)/chat.o \
 	$(MOE_BUILD)/special.o \
 	$(MOE_BUILD)/serve.o \
+	$(MOE_BUILD)/kvfile.o \
 	$(MOE_BUILD)/main.o
 
 KTEST      := $(BUILD)/test_kernels

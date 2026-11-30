@@ -11,7 +11,14 @@ from conftest import REPO
 BIN = os.path.join(REPO, "build", "asm-moe")
 
 READY_RE = re.compile(rb"READY ctx=(\d+) vocab=(\d+) threads=(\d+)\n\Z")
-INFO_RE = re.compile(rb"INFO pos=(\d+) ctx=(\d+) vocab=(\d+) threads=(\d+) gen=([01])\n\Z")
+INFO_RE = re.compile(rb"INFO pos=(\d+) ctx=(\d+) vocab=(\d+) threads=(\d+) gen=([01]) batch=(\d+) kvfmt=(\d+) "
+                     rb"model=(\d+)\n\Z")
+INFO_KEYS = ("pos", "ctx", "vocab", "threads", "gen", "batch", "kvfmt", "model")
+
+
+def info_core(d):
+    """The five fields INFO had before sub-project 3 (pos, ctx, vocab, threads, gen)."""
+    return {k: d[k] for k in INFO_KEYS[:5]}
 FED_RE = re.compile(rb"FED (\d+) (\d+)\n\Z")
 OK_RE = re.compile(rb"OK (\d+)\n\Z")
 TOK_RE = re.compile(rb"TOK (\d+) (\d+)\n\Z")
@@ -113,7 +120,7 @@ class Serve:
             return ("TOKS", ids)
         if s.startswith(b"INFO "):
             g = [int(x) for x in self.expect(INFO_RE, s).groups()]
-            return ("INFO", dict(zip(("pos", "ctx", "vocab", "threads", "gen"), g)))
+            return ("INFO", dict(zip(INFO_KEYS, g)))
         raise ProtocolError(f"evento inesperado {s!r}")
 
     def feed(self, data: bytes):

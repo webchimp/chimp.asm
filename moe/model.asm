@@ -512,6 +512,9 @@ model3_alloc:
     imul    rax, [rbx + CTX_DIM]
     shl     rax, 2
     ALLOC   CTX3_BUF_Y, rax
+    mov     rax, [rbx + CTX_MAX_SEQ]
+    shl     rax, 2
+    ALLOC   CTX3_TOKS, rax              ; token history: id of every cache position
     ALLOC   CTX3_BUF_JOB, JOB_SIZE
     mov     rax, [rbx + CTX_HEAD_DIM]
     add     rax, rax                    ; f16 cache: 2 bytes per value
@@ -608,6 +611,7 @@ alloc_fields:
     dw CTX_BUF_ATT_SCR, CTX_BUF_LOGITS, CTX_BUF_PROBS, CTX_BUF_INV_FREQ, CTX_BUF_COS, CTX_BUF_SIN
     dw CTX3_BUF_XQ8, CTX3_BUF_ROUTER, CTX3_BUF_SEL, CTX3_BUF_GU, CTX3_BUF_HQ
     dw CTX3_BUF_Y, CTX3_BUF_JOB, CTX_BUF_K_CACHE, CTX_BUF_V_CACHE
+    dw CTX3_TOKS
     dw 0
 align 4
 f_one:        dd 1.0

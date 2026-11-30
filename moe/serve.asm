@@ -13,7 +13,7 @@
 ;   MFEED <n>, MTOKENIZE <n> -> as FEED and TOKENIZE, but a special token's text is the
 ;                            token only right after a 0x00 marker, which is dropped
 ;                            (tok_encode_special, marked mode)
-;   INFO -> INFO pos=<p> ctx=<c> vocab=<v> threads=<t> gen=<0|1>
+;   INFO -> INFO pos=<p> ctx=<c> vocab=<v> threads=<t> gen=<0|1> batch=<B> kvfmt=<k> model=<id>
 ;   QUIT -> exit 0 (also at the end of stdin)
 ; Errors, one line: ERR CMD (unknown or malformed line, or longer than LINE_MAX),
 ; ERR ARG (a value out of range), ERR BIG <max> (payload over MAX_SERVE_TEXT: its bytes
@@ -638,6 +638,18 @@ cmd_info:
     call    out_str
     mov     rdi, [rel logits_ok]
     call    out_u64
+    lea     rdi, [rel s_i_batch]
+    call    out_str
+    mov     rdi, [rbx + CTX3_BATCH]
+    call    out_u64
+    lea     rdi, [rel s_i_kvfmt]
+    call    out_str
+    mov     edi, KVFMT
+    call    out_u64
+    lea     rdi, [rel s_i_model]
+    call    out_str
+    mov     rdi, [rbx + CTX3_MODEL_ID]
+    call    out_u64                     ; unsigned: out_u64 divides with div
     lea     rdi, [rel s_nl]
     call    reply
     jmp     .ret
@@ -995,6 +1007,9 @@ s_threads:    db " threads=", 0
 s_info:       db "INFO pos=", 0
 s_i_ctx:      db " ctx=", 0
 s_i_gen:      db " gen=", 0
+s_i_batch:    db " batch=", 0
+s_i_kvfmt:    db " kvfmt=", 0
+s_i_model:    db " model=", 0
 s_fed:        db "FED ", 0
 s_toks:       db "TOKS ", 0
 s_tok:        db "TOK ", 0

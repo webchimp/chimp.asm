@@ -14,7 +14,7 @@ from conftest import REPO
 import synth
 from asmbin_tokenizer import encode_marked, encode_qwen, encode_special, token_byte_table
 from export_gguf import export
-from serve_client import BIN, Serve
+from serve_client import BIN, Serve, info_core
 
 EOS = (262, 260)
 
@@ -80,7 +80,7 @@ def test_ready_info_quit(servem):
     s, path, table = servem
     with Serve(path, "--ctx", "128", "-t", "2") as e:
         assert (e.ctx, e.vocab, e.threads) == (128, synth.VOCAB_SIZE, 2)
-        assert e.info() == dict(pos=0, ctx=128, vocab=synth.VOCAB_SIZE, threads=2, gen=0)
+        assert info_core(e.info()) == dict(pos=0, ctx=128, vocab=synth.VOCAB_SIZE, threads=2, gen=0)
         assert e.quit() == 0
         assert e.p.stdout.read() == b""                  # nothing after QUIT
 
@@ -460,7 +460,7 @@ def test_sigint_during_feed_restores_the_position(servem, cmd):
         data = b"x" * 60000                              # 60000 tokens: minutes on one core
         e.send(b"%s %d\n" % (cmd, len(data)) + data)
         assert answer_interrupting(e, 120, delay=1.0) == ("ERR", "INT")   # mid-forward
-        assert e.info() == dict(pos=5, ctx=65536, vocab=synth.VOCAB_SIZE, threads=2, gen=1)
+        assert info_core(e.info()) == dict(pos=5, ctx=65536, vocab=synth.VOCAB_SIZE, threads=2, gen=1)
         b, end = e.gen(2)                                 # the logits are those of position 4
     with Serve(path, "--ctx", "64", "-t", "1") as f:
         f.feed(b"hello hell")
@@ -504,7 +504,7 @@ def test_sigint_during_tokenization_answers_err_int(servem):
         for cmd in (b"FEED", b"TOKENIZE", b"MFEED", b"MTOKENIZE"):
             e.send(b"%s %d\n" % (cmd, len(data)) + data)
             assert answer_interrupting(e, 120) == ("ERR", "INT"), cmd
-            assert e.info() == dict(pos=3, ctx=64, vocab=synth.VOCAB_SIZE, threads=1, gen=1)
+            assert info_core(e.info()) == dict(pos=3, ctx=64, vocab=synth.VOCAB_SIZE, threads=1, gen=1)
         assert e.tokenize(b"hello hell") == ("TOKS", encode_special(s["tokenizer"], b"hello hell"))
         a, end = e.gen(3)                                # the logits are still those of position 2
         assert end[:4] == ("END", "limit", 3, 6)
