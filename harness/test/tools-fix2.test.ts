@@ -53,11 +53,11 @@ describe("fix round 2: writes never destroy the original (I-A)", () => {
     expect(readFileSync(join(dir, "h2.txt"), "utf8")).toBe("s\n")
     expect(statSync(join(dir, "h.txt")).nlink).toBe(2)
   })
-  test("the mode survives, setuid included, both with rename and in place", async () => {
+  test("the mode survives except setuid/setgid, both with rename and in place", async () => {
     writeFileSync(join(dir, "m.sh"), "a\n")
     chmodSync(join(dir, "m.sh"), 0o4755)
     expect((await reg.run("write_file", { path: "m.sh", content: "b, longer\n" }, ctx)).ok).toBe(true)
-    expect(statSync(join(dir, "m.sh")).mode & 0o7777).toBe(0o4755)
+    expect(statSync(join(dir, "m.sh")).mode & 0o7777).toBe(0o755)
     writeFileSync(join(dir, "s.txt"), "secret\n")
     chmodSync(join(dir, "s.txt"), 0o600)
     expect((await reg.run("write_file", { path: "s.txt", content: "secret 2\n" }, ctx)).ok).toBe(true)
@@ -65,7 +65,7 @@ describe("fix round 2: writes never destroy the original (I-A)", () => {
     linkSync(join(dir, "m.sh"), join(dir, "m2.sh"))
     expect((await reg.run("write_file", { path: "m.sh", content: "c, even longer\n" }, ctx)).ok).toBe(true)
     expect(readFileSync(join(dir, "m2.sh"), "utf8")).toBe("c, even longer\n")
-    expect(statSync(join(dir, "m.sh")).mode & 0o7777).toBe(0o4755)
+    expect(statSync(join(dir, "m.sh")).mode & 0o7777).toBe(0o755)
   })
   test.skipIf(isRoot)("a read-only directory still allows writing a writable file in place", async () => {
     mkdirSync(join(dir, "ro"))
@@ -320,5 +320,114 @@ describe("fix round 2: ~ forms are rejected everywhere (M-4)", () => {
     expect(readdirSync(dir)).toEqual([])
     writeFileSync(join(dir, "~lit"), "literal\n")
     expect((await reg.run("read_file", { path: "./~lit" }, ctx)).output).toBe("     1\tliteral")
+  })
+})
+
+describe("fix round 3: minors", () => {
+  const sep = "\\/" // barra invertida + barra: escapa la "/" en el patrón
+  test("glob with an escaped slash matches like Bun.Glob (brute force)", async () => {
+    for (const f of ["a/b", "a/c/b", "x/y.ts", "{a/q", "a,b/z"]) {
+      mkdirSync(join(dir, f, ".."), { recursive: true })
+      writeFileSync(join(dir, f), "")
+    }
+    for (const p of [`a${sep}b`, `a${sep}c${sep}b`, `*${sep}b`, `a/**${sep}b`, `a${sep}*`]) {
+      expect({ p, got: lines((await reg.run("glob", { pattern: p }, ctx)).output) }).toEqual({ p, got: bruteGlob(dir, p) })
+    }
+    expect(lines((await reg.run("glob", { pattern: `a${sep}b` }, ctx)).output)).toEqual(["a/b"])
+  })
+
+  const utf8 = (s: string) => Buffer.byteLength(s, "utf8")
+  const nameOf = (bytes: number) => {
+    // Termina en ".txt"; el resto mezcla ASCII y una letra de 2 bytes para contar bytes y no caracteres.
+    let s = "é" + "n".repeat(bytes - 2 - 4) + ".txt"
+    expect(utf8(s)).toBe(bytes)
+    return s
+  }
+  test("long file names (240 and 255 bytes): new file, overwrite, edit_file and a hard link", async () => {
+    for (const bytes of [240, 255]) {
+      const name = nameOf(bytes)
+      const w = await reg.run("write_file", { path: name, content: "one\n" }, ctx)
+      expect({ bytes, out: w.output, ok: w.ok }).toMatchObject({ bytes, ok: true })
+      expect(readFileSync(join(dir, name), "utf8")).toBe("one\n")
+      expect((await reg.run("write_file", { path: name, content: "two, longer\n" }, ctx)).ok).toBe(true)
+      expect(readFileSync(join(dir, name), "utf8")).toBe("two, longer\n")
+      const e = await reg.run("edit_file", { path: name, old_string: "two", new_string: "three" }, ctx)
+      expect({ bytes, out: e.output, ok: e.ok }).toMatchObject({ bytes, ok: true })
+      expect(readFileSync(join(dir, name), "utf8")).toBe("three, longer\n")
+      linkSync(join(dir, name), join(dir, "h-" + bytes))
+      expect((await reg.run("write_file", { path: name, content: "four\n" }, ctx)).ok).toBe(true)
+      expect(readFileSync(join(dir, "h-" + bytes), "utf8")).toBe("four\n")
+    }
+    // Sin temporales sobrantes.
+    expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([])
+  })
+
+  test("rewriting never re-applies setuid/setgid; other bits stay (rename and in place)", async () => {
+    for (const [mode, want] of [
+      [0o4755, 0o755],
+      [0o2755, 0o755],
+      [0o6750, 0o750],
+      [0o1777, 0o1777],
+      [0o640, 0o640],
+    ] as const) {
+      writeFileSync(join(dir, "m.sh"), "a\n")
+      chmodSync(join(dir, "m.sh"), mode)
+      expect((await reg.run("write_file", { path: "m.sh", content: "b, longer\n" }, ctx)).ok).toBe(true)
+      expect(statSync(join(dir, "m.sh")).mode & 0o7777).toBe(want)
+      chmodSync(join(dir, "m.sh"), mode)
+      expect((await reg.run("edit_file", { path: "m.sh", old_string: "b", new_string: "c" }, ctx)).ok).toBe(true)
+      expect(statSync(join(dir, "m.sh")).mode & 0o7777).toBe(want)
+      // en el sitio (enlace duro)
+      linkSync(join(dir, "m.sh"), join(dir, "m2.sh"))
+      chmodSync(join(dir, "m.sh"), mode)
+      expect((await reg.run("write_file", { path: "m.sh", content: "d, even longer\n" }, ctx)).ok).toBe(true)
+      expect(readFileSync(join(dir, "m2.sh"), "utf8")).toBe("d, even longer\n")
+      expect(statSync(join(dir, "m.sh")).mode & 0o7777).toBe(want)
+      unlinkSync(join(dir, "m2.sh"))
+      unlinkSync(join(dir, "m.sh"))
+    }
+  })
+
+  test("in place: fchmod EPERM after a complete write is a success with a note, and still fsyncs", async () => {
+    const fs = await import("node:fs")
+    const { writeAtomic } = await import("../src/tools/util")
+    writeFileSync(join(dir, "o.txt"), "old\n")
+    linkSync(join(dir, "o.txt"), join(dir, "o2.txt"))
+    chmodSync(join(dir, "o.txt"), 0o600)
+    // El modo no coincide al final (setuid que un proceso sin privilegios no puede quitar): se simula con fchmod que falla.
+    const realStat = fs.fstatSync
+    const spies: Array<() => void> = []
+    let fsynced = 0
+    const mod = await import("../src/tools/util")
+    void mod
+    const { spyOn } = await import("bun:test")
+    const s1 = spyOn(fs, "fchmodSync").mockImplementation((() => {
+      throw Object.assign(new Error("operation not permitted"), { code: "EPERM" })
+    }) as never)
+    const s2 = spyOn(fs, "fstatSync").mockImplementation(((fd: number) => {
+      const st = realStat(fd)
+      return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { mode: st.mode | 0o4000 }) as never
+    }) as never)
+    const s3 = spyOn(fs, "fsyncSync").mockImplementation(((fd: number) => {
+      fsynced++
+    }) as never)
+    spies.push(() => s1.mockRestore(), () => s2.mockRestore(), () => s3.mockRestore())
+    try {
+      const note = writeAtomic(join(dir, "o.txt"), "new, longer content\n")
+      expect(note).toContain("written completely")
+      expect(fsynced).toBeGreaterThan(0)
+    } finally {
+      for (const r of spies) r()
+    }
+    expect(readFileSync(join(dir, "o2.txt"), "utf8")).toBe("new, longer content\n")
+  })
+
+  test("a glob pattern starting with ~ hints at ./~name", async () => {
+    const r = await reg.run("glob", { pattern: "~x/*.ts" }, ctx)
+    expect(r.ok).toBe(false)
+    expect(r.output).toContain("must be relative to path")
+    expect(r.output).toContain("write ./~name")
+    writeFileSync(join(dir, "~lit.ts"), "")
+    expect(lines((await reg.run("glob", { pattern: "./~lit.ts" }, ctx)).output)).toEqual(["~lit.ts"])
   })
 })

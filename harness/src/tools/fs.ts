@@ -256,10 +256,10 @@ export const writeFile: Tool = {
     checkBase(opts?.expectedHash, abs, existed ? before : null)
     const content = str(a, "content")
     mkdirSync(dirname(abs), { recursive: true })
-    writeAtomic(abs, content)
+    const wnote = writeAtomic(abs, content)
     const display = diffPreview(abs, before, content, ctx.cwd, contentHash(abs, existed ? before : null))
     const n = content === "" ? 0 : content.split("\n").length - (content.endsWith("\n") ? 1 : 0)
-    return { ok: true, output: `${existed ? "Overwrote" : "Created"} ${displayPath(abs, ctx.cwd)} (${n} lines)${noteSuffix(display)}`, display }
+    return { ok: true, output: `${existed ? "Overwrote" : "Created"} ${displayPath(abs, ctx.cwd)} (${n} lines)${noteSuffix(display)}${wnote ? ` ${wnote}` : ""}`, display }
   },
 }
 
@@ -326,12 +326,12 @@ export const editFile: Tool = {
   async run(a, ctx, opts) {
     const e = applyEdit(a, ctx)
     checkBase(opts?.expectedHash, e.abs, e.before)
-    writeAtomic(e.abs, e.after)
+    const wnote = writeAtomic(e.abs, e.after)
     const display = diffPreview(e.abs, e.before, e.after, ctx.cwd, contentHash(e.abs, e.before))
     const st = diffStats(display.kind === "diff" ? display.diff : "")
     return {
       ok: true,
-      output: `Edited ${displayPath(e.abs, ctx.cwd)}: ${e.count} replacement${e.count === 1 ? "" : "s"} (+${st.added} -${st.removed} lines)${noteSuffix(display)}`,
+      output: `Edited ${displayPath(e.abs, ctx.cwd)}: ${e.count} replacement${e.count === 1 ? "" : "s"} (+${st.added} -${st.removed} lines)${noteSuffix(display)}${wnote ? ` ${wnote}` : ""}`,
       display,
     }
   },
@@ -406,7 +406,8 @@ type SegMatcher = "**" | Bun.Glob
  * ninguna ruta debajo de ella puede coincidir; la decisión final siempre es Bun.Glob.match sobre la ruta completa.
  */
 function globPlan(pattern: string): { prefix: string[]; rest: SegMatcher[] | null } {
-  if (pattern.startsWith("!") || slashInGroup(pattern)) return { prefix: [], rest: null }
+  // `\/` (barra escapada) no parte segmentos igual que Bun.Glob: sin poda.
+  if (pattern.startsWith("!") || pattern.includes("\\/") || slashInGroup(pattern)) return { prefix: [], rest: null }
   const segs = pattern.split("/")
   let k = 0
   while (k < segs.length - 1 && !GLOB_META.test(segs[k]!)) k++
@@ -564,7 +565,10 @@ export const glob: Tool = {
   async run(a, ctx) {
     const raw = str(a, "pattern")
     if (isAbsolute(raw) || /^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith("~"))
-      throw new ToolError("the glob pattern must be relative to path; to search another directory pass it in the path argument")
+      throw new ToolError(
+        "the glob pattern must be relative to path; to search another directory pass it in the path argument" +
+          (raw.startsWith("~") ? "; to match files whose name starts with ~, write ./~name" : ""),
+      )
     if (raw.split(/[\\/]/).includes(".."))
       throw new ToolError("the glob pattern cannot contain .. segments; to search another directory pass it in the path argument")
     const pattern = normalizeGlob(raw)

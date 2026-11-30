@@ -100,7 +100,7 @@ function writeAll(fd: number, buf: Buffer, off: number, len: number, pos: number
  * sin espacio) o el proceso muere a la mitad, el archivo puede quedar a medias; por eso solo se usa cuando
  * el rename no es posible.
  */
-function writeInPlace(target: string, buf: Buffer): void {
+function writeInPlace(target: string, buf: Buffer): string | undefined {
   let fd: number
   try {
     fd = openSync(target, "r+")
@@ -110,7 +110,8 @@ function writeInPlace(target: string, buf: Buffer): void {
   try {
     const st0 = fstatSync(fd)
     const oldLen = st0.size
-    const oldMode = st0.mode & 0o7777
+    // Nunca se reaplica setuid/setgid: contenido producido por el modelo no debe dar un binario setuid.
+    const oldMode = keepMode(st0.mode)
     if (buf.length > oldLen) {
       try {
         writeAll(fd, buf, oldLen, buf.length - oldLen, oldLen)
@@ -118,28 +119,42 @@ function writeInPlace(target: string, buf: Buffer): void {
       } catch (e) {
         try {
           ftruncateSync(fd, oldLen)
-          if ((fstatSync(fd).mode & 0o7777) !== oldMode) fchmodSync(fd, oldMode)
+          if ((fstatSync(fd).mode & 0o7777) !== (st0.mode & 0o7777)) fchmodSync(fd, st0.mode & 0o7777)
         } catch {
           // si ni siquiera se puede truncar, el error de abajo lo dice
         }
         throw writeError(target, e, "the file was not changed")
       }
     }
+    let note: string | undefined
     try {
       writeAll(fd, buf, 0, Math.min(oldLen, buf.length), 0)
       if (buf.length < oldLen) ftruncateSync(fd, buf.length)
-      // Escribir borra setuid/setgid: se restaura el modo que tenía.
-      if ((fstatSync(fd).mode & 0o7777) !== oldMode) fchmodSync(fd, oldMode)
+      // Se deja el modo que tenía menos setuid/setgid (un usuario con privilegios no los pierde al escribir).
+      try {
+        if ((fstatSync(fd).mode & 0o7777) !== oldMode) fchmodSync(fd, oldMode)
+      } catch (e) {
+        // El contenido ya está completo; solo falló ajustar el modo (archivo de otro usuario).
+        if (errCode(e) !== "EPERM") throw e
+        note = "(the content was written completely, but the file mode could not be adjusted: not the owner)"
+      }
       fsyncSync(fd)
     } catch (e) {
       throw writeError(target, e, "the file was written in place and may be incomplete; check it")
     }
+    return note
   } finally {
     closeSync(fd)
   }
 }
 
-const dirPermError = (e: unknown) => errCode(e) === "EACCES" || errCode(e) === "EPERM"
+/** Modo a conservar al reescribir: todos los bits menos setuid y setgid (el sticky se queda). */
+const keepMode = (mode: number): number => mode & 0o7777 & ~(0o4000 | 0o2000)
+
+/** Un nombre de temporal corto (cabe en NAME_MAX sin importar cuánto mida el nombre del destino). */
+const tmpName = (): string => `.chimp-${process.pid}-${Math.random().toString(36).slice(2, 10)}.tmp`
+
+const dirPermError =(e: unknown) => errCode(e) === "EACCES" || errCode(e) === "EPERM"
 
 /**
  * Escritura segura. Si el destino es un enlace simbólico se escribe sobre su destino real; se conservan los
@@ -153,8 +168,12 @@ const dirPermError = (e: unknown) => errCode(e) === "EACCES" || errCode(e) === "
  * | rename falla con EACCES/EPERM (carpeta sticky)    | en el sitio (writeInPlace)                           |
  * | cualquier otro error (ENOSPC, EDQUOT, EFBIG, EIO…)| ToolError, temporal borrado, original intacto        |
  * | nlink > 1 (enlaces duros)                         | en el sitio (writeInPlace) para no romper el enlace  |
+ *
+ * Modo: se conservan los bits de permiso y el sticky, pero NUNCA setuid/setgid (el contenido lo produce el modelo;
+ * la ruta de rename tampoco conserva el dueño). Devuelve una nota si el contenido quedó completo pero no se pudo
+ * ajustar el modo (EPERM en archivo ajeno, solo escritura en el sitio).
  */
-export function writeAtomic(abs: string, data: string): void {
+export function writeAtomic(abs: string, data: string): string | undefined {
   const buf = Buffer.from(data, "utf8")
   let target = abs
   let mode: number | undefined
@@ -167,12 +186,12 @@ export function writeAtomic(abs: string, data: string): void {
     } catch {
       throw new ToolError(`${target} is not writable (permission denied)`)
     }
-    mode = st.mode & 0o7777
+    mode = keepMode(st.mode)
     if (st.nlink > 1) return writeInPlace(target, buf)
   }
   const exists = mode !== undefined
   const outcome = exists ? "the file was not changed" : "the file was not created"
-  const tmp = join(dirname(target), `.${basename(target)}.chimp-${process.pid}-${Math.random().toString(36).slice(2, 8)}.tmp`)
+  const tmp = join(dirname(target), tmpName())
   let fd: number
   try {
     // Reemplazo de un archivo existente: el temporal nace privado (0600) y recibe el modo original al final.
@@ -204,6 +223,7 @@ export function writeAtomic(abs: string, data: string): void {
     if (stage === "rename" && exists && dirPermError(e)) return writeInPlace(target, buf)
     throw writeError(target, e, outcome)
   }
+  return undefined
 }
 
 /** La ruta real donde terminaría una escritura en abs (sigue enlaces; un enlace colgante se identifica como tal). */
