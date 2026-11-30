@@ -16,15 +16,18 @@ const PUNCT = ".,;:)!?]}'\"`"
 
 /**
  * .gitignore SIMPLE de la raíz (opcional): líneas con nombre/glob; "/x" ancla a la raíz, "x/" solo carpetas.
- * No soporta negaciones ("!"), ni .gitignore anidados, ni "**" avanzado: es solo para no sugerir basura obvia.
+ * No soporta .gitignore anidados ni "**" avanzado: es solo para no sugerir basura obvia.
+ * Si el archivo tiene CUALQUIER negación ("!..."), se omite el filtro por completo: no se pueden evaluar bien las reglas con
+ * excepciones, y un .gitignore tipo lista blanca ("*" + "!src/") vaciaría el índice. Mejor sugerir de más que dejarlo vacío.
  */
 function loadIgnore(cwd: string): (rel: string, name: string, isDir: boolean) => boolean {
   const rules: { glob: Bun.Glob; anchored: boolean; dirOnly: boolean }[] = []
   try {
     const text = readFileSync(join(cwd, ".gitignore"), "utf8").slice(0, 100_000)
-    for (let line of text.split(/\r?\n/)) {
-      line = line.trim()
-      if (!line || line.startsWith("#") || line.startsWith("!")) continue
+    const lns = text.split(/\r?\n/).map((l) => l.trim())
+    if (lns.some((l) => l.startsWith("!"))) return () => false
+    for (let line of lns) {
+      if (!line || line.startsWith("#")) continue
       const dirOnly = line.endsWith("/")
       if (dirOnly) line = line.slice(0, -1)
       const anchored = line.includes("/")
@@ -160,16 +163,16 @@ export function rankPaths(files: string[], query: string, limit = 8, fallback?: 
 
 /** La consulta "@algo" (o `@"algo con espacios` sin cerrar) al final del texto, si la hay. */
 export function mentionQuery(text: string): string | null {
-  const q = /(?:^|\s)@"([^"\n]*)$/.exec(text)
-  if (q) return q[1]!
+  const q = /(?:^|\s)@"((?:[^"\n\\]|\\.)*)$/.exec(text)
+  if (q) return q[1]!.replace(/\\"/g, '"')
   const m = /(?:^|\s)@([^\s@]*)$/.exec(text)
   return m ? m[1]! : null
 }
 
-/** Reemplaza la mención del final; si la ruta tiene espacios la entrecomilla: @"dir con espacio/a.txt". */
+/** Reemplaza la mención del final; si la ruta tiene espacios o comillas la entrecomilla (y escapa " como \"): @"dir con espacio/a.txt". */
 export function replaceMention(text: string, path: string): string {
-  const ref = /\s/.test(path) && !path.includes('"') ? `@"${path}"` : `@${path}`
-  return text.replace(/@(?:"[^"\n]*|[^\s@]*)$/, () => `${ref} `)
+  const ref = /[\s"]/.test(path) ? `@"${path.replace(/"/g, '\\"')}"` : `@${path}`
+  return text.replace(/@(?:"(?:[^"\n\\]|\\.)*|[^\s@]*)$/, () => `${ref} `)
 }
 
 type Attach = { ok: true; abs: string; text: string; cut: boolean } | { ok: false; abs?: string; reason: string }
@@ -219,11 +222,25 @@ function readAttachable(p: string, cwd: string): Attach {
   }
 }
 
-/** Las menciones del texto en orden: @ruta o @"ruta con espacios", precedidas de inicio, espacio o ( [ { " ' ` (no un correo a@b.com). */
-function mentionTokens(text: string): string[] {
-  const out: string[] = []
-  for (const m of text.matchAll(/(?:^|[\s(\[{"'`])@(?:"([^"\n]+)"|([^\s@]+))/g)) out.push(m[1] ?? m[2]!)
-  return [...new Set(out)]
+type Mention = { raw: string; quoted: boolean }
+
+/**
+ * Las menciones del texto en orden: @ruta o @"ruta con espacios" (dentro de las comillas \" es una comilla), precedidas de
+ * inicio, espacio o ( [ { " ' ` (no un correo a@b.com). Una comilla sin cerrar (@"dir con) es ruido y se ignora.
+ */
+function mentionTokens(text: string): Mention[] {
+  const out: Mention[] = []
+  const seen = new Set<string>()
+  for (const m of text.matchAll(/(?:^|[\s(\[{"'`])@(?:"((?:[^"\n\\]|\\.)+)"|([^\s@]+))/g)) {
+    if (m[2]?.startsWith('"')) continue // comilla sin cerrar o vacía
+    const t: Mention = m[1] !== undefined ? { raw: m[1].replace(/\\"/g, '"'), quoted: true } : { raw: m[2]!, quoted: false }
+    const key = (t.quoted ? "q" : "u") + t.raw
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(t)
+    }
+  }
+  return out
 }
 
 /** Una cerca de backticks más larga que cualquier racha de backticks del contenido: el contenido no puede cerrarla. */
@@ -246,38 +263,68 @@ function fenceFor(content: string): string {
  *
  * Nada del contenido puede cerrar la cerca ni imitar otro bloque. Una mención se resuelve a ruta absoluta y se adjunta una vez
  * (@a.txt y @./a.txt); la puntuación final (@a.txt, / (@x.ts).) se quita solo si la ruta tal cual no existe.
+ *
+ * Ruido: "@bob", "@here,", "@Component" (prosa o decoradores de código pegado) no parecen ruta: sin "/", sin "." y sin comillas.
+ * Si no existen como archivo se ignoran en silencio (sin nota); si existen (@Makefile) se adjuntan. "file not found" solo se
+ * reporta para menciones que parecen ruta. Los motivos reales sobre un destino que existe (fuera de cwd, binario, no regular,
+ * ilegible) siempre dejan nota. El tope MAX_MENTIONS se aplica después de deduplicar por ruta absoluta y cuenta solo las
+ * menciones que parecen ruta o existen.
  */
 export function expandMentions(text: string, cwd: string): string {
   const tokens = mentionTokens(text)
   const lines: string[] = []
   const seen = new Set<string>()
-  const note = (p: string, reason: string) => lines.push(`Not attached: ${JSON.stringify(p)} (${reason})`)
-  for (const p of tokens.slice(0, MAX_MENTIONS)) {
-    // candidatos: la ruta tal cual y, si no existe, quitándole la puntuación final de a un carácter
-    const cands = [p]
-    for (let c = p; c.length > 1 && PUNCT.includes(c[c.length - 1]!); ) cands.push((c = c.slice(0, -1)))
-    let res: Attach = { ok: false, reason: "file not found" }
-    let used = p
+  let counted = 0
+  let extra = 0
+  for (const { raw, quoted } of tokens) {
+    // candidatos: la ruta tal cual y, si no existe, quitándole la puntuación final de a un carácter (no dentro de comillas)
+    const cands = [raw]
+    if (!quoted) for (let c = raw; c.length > 1 && PUNCT.includes(c[c.length - 1]!); ) cands.push((c = c.slice(0, -1)))
+    const bare = cands[cands.length - 1]!
+    const pathLike = quoted || /[/.]/.test(bare)
+    let res: Attach | undefined
+    let used = bare
     for (const c of cands) {
       const r = readAttachable(c, cwd)
-      if (r.ok || r.reason !== "file not found") {
+      if (r.ok || (r.reason !== "file not found" && !r.reason.startsWith("paths starting with ~"))) {
         res = r
         used = c
         break
       }
     }
+    if (!res) {
+      // nada existe con ese nombre: solo cuenta (y se reporta) si parecía una ruta
+      if (!pathLike) continue
+      const key = `nf:${bare}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      if (counted++ >= MAX_MENTIONS) {
+        extra++
+        continue
+      }
+      note(lines, bare, raw.startsWith("~") ? "paths starting with ~ are not attached" : "file not found")
+      continue
+    }
     if (res.abs) {
       if (seen.has(res.abs)) continue
       seen.add(res.abs)
     }
+    if (counted++ >= MAX_MENTIONS) {
+      extra++
+      continue
+    }
     if (!res.ok) {
-      note(used, res.reason)
+      note(lines, used, res.reason)
       continue
     }
     const fence = fenceFor(res.text)
     lines.push(`File: ${JSON.stringify(used)}`, fence, res.text.endsWith("\n") ? res.text.slice(0, -1) : res.text, fence)
     if (res.cut) lines.push("[file cut; use read_file with offset to see the rest]")
   }
-  if (tokens.length > MAX_MENTIONS) lines.push(`Not attached: ${tokens.length - MAX_MENTIONS} more mentions (limit ${MAX_MENTIONS} per message)`)
+  if (extra) lines.push(`Not attached: ${extra} more mentions (limit ${MAX_MENTIONS} per message)`)
   return lines.length ? `${text}\n\nAttached files:\n${lines.join("\n")}` : text
+}
+
+function note(lines: string[], p: string, reason: string) {
+  lines.push(`Not attached: ${JSON.stringify(p)} (${reason})`)
 }

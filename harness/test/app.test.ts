@@ -146,7 +146,50 @@ describe("fix round 1: mentions", () => {
     const out = expandMentions(Array.from({ length: 22 }, (_, i) => `@f${i}.txt`).join(" "), d)
     expect(out.split('File: "').length - 1).toBe(20)
     expect(out).toContain("Not attached: 2 more mentions (limit 20 per message)")
-    expect(expandMentions("ping @nobody", d)).toContain('Not attached: "nobody" (file not found)')
+    expect(expandMentions("ping @nobody", d)).toBe("ping @nobody")
+    expect(expandMentions("ping @nobody.ts", d)).toContain('Not attached: "nobody.ts" (file not found)')
+  })
+  test("fix round 2: prose and decorators are silent noise; path-like misses and real reasons are reported", () => {
+    const d = tempDir()
+    writeFileSync(join(d, "Makefile"), "all:")
+    writeFileSync(join(d, "bin.dat"), Buffer.from([0, 1, 2, 0]))
+    const prose = "hola @bob y @here, mira @Component @param @Injectable() a@b.com"
+    expect(expandMentions(prose, d)).toBe(prose)
+    const mk = expandMentions("build with @Makefile.", d)
+    expect(mk).toContain('File: "Makefile"\n```\nall:\n```')
+    expect(mk).not.toContain("Not attached")
+    const pl = expandMentions('see @src/x.ts, @gone.txt and @"no such"', d)
+    expect(pl).toContain('Not attached: "src/x.ts" (file not found)')
+    expect(pl).toContain('Not attached: "gone.txt" (file not found)')
+    expect(pl).toContain('Not attached: "no such" (file not found)')
+    expect(expandMentions("@bin.dat @../up", d)).toContain('Not attached: "bin.dat" (binary file)')
+    expect(expandMentions("@bin.dat @../up", d)).toContain('Not attached: "../up" (outside the working directory)')
+    mkdirSync(join(d, "adir"))
+    expect(expandMentions("@adir", d)).toContain('Not attached: "adir" (not a regular file)')
+    // una comilla sin cerrar es ruido
+    const un = 'mira @"dir with y luego'
+    expect(expandMentions(un, d)).toBe(un)
+    expect(expandMentions('vacio @"" fin', d)).toBe('vacio @"" fin')
+  })
+  test("fix round 2: the 20 cap counts deduped, path-like-or-existing mentions only", () => {
+    const d = tempDir()
+    for (let i = 0; i < 20; i++) writeFileSync(join(d, `f${i}.txt`), "x")
+    const noise = Array.from({ length: 30 }, (_, i) => `@Deco${i}`).join(" ")
+    const dup = Array.from({ length: 20 }, (_, i) => `@./f${i}.txt`).join(" ")
+    const out = expandMentions(`${noise} ${dup} ${Array.from({ length: 20 }, (_, i) => `@f${i}.txt`).join(" ")}`, d)
+    expect(out.split('File: "').length - 1).toBe(20)
+    expect(out).not.toContain("Not attached")
+    writeFileSync(join(d, "g.txt"), "x")
+    expect(expandMentions(`${dup} @g.txt`, d)).toContain("Not attached: 1 more mentions (limit 20 per message)")
+  })
+  test("fix round 2: quotes in paths are escaped and parsed back", () => {
+    const d = tempDir()
+    writeFileSync(join(d, 'a"b.txt'), "QUOTE")
+    expect(replaceMention("see @a", 'a"b.txt')).toBe('see @"a\\"b.txt" ')
+    expect(replaceMention('see @"a\\"', 'a"b.txt')).toBe('see @"a\\"b.txt" ')
+    expect(mentionQuery('see @"a\\"b')).toBe('a"b')
+    const out = expandMentions(replaceMention("see @a", 'a"b.txt'), d)
+    expect(out).toContain('File: "a\\"b.txt"\n```\nQUOTE\n```')
   })
   test("file contents cannot break out of the block (fence grows, path is a JSON string)", () => {
     const d = tempDir()
@@ -204,6 +247,16 @@ describe("fix round 1: FileIndex", () => {
     expect(rankPaths(all, "../x.txt", 8, { cwd: d })).toEqual([])
     idx.invalidate()
     expect(idx.truncated).toBe(false)
+  })
+})
+
+describe("fix round 2: FileIndex .gitignore with negations", () => {
+  test("a whitelist-style .gitignore disables the filter instead of emptying the index", async () => {
+    const d = tempDir()
+    writeFileSync(join(d, ".gitignore"), "*\n!src/\n!*.ts\n")
+    mkdirSync(join(d, "src"))
+    writeFileSync(join(d, "src", "a.ts"), "1")
+    expect(await new FileIndex(d).all()).toEqual([".gitignore", "src/a.ts"])
   })
 })
 
