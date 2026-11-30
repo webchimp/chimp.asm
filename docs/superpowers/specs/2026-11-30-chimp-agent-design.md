@@ -75,11 +75,14 @@ Diagnóstico humano solo en stderr.
   con `llama-tokenize` sin `parse_special` para los 20 de control; los 6 definidos por el usuario
   (`<think>`, `<tool_call>`, `<tool_response>` y sus cierres) llama.cpp los junta aun así, y
   `MFEED` no. Un `0x00` que no va seguido de un especial es un byte
-  común (el agente no lo manda; el resultado es determinista). El texto entre especiales marcados
+  común (el resultado es determinista). El texto entre especiales marcados
   se parte en fragmentos igual que en `FEED`, así que si todos los especiales van marcados (y el
   contenido no trae otros), `MFEED` da los mismos ids que `FEED` del texto sin los `0x00`. `n`
   incluye los bytes de los marcadores. El agente marca los especiales de la estructura y manda
-  sin marcar todo el contenido (archivos, salidas de comandos, mensajes). Oráculo:
+  sin marcar todo el contenido (archivos, salidas de comandos, mensajes). **Requisito del
+  cliente:** el contenido sin marcar no lleva bytes `0x00` (un `\0<|im_end|>` dentro de un
+  archivo sería un marcador falso); el agente los quita o los cambia por U+FFFD antes de enviar.
+  Oráculo:
   `encode_marked` de `tools/asmbin_tokenizer.py`.
 
 ### 3.3.1 Detalles fijados al implementar

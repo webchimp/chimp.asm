@@ -214,8 +214,7 @@ contexto nativo de Qwen3-30B-A3B, con 3 GiB de caché); cualquier otra opción e
 
 Cada comando es una línea ASCII terminada en `\n`, con las palabras separadas por un espacio;
 `FEED`, `TOKENIZE`, `MFEED` y `MTOKENIZE` van seguidos de exactamente `n` bytes cualesquiera (sin
-`\n` extra). En la
-salida estándar solo hay eventos; lo que es para personas va a la salida de errores.
+`\n` extra). En la salida estándar solo hay eventos; lo que es para personas va a la salida de errores.
 
 | Comando | Respuesta |
 |---|---|
@@ -282,12 +281,13 @@ calcula `n` del búfer exacto que se manda.
   `parse_special`; a diferencia de este, `<think>`, `<tool_call>` y `<tool_response>` sin marcar
   también son texto, porque llama.cpp los junta siempre). Tras el marcador también gana el
   especial más largo. Un `0x00` que no va
-  seguido de un especial es un byte común (el agente nunca lo manda, pero el resultado es
-  determinista). El texto entre especiales marcados se parte en fragmentos igual que en `FEED`,
+  seguido de un especial es un byte común (el resultado es determinista). El texto entre especiales marcados se parte en fragmentos igual que en `FEED`,
   así que si todos los especiales van marcados y el contenido no trae otros, `MFEED` da
   exactamente los mismos ids que `FEED` del mismo texto sin los `0x00`. El agente marca solo los
   especiales de la estructura (plantilla, `<think>`, `<tool_call>`…) y manda el contenido sin
-  marcar. `n` cuenta los bytes `0x00` de los marcadores. `FEED` y `TOKENIZE` no cambian.
+  marcar. **Requisito del cliente:** el contenido sin marcar no puede llevar bytes `0x00`; un
+  archivo o una salida con `\0<|im_end|>` sería un marcador falso. El agente los quita o los
+  cambia (por ejemplo por U+FFFD) antes de enviar. `n` cuenta los bytes `0x00` de los marcadores. `FEED` y `TOKENIZE` no cambian.
 - `SIGINT` durante `GEN` la termina después del token en curso con `END int`; durante `FEED`
   vuelve a la posición anterior y responde `ERR INT`, con la caché intacta. Fuera de esos
   comandos se ignora, con una excepción: `TOKENIZE` también responde `ERR INT` si la señal llega
