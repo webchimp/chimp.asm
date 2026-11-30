@@ -1,5 +1,7 @@
+import type { ImageRef, Origin } from "../core/conversation"
 import type { EndReason } from "../engine/protocol"
 import type { PermissionAnswer } from "../permissions"
+import type { PrivacyLevel, TaskClass } from "../providers/types"
 import type { Args, Preview } from "../tools/types"
 import type { ParsedAssistant } from "./parse"
 
@@ -17,11 +19,13 @@ export type AgentEvent =
    * `id`: el del evento `user` si ya se había mostrado (la UI debe quitar esa burbuja). Llega antes de turn-end.
    */
   | { type: "user-returned"; id?: string; text: string }
-  | { type: "assistant-start"; id: string; think: boolean }
-  /** `raw`: todo el texto generado hasta ahora en este turno (acumulado, no solo el token nuevo). */
-  | { type: "assistant-delta"; id: string; raw: string; tokens: number; tokPerSec: number }
+  | { type: "assistant-start"; id: string; think: boolean; origin?: Origin }
+  /** `raw`: todo el texto generado hasta ahora en este turno (acumulado, no solo el token nuevo; local). La nube
+   * manda además los campos estructurados; si `content` viene, la UI usa `reasoning`/`content`/`callOpen` y no
+   * parsea `raw`. */
+  | { type: "assistant-delta"; id: string; raw: string; tokens: number; tokPerSec: number; reasoning?: string; content?: string; callOpen?: boolean }
   /** `reason` "ctx": la respuesta se cortó porque se llenó el contexto (se guardó cerrada; hay un aviso). */
-  | { type: "assistant-end"; id: string; parsed: ParsedAssistant; reason: EndReason; tokens: number; ms: number }
+  | { type: "assistant-end"; id: string; parsed: ParsedAssistant; reason: EndReason; tokens: number; ms: number; origin?: Origin }
   /** La respuesta `id` (ya empezada en pantalla) se quitó de la conversación: el GEN falló, o se llenó el
    * contexto y se va a compactar y generar de nuevo. La UI debe borrarla o marcarla como descartada. */
   | { type: "assistant-discard"; id: string }
@@ -72,6 +76,18 @@ export type AgentEvent =
    * ocurre sola al empezar el siguiente send()/compact().
    */
   | { type: "cache"; valid: boolean }
+  /** Qué modelo atiende el siguiente paso y por qué (spec §8.5). */
+  | { type: "route"; provider: string; model: string; reason: string; class: TaskClass }
+  /** Espera de cuota con cuenta regresiva; `untilMs` 0 = terminó. */
+  | { type: "provider-wait"; provider: string; model: string; untilMs: number }
+  /** Estado de cuota de un proveedor en una línea ("nvidia 31/40 rpm"). */
+  | { type: "quota"; provider: string; text: string }
+  | { type: "hook-start"; toolId: string; name: string }
+  | { type: "hook-end"; toolId: string; name: string; ok: boolean; ms: number; text?: string }
+  /** Una imagen agregada a la conversación (captura o view_image). */
+  | { type: "image"; toolId?: string; ref: ImageRef; label: string }
+  /** Nivel de privacidad activo y quién ve los datos ahora ("local", "groq"…). */
+  | { type: "privacy"; level: PrivacyLevel; seenBy: string }
   | { type: "turn-end"; reason: TurnEndReason }
 
 export interface PermissionRequest {

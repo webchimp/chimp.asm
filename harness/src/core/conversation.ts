@@ -2,7 +2,7 @@
 // de Qwen3 (agent/template.ts) y la nube lo traduce a mensajes de OpenAI (providers/openai-translate.ts).
 // Los campos v2 (ids, origen, extras, uso, partes) son opcionales: la sesión local nunca los pone (así sus mensajes
 // quedan como hoy); la ausencia de `origin` significa "local".
-import { isAbsolute, relative, resolve } from "node:path"
+import { isAbsolute, relative, resolve, sep } from "node:path"
 import { stripEnvNote } from "../agent/prompt"
 import { noNul, plainText } from "../agent/template"
 
@@ -87,13 +87,14 @@ export interface Conversation {
   messages: Msg[]
 }
 
-export const LOCAL_ORIGIN: Origin = { provider: "local", model: "qwen3-30b-a3b" }
+/** Congelado: se comparte (originOf); quien lo guarde en un mensaje pone una copia. */
+export const LOCAL_ORIGIN: Readonly<Origin> = Object.freeze({ provider: "local", model: "qwen3-30b-a3b" })
 export const EXTRAS_MAX_BYTES = 256 * 1024
 export const CALL_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/
 const PROVIDER_RE = /^[a-z0-9][a-z0-9-]{0,39}$/
 const MIMES: readonly string[] = ["image/png", "image/jpeg", "image/webp"]
 
-export const originOf = (m: AssistantMsg): Origin => m.origin ?? LOCAL_ORIGIN
+export const originOf = (m: AssistantMsg): Readonly<Origin> => m.origin ?? LOCAL_ORIGIN
 
 const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined)
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
@@ -134,8 +135,10 @@ function imageRef(v: unknown, dir: string | undefined): ImageRef | undefined {
   const mime = str(v.mime)
   if (path === undefined || !isAbsolute(path) || sha === undefined || !/^[0-9a-f]{64}$/.test(sha)) return undefined
   if (mime === undefined || !MIMES.includes(mime) || !nat(v.width) || !nat(v.height) || !nat(v.bytes)) return undefined
+  // directamente dentro de `dir`: ni la carpeta misma, ni fuera (".." o "../…"), ni una subcarpeta (con "/" o "\");
+  // un archivo que solo empieza con ".." ("..x.png") sí vale
   const rel = relative(resolve(dir), resolve(path))
-  if (rel === "" || rel.startsWith("..") || isAbsolute(rel) || rel.includes("/")) return undefined
+  if (rel === "" || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel) || /[\\/]/.test(rel)) return undefined
   return { path: resolve(path), sha256: sha, mime: mime as ImageMime, width: v.width, height: v.height, bytes: v.bytes }
 }
 function parts(v: unknown, dir: string | undefined): ContentPart[] | undefined {
@@ -283,9 +286,9 @@ export function assignCallIds(msgs: readonly Msg[]): Msg[] {
   return out
 }
 
-/** Sesión v1 → v2 (spec §4.2): ids por posición y `origin` local en cada asistente. */
+/** Sesión v1 → v2 (spec §4.2): ids por posición y `origin` local en cada asistente (una copia propia en cada uno). */
 export function migrateV1Messages(msgs: readonly Msg[]): Msg[] {
-  return assignCallIds(msgs).map((m) => (m.role === "assistant" && !m.origin ? { ...m, origin: LOCAL_ORIGIN } : m))
+  return assignCallIds(msgs).map((m) => (m.role === "assistant" && !m.origin ? { ...m, origin: { ...LOCAL_ORIGIN } } : m))
 }
 
 /** Transcripción compacta para resumir: lo más reciente cabe completo; lo viejo se recorta. Usa la forma

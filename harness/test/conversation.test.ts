@@ -64,6 +64,22 @@ describe("sanitizeMsg v2", () => {
     const tool = sanitizeMsg({ role: "tool", content: "shot", parts: [{ type: "image", ref: { ...ref, mime: "image/gif" } }] }, { imagesDir: "/data/images" })
     expect(tool).toEqual({ role: "tool", content: "shot" })
   })
+
+  test("image parts: traversal, subdirectories and sibling folders are rejected; a file named ..x is not", () => {
+    const ref = { sha256: "b".repeat(64), mime: "image/png" as const, width: 1, height: 1, bytes: 9 }
+    const keep = (path: string) => sanitizeMsg({ role: "user", content: "c", parts: [{ type: "image", ref: { ...ref, path } }] }, { imagesDir: "/data/images" })
+    const dropped: Msg = { role: "user", content: "c" }
+    expect(keep("/data/images/../secret.png")).toEqual(dropped)
+    expect(keep("/data/images/../../etc/passwd")).toEqual(dropped)
+    expect(keep("/data/images")).toEqual(dropped)
+    expect(keep("/data/images/..")).toEqual(dropped)
+    expect(keep("/data/images/sub/a.png")).toEqual(dropped)
+    expect(keep("/data/images/sub\\a.png")).toEqual(dropped)
+    expect(keep("/data/images-evil/a.png")).toEqual(dropped)
+    expect(keep("/data/images-evil")).toEqual(dropped)
+    expect(keep("/data/images/..x.png")).toEqual({ role: "user", content: "c", parts: [{ type: "image", ref: { ...ref, path: "/data/images/..x.png" } }] })
+    expect(keep("/data/images/./a.png")).toEqual({ role: "user", content: "c", parts: [{ type: "image", ref: { ...ref, path: "/data/images/a.png" } }] })
+  })
 })
 
 describe("call ids and the v1 migration", () => {
@@ -104,5 +120,22 @@ describe("call ids and the v1 migration", () => {
     expect(out.filter((m) => m.role === "assistant").every((m) => (m as AssistantMsg).origin?.provider === "local")).toBe(true)
     expect(out[1]).toEqual({ role: "user", content: "q" })
     expect(originOf({ role: "assistant", content: "" })).toEqual(LOCAL_ORIGIN)
+  })
+
+  test("migrateV1Messages gives each assistant its own origin object; LOCAL_ORIGIN is frozen", () => {
+    const out = migrateV1Messages(v1).filter((m): m is AssistantMsg => m.role === "assistant")
+    expect(out.length).toBe(2)
+    for (const a of out) {
+      expect(a.origin).toEqual(LOCAL_ORIGIN)
+      expect(a.origin).not.toBe(LOCAL_ORIGIN)
+    }
+    expect(out[0]!.origin).not.toBe(out[1]!.origin)
+    out[0]!.origin!.model = "changed"
+    expect(LOCAL_ORIGIN).toEqual({ provider: "local", model: "qwen3-30b-a3b" })
+    expect(out[1]!.origin!.model).toBe("qwen3-30b-a3b")
+    expect(Object.isFrozen(LOCAL_ORIGIN)).toBe(true)
+    expect(() => {
+      ;(LOCAL_ORIGIN as { model: string }).model = "x"
+    }).toThrow()
   })
 })

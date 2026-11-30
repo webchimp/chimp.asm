@@ -3,7 +3,9 @@ import { useSyncExternalStore } from "react"
 import type { AgentEvent, AgentStatus, PermissionRequest } from "../agent/events"
 import { parseAssistant } from "../agent/parse"
 import type { ThemeName } from "../config"
+import type { ImageRef } from "../core/conversation"
 import type { EndReason } from "../engine/protocol"
+import type { PrivacyLevel, TaskClass } from "../providers/types"
 import type { Preview } from "../tools/types"
 
 /** "skipped": la llamada no corrió porque el usuario interrumpió con Esc (distinto de un error). */
@@ -48,6 +50,10 @@ export type Item =
       waitMs?: number
       output: string
       display?: Preview
+      /** Hooks que corrieron tras la herramienta (`ok` sin definir: todavía corre). Se dibujan desde la Task 41. */
+      hooks?: { name: string; ok?: boolean; ms?: number; text?: string }[]
+      /** Imágenes que la herramienta agregó a la conversación. Se dibujan desde la Task 47. */
+      images?: { label: string; ref: ImageRef }[]
     }
   | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string }
   | { kind: "compacted"; id: string; before: number; after: number; summary: string }
@@ -104,6 +110,12 @@ export interface UiState {
   /** Texto que la entrada debe recuperar (una pregunta que el agente devolvió sin contestar, `user-returned`).
    * `seq` cambia en cada devolución: la entrada lo aplica una vez por valor. */
   inputRestore: { seq: number; text: string } | null
+  /** Último evento route (Task 23 lo muestra en la cabecera). */
+  route: { provider: string; model: string; reason: string; class: TaskClass } | null
+  privacy: { level: PrivacyLevel; seenBy: string } | null
+  /** Cuotas conocidas por proveedor (fila de estado, Task 32). */
+  quotas: Record<string, string>
+  wait: { provider: string; model: string; untilMs: number } | null
 }
 
 export type UiAction =
@@ -155,6 +167,10 @@ export function initialState(o: {
     exitArmed: false,
     queued: [],
     inputRestore: null,
+    route: null,
+    privacy: null,
+    quotas: {},
+    wait: null,
   }
 }
 
@@ -273,7 +289,16 @@ export function reduce(s: UiState, a: UiAction): UiState {
         tokPerSec: a.tokPerSec,
         items: updateItem(s.items, a.id, (it) => {
           if (it.kind !== "assistant") return it
-          const view = streamingView(a.raw, it.think)
+          // la nube manda los campos estructurados: se usan tal cual, sin parsear `raw`
+          const view =
+            a.content !== undefined
+              ? {
+                  reasoning: a.reasoning ?? "",
+                  content: a.content,
+                  thinkingOpen: a.content === "" && !a.callOpen && (a.reasoning ?? "") !== "",
+                  callOpen: a.callOpen ?? false,
+                }
+              : streamingView(a.raw, it.think)
           return { ...it, raw: a.raw, ...view, tokens: a.tokens, ...(view.thinkingOpen ? {} : closeThinking(it, a.tokens)) }
         }),
       }
@@ -330,6 +355,35 @@ export function reduce(s: UiState, a: UiAction): UiState {
     }
     case "cache":
       return a.valid === s.cacheValid ? s : { ...s, cacheValid: a.valid }
+    // multi-modelo: se guardan; ningún componente los dibuja todavía (Tasks 23, 32, 41, 47)
+    case "route":
+      return { ...s, route: { provider: a.provider, model: a.model, reason: a.reason, class: a.class } }
+    case "privacy":
+      return { ...s, privacy: { level: a.level, seenBy: a.seenBy } }
+    case "quota":
+      return { ...s, quotas: { ...s.quotas, [a.provider]: a.text } }
+    case "provider-wait":
+      return { ...s, wait: a.untilMs > 0 ? { provider: a.provider, model: a.model, untilMs: a.untilMs } : null }
+    case "hook-start":
+      return withItems(s, updateItem(s.items, a.toolId, (it) => (it.kind === "tool" ? { ...it, hooks: [...(it.hooks ?? []), { name: a.name }] } : it)))
+    case "hook-end":
+      return withItems(
+        s,
+        updateItem(s.items, a.toolId, (it) => {
+          if (it.kind !== "tool") return it
+          // cierra el último hook abierto con ese nombre; si no hay (llegó sin hook-start), lo agrega ya terminado
+          const hooks = [...(it.hooks ?? [])]
+          const i = hooks.findLastIndex((h) => h.name === a.name && h.ok === undefined)
+          const done = { name: a.name, ok: a.ok, ms: a.ms, ...(a.text !== undefined ? { text: a.text } : {}) }
+          if (i >= 0) hooks[i] = done
+          else hooks.push(done)
+          return { ...it, hooks }
+        }),
+      )
+    case "image":
+      return a.toolId === undefined
+        ? s
+        : withItems(s, updateItem(s.items, a.toolId, (it) => (it.kind === "tool" ? { ...it, images: [...(it.images ?? []), { label: a.label, ref: a.ref }] } : it)))
     case "context":
       return { ...s, pos: a.pos, ctx: a.ctx }
     case "notice":
