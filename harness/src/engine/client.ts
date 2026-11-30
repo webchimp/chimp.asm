@@ -22,10 +22,12 @@ import {
   encodeFeed,
   encodeGen,
   encodeInfo,
+  encodeLoad,
   encodeMFeed,
   encodeMTokenize,
   encodeQuit,
   encodeReset,
+  encodeSave,
   encodeTokenize,
   encodeTrunc,
   type EndReason,
@@ -489,6 +491,30 @@ export class EngineClient {
     return this.run("info", encodeInfo, (resolve, reject) => (ev) => {
       if (ev.type === "info") resolve(ev.fields)
       else if (ev.type === "err") reject(new EngineError(ev.code, ev.args))
+      else return false
+      return true
+    })
+  }
+
+  /** SAVE: las posiciones [0, count) de la caché y sus ids al archivo `path` (el motor escribe un temporal y lo
+   * renombra). Kind propio: interrupt() (Esc) no le manda SIGINT. */
+  save(count: number, path: string): Promise<{ count: number; bytes: number; hash: string }> {
+    return this.run("save", () => encodeSave(count, path), (resolve, reject) => (ev) => {
+      if (ev.type === "saved") resolve({ count: ev.count, bytes: ev.bytes, hash: ev.hash })
+      else if (ev.type === "err") reject(new EngineError(ev.code, ev.args))
+      else return false
+      return true
+    })
+  }
+
+  /** LOAD: la caché pasa a ser la del archivo (pos = count, sin logits: hay que alimentar algo antes de GEN). Tras un
+   * error la posición puede ser la de antes o 0 (ERR IO a la mitad): quien llama hace reset(). */
+  load(path: string): Promise<{ count: number; hash: string }> {
+    return this.run("load", () => encodeLoad(path), (resolve, reject) => (ev) => {
+      if (ev.type === "loaded") {
+        this.pos = ev.count
+        resolve({ count: ev.count, hash: ev.hash })
+      } else if (ev.type === "err") reject(new EngineError(ev.code, ev.args))
       else return false
       return true
     })

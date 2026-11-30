@@ -2,8 +2,11 @@ import { describe, expect, test } from "bun:test"
 import {
   EventParser,
   MAX_LINE_BYTES,
+  MAX_PATH_BYTES,
   encodeFeed,
   encodeGen,
+  encodeLoad,
+  encodeSave,
   encodeTokenize,
   encodeTrunc,
   fmtFloat,
@@ -200,5 +203,34 @@ describe("EventParser", () => {
     expect((evs[0] as { bytes: Uint8Array }).bytes).toEqual(payload)
     const many = new EventParser().push(enc.encode("OK 1\n".repeat(20000)))
     expect(many.length).toBe(20000)
+  })
+})
+
+describe("SAVE / LOAD", () => {
+  test("encoders count bytes and check the path", () => {
+    expect(dec.decode(encodeSave(12, "/tmp/a b.kvc"))).toBe("SAVE 12 12\n/tmp/a b.kvc")
+    expect(dec.decode(encodeLoad("/c/ñ.kvc"))).toBe("LOAD 9\n/c/ñ.kvc")
+    expect(dec.decode(encodeLoad("x".repeat(MAX_PATH_BYTES))).startsWith(`LOAD ${MAX_PATH_BYTES}\n`)).toBe(true)
+    expect(() => encodeLoad("")).toThrow()
+    expect(() => encodeLoad("a\0b")).toThrow()
+    expect(() => encodeSave(1, "x".repeat(MAX_PATH_BYTES + 1))).toThrow()
+  })
+  const feed = (s: string) => new EventParser().push(enc.encode(s))
+  test("SAVED / LOADED events keep the u64 hash as text", () => {
+    expect(feed("SAVED 1361 131223552 18446744073709551615\nLOADED 1361 42\n")).toEqual([
+      { type: "saved", count: 1361, bytes: 131223552, hash: "18446744073709551615" },
+      { type: "loaded", count: 1361, hash: "42" },
+    ])
+  })
+  test("malformed SAVED / LOADED are protocol errors", () => {
+    const evs = feed("SAVED 1 2\nSAVED 1 2 18446744073709551616\nLOADED x 3\nLOADED 1 2 3\nSAVED 1 2 -3\n")
+    expect(evs.map((e) => e.type)).toEqual(["protocolError", "protocolError", "protocolError", "protocolError", "protocolError"])
+  })
+  test("INFO: batch and kvfmt are integers, model is text", () => {
+    expect(feed("INFO pos=3 batch=256 kvfmt=1 model=18446744073709551615\n")).toEqual([
+      { type: "info", fields: { pos: "3", batch: "256", kvfmt: "1", model: "18446744073709551615" } },
+    ])
+    expect(feed("INFO batch=x\n")[0]!.type).toBe("protocolError")
+    expect(feed("INFO kvfmt=-1\n")[0]!.type).toBe("protocolError")
   })
 })

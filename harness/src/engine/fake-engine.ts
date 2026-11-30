@@ -1,11 +1,17 @@
 #!/usr/bin/env bun
 // Motor falso: habla el protocolo de `asm-moe --serve` con respuestas guionizadas.
 // Uso: bun src/engine/fake-engine.ts [--script F.json] [--ctx N] [--load-ms N] [--tok-delay-ms N]
-//        [--feed-delay-ms N] [--crash-on-gen K] [--log F] [--bad-line-on-gen]
+//        [--feed-delay-ms N] [--crash-on-gen K] [--log F] [--bad-line-on-gen] [--model-id ID] [--kvfmt K]
 // `--feed-delay-ms N`: el FEED "procesa" un token cada N ms y revisa SIGINT entre tokens (ERR INT).
 // Errores como el plan serve: ERR CMD (sintaxis, línea > 4096 o con NUL), ERR ARG (rango, TRUNC más
 // allá de pos), ERR BIG 1048576, ERR STATE (GEN sin logits: antes del primer FEED, tras RESET o tras
-// un TRUNC hacia atrás), ERR CTX, ERR INT.
+// un TRUNC hacia atrás, o tras un LOAD), ERR CTX, ERR INT.
+// SAVE <count> <n> / LOAD <n> + la ruta, como el motor real (moe/serve.asm, moe/kvfile.asm), pero el archivo es un
+// JSON {"fake":"chimp-kvc","version":1,"model":…,"kvfmt":…,"ids":[…]} escrito en "<ruta>.tmp<pid>" (modo 0600) y
+// renombrado; mismos errores (ERR IO <errno>, ERR FORMAT, ERR MODEL, ERR CTX <count> <ctx>, ERR BIG 4096, ERR ARG)
+// y en el mismo orden. Ignoran SIGINT. `--model-id ID` es la identidad del "modelo": activa
+// `batch=256 kvfmt=<K> model=<ID>` en INFO; sin él, INFO es el de antes y todo LOAD responde ERR MODEL.
+// `--kvfmt K` (1 por omisión): la versión del formato de la caché (un archivo con otro kvfmt es ERR MODEL).
 // Guion: {"responses": ["texto", {"text": "...", "stop": "eos" | "limit"}]}. Cada GEN consume una
 // respuesta; con "eos" (por omisión) se emite además <|im_end|>; con "marked": true el texto se tokeniza
 // en modo marcado. MFEED/MTOKENIZE como el motor real (especiales solo tras un byte 0x00). Comandos extra
@@ -13,8 +19,10 @@
 // `--bad-line-on-gen` (solo prueba): el primer GEN termina con una línea END mal formada.
 // `--without-specials T1,T2,…` (solo prueba): esos textos no son especiales en este "modelo" (como el modelo
 // sintético, que no tiene <tool_call>, <tool_response>…): FEED, MFEED, TOKENIZE y MTOKENIZE los leen como texto.
-import { appendFileSync, readFileSync } from "node:fs"
+import { appendFileSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { constants } from "node:os"
 import { QWEN3_SPECIALS, fakeDetokenize, fakeTokenBytes, fakeTokenize as fakeTokenizeAll, fakeTokenizeMarked as fakeTokenizeMarkedAll } from "./fake-tokenizer"
+import { idsHash } from "./fnv"
 
 /** `marked`: el texto de la respuesta se tokeniza en modo marcado (solo "\0<especial>" da el id especial;
  * así una respuesta puede traer, p. ej., un "<tool_call>" escrito como texto común). */
@@ -52,6 +60,10 @@ let interrupted = false // como el motor real: el handler solo levanta la bander
 let hasLogits = false // como el motor real: sin logits no hay GEN (ERR STATE)
 const MAX_TEXT = 1048576
 const VOCAB = 151936
+const modelId = arg("--model-id")
+const kvfmt = arg("--kvfmt") ?? "1"
+const MAX_PATH = 4096
+const MAX_KVC_COUNT = 1048576 // como el motor real: count de 1 a 1,048,576 (ERR FORMAT fuera de eso)
 
 process.on("SIGINT", () => {
   interrupted = true
@@ -111,6 +123,37 @@ class ByteReader {
     this.buf = this.buf.subarray(n)
     return b
   }
+}
+
+/** errno de un error de node:fs (5 = EIO si no se conoce). */
+function errno(e: unknown): number {
+  const code = (e as NodeJS.ErrnoException | undefined)?.code
+  const n = code ? (constants.errno as Record<string, number>)[code] : undefined
+  return n ?? 5
+}
+
+interface FakeKvc {
+  fake: string
+  version: number
+  model: string
+  kvfmt: string
+  ids: number[]
+}
+
+/** La ruta de SAVE/LOAD: el texto, "\0eof" (stdin terminó) o "\0answered" (ya se contestó ERR BIG / ERR ARG).
+ * Como el motor real: los n bytes se leen (y se tiran) aunque pasen de 4,096. */
+async function readPath(rd: ByteReader, n: number): Promise<string> {
+  const data = await rd.bytes(n)
+  if (!data) return "\0eof"
+  if (n > MAX_PATH) {
+    out(`ERR BIG ${MAX_PATH}\n`)
+    return "\0answered"
+  }
+  if (n === 0 || data.includes(0)) {
+    out("ERR ARG\n")
+    return "\0answered"
+  }
+  return new TextDecoder().decode(data)
 }
 
 /** FEED/TOKENIZE reconocen el texto de los especiales donde sea; MFEED/MTOKENIZE solo tras un "\0". */
@@ -289,7 +332,7 @@ async function main() {
         out("OK 0\n")
         break
       case "INFO":
-        out(`INFO pos=${kv.length} ctx=${ctx} vocab=${VOCAB} threads=1 gen=0\n`)
+        out(`INFO pos=${kv.length} ctx=${ctx} vocab=${VOCAB} threads=1 gen=0${modelId !== undefined ? ` batch=256 kvfmt=${kvfmt} model=${modelId}` : ""}\n`)
         break
       case "DUMP": {
         const b = enc.encode(fakeDetokenize(kv))
@@ -301,6 +344,88 @@ async function main() {
         const b = enc.encode(kv.join(" "))
         out(`DUMP ${b.length}\n`)
         out(b)
+        break
+      }
+      case "SAVE": {
+        // sintaxis (ERR CMD) -> ruta (ERR BIG / ERR ARG) -> count (ERR ARG) -> archivo (ERR IO)
+        const count = p.length === 3 ? num(p[1]) : null
+        const n = p.length === 3 ? num(p[2]) : null
+        if (count === null || n === null) {
+          out("ERR CMD\n")
+          break
+        }
+        const path = await readPath(rd, n)
+        if (path === "\0eof") process.exit(0)
+        if (path === "\0answered") break
+        if (count < 1 || count > kv.length) {
+          out("ERR ARG\n")
+          break
+        }
+        const ids = kv.slice(0, count)
+        const tmp = `${path}.tmp${process.pid}`
+        try {
+          writeFileSync(tmp, JSON.stringify({ fake: "chimp-kvc", version: 1, model: modelId ?? "", kvfmt, ids }), { mode: 0o600, flag: "wx" })
+          renameSync(tmp, path)
+        } catch (e) {
+          try {
+            unlinkSync(tmp)
+          } catch {
+            // no se llegó a crear
+          }
+          out(`ERR IO ${errno(e)}\n`)
+          break
+        }
+        out(`SAVED ${count} ${statSync(path).size} ${idsHash(ids)}\n`)
+        break
+      }
+      case "LOAD": {
+        // orden del motor real (moe/kvfile.asm): leer (ERR IO) -> formato y versión (ERR FORMAT) -> modelo y kvfmt
+        // (ERR MODEL) -> count y estructura (ERR FORMAT) -> count <= ctx (ERR CTX) -> ids < vocab (ERR FORMAT);
+        // solo entonces cambia la caché. Sin logits después: GEN pide un FEED antes (ERR STATE).
+        const n = p.length === 2 ? num(p[1]) : null
+        if (n === null) {
+          out("ERR CMD\n")
+          break
+        }
+        const path = await readPath(rd, n)
+        if (path === "\0eof") process.exit(0)
+        if (path === "\0answered") break
+        let text: string
+        try {
+          text = readFileSync(path, "utf8")
+        } catch (e) {
+          out(`ERR IO ${errno(e)}\n`)
+          break
+        }
+        let f: FakeKvc | null = null
+        try {
+          f = JSON.parse(text) as FakeKvc
+        } catch {
+          f = null
+        }
+        if (!f || typeof f !== "object" || f.fake !== "chimp-kvc" || f.version !== 1) {
+          out("ERR FORMAT\n")
+          break
+        }
+        if (modelId === undefined || f.model !== modelId || f.kvfmt !== kvfmt) {
+          out("ERR MODEL\n")
+          break
+        }
+        if (!Array.isArray(f.ids) || f.ids.length === 0 || f.ids.length > MAX_KVC_COUNT) {
+          out("ERR FORMAT\n")
+          break
+        }
+        if (f.ids.length > ctx) {
+          out(`ERR CTX ${f.ids.length} ${ctx}\n`)
+          break
+        }
+        if (!f.ids.every((x) => Number.isInteger(x) && x >= 0 && x < VOCAB)) {
+          out("ERR FORMAT\n")
+          break
+        }
+        kv = [...f.ids]
+        hasLogits = false
+        out(`LOADED ${kv.length} ${idsHash(kv)}\n`)
         break
       }
       case "QUIT":

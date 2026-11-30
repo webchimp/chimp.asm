@@ -1,6 +1,6 @@
 // Codec del protocolo de `asm-moe --serve` (spec §3.3).
 // Entrada: líneas ASCII terminadas en "\n"; FEED, TOKENIZE, MFEED y MTOKENIZE llevan "<n>\n" y luego n
-// bytes exactos.
+// bytes exactos; SAVE (`SAVE <count> <n>`) y LOAD (`LOAD <n>`), lo mismo con la ruta del archivo.
 // Salida: eventos de una línea; TOK (y DUMP, solo del motor falso) llevan "<n>\n" y luego n bytes.
 //
 // Política de errores del parser: una línea de cabecera mal formada NUNCA se pierde en silencio ni
@@ -18,6 +18,10 @@ export type EngineEvent =
   | { type: "ok"; pos: number }
   | { type: "toks"; ids: number[] }
   | { type: "info"; fields: Record<string, string> }
+  /** SAVE: posiciones guardadas, bytes del archivo y FNV-1a 64 de sus ids (u64 decimal, como texto). */
+  | { type: "saved"; count: number; bytes: number; hash: string }
+  /** LOAD: posiciones cargadas (la nueva `pos`) y el hash de sus ids. */
+  | { type: "loaded"; count: number; hash: string }
   | { type: "err"; code: string; args: string[] }
   | { type: "dump"; text: string }
   | { type: "unknown"; line: string }
@@ -81,6 +85,20 @@ export const encodeInfo = () => enc.encode("INFO\n")
 export const encodeQuit = () => enc.encode("QUIT\n")
 export const encodeDump = () => enc.encode("DUMP\n")
 
+/** Bytes máximos de la ruta de SAVE / LOAD (el motor contesta ERR BIG 4096 si es más larga). */
+export const MAX_PATH_BYTES = 4096
+
+function pathBytes(path: string): Uint8Array {
+  const b = enc.encode(path)
+  if (b.length === 0 || b.length > MAX_PATH_BYTES || b.includes(0)) throw new Error(`ruta inválida para SAVE/LOAD (${b.length} bytes)`)
+  return b
+}
+
+/** SAVE <count> <n> + n bytes (la ruta): guarda las posiciones [0, count) de la caché. */
+export const encodeSave = (count: number, path: string) => withPayload(`SAVE ${uint("count", count)}`, pathBytes(path))
+/** LOAD <n> + n bytes (la ruta): reemplaza la caché por la del archivo. */
+export const encodeLoad = (path: string) => withPayload("LOAD", pathBytes(path))
+
 export function encodeGen(p: GenParams): Uint8Array {
   const max = uint("max", p.max)
   const seed = uint("seed", p.seed)
@@ -107,8 +125,15 @@ function parseUFloat(s: string | undefined): number | null {
   return Number.isFinite(n) ? n : null
 }
 
-/** Pares clave=valor; null si algún token no tiene forma `clave=valor` o una clave numérica conocida no es entera. */
-const NUMERIC_KEYS = new Set(["ctx", "vocab", "threads", "pos"])
+/** u64 decimal estricto (el hash de SAVED / LOADED), como texto; null si no lo es. */
+function parseU64(s: string | undefined): string | null {
+  if (s === undefined || !/^[0-9]{1,20}$/.test(s)) return null
+  return BigInt(s) <= 0xffffffffffffffffn ? s : null
+}
+
+/** Pares clave=valor; null si algún token no tiene forma `clave=valor` o una clave numérica conocida no es entera.
+ * `model` (u64 del motor) se queda como texto: no cabe en un `number`. */
+const NUMERIC_KEYS = new Set(["ctx", "vocab", "threads", "pos", "batch", "kvfmt"])
 function kv(parts: string[]): Record<string, string> | null {
   const out: Record<string, string> = {}
   for (const p of parts) {
@@ -257,6 +282,19 @@ export class EventParser {
         const ms = parseUFloat(parts[4])
         if (parts.length !== 5 || tokens === null || pos === null || ms === null) return bad("END mal formado")
         return { type: "end", reason: reason as EndReason, tokens, pos, ms }
+      }
+      case "SAVED": {
+        const count = parseUint(parts[1])
+        const bytes = parseUint(parts[2])
+        const hash = parseU64(parts[3])
+        if (parts.length !== 4 || count === null || bytes === null || hash === null) return bad("SAVED mal formado")
+        return { type: "saved", count, bytes, hash }
+      }
+      case "LOADED": {
+        const count = parseUint(parts[1])
+        const hash = parseU64(parts[2])
+        if (parts.length !== 3 || count === null || hash === null) return bad("LOADED mal formado")
+        return { type: "loaded", count, hash }
       }
       case "ERR":
         if (parts.length < 2) return bad("ERR sin código")

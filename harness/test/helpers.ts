@@ -18,6 +18,10 @@ export interface FakeOpts {
   log?: string
   /** Solo prueba: el motor emite una línea de protocolo inválida en el primer GEN. */
   badLineOnGen?: boolean
+  /** Identidad del "modelo" (`--model-id`): activa batch/kvfmt/model en INFO y LOAD. */
+  modelId?: string
+  /** `--kvfmt` (1 por omisión en el motor falso). */
+  kvfmt?: string
 }
 
 /**
@@ -59,6 +63,8 @@ export function fakeCommand(o: FakeOpts = {}): string[] {
   if (o.crashOnGen) cmd.push("--crash-on-gen", String(o.crashOnGen))
   if (o.log) cmd.push("--log", o.log)
   if (o.badLineOnGen) cmd.push("--bad-line-on-gen")
+  if (o.modelId !== undefined) cmd.push("--model-id", o.modelId)
+  if (o.kvfmt !== undefined) cmd.push("--kvfmt", o.kvfmt)
   return cmd
 }
 
