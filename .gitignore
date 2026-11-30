@@ -21,3 +21,6 @@ __pycache__/
 .superpowers/
 .impeccable/
 docs/superpowers/plans/
+
+# dependencias del agente (bun install en harness/)
+harness/node_modules/
