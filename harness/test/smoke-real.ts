@@ -168,6 +168,52 @@ const metrics = {
   errors: [] as string[],
 }
 
+// ---------------------------------------------------------------- limpieza (todas las rutas de error)
+
+// El motor y el directorio temporal se guardan aquí en cuanto existen para que cualquier salida (error, vigilante,
+// FATAL, señal) los cierre: QUIT con tope de tiempo, kill si no obedece, y borrar el temporal.
+let engineRef: EngineClient | null = null
+let tmpDir: string | null = null
+let samplerRef: ReturnType<typeof setInterval> | null = null
+let cleaned = false
+
+async function cleanup() {
+  if (cleaned) return
+  cleaned = true
+  if (samplerRef) clearInterval(samplerRef)
+  const e = engineRef
+  if (e) {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([e.quit(), new Promise((_, rej) => (timer = setTimeout(() => rej(new Error("QUIT timed out")), 15_000)))])
+    } catch (err) {
+      log("cleanup: QUIT failed, killing the engine:", String(err))
+      try {
+        e.kill()
+      } catch {
+        // ya no estaba
+      }
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+  if (tmpDir) {
+    try {
+      rmSync(tmpDir, { recursive: true, force: true })
+    } catch (err) {
+      log("cleanup: could not remove", tmpDir, String(err))
+    }
+  }
+}
+
+for (const sig of ["SIGINT", "SIGTERM"] as const) {
+  process.on(sig, () => {
+    log("FATAL: received", sig)
+    metrics.errors.push(`received ${sig}`)
+    void cleanup().finally(() => process.exit(130))
+  })
+}
+
 // ---------------------------------------------------------------- main
 
 async function main() {
@@ -183,6 +229,7 @@ async function main() {
 
   // proyecto temporal en un repo git
   const dir = mkdtempSync(join(tmpdir(), "chimp-smoke-"))
+  tmpDir = dir
   for (const [name, text] of Object.entries(PROJECT_FILES)) writeFileSync(join(dir, name), text)
   for (const cmd of [["git", "init", "-q"], ["git", "add", "."], ["git", "commit", "-q", "-m", "calc with a bug"]]) {
     const r = run(cmd, dir)
@@ -202,6 +249,7 @@ async function main() {
     onStderr: (line) => log("engine stderr:", line),
     timeoutMs: 20 * 60_000,
   })
+  engineRef = engine
   metrics.loadMs = Math.round(performance.now() - t0)
   metrics.ready = engine.ready.fields
   const pid = (engine as unknown as { proc: { pid: number } }).proc.pid
@@ -210,12 +258,12 @@ async function main() {
     metrics.errors.push(`engine crashed: ${e.message}`)
     log("ENGINE CRASHED", e.message)
   })
-  const sampler = setInterval(() => {
+  const sampler = (samplerRef = setInterval(() => {
     const m = memOf(pid)
     metrics.maxEngineRssMb = Math.max(metrics.maxEngineRssMb, m.VmRSS ?? 0)
     metrics.maxEngineAnonMb = Math.max(metrics.maxEngineAnonMb, m.RssAnon ?? 0)
     metrics.minMemAvailableMb = Math.min(metrics.minMemAvailableMb, memAvailableMb())
-  }, 2000)
+  }, 2000))
 
   // medir MFEED, GEN y TRUNC sin cambiar lo que hacen
   const mfeed = engine.mfeed.bind(engine)
@@ -260,16 +308,22 @@ async function main() {
   let turn: (typeof metrics.turns)[number] | null = null
   let lastRaw = ""
   const ask = async (r: PermissionRequest): Promise<PermissionAnswer> => {
-    const args = callArgs.get(r.id) ?? {}
+    // cerrado por omisión: sin los argumentos de la llamada (o con argumentos que no son los esperados) se niega
+    const args = callArgs.get(r.id)
     let answer: PermissionAnswer = "deny"
-    if (r.tool === "edit_file" || r.tool === "write_file") {
-      const p = typeof args.path === "string" ? resolve(dir, args.path) : ""
-      if (p && isInside(p, dir) && !p.includes("/.git/")) answer = "once"
+    if (args === undefined) {
+      log(`PERMISSION ${r.tool}: unknown call args for ${r.id}, denying`)
+    } else if (r.tool === "edit_file" || r.tool === "write_file") {
+      if (typeof args.path === "string" && args.path !== "") {
+        const p = resolve(dir, args.path)
+        if (isInside(p, dir) && !p.includes("/.git/")) answer = "once"
+      }
     } else if (r.tool === "bash") {
-      const cmd = typeof args.command === "string" ? args.command : ""
-      const cwd = typeof args.cwd === "string" ? resolve(dir, args.cwd) : dir
-      const leaves = /(^|[\s='"])(\/|~|\.\.)/.test(cmd) || /\b(sudo|curl|wget|ssh|rm\s+-rf)\b/.test(cmd)
-      if (isInside(cwd, dir) && !leaves) answer = "once"
+      if (typeof args.command === "string" && args.command !== "" && (args.cwd === undefined || typeof args.cwd === "string")) {
+        const cwd = typeof args.cwd === "string" ? resolve(dir, args.cwd) : dir
+        const leaves = /(^|[\s='"])(\/|~|\.\.)/.test(args.command) || /\b(sudo|curl|wget|ssh|rm\s+-rf)\b/.test(args.command)
+        if (isInside(cwd, dir) && !leaves) answer = "once"
+      }
     }
     metrics.permissionAsks.push({ tool: r.tool, summary: r.summary, answer })
     log(`PERMISSION ${r.tool} (${r.summary}) rule=${r.rule} -> ${answer}`)
@@ -366,7 +420,14 @@ async function main() {
       metrics.errors.push(`turn "${prompt}" took more than ${turnMin} min: interrupted`)
       log("WATCHDOG: interrupting")
       agent.interrupt()
+      // si el Esc no destraba el turno en 2 minutos: se cierra todo (motor y temporal) y se sale con error
+      hardStop = setTimeout(() => {
+        log("WATCHDOG: the interrupt did not end the turn; cleaning up and exiting")
+        writeFileSync(join(OUT, "metrics.json"), JSON.stringify(metrics, null, 1))
+        void cleanup().finally(() => process.exit(1))
+      }, 120_000)
     }, turnMin * 60_000)
+    let hardStop: ReturnType<typeof setTimeout> | undefined
     try {
       turn.reason = await agent.send(prompt)
     } catch (e) {
@@ -374,6 +435,7 @@ async function main() {
       metrics.errors.push(turn.reason)
     } finally {
       clearTimeout(watchdog)
+      if (hardStop) clearTimeout(hardStop)
     }
     turn.ms = Math.round(performance.now() - ts)
     turn.posAfter = engine.pos
@@ -397,18 +459,27 @@ async function main() {
   block(`final tests (exit ${metrics.finalTests.code})`, metrics.finalTests.out)
   block("final git diff", metrics.finalDiff)
   writeFileSync(join(OUT, "messages.json"), JSON.stringify(agent.messages, null, 1))
-  await engine.quit()
+  await cleanup() // QUIT (con kill si no obedece) y borrar el temporal
   const left = enginesWith(config.modelPath)
   if (left.length) metrics.errors.push(`engine still running after QUIT: ${left.join(", ")}`)
   log("engine quit; engines left with this model:", left.length)
   writeFileSync(join(OUT, "metrics.json"), JSON.stringify(metrics, null, 1))
-  rmSync(dir, { recursive: true, force: true })
   log("done")
 }
 
-main().catch((e) => {
-  log("FATAL", e instanceof Error ? (e.stack ?? e.message) : String(e))
-  metrics.errors.push(String(e))
-  writeFileSync(join(OUT, "metrics.json"), JSON.stringify(metrics, null, 1))
-  process.exit(1)
-})
+main()
+  .catch(async (e) => {
+    log("FATAL", e instanceof Error ? (e.stack ?? e.message) : String(e))
+    metrics.errors.push(String(e))
+    process.exitCode = 1
+  })
+  .finally(async () => {
+    // siempre: cerrar el motor y borrar el temporal, también si main() falló a medias
+    await cleanup()
+    try {
+      writeFileSync(join(OUT, "metrics.json"), JSON.stringify(metrics, null, 1))
+    } catch {
+      // sin disco de salida: ya se registró en el log
+    }
+    process.exit(process.exitCode ?? 0)
+  })

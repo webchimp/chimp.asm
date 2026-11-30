@@ -32,14 +32,19 @@ const BIN = join(REPO_ROOT, "build", "asm-moe")
 const MODEL = process.env.CHIMP_SYNTH_ASMBIN ?? ""
 const QMODEL = process.env.CHIMP_SYNTH_QWEN_ASMBIN ?? ""
 
+/** Se evalúa una sola vez (abajo). Primero la variable del modelo: sin ella no se lanza el motor para nada. */
 function serveAvailable(): boolean {
-  if (!existsSync(BIN)) return false
-  const p = Bun.spawnSync([BIN], { stdout: "pipe", stderr: "pipe" })
-  return (p.stdout.toString() + p.stderr.toString()).includes("--serve")
+  if (MODEL === "" || !existsSync(MODEL) || !existsSync(BIN)) return false
+  try {
+    const p = Bun.spawnSync([BIN], { stdout: "pipe", stderr: "pipe" })
+    return (p.stdout.toString() + p.stderr.toString()).includes("--serve")
+  } catch {
+    return false
+  }
 }
 
 const serve = serveAvailable()
-const ready = serve && MODEL !== "" && existsSync(MODEL)
+const ready = serve
 const readyQ = ready && QMODEL !== "" && existsSync(QMODEL)
 if (!ready) console.warn(`real-engine.test.ts: skipped (--serve available: ${serve}, CHIMP_SYNTH_ASMBIN=${MODEL || "unset"})`)
 else if (!readyQ) console.warn(`real-engine.test.ts: Qwen3-specials part skipped (CHIMP_SYNTH_QWEN_ASMBIN=${QMODEL || "unset"})`)
@@ -165,18 +170,32 @@ async function expectCacheIsTemplate(agent: Agent, reg: ToolRegistry, checker: E
   expect(ids.length).toBe(at)
   expect(ids.includes(0)).toBe(false)
   for (const [i, k] of agent.kvStart.entries()) if (k !== undefined) expect([i, k <= at]).toEqual([i, true])
-  const probe = `${special("<|im_start|>", wire)}user\nfingerprint probe\n${special("<|im_end|>", wire)}\n${special("<|im_start|>", wire)}assistant\n`
-  const p = { max: 8, temp: 0, topP: 1, seed: 1, stop: [] }
-  // el MFEED y el GEN del prototipo: sin los ganchos de las pruebas
-  await EngineClient.prototype.mfeed.call(c, probe)
-  const a = await EngineClient.prototype.gen.call(c, p)
-  await EngineClient.prototype.trunc.call(c, at)
+  // tres continuaciones de sondeo distintas sobre la misma caché (cada una se deshace con TRUNC de vuelta a `at`):
+  // el GEN greedy (hasta 32 ids por continuación, >= 32 en total: el modelo al azar a veces suelta un EOS pronto)
+  // depende de todo lo que hay en la caché, así que "caché == plantilla" tiene que sostenerse con varias lecturas
+  const ask = (q: string) => `${special("<|im_start|>", wire)}user\n${q}\n${special("<|im_end|>", wire)}\n${special("<|im_start|>", wire)}assistant\n`
+  const probes = [ask("fingerprint probe"), ask("second probe: what is the capital of Peru?"), ask("third, a different one: list three colors")]
+  const p = { max: 32, temp: 0, topP: 1, seed: 1, stop: [] }
+  // el MFEED, el GEN y el TRUNC del prototipo: sin los ganchos de las pruebas
+  const fingerprint = async (e: EngineClient) => {
+    const out: number[][] = []
+    for (const pr of probes) {
+      await EngineClient.prototype.mfeed.call(e, pr)
+      const g = await EngineClient.prototype.gen.call(e, p)
+      expect(g.ids.length).toBeGreaterThanOrEqual(1) // un EOS inmediato también es una respuesta, pero la suma tiene que alcanzar
+      out.push(g.ids)
+      await EngineClient.prototype.trunc.call(e, at)
+    }
+    expect(out.reduce((n, x) => n + x.length, 0)).toBeGreaterThanOrEqual(32)
+    return out
+  }
+  const a = await fingerprint(c)
+  expect(c.pos).toBe(at)
   await checker.reset()
   await checker.mfeed(text)
   expect(checker.pos).toBe(at)
-  await checker.mfeed(probe)
-  const b = await checker.gen(p)
-  expect(b.ids).toEqual(a.ids)
+  const b = await fingerprint(checker)
+  expect(b).toEqual(a)
   expect(c.pos).toBe(at)
 }
 
@@ -250,7 +269,36 @@ const recordPayloads = (c: EngineClient, rig: Rig) =>
     return orig(t)
   })
 
-/** Un Esc de verdad (SIGINT) unos ms después de mandar el MFEED cuya carga llana cumple `when` (una vez). */
+/**
+ * Un MFEED largo: con el modelo sintético el prefill cuesta más que lineal (~0.9 s con 3000 tokens, ~4 s con 6000),
+ * así que esto tarda bastante más que el retraso del primer SIGINT (INT_DELAY_MS) y el Esc cae a media pasada.
+ */
+const LONG_FEED = "lorem ipsum dolor sit amet ".repeat(220)
+/** Retraso del primer SIGINT: la carga ya se leyó entera y el motor limpió su bandera; interrumpe las pasadas. */
+const INT_DELAY_MS = 300
+
+/**
+ * Como el cliente y `answer_interrupting` de tests/tools/test_serve.py: tras `delayMs` manda `send()` (un SIGINT) y lo
+ * repite cada 25 ms hasta que `done` se resuelve o rechaza (un solo SIGINT puede perderse si llega antes de que el
+ * motor limpie su bandera). Devuelve cuánto tardó `done`.
+ */
+async function interruptingUntil<T>(done: Promise<T>, send: () => void, delayMs = INT_DELAY_MS): Promise<{ result: PromiseSettledResult<T>; ms: number }> {
+  const t0 = performance.now()
+  let timer: ReturnType<typeof setInterval> | undefined
+  const start = setTimeout(() => {
+    send()
+    timer = setInterval(send, 25)
+  }, delayMs)
+  try {
+    const [result] = await Promise.allSettled([done])
+    return { result, ms: performance.now() - t0 }
+  } finally {
+    clearTimeout(start)
+    if (timer) clearInterval(timer)
+  }
+}
+
+/** Un Esc de verdad (SIGINT, repetido cada 25 ms) a partir de INT_DELAY_MS después de mandar el MFEED cuya carga llana cumple `when` (una vez). */
 function escDuringFeed(c: EngineClient, agent: Agent, when: (plain: string) => boolean) {
   const seen: string[] = []
   let armed = true
@@ -258,11 +306,11 @@ function escDuringFeed(c: EngineClient, agent: Agent, when: (plain: string) => b
     const p = orig(t)
     if (armed && when(t.replaceAll(MARK, ""))) {
       armed = false
-      setTimeout(() => agent.interrupt(), 3)
-      p.then(
-        (r) => seen.push(`FED ${r.tokens}`),
-        (e) => seen.push(e instanceof EngineError ? `ERR ${e.code}` : String(e)),
-      )
+      void interruptingUntil(p, () => agent.interrupt()).then(({ result, ms }) => {
+        // el Esc llegó con el MFEED todavía en marcha: terminó por ERR INT, no por haber acabado antes
+        if (result.status === "fulfilled") seen.push(`FED ${result.value.tokens} after ${ms.toFixed(0)} ms`)
+        else seen.push(result.reason instanceof EngineError ? `ERR ${result.reason.code}` : String(result.reason))
+      })
     }
     return p
   })
@@ -350,11 +398,13 @@ describe.skipIf(!ready)("real engine, synthetic model", () => {
     if (r.reason === "int") expect(r.tokens).toBeGreaterThanOrEqual(2)
     expect(c.pos).toBe(before + r.tokens)
     const at = c.pos
-    const p = c.mfeed(`${MARK}<|im_start|>user\n${"lorem ipsum dolor sit amet ".repeat(150)}${MARK}<|im_end|>\n`)
-    setTimeout(() => c.interrupt(), 3)
-    const e = await p.catch((x) => x)
+    const p = c.mfeed(`${MARK}<|im_start|>user\n${LONG_FEED}${MARK}<|im_end|>\n`)
+    const { result, ms } = await interruptingUntil(p, () => c.interrupt())
+    expect(result.status).toBe("rejected")
+    const e = (result as PromiseRejectedResult).reason
     expect(e).toBeInstanceOf(EngineError)
     expect((e as EngineError).code).toBe("INT")
+    expect(ms).toBeGreaterThanOrEqual(INT_DELAY_MS)
     expect(c.pos).toBe(at)
     expect(Number((await c.info()).pos)).toBe(at)
   })
@@ -458,7 +508,7 @@ describe.skipIf(!ready)("real engine, synthetic model", () => {
     expect(await rig.agent.send("hi")).toBe("done")
     await expectCacheIsTemplate(rig.agent, rig.reg, checker)
     const before = { msgs: structuredClone(rig.agent.messages), kv: [...rig.agent.kvStart] }
-    const long = "LONG-QUESTION " + "lorem ipsum dolor sit amet ".repeat(150)
+    const long = "LONG-QUESTION " + LONG_FEED
     const esc = escDuringFeed(c, rig.agent, (t) => t.includes("LONG-QUESTION"))
     const off = rig.events.length
     let end: string
