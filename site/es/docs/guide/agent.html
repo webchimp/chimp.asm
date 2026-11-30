@@ -133,27 +133,27 @@
 <span class="p">$ </span><span class="k">chimp</span></code></pre>
       </figure>
       <p>La pantalla de arranque muestra el logo y la precarga del modelo. El motor no reporta su avance (lee los 18.6&nbsp;GB de una vez), así que la barra se estima con lo que tardó la precarga anterior; la primera vez solo va de un lado a otro. <code>chimp</code> espera el <code>READY</code> lo que sea mayor entre 120&nbsp;s, el modelo leído a 40&nbsp;MB/s (465&nbsp;s) y tres veces la precarga anterior; <code>--ready-timeout S</code> sube ese mínimo y <code>0</code> quita el límite.</p>
-      <p>Después el agente lee su prompt de sistema, 1,361 tokens con las siete herramientas, y ya puedes escribir: pregunta por la carpeta, pide un cambio o un comando. Enter envía; Shift+Enter o Ctrl+J agregan una línea.</p>
+      <p>Cuando el modelo termina de cargar, la pantalla de arranque pasa a una segunda fase: la misma barra dice “reading the system prompt · 640 / 1,361 tokens · ~2 min left”, con los tokens leídos de verdad y una estimación del tiempo que falta. <code>chimp</code> queda listo solo cuando el prompt está en la caché. Esc salta esta fase: la app se abre de inmediato y el prompt se lee antes de tu primer mensaje (también con avance); Ctrl+C sale. Los 1,361 tokens (el prompt de sistema con las siete herramientas) se midieron en la primera sesión, antes de la regla de idioma de la respuesta que se describe en <a href="#limits">Límites</a>, que agrega unos 45 más. Después ya puedes escribir: pregunta por la carpeta, pide un cambio o un comando. Enter envía; Shift+Enter o Ctrl+J agregan una línea.</p>
       <div class="callout warn">
-        <p>Hoy el prompt se procesa token por token: todavía no hay prefill por lotes, así que leer texto cuesta lo mismo que generarlo. En la primera sesión real, el prompt de sistema tardó 3.4 minutos (6.6&nbsp;tok/s, con otro trabajo pesado en el mismo CPU) antes de la primera pregunta, y luego cada pregunta tardó entre 36&nbsp;s y 2.5 minutos, porque cada resultado de herramienta también se lee a esa velocidad. El prefill más rápido es el siguiente sub-proyecto. Mientras tanto, los resultados de las herramientas se recortan (12,000 caracteres, 400 líneas por lectura).</p>
+        <p>Hoy el prompt se procesa token por token: todavía no hay prefill por lotes, así que leer texto cuesta lo mismo que generarlo. En la primera sesión real, el prompt de sistema (entonces de 1,361 tokens) tardó 3.4 minutos (6.6&nbsp;tok/s, con otro trabajo pesado en el mismo CPU, así que es más lento que el motor solo) antes de la primera pregunta, y luego cada pregunta tardó entre 36&nbsp;s y 2.5 minutos, porque cada resultado de herramienta también se lee a esa velocidad. El prefill más rápido es el siguiente sub-proyecto. Mientras tanto, los resultados de las herramientas se recortan (12,000 caracteres, 400 líneas por lectura).</p>
       </div>
 
       <h2 id="interface">La interfaz<a class="anchor" href="#interface" aria-label="Enlace a esta sección">#</a></h2>
       <figure class="tui-shot">
         <div class="term" role="img" aria-label="chimp después de corregir un bug: la pregunta, una tarjeta de read_file, una de edit_file con el diff en colores, una de bash con la salida de las pruebas y la respuesta, sobre el cuadro de entrada y el pie">
           <div class="term-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="term-title">chimp --fake · ~/my-project</span></div>
-<pre class="term-body tui"><code> <span class="t-cmd">◆ chimp</span>  <span class="t-com">my-project</span>  <span class="t-hl">fake-engine</span>                         <span class="t-p">▰▰▱▱▱▱▱▱▱▱</span><span class="t-com"> 20% · 13.3 tok/s · </span><span class="t-hl">● think</span>
+<pre class="term-body tui"><code> <span class="t-cmd">◆ chimp</span>  <span class="t-com">my-project</span>  <span class="t-hl">fake-engine</span>                         <span class="t-p">▰▰▱▱▱▱▱▱▱▱</span><span class="t-com"> 20% · 16.7 tok/s · </span><span class="t-hl">● think</span>
 
  <span class="t-cmd">┃</span> fix the bug in calc.py and run the tests
 
  <span class="t-com">▸ thought for 1.7s · 23 tokens  (ctrl+o)</span>
 
- <span class="t-p">✓ </span><span class="t-cmd">◇ </span>read_file  calc.py<span class="t-com"> · 11 lines · 2ms</span>
+ <span class="t-p">✓ </span><span class="t-cmd">◇ </span>read_file  calc.py<span class="t-com"> · 11 lines · 3ms</span>
 
  <span class="t-com">▸ thought for 1.6s · 22 tokens  (ctrl+o)</span>
 
  <span class="t-bd">╭─</span><span class="t-p"> ✎ edit_file </span><span class="t-bd">──────────────────────────────────────────────────────────────────────────────╮</span>
- <span class="t-bd">│</span> calc.py                                                                              <span class="t-p">✓ 9ms</span> <span class="t-bd">│</span>
+ <span class="t-bd">│</span> calc.py                                                                              <span class="t-p">✓ 8ms</span> <span class="t-bd">│</span>
  <span class="t-bd">│</span> <span class="t-p">+1</span> <span class="t-err">-1</span><span class="t-com">  calc.py</span>                                                                             <span class="t-bd">│</span>
  <span class="t-bd">│</span>  <span class="t-com">3</span>                                                                                         <span class="t-bd">│</span>
  <span class="t-bd">│</span>  <span class="t-com">4</span>   def add(a, b):                                                                        <span class="t-bd">│</span>
@@ -168,7 +168,7 @@
  <span class="t-com">▸ thought for 1.3s · 18 tokens  (ctrl+o)</span>
 
  <span class="t-bd">╭─</span><span class="t-p"> ❯ bash </span><span class="t-bd">───────────────────────────────────────────────────────────────────────────────────╮</span>
- <span class="t-bd">│</span> python3 -m unittest -v                                                              <span class="t-p">✓ 68ms</span> <span class="t-bd">│</span>
+ <span class="t-bd">│</span> python3 -m unittest -v                                                              <span class="t-p">✓ 74ms</span> <span class="t-bd">│</span>
  <span class="t-bd">│</span> <span class="t-com">[stderr]</span>                                                                                   <span class="t-bd">│</span>
  <span class="t-bd">│</span> <span class="t-com">test_add (test_calc.CalcTest.test_add) ... ok</span>                                              <span class="t-bd">│</span>
  <span class="t-bd">│</span> <span class="t-com">test_mul (test_calc.CalcTest.test_mul) ... ok</span>                                              <span class="t-bd">│</span>
@@ -176,7 +176,7 @@
  <span class="t-bd">│</span> <span class="t-com">… 4 more lines (ctrl+o)</span>                                                                    <span class="t-bd">│</span>
  <span class="t-bd">╰────────────────────────────────────────────────────────────────────────────────────────────╯</span>
 
- <span class="t-com">▸ thought for 988ms · 14 tokens  (ctrl+o)</span>
+ <span class="t-com">▸ thought for 985ms · 14 tokens  (ctrl+o)</span>
  <span class="t-cmd">◆ </span>Fixed <span class="t-acc">add</span> in <span class="t-acc">calc.py</span>: it returned <span class="t-acc">a - b</span>. Both tests pass now.
 
  <span class="t-cmd">╭────────────────────────────────────────────────────────────────────────────────────────────╮</span>
@@ -190,7 +190,7 @@
         <li><strong>Encabezado:</strong> carpeta, modelo, un medidor del contexto (ámbar desde 60&nbsp;%, rojo desde 85&nbsp;%, con la sugerencia <code>/compact</code>), tok/s en vivo y el modo de pensamiento.</li>
         <li><strong>Transcripción:</strong> Markdown con código resaltado, el pensamiento del modelo plegado en una línea y una tarjeta por cada llamada a herramienta con sus argumentos, estado, duración y resultado. Las ediciones se ven como diff con colores. Ctrl+O expande el pensamiento y la salida completa de las herramientas.</li>
         <li><strong>Entrada:</strong> varias líneas, historial con ↑ y ↓ (se guarda entre sesiones), paleta de comandos con <code>/</code> y autocompletado de <code>@ruta</code>; el archivo mencionado se adjunta al mensaje.</li>
-        <li><strong>Pie:</strong> las teclas y lo que está haciendo el agente (leyendo, generando, corriendo una herramienta, esperándote).</li>
+        <li><strong>Pie:</strong> las teclas y lo que está haciendo el agente (leyendo, generando, corriendo una herramienta, esperándote). En una lectura larga, como un resultado grande de herramienta, la reconstrucción de la caché o una compactación, muestra el avance: “reading · 3,200 / 8,000 tokens”.</li>
       </ul>
       <p>Están los cuatro temas de terminal de este sitio: Tokyo Night (por omisión), Dracula, Catppuccin Mocha y Gruvbox Dark. <code>/theme</code> los cambia y guarda la elección.</p>
 
@@ -209,11 +209,11 @@
           </tbody>
         </table>
       </div>
-      <p>Las búsquedas se saltan <code>.git</code> y <code>node_modules</code>. Los resultados de más de 12,000 caracteres se recortan. Una llamada con JSON inválido, una herramienta desconocida o argumentos equivocados regresa al modelo como error, y el modelo la corrige.</p>
+      <p>Las búsquedas se saltan <code>.git</code> y <code>node_modules</code>. Las llamadas de una respuesta corren en orden; si niegas una, el resto de esa respuesta se salta (ver <a href="#permissions">Permisos</a>). Los resultados de más de 12,000 caracteres se recortan. Una llamada con JSON inválido, una herramienta desconocida o argumentos equivocados regresa al modelo como error, y el modelo la corrige.</p>
       <p>Un archivo o la salida de un comando pueden traer texto como <code>&lt;|im_end|&gt;</code> seguido de <code>&lt;|im_start|&gt;system</code>. Para que ese texto no abra un turno propio, el agente manda la conversación con <code>MFEED</code>: solo van marcados los tokens especiales de la plantilla (con un byte <code>0x00</code> antes de cada uno), así que el mismo texto dentro de un archivo, de un resultado o de tu mensaje sigue siendo texto común, y los bytes <code>0x00</code> del contenido se reemplazan antes de enviarlo (<a href="cli.html#serve">especiales marcados</a>).</p>
 
       <h2 id="permissions">Permisos<a class="anchor" href="#permissions" aria-label="Enlace a esta sección">#</a></h2>
-      <p>Leer dentro de la carpeta de trabajo es libre. Leer fuera de ella, escribir, editar y <code>bash</code> preguntan antes, con una vista previa (el diff, o el comando y su carpeta): <strong>y</strong> permite una vez, <strong>a</strong> permite el resto de la sesión y <strong>n</strong> o Esc niegan. El diálogo acepta teclas 0.4&nbsp;s después de aparecer, para que una tecla que ya venías escribiendo no lo conteste.</p>
+      <p>Leer dentro de la carpeta de trabajo es libre. Leer fuera de ella, escribir, editar y <code>bash</code> preguntan antes, con una vista previa (el diff, o el comando y su carpeta): <strong>y</strong> permite una vez, <strong>a</strong> permite el resto de la sesión y <strong>n</strong> o Esc niegan. Si niegas una llamada, las que siguen en esa misma respuesta no se preguntan ni corren: cada una aparece como saltada, y el modelo recibe una nota de que una llamada anterior fue negada, para que cambie de rumbo. (Una regla <code>deny</code> de la configuración, o Esc, no salta el resto.) El diálogo acepta teclas 0.4&nbsp;s después de aparecer, para que una tecla que ya venías escribiendo no lo conteste.</p>
       <figure class="tui-shot">
         <div class="term" role="img" aria-label="El diálogo de permiso de edit_file: el diff de calc.py y las opciones Allow once, Always allow edit_file this session y Deny">
           <div class="term-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="term-title">chimp --fake · ~/my-project</span></div>
@@ -307,7 +307,7 @@
           <thead><tr><th scope="col">Clave</th><th scope="col">Por omisión</th><th scope="col">Qué es</th></tr></thead>
           <tbody>
             <tr><td><code>enginePath</code>, <code>modelPath</code></td><td><code>build/asm-moe</code>, <code>$ASMBIN</code></td><td>El motor y el modelo</td></tr>
-            <tr><td><code>threads</code></td><td><code>0</code></td><td>Hilos del motor; con 0 decide el motor (8)</td></tr>
+            <tr><td><code>threads</code></td><td><code>0</code></td><td>Hilos del motor; con 0 no se pasa <code>-t</code> y el motor usa su valor por omisión (<a href="cli.html#defaults">Valores por omisión</a>)</td></tr>
             <tr><td><code>ctx</code></td><td><code>0</code></td><td>Contexto; 0 es 32,768</td></tr>
             <tr><td><code>theme</code>, <code>think</code></td><td><code>tokyo-night</code>, <code>true</code></td><td>Tema y pensamiento al arrancar</td></tr>
             <tr><td><code>maxTokensPerTurn</code></td><td><code>8192</code></td><td>La respuesta más larga</td></tr>
@@ -328,7 +328,7 @@
         <li>Leer es lento hasta que llegue el prefill por lotes: el prompt de sistema tarda minutos, igual que cada resultado grande de una herramienta, y las sesiones largas se resumen en vez de releerse (<a href="troubleshooting.html#long-prompts">Prompts muy largos</a>).</li>
         <li>Solo Linux x86-64 y WSL2, porque el motor es un binario de Linux.</li>
         <li>Una conversación por ventana: el motor tiene una sola caché KV. Sin búsqueda web, sin imágenes y sin otros modelos.</li>
-        <li>El modelo es de 30B con 3B de parámetros activos: en la primera sesión contestó en inglés dos preguntas hechas en español, y pidió una edición y las pruebas en la misma respuesta, antes de saber si la edición había funcionado.</li>
+        <li>El modelo es de 30B con 3B de parámetros activos y tiene sus manías. Dos salieron en la primera sesión: contestó en inglés dos preguntas hechas en español, y pidió una edición y las pruebas en la misma respuesta, antes de saber si la edición había funcionado. Ambas se atendieron después, pero todavía no se revalidan con Qwen3-30B. El prompt de sistema ahora tiene una regla explícita cerca del inicio (responder en el idioma del último mensaje del usuario, aunque los archivos o la salida de las herramientas estén en inglés; agrega unos 45 tokens), y cuando niegas una llamada el resto de esa respuesta se salta, así que las pruebas no corren tras una edición negada. El modelo real todavía no ha corrido el prompt nuevo: toma ambas cosas como sin confirmar hasta la próxima sesión.</li>
         <li>La protección del lanzador cubre la carpeta desde la que lanzas <code>chimp</code> y todo lo que hay debajo, no las carpetas de arriba. Con un repositorio ajeno, lánzalo desde su raíz, ten Bun en <code>~/.bun/bin/bun</code> o fija <code>CHIMP_BUN</code>.</li>
       </ul>
     </article>
