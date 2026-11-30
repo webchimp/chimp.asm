@@ -12,17 +12,17 @@ export interface PromptEnv {
 export const LANGUAGE_RULE =
   "IMPORTANT: Always reply in the same language as the user's latest message (a message in Spanish gets a reply in Spanish), even when files, tool outputs or code are in English."
 
-export function systemPrompt(e: PromptEnv): string {
+/** El prompt de sistema: estático (igual en todo proyecto y día, sin datos de la sesión), así el preámbulo
+ * (sistema + herramientas) es el mismo prefijo de la caché siempre. Los datos del entorno van en la nota de
+ * entorno del primer mensaje del usuario (envNote). */
+export function systemPrompt(): string {
   return [
     "You are chimp, a coding agent that runs fully locally (Qwen3-30B-A3B on the chimp.asm engine) in the user's terminal.",
     "You help with software engineering tasks: reading and changing code, searching repositories, running commands and explaining the results.",
     LANGUAGE_RULE,
     "",
     "# Environment",
-    `- Working directory: ${e.cwd}`,
-    `- Platform: ${e.platform}`,
-    `- Date: ${e.date}`,
-    `- Git repository: ${e.gitRepo ? "yes" : "no"}`,
+    "- The first user message of the conversation starts with an <environment> block: the working directory, the platform, the date and whether the directory is a git repository. Use it for paths and dates.",
     "",
     "# Rules",
     "- Inspect files with the tools before answering questions about them; never invent file contents.",
@@ -55,3 +55,23 @@ export const CONTINUE_TASK = "\n\nContinue the task."
 export const PENDING_RESULTS_HEADER = "\n\nResults of the tool calls you made just before the compaction:\n\n"
 
 export const PENDING_RESULTS_SEPARATOR = "\n\n---\n\n"
+
+/** La nota de entorno: va al inicio del primer mensaje del usuario de cada conversación (contenido común, sin
+ * marcadores). Así el prompt de sistema es igual en todo proyecto y día y una sola entrada de la caché de prefijo
+ * sirve para todos. El directorio va en JSON: ningún salto de línea suyo puede imitar el cierre. */
+export const ENV_OPEN = "<environment>\n"
+export const ENV_CLOSE = "</environment>\n\n"
+
+export function envNote(e: PromptEnv): string {
+  return `${ENV_OPEN}Working directory: ${JSON.stringify(e.cwd)}\nPlatform: ${e.platform}\nDate: ${e.date}\nGit repository: ${e.gitRepo ? "yes" : "no"}\n${ENV_CLOSE}`
+}
+
+export function hasEnvNote(content: string): boolean {
+  return content.startsWith(ENV_OPEN) && content.includes(ENV_CLOSE)
+}
+
+/** El mensaje sin la nota de entorno (para mostrarlo, titular la sesión o resumir). */
+export function stripEnvNote(content: string): string {
+  if (!hasEnvNote(content)) return content
+  return content.slice(content.indexOf(ENV_CLOSE) + ENV_CLOSE.length)
+}

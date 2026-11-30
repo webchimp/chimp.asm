@@ -1,4 +1,5 @@
 // Convertir una conversación guardada en elementos de la transcripción (para /resume).
+import { stripEnvNote } from "../agent/prompt"
 import type { Msg } from "../agent/template"
 import { ALL_TOOLS } from "../tools/registry"
 import type { Item, ToolStatus } from "../ui/state"
@@ -41,7 +42,7 @@ export function itemsFromMessages(msgs: Msg[]): Item[] {
   for (const m of msgs) {
     if (m.role === "system") continue
     if (m.role === "user") {
-      items.push({ kind: "user", id: `h${++n}`, text: m.content })
+      items.push({ kind: "user", id: `h${++n}`, text: stripEnvNote(m.content) })
     } else if (m.role === "assistant") {
       items.push({
         kind: "assistant",

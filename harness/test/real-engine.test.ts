@@ -16,7 +16,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { Agent, LOST_BY_ESC, splitForFeed } from "../src/agent/agent"
 import type { AgentEvent, PermissionRequest } from "../src/agent/events"
-import { SUMMARY_ACK, SUMMARY_HEADER, systemPrompt } from "../src/agent/prompt"
+import { SUMMARY_ACK, SUMMARY_HEADER, envNote, systemPrompt } from "../src/agent/prompt"
 import { MARK, marksValid, renderAssistant, renderChunks, renderConversation, special, SPECIAL_TEXTS, type Msg } from "../src/agent/template"
 import { defaultConfig, REPO_ROOT, type ChimpConfig } from "../src/config"
 import { EngineClient, EngineError, type GenResult, type GenToken } from "../src/engine/client"
@@ -222,7 +222,7 @@ interface Rig {
 /** Un agente sobre `c` (init() hace RESET) en un directorio temporal; registra cada carga de MFEED. */
 async function newAgent(
   c: EngineClient,
-  o: { tools?: Tool[]; config?: Partial<ChimpConfig>; system?: string; answer?: PermissionAnswer; files?: Record<string, string>; feedPieceBytes?: number } = {},
+  o: { tools?: Tool[]; config?: Partial<ChimpConfig>; system?: string; envNote?: string; answer?: PermissionAnswer; files?: Record<string, string>; feedPieceBytes?: number } = {},
 ): Promise<Rig> {
   const dir = tempDir("chimp-real-")
   for (const [name, text] of Object.entries(o.files ?? { "README.md": "# demo\nhello\n" })) writeFileSync(join(dir, name), text)
@@ -238,6 +238,7 @@ async function newAgent(
     config,
     cwd: dir,
     system: o.system ?? "You are chimp.",
+    ...(o.envNote !== undefined ? { envNote: o.envNote } : {}),
     ask: async (r) => {
       asks.push(r)
       return o.answer ?? "once"
@@ -536,7 +537,7 @@ describe.skipIf(!ready)("real engine, synthetic model", () => {
 
   test("splitForFeed pieces tokenize to the same ids as the whole text (real pre-tokenizer + BPE)", async () => {
     const sys = renderChunks(
-      [{ role: "system", content: systemPrompt({ cwd: "/tmp/p", date: "2026-11-30", platform: "linux (x64)", gitRepo: true }) }],
+      [{ role: "system", content: systemPrompt() }],
       new ToolRegistry().specs(),
       new Set(SYNTH_SPECIALS),
     )[0]!.text
@@ -568,8 +569,9 @@ describe.skipIf(!ready)("real engine, synthetic model", () => {
   })
 
   test("the system prompt is read in pieces with prefill-progress; the cache equals the template read at once", async () => {
-    const system = systemPrompt({ cwd: "/tmp/p", date: "2026-11-30", platform: "linux (x64)", gitRepo: true })
-    const rig = await newAgent(c, { tools: [readFile, listDir], system })
+    const system = systemPrompt()
+    const env = envNote({ cwd: "/tmp/p", date: "2026-11-30", platform: "linux (x64)", gitRepo: true })
+    const rig = await newAgent(c, { tools: [readFile, listDir], system, envNote: env })
     const pp = ofType(rig.events, "prefill-progress")
     expect(pp.length).toBeGreaterThan(10)
     expect(pp[0]).toMatchObject({ done: 0, total: c.pos })
@@ -577,6 +579,8 @@ describe.skipIf(!ready)("real engine, synthetic model", () => {
     await expectCacheIsTemplate(rig.agent, rig.reg, checker)
     gen.queue.push(scripted(wire, { think: "Greet.", text: "Hi." }))
     expect(await rig.agent.send("hi")).toBe("done")
+    // la nota de entorno va (como contenido llano) al inicio de la primera pregunta
+    expect(rig.agent.messages[1]).toEqual({ role: "user", content: env + "hi" })
     await expectCacheIsTemplate(rig.agent, rig.reg, checker)
   })
 

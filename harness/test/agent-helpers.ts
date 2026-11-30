@@ -87,6 +87,8 @@ export async function makeAgent(o: {
   config?: Partial<ChimpConfig>
   tools?: Tool[]
   system?: string
+  /** Nota de entorno del agente (prompt.ts envNote); por omisión ninguna. */
+  envNote?: string
   answer?: (r: PermissionRequest, signal: AbortSignal) => PermissionReply | Promise<PermissionReply>
   /** Política propia (por omisión, PermissionPolicy con la configuración y el directorio temporal). */
   policy?: (config: ChimpConfig, dir: string) => PermissionPolicy
@@ -125,6 +127,7 @@ export async function makeAgent(o: {
     config,
     cwd: dir,
     system: o.system ?? "You are chimp.",
+    envNote: o.envNote,
     ask: async (r, signal) => {
       asks.push(r)
       signals.push(signal)

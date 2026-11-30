@@ -1,6 +1,7 @@
 // Sesiones guardadas en ~/.local/share/chimp/sessions/<id>.json (spec §4.6) para /sessions y /resume.
 import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs"
 import { join } from "node:path"
+import { stripEnvNote } from "./agent/prompt"
 import type { Msg } from "./agent/template"
 
 export interface Session {
@@ -33,7 +34,7 @@ export function newSessionId(now = new Date()): string {
 
 export function titleOf(messages: Msg[]): string {
   const first = messages.find((m) => m?.role === "user" && typeof m.content === "string")
-  const t = (first?.content ?? "").replace(/\s+/g, " ").trim() || "(empty)"
+  const t = stripEnvNote(first?.content ?? "").replace(/\s+/g, " ").trim() || "(empty)"
   // por caracteres Unicode (no unidades UTF-16): no parte un par sustituto (emoji)
   const chars = Array.from(t)
   return chars.length > 60 ? chars.slice(0, 59).join("") + "…" : t

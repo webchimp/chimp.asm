@@ -34,6 +34,10 @@
 //   consistente. Solo el cierre corto de un turno ("<|im_end|>\n", las notas de llamadas omitidas) se
 //   reintenta aunque haya un Esc: el Esc ya detuvo el GEN y el turno debe quedar bien formado.
 // - Un GEN que falla (error del motor o del callback de la UI) se deshace: TRUNC al inicio del turno.
+// - El prompt de sistema es estático (el preámbulo es el mismo prefijo de la caché en todo proyecto y día); la
+//   nota de entorno (`envNote`) va al inicio del primer mensaje del usuario de cada conversación: la primera
+//   pregunta, el resumen tras compactar y el primer mensaje del usuario de una sesión restaurada que no la
+//   tenga. Es parte del contenido guardado; los eventos (`user`, `user-returned`) llevan el texto sin ella.
 import type { ChimpConfig } from "../config"
 import { EngineCrashed, EngineError, type EngineClient, type GenResult } from "../engine/client"
 import type { EndReason } from "../engine/protocol"
@@ -50,6 +54,8 @@ import {
   SUMMARY_ACK,
   SUMMARY_HEADER,
   SUMMARY_REQUEST,
+  hasEnvNote,
+  stripEnvNote,
 } from "./prompt"
 import {
   MARK,
@@ -79,6 +85,8 @@ export interface AgentOptions {
   config: ChimpConfig
   cwd: string
   system: string
+  /** Nota de entorno (prompt.ts envNote): va al inicio del primer mensaje del usuario de cada conversación. */
+  envNote?: string
   /** `signal` se aborta con interrupt() (Esc): la UI debe cerrar el diálogo; la respuesta tardía se ignora.
    * "cancelled": el diálogo se cerró sin respuesta del usuario (motor caído, chimp saliendo). */
   ask: (req: PermissionRequest, signal: AbortSignal) => Promise<PermissionReply>
@@ -466,6 +474,13 @@ export class Agent {
   }
   private systemMsg(): Msg {
     return { role: "system", content: noNul(this.o.system) }
+  }
+  private get env(): string {
+    return noNul(this.o.envNote ?? "")
+  }
+  /** El contenido de una pregunta: con la nota de entorno si la conversación todavía no tiene mensajes del usuario. */
+  private withEnvIfFirst(text: string): string {
+    return this.messages.some((m) => m.role === "user") ? text : this.env + text
   }
 
   /** Empieza una operación ocupada (send, compact, restore, init, clear): Esc la interrumpe. */
@@ -865,8 +880,8 @@ export class Agent {
     this.checkInterrupt()
     await this.stripPreviousThinking()
     this.checkInterrupt()
-    const userText = renderUser(text, this.wire)
-    const need = (await this.countTokens(userText)) + 256
+    // la nota de entorno va solo en el primer mensaje del usuario; se decide de nuevo después de una compactación
+    const need = (await this.countTokens(renderUser(this.withEnvIfFirst(text), this.wire))) + 256
     this.checkInterrupt()
     if (this.systemEnd + need > this.ctx) {
       this.notice("error", `The message is too long for the context (${need} tokens, ${this.ctx - this.systemEnd} available).`)
@@ -882,7 +897,9 @@ export class Agent {
       this.notice("error", `The message is too long for the context (${need} tokens).`)
       return "error"
     }
-    const msg: Msg = { role: "user", content: text }
+    const content = this.withEnvIfFirst(text)
+    const userText = renderUser(content, this.wire)
+    const msg: Msg = { role: "user", content }
     t.uid = this.id("u")
     t.msg = msg
     this.emit({ type: "user", id: t.uid, text })
@@ -1528,14 +1545,15 @@ export class Agent {
     if (pending) {
       const sysTokens = sysKnown ?? (await this.countTokens(renderSystem(system.content, this.o.tools.specs(), this.wire)))
       const head = SUMMARY_HEADER + summary + PENDING_RESULTS_HEADER
-      const render = (t: string[]) => renderUser(head + t.join(PENDING_RESULTS_SEPARATOR) + CONTINUE_TASK, this.wire)
+      const render = (t: string[]) => renderUser(this.env + head + t.join(PENDING_RESULTS_SEPARATOR) + CONTINUE_TASK, this.wire)
       const room = Math.floor(this.resultsLimit() - sysTokens)
       const fitted = (await this.fitTexts(pending, render, room, 0)) ?? pending.map(() => "(output dropped: it did not fit in the context)")
-      next = [system, { role: "user", content: head + fitted.join(PENDING_RESULTS_SEPARATOR) + CONTINUE_TASK }]
+      next = [system, { role: "user", content: this.env + head + fitted.join(PENDING_RESULTS_SEPARATOR) + CONTINUE_TASK }]
     } else if (opts.continueTask) {
-      next = [system, { role: "user", content: SUMMARY_HEADER + summary + CONTINUE_TASK }]
+      next = [system, { role: "user", content: this.env + SUMMARY_HEADER + summary + CONTINUE_TASK }]
     } else {
-      next = [system, { role: "user", content: SUMMARY_HEADER + summary }, { role: "assistant", content: SUMMARY_ACK, reasoning: "" }]
+      // el resumen es el primer mensaje del usuario de la conversación nueva: lleva la nota de entorno
+      next = [system, { role: "user", content: this.env + SUMMARY_HEADER + summary }, { role: "assistant", content: SUMMARY_ACK, reasoning: "" }]
     }
     this.setConversation(next)
     this.compactReplaced = true
@@ -1615,7 +1633,13 @@ export class Agent {
       const own = new Set<unknown>(this.messages)
       const list: unknown[] = Array.isArray(msgs) ? msgs : []
       const clean = list.map((m) => sanitizeMsg(m, { keepMarked: own.has(m) })).filter((m): m is Msg => m !== null)
+      // el mensaje de sistema guardado se descarta: va el de este proceso (estático desde la nota de entorno),
+      // así una sesión vieja también empieza con el preámbulo de siempre
       const body = clean[0]?.role === "system" ? clean.slice(1) : clean
+      // una sesión guardada antes de la nota de entorno la recibe en su primer mensaje del usuario (una sola vez;
+      // una nota ya guardada se conserva tal cual: es la que el modelo vio en esa conversación)
+      const first = body.findIndex((m) => m.role === "user")
+      if (this.env && first >= 0 && !hasEnvNote(body[first]!.content)) body[first] = { ...body[first]!, content: this.env + body[first]!.content } as Msg
       this.setConversation([this.systemMsg(), ...body])
       await this.rebuild()
     } catch (e) {
@@ -1632,7 +1656,7 @@ export function transcript(msgs: Msg[], maxChars: number): string {
   const lines: string[] = []
   for (const m of msgs) {
     if (m.role === "system") continue
-    if (m.role === "user") lines.push(`USER: ${m.content}`)
+    if (m.role === "user") lines.push(`USER: ${stripEnvNote(m.content)}`)
     else if (m.role === "tool") lines.push(`TOOL RESULT: ${clip(m.content, 600)}`)
     else {
       if (m.content) lines.push(`ASSISTANT: ${m.content}`)

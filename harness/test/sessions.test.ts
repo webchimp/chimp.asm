@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync, truncateSync, writeFileSync } from "node:fs"
+import { envNote } from "../src/agent/prompt"
 import { itemsFromMessages } from "../src/app/history"
 import { join } from "node:path"
 import { newSessionId, SessionStore, titleOf, type Session } from "../src/sessions"
@@ -66,6 +67,10 @@ describe("SessionStore", () => {
     expect(newSessionId(new Date("2026-11-30T12:34:56.789Z"))).toMatch(/^2026-11-30_12-34-56-[a-z0-9]{1,4}$/)
     expect(titleOf([{ role: "user", content: "  fix\nthe   bug " }])).toBe("fix the bug")
     expect(titleOf([{ role: "user", content: "x".repeat(80) }]).length).toBe(60)
+  })
+  test("titleOf ignores the environment note", () => {
+    const n = envNote({ cwd: "/p", date: "2026-11-30", platform: "linux (x64)", gitRepo: true })
+    expect(titleOf([{ role: "user", content: n + "fix the bug" }])).toBe("fix the bug")
   })
 })
 

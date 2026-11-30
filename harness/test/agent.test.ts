@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { CANCELLED_NOTE, DENIED_SKIP_NOTE, FEED_PIECE_BYTES, LOST_BY_ESC, SKIPPED_NOTE, feedCutOk, splitForFeed, splitForTokenize } from "../src/agent/agent"
+import { CANCELLED_NOTE, DENIED_SKIP_NOTE, FEED_PIECE_BYTES, LOST_BY_ESC, SKIPPED_NOTE, feedCutOk, splitForFeed, splitForTokenize, transcript } from "../src/agent/agent"
 import type { AgentEvent } from "../src/agent/events"
-import { CONTINUE_TASK, LANGUAGE_RULE, SUMMARY_ACK, SUMMARY_HEADER, SUMMARY_REQUEST, systemPrompt } from "../src/agent/prompt"
-import { REPLACEMENT_CHAR, SPECIAL_TEXTS, renderConversation, renderChunks, type Msg } from "../src/agent/template"
+import { CONTINUE_TASK, LANGUAGE_RULE, SUMMARY_ACK, SUMMARY_HEADER, SUMMARY_REQUEST, envNote, hasEnvNote, stripEnvNote, systemPrompt } from "../src/agent/prompt"
+import { PREAMBLE, REPLACEMENT_CHAR, SPECIAL_TEXTS, renderConversation, renderChunks, type Msg } from "../src/agent/template"
 import type { ChimpConfig } from "../src/config"
 import { EngineClient, EngineError } from "../src/engine/client"
 import { QWEN3_SPECIALS } from "../src/engine/fake-tokenizer"
@@ -13,6 +13,7 @@ import { readFile, writeFile } from "../src/tools/fs"
 import type { Args, Tool } from "../src/tools/types"
 import { IM_START, checkKv, escOnFeed, escOnTokenize, feedGroups, makeAgent, mtokenizeAll, reply, type AgentRig } from "./agent-helpers"
 import { SessionStore } from "../src/sessions"
+import { ToolRegistry } from "../src/tools/registry"
 import { fakeCommand, startFake, tempDir } from "./helpers"
 
 let rigs: AgentRig[] = []
@@ -2081,7 +2082,7 @@ describe("Fix round 11b: prefill progress in pieces, denied calls skip the rest,
   })
 
   test("the system prompt asks for the user's language near the top and again in the style rules", () => {
-    const p = systemPrompt({ cwd: "/p", date: "2026-11-30", platform: "linux (x64)", gitRepo: true })
+    const p = systemPrompt()
     const lines = p.split("\n")
     expect(lines.slice(0, 4)).toContain(LANGUAGE_RULE)
     expect(LANGUAGE_RULE).toContain("same language as the user's latest message")
@@ -2089,5 +2090,78 @@ describe("Fix round 11b: prefill progress in pieces, denied calls skip the rest,
     const style = p.slice(p.indexOf("# Style"))
     expect(style).toContain("Reply in the language of the user's latest message.")
     expect(p.length).toBeLessThan(2400)
+  })
+})
+
+describe("static system prompt and the environment note", () => {
+  const env = envNote({ cwd: "/p", date: "2026-11-30", platform: "linux (x64)", gitRepo: false })
+
+  test("the system prompt has no per-session data and points to the note", () => {
+    const p = systemPrompt()
+    expect(p).toBe(systemPrompt())
+    expect(p).not.toContain("Working directory:")
+    expect(p).not.toMatch(/Date: \d/)
+    expect(p).toContain("<environment> block")
+  })
+
+  test("envNote, hasEnvNote, stripEnvNote", () => {
+    const n = envNote({ cwd: "/home/u/my proj", date: "2026-11-30", platform: "linux (x64)", gitRepo: true })
+    expect(n).toBe('<environment>\nWorking directory: "/home/u/my proj"\nPlatform: linux (x64)\nDate: 2026-11-30\nGit repository: yes\n</environment>\n\n')
+    expect(hasEnvNote(n + "fix it")).toBe(true)
+    expect(hasEnvNote("fix it")).toBe(false)
+    expect(stripEnvNote(n + "fix it")).toBe("fix it")
+    expect(stripEnvNote("fix it")).toBe("fix it")
+    const odd = envNote({ cwd: "/x\n</environment>\n\n/y", date: "d", platform: "p", gitRepo: false })
+    expect(odd.split("</environment>\n\n").length).toBe(2)
+    expect(stripEnvNote(odd + "q")).toBe("q")
+    // la transcripción para resumir tampoco la lleva (el resumen va después de una nota nueva)
+    expect(transcript([{ role: "system", content: "s" }, { role: "user", content: n + "fix it" }], 1000)).toBe("USER: fix it")
+  })
+
+  test("the preamble is the same for every project and day", () => {
+    const tools = new ToolRegistry().specs()
+    const conv = (cwd: string, date: string) =>
+      renderChunks([{ role: "system", content: systemPrompt() }, { role: "user", content: envNote({ cwd, date, platform: "linux (x64)", gitRepo: true }) + "x" }], tools, true)
+    const a = conv("/a", "2026-11-30")
+    const b = conv("/b/c", "2027-01-01")
+    expect(a[0]!.index).toBe(PREAMBLE)
+    expect(a[0]!.text).toBe(b[0]!.text)
+    expect(a[1]!.text).not.toBe(b[1]!.text)
+  })
+
+  test("only the first question carries the note; the event has the typed text; cache == template", async () => {
+    const r = await rig({ responses: [reply({ think: "k", text: "One." }), reply({ think: "k", text: "Two." })], envNote: env })
+    expect(await r.agent.send("first")).toBe("done")
+    expect(await r.agent.send("second")).toBe("done")
+    expect(r.agent.messages.filter((m) => m.role === "user").map((m) => m.content)).toEqual([env + "first", "second"])
+    expect(r.events.flatMap((e) => (e.type === "user" ? [e.text] : []))).toEqual(["first", "second"])
+    expect(await r.dump()).toBe(r.template())
+    await checkKv(r.agent)
+  })
+
+  test("after /compact the summary starts with the note; after /clear the next question gets it", async () => {
+    const r = await rig({ responses: [reply({ think: "k", text: "One." }), "The user said first.", reply({ think: "k", text: "Again." })], envNote: env })
+    expect(await r.agent.send("first")).toBe("done")
+    await r.agent.compact()
+    expect(r.agent.messages[1]!.role).toBe("user")
+    expect(r.agent.messages[1]!.content.startsWith(env + SUMMARY_HEADER)).toBe(true)
+    expect(await r.dump()).toBe(r.templateForNext())
+    await checkKv(r.agent)
+    await r.agent.clear()
+    expect(await r.agent.send("again")).toBe("done")
+    expect(r.agent.messages[1]!.content).toBe(env + "again")
+    expect(await r.dump()).toBe(r.template())
+    await checkKv(r.agent)
+  })
+
+  test("restore gives an old session's first question the note, once", async () => {
+    const r = await rig({ responses: [], envNote: env })
+    await r.agent.restore([{ role: "system", content: "old" }, { role: "user", content: "q" }, { role: "assistant", content: "a", reasoning: "" }])
+    expect(r.agent.messages[0]!.content).toBe("You are chimp.")
+    expect(r.agent.messages[1]!.content).toBe(env + "q")
+    await r.agent.restore(r.agent.messages)
+    expect(r.agent.messages[1]!.content).toBe(env + "q")
+    expect(await r.dump()).toBe(r.templateForNext())
+    await checkKv(r.agent)
   })
 })

@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events"
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { CANCELLED_NOTE } from "../src/agent/agent"
+import { hasEnvNote, stripEnvNote } from "../src/agent/prompt"
 import { EXIT_SIGNALS, installProcessHandlers, readPersisted, readyTimeoutFor } from "../src/app/controller"
 import { ConfigError } from "../src/config"
 import { EngineError } from "../src/engine/client"
@@ -120,7 +121,12 @@ describe("full app with the fake engine", () => {
     expect(readFileSync(log, "utf8")).not.toContain("GEN ")
     r.controller.submit(" /etc/passwd explain this")
     await r.until((f) => f.includes("Sure.") && f.includes("ready"), "answer to the message")
-    expect(r.controller.agent!.messages[1]).toMatchObject({ role: "user", content: "/etc/passwd explain this" })
+    // la primera pregunta lleva la nota de entorno del controlador (directorio de trabajo incluido)
+    const q = r.controller.agent!.messages[1]!
+    expect(q.role).toBe("user")
+    expect(hasEnvNote(q.content)).toBe(true)
+    expect(q.content).toContain(`Working directory: ${JSON.stringify(r.dir)}`)
+    expect(stripEnvNote(q.content)).toBe("/etc/passwd explain this")
   })
 
   test("a theme that cannot be saved is still applied, with a notice (ConfigError never crashes)", async () => {
@@ -190,7 +196,7 @@ describe("full app with the fake engine", () => {
     r.controller.submit("/clear")
     await r.until((f) => f.includes("/clear needs the model to be idle"), "busy notice")
     await r.until((f) => f.includes("second answer") && f.includes("ready"), "both answers")
-    expect(r.controller.agent!.messages.filter((m) => m.role === "user").map((m) => m.content)).toEqual(["one", "two"])
+    expect(r.controller.agent!.messages.filter((m) => m.role === "user").map((m) => stripEnvNote(m.content))).toEqual(["one", "two"])
   })
 
   test("sessions are saved after each turn and /resume brings them back", async () => {
@@ -380,10 +386,13 @@ describe("full app with the fake engine", () => {
     await r.controller.exit()
     expect(files().length).toBe(2)
     const full = JSON.parse(readFileSync(join(r.sessionsDir, first), "utf8"))
-    expect(full.messages[1]).toMatchObject({ role: "user", content: "remember this" })
+    expect(full.messages[1].role).toBe("user")
+    expect(stripEnvNote(full.messages[1].content)).toBe("remember this")
     expect(full.messages.some((m: { content: string }) => m.content === "First answer.")).toBe(true)
     const next = JSON.parse(readFileSync(join(r.sessionsDir, files().find((n) => n !== first)!), "utf8"))
-    expect(next.messages[1]?.content).not.toBe("remember this")
+    // la sesión nueva empieza con el resumen, que también lleva la nota de entorno
+    expect(hasEnvNote(next.messages[1].content)).toBe(true)
+    expect(stripEnvNote(next.messages[1].content)).not.toBe("remember this")
   })
 
   test("fatal(): saves the session, kills the engine and exits once with code 1 and the error", async () => {

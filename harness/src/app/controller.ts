@@ -15,7 +15,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { basename, dirname } from "node:path"
 import { Agent } from "../agent/agent"
 import type { AgentEvent, PermissionReply, PermissionRequest } from "../agent/events"
-import { systemPrompt } from "../agent/prompt"
+import { envNote, systemPrompt } from "../agent/prompt"
 import { THEME_NAMES, type ChimpConfig, type ThemeName } from "../config"
 import { EngineClient, type EngineCrashed } from "../engine/client"
 import { PermissionPolicy, type PermissionAnswer } from "../permissions"
@@ -238,7 +238,8 @@ export class Controller implements AppActions {
       policy: this.policy,
       config: this.o.config,
       cwd: this.o.cwd,
-      system: systemPrompt({ cwd: this.o.cwd, date: new Date().toISOString().slice(0, 10), platform: `${process.platform} (${process.arch})`, gitRepo }),
+      system: systemPrompt(),
+      envNote: envNote({ cwd: this.o.cwd, date: new Date().toISOString().slice(0, 10), platform: `${process.platform} (${process.arch})`, gitRepo }),
       ask: (r, signal) => this.ask(r, signal),
       emit: (e) => this.onAgentEvent(e),
     })

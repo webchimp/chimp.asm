@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { envNote } from "../src/agent/prompt"
 import { helpText, matchCommands, parseCommand } from "../src/app/commands"
 import { itemsFromMessages } from "../src/app/history"
 import { expandMentions, FileIndex, mentionQuery, rankPaths, replaceMention } from "../src/app/mentions"
@@ -91,6 +92,11 @@ describe("history", () => {
     expect(items.map((i) => i.kind)).toEqual(["user", "assistant", "tool", "assistant"])
     expect(items[2]).toMatchObject({ name: "read_file", summary: "a.txt", status: "ok" })
     expect(new Set(items.map((i) => i.id)).size).toBe(4)
+  })
+  test("itemsFromMessages shows the question without the environment note", () => {
+    const n = envNote({ cwd: "/p", date: "2026-11-30", platform: "linux (x64)", gitRepo: true })
+    const items = itemsFromMessages([{ role: "system", content: "s" }, { role: "user", content: n + "hola" }])
+    expect(items).toMatchObject([{ kind: "user", text: "hola" }])
   })
   test("tool statuses from error text, invalid calls and bash summaries", () => {
     const items = itemsFromMessages([

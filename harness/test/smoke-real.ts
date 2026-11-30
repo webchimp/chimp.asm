@@ -13,7 +13,7 @@ import { tmpdir } from "node:os"
 import { isAbsolute, join, resolve } from "node:path"
 import { Agent } from "../src/agent/agent"
 import type { AgentEvent, PermissionRequest } from "../src/agent/events"
-import { systemPrompt } from "../src/agent/prompt"
+import { envNote, systemPrompt } from "../src/agent/prompt"
 import { engineCommand } from "../src/cli"
 import { defaultConfig } from "../src/config"
 import { EngineClient, type GenResult, type GenToken } from "../src/engine/client"
@@ -386,7 +386,8 @@ async function main() {
     policy,
     config,
     cwd: dir,
-    system: systemPrompt({ cwd: dir, date: new Date().toISOString().slice(0, 10), platform: `${process.platform} (${process.arch})`, gitRepo: true }),
+    system: systemPrompt(),
+    envNote: envNote({ cwd: dir, date: new Date().toISOString().slice(0, 10), platform: `${process.platform} (${process.arch})`, gitRepo: true }),
     ask,
     emit,
   })
