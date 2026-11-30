@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 230" role="img" aria-labelledby="pipeline-title pipeline-desc">
+  <title id="pipeline-title">How chimp.asm works in 4 steps</title>
+  <desc id="pipeline-desc">The GGUF is converted once to .asmbin v3; the engine maps it into memory, runs every token through the 48 layers choosing 8 of 128 experts and samples the next token, which goes back into the forward pass.</desc>
+  <style>
+    .dg-box { fill: #0a0a0a; stroke: #404040; stroke-width: 1; }
+    .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
+    .dg-ok-box { fill: #0a0a0a; stroke: #9ece6a; stroke-width: 1.5; }
+    .dg-amb-box { fill: #0a0a0a; stroke: #e0af68; stroke-width: 1.5; }
+    .dg-pur-box { fill: #0a0a0a; stroke: #bb9af7; stroke-width: 1.5; }
+    .dg-t { fill: #fafafa; font: 600 16px "Geist", ui-sans-serif, system-ui, sans-serif; }
+    .dg-m { fill: #a1a1a1; font: 13px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-n { fill: #a1a1a1; font: 12px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-acc { fill: #7aa2f7; }
+    .dg-ok { fill: #9ece6a; }
+    .dg-amb { fill: #e0af68; }
+    .dg-pur { fill: #bb9af7; }
+    .dg-line { stroke: #a1a1a1; stroke-width: 1.5; fill: none; }
+  </style>
+  <defs>
+    <marker id="pipeline-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#a1a1a1"/>
+    </marker>
+  </defs>
+  <rect class="dg-box" x="10" y="20" width="200" height="110" rx="10"/>
+  <text class="dg-n" x="28" y="48">01</text>
+  <text class="dg-t" x="28" y="74">Convert</text>
+  <text class="dg-m" x="28" y="98">GGUF → .asmbin v3</text>
+  <text class="dg-m" x="28" y="118">export_gguf.py</text>
+  <rect class="dg-box" x="256" y="20" width="200" height="110" rx="10"/>
+  <text class="dg-n" x="274" y="48">02</text>
+  <text class="dg-t" x="274" y="74">Map</text>
+  <text class="dg-m" x="274" y="98">mmap, 18.6 GB</text>
+  <text class="dg-m" x="274" y="118">POPULATE_READ</text>
+  <rect class="dg-acc-box" x="502" y="20" width="200" height="110" rx="10"/>
+  <text class="dg-n dg-acc" x="520" y="48">03</text>
+  <text class="dg-t" x="520" y="74">Forward</text>
+  <text class="dg-m" x="520" y="98">48 layers</text>
+  <text class="dg-m" x="520" y="118">8 of 128 experts</text>
+  <rect class="dg-box" x="748" y="20" width="200" height="110" rx="10"/>
+  <text class="dg-n" x="766" y="48">04</text>
+  <text class="dg-t" x="766" y="74">Sample</text>
+  <text class="dg-m" x="766" y="98">greedy or top-p</text>
+  <text class="dg-m" x="766" y="118">xorshift64*</text>
+  <line class="dg-line" x1="212" y1="75" x2="252" y2="75" marker-end="url(#pipeline-arrow)"/>
+  <line class="dg-line" x1="458" y1="75" x2="498" y2="75" marker-end="url(#pipeline-arrow)"/>
+  <line class="dg-line" x1="704" y1="75" x2="744" y2="75" marker-end="url(#pipeline-arrow)"/>
+  <path class="dg-line" d="M848 132 V180 H602 V136" marker-end="url(#pipeline-arrow)"/>
+  <text class="dg-m" x="725" y="205" text-anchor="middle">next token</text>
+</svg>

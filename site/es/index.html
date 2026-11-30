@@ -43,8 +43,152 @@
 </header>
 <main id="content">
   <section class="container hero" aria-labelledby="hero-title">
-    <h1 id="hero-title">Un LLM de 30B en 34 KB de ensamblador</h1>
-    <p data-stub>Esta página se escribe en la tarea de contenido de su sección.</p>
+    <div class="hero-copy">
+      <p class="eyebrow">Qwen3-30B-A3B · NASM x86-64 · MIT</p>
+      <h1 id="hero-title">Un LLM de 30B en 34 KB de ensamblador.</h1>
+      <p class="lead">Qwen3-30B-A3B, un modelo de mezcla de expertos, en NASM x86-64 puro: sin libc ni dependencias, en todos los núcleos del CPU. En la medición M4, más rápido que llama.cpp en la misma máquina: 13.09 contra 12.52 tok/s con 8 hilos.</p>
+      <div class="cmd"><pre data-copy><code><span class="p">$ </span>git clone https://github.com/webchimp/chimp.asm.git</code></pre></div>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="docs/guide/install.html">Empezar</a>
+        <a class="btn" href="docs/architecture/forward.html">Cómo funciona</a>
+      </div>
+    </div>
+    <div class="hero-term">
+      <div class="term" role="group" aria-label="Sesión real de asm-moe --chat">
+        <div class="term-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="term-title">asm-moe --chat</span></div>
+<pre class="term-body" data-typing><code><span class="ln"><span class="t-p">$ </span><span class="t-cmd" data-type>build/asm-moe -m "$ASMBIN" --chat --no-think -n 80 -t 8 --ctx 512</span></span>
+<span class="ln t-com">semilla=5558682</span>
+<span class="ln t-com">asm-moe --chat: escribe un mensaje y presiona Enter. /clear reinicia la conversación,</span>
+<span class="ln t-com">/think y /no_think activan o desactivan el pensamiento, /exit o Ctrl-D salen.</span>
+<span class="ln"><span class="t-p">&gt; </span><span data-type>¿Cuál es la capital de Francia? Responde en una frase corta.</span></span>
+<span class="ln">La capital de Francia es <span class="t-b">París</span>.</span>
+<span class="ln"><span class="t-p">&gt; </span><span data-type>¿Y la de Italia?</span></span>
+<span class="ln">La capital de Italia es <span class="t-b">Roma</span>.</span>
+<span class="ln t-acc"># M4 · tg64 · 8 hilos: 13.09 tok/s (llama.cpp b12818: 12.52)</span></code></pre>
+      </div>
+      <div class="theme-picker" role="group" aria-label="Tema de la terminal" data-theme-picker hidden>
+        <button type="button" data-term-pick="tokyo-night" aria-pressed="true">Tokyo Night</button>
+        <button type="button" data-term-pick="dracula" aria-pressed="false">Dracula</button>
+        <button type="button" data-term-pick="catppuccin-mocha" aria-pressed="false">Catppuccin Mocha</button>
+        <button type="button" data-term-pick="gruvbox-dark" aria-pressed="false">Gruvbox Dark</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="stats">
+    <div class="container">
+      <h2 id="stats">Cifras clave</h2>
+      <p class="section-lead">Todo lo que corre al inferir es ensamblador; las herramientas fuera de línea (conversor, referencia NumPy, comparación con llama.cpp y pruebas) son Python.</p>
+      <ul class="stats">
+        <li><span class="stat-value">34 KB</span><span class="stat-label">binario ELF estático <code>build/asm-moe</code> (33,960 bytes)</span></li>
+        <li><span class="stat-value">13.09</span><span class="stat-label">tok/s contra 12.52 de llama.cpp (M4, 8 hilos, tg64)</span></li>
+        <li><span class="stat-value">0</span><span class="stat-label">dependencias en tiempo de ejecución: sin libc ni libm</span></li>
+        <li><span class="stat-value">48</span><span class="stat-label">capas validadas contra una referencia NumPy (coseno mínimo 0.99999969)</span></li>
+        <li><span class="stat-value">0</span><span class="stat-label">fallas en el nivel 3 contra llama.cpp con el mismo GGUF</span></li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="benchmarks">
+    <div class="container">
+      <h2 id="benchmarks">Contra llama.cpp, en la misma máquina</h2>
+      <p class="section-lead">AMD Ryzen 7 5700G (8 núcleos / 16 hilos), WSL2 con 40 GB y 12 CPUs. Generación de 64 tokens (tg64) con los mismos hilos en los dos motores; sesión M4 del 2026-11-28, tok/s, media ± desviación estándar de 3 corridas.</p>
+      <div class="table-wrap">
+        <table class="bench-table">
+          <thead>
+            <tr><th scope="col" class="num">Hilos</th><th scope="col" class="num">llama.cpp b12818</th><th scope="col" class="num">asm-moe</th></tr>
+          </thead>
+          <tbody>
+            <tr><td class="num">4</td><td class="num">9.11 ± 2.35</td><td class="num">10.43 ± 4.47</td></tr>
+            <tr><td class="num">6</td><td class="num">12.28 ± 0.32</td><td class="num">12.70 ± 0.43</td></tr>
+            <tr><td class="num">8</td><td class="num">12.52 ± 0.20</td><td class="num"><strong>13.09 ± 0.04</strong></td></tr>
+            <tr><td class="num">12</td><td class="num">8.97 ± 0.54</td><td class="num">9.83 ± 0.25</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout">
+        <p>Con 4 y 6 hilos la diferencia queda dentro del ruido. En la sesión de M5 (<code>compare.py --bench</code>, 8 hilos, 5 corridas) la máquina estaba más cargada y quedaron prácticamente empatados: llama.cpp 11.98 ± 1.32 tok/s de media (mediana 11.48) y asm-moe 11.14 ± 0.16 (mediana 11.18). Ninguna de las dos tablas permite decir que un motor sea más rápido que el otro en general, y las configuraciones no son iguales: llama.cpp usa caché KV en f16, flash attention y repack de pesos; asm-moe, caché KV en f32 y sin prefill por lotes.</p>
+      </div>
+      <p><a class="btn" href="docs/validation/benchmarks.html">Ver todos los benchmarks</a></p>
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="how-it-works">
+    <div class="container">
+      <h2 id="how-it-works">Cómo funciona, en 4 pasos</h2>
+      <p class="section-lead">El modelo se convierte una sola vez; después, cada token pasa por las 48 capas, donde un enrutador elige 8 de los 128 expertos.</p>
+      <figure class="diagram">
+        <div class="diagram-scroll">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 230" role="img" aria-labelledby="pipeline-title pipeline-desc">
+  <title id="pipeline-title">Cómo funciona chimp.asm en 4 pasos</title>
+  <desc id="pipeline-desc">El GGUF se convierte una vez a .asmbin v3; el motor lo mapea en memoria, pasa cada token por las 48 capas eligiendo 8 de 128 expertos y muestrea el siguiente token, que vuelve a entrar al forward.</desc>
+  <style>
+    .dg-box { fill: #0a0a0a; stroke: #404040; stroke-width: 1; }
+    .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
+    .dg-ok-box { fill: #0a0a0a; stroke: #9ece6a; stroke-width: 1.5; }
+    .dg-amb-box { fill: #0a0a0a; stroke: #e0af68; stroke-width: 1.5; }
+    .dg-pur-box { fill: #0a0a0a; stroke: #bb9af7; stroke-width: 1.5; }
+    .dg-t { fill: #fafafa; font: 600 16px "Geist", ui-sans-serif, system-ui, sans-serif; }
+    .dg-m { fill: #a1a1a1; font: 13px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-n { fill: #a1a1a1; font: 12px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-acc { fill: #7aa2f7; }
+    .dg-ok { fill: #9ece6a; }
+    .dg-amb { fill: #e0af68; }
+    .dg-pur { fill: #bb9af7; }
+    .dg-line { stroke: #a1a1a1; stroke-width: 1.5; fill: none; }
+  </style>
+  <defs>
+    <marker id="pipeline-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#a1a1a1"/>
+    </marker>
+  </defs>
+  <rect class="dg-box" x="10" y="20" width="200" height="110" rx="10"/>
+  <text class="dg-n" x="28" y="48">01</text>
+  <text class="dg-t" x="28" y="74">Convertir</text>
+  <text class="dg-m" x="28" y="98">GGUF → .asmbin v3</text>
+  <text class="dg-m" x="28" y="118">export_gguf.py</text>
+  <rect class="dg-box" x="256" y="20" width="200" height="110" rx="10"/>
+  <text class="dg-n" x="274" y="48">02</text>
+  <text class="dg-t" x="274" y="74">Mapear</text>
+  <text class="dg-m" x="274" y="98">mmap, 18.6 GB</text>
+  <text class="dg-m" x="274" y="118">POPULATE_READ</text>
+  <rect class="dg-acc-box" x="502" y="20" width="200" height="110" rx="10"/>
+  <text class="dg-n dg-acc" x="520" y="48">03</text>
+  <text class="dg-t" x="520" y="74">Forward</text>
+  <text class="dg-m" x="520" y="98">48 capas</text>
+  <text class="dg-m" x="520" y="118">8 de 128 expertos</text>
+  <rect class="dg-box" x="748" y="20" width="200" height="110" rx="10"/>
+  <text class="dg-n" x="766" y="48">04</text>
+  <text class="dg-t" x="766" y="74">Muestrear</text>
+  <text class="dg-m" x="766" y="98">greedy o top-p</text>
+  <text class="dg-m" x="766" y="118">xorshift64*</text>
+  <line class="dg-line" x1="212" y1="75" x2="252" y2="75" marker-end="url(#pipeline-arrow)"/>
+  <line class="dg-line" x1="458" y1="75" x2="498" y2="75" marker-end="url(#pipeline-arrow)"/>
+  <line class="dg-line" x1="704" y1="75" x2="744" y2="75" marker-end="url(#pipeline-arrow)"/>
+  <path class="dg-line" d="M848 132 V180 H602 V136" marker-end="url(#pipeline-arrow)"/>
+  <text class="dg-m" x="725" y="205" text-anchor="middle">siguiente token</text>
+</svg>
+        </div>
+      </figure>
+      <ol class="steps">
+        <li><h3>Convertir</h3><p><code>tools/export_gguf.py</code> pasa el GGUF Q4_K_M a <code>.asmbin</code> v3: copia los bloques Q4_K, Q6_K y F32 sin modificarlos y agrega el tokenizador y una tabla de tensores alineada.</p></li>
+        <li><h3>Mapear</h3><p>El motor mapea los 18.6 GB con <code>mmap</code> de solo lectura y, ya validados los argumentos, los precarga con <code>madvise(MADV_POPULATE_READ)</code>.</p></li>
+        <li><h3>Forward</h3><p>Cada token recorre 48 capas: atención GQA (32 cabezas, 4 de K/V) y un bloque MoE con 8 de 128 expertos, en cinco trabajos por capa repartidos entre los hilos.</p></li>
+        <li><h3>Muestrear</h3><p>Greedy con temperatura 0; si no, temperatura y top-p exacto con un generador xorshift64* sembrado. La misma semilla da la misma salida con cualquier número de hilos.</p></li>
+      </ol>
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="credits">
+    <div class="container">
+      <h2 id="credits">Créditos y licencia</h2>
+      <ul class="credits">
+        <li><strong><a href="https://github.com/alesha-pro/llm.asm">alesha-pro/llm.asm</a></strong> (MIT, © 2026 Alexey Fateev): el punto de partida del fork. De ahí vienen <code>shared/</code>, la atención GQA, el diseño del pool de hilos y el formato del tokenizador del <code>.asmbin</code>.</li>
+        <li><strong><a href="https://github.com/ggml-org/llama.cpp">llama.cpp / ggml</a></strong> (MIT): los algoritmos de los kernels K-quant (<code>ggml-quants.c</code>), el formato de bloques y el pre-tokenizador <code>qwen2</code>.</li>
+        <li><strong>Qwen3-30B-A3B</strong> de Alibaba Cloud (Qwen), con pesos bajo Apache 2.0; el GGUF Q4_K_M es el de <a href="https://huggingface.co/unsloth/Qwen3-30B-A3B-GGUF">unsloth/Qwen3-30B-A3B-GGUF</a>.</li>
+        <li><strong>chimp.asm</strong>: licencia MIT, © 2026 Rodrigo Tejero (motor MoE, kernels K-quant, conversor, herramientas y pruebas). Fuentes Geist y Geist Mono bajo SIL Open Font License 1.1.</li>
+      </ul>
+    </div>
   </section>
 </main>
 <footer class="site-footer">

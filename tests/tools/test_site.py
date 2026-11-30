@@ -40,7 +40,9 @@ DOCS = [p for p in PAGES if p.startswith("docs/")]
 
 # Secciones (ids de <h2>) que cada página debe tener ya escrita; las agregan las tareas de
 # contenido. Una página de esta lista no puede conservar el marcador data-stub.
-REQUIRED_IDS = {}
+REQUIRED_IDS = {
+    "index.html": ["stats", "benchmarks", "how-it-works", "credits"],
+}
 
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 TEXT_EXT = {".html", ".css", ".js", ".svg", ".xml", ".txt"}
