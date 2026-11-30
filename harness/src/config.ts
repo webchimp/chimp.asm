@@ -153,28 +153,41 @@ const TOOL_NAMES = new Set(ALL_TOOLS.map((t) => t.spec.name))
 /** Prefijo de una regla `bash:<prefijo>`: palabras simples, sin sintaxis de shell ni comillas. */
 const BASH_PREFIX = /^[^\s;&|<>()`$'"\\#][^\s;&|<>()`$'"\\]*(?:[ \t]+[^\s;&|<>()`$'"\\#][^\s;&|<>()`$'"\\]*)*$/
 
+/** Comodines, llaves y tilde: en un prefijo `bash:` se compararían literalmente, nunca como patrón. */
+const PREFIX_GLOB = /[*?[\]{}~]/
+
 /**
- * ¿Regla válida? Una herramienta (`read_file`, `bash`…), `bash:<prefijo>` (palabras simples) o
- * `bash=<comando exacto>` (sin espacios al inicio o al final, sin caracteres de control).
+ * Qué tiene de malo una regla, o null si es válida: una herramienta (`read_file`, `bash`…), `bash:<prefijo>`
+ * (palabras simples, sin comodines) o `bash=<comando exacto>` (sin espacios al inicio o al final, sin
+ * caracteres de control).
  */
-export function validRule(r: string): boolean {
-  if (TOOL_NAMES.has(r)) return true
+export function ruleProblem(r: string): string | null {
+  const generic = `expected a tool name — ${[...TOOL_NAMES].join(", ")} —, "bash:<command prefix>" or "bash=<exact command>"`
+  if (TOOL_NAMES.has(r)) return null
   const m = /^bash([:=])([^]*)$/.exec(r)
-  if (!m) return false
+  if (!m) return generic
   const body = m[2]!
-  if (body === "" || body !== body.trim() || /[\x00-\x08\x0a-\x1f\x7f]/.test(body)) return false
-  return m[1] === "=" || BASH_PREFIX.test(body)
+  if (body === "" || body !== body.trim() || /[\x00-\x08\x0a-\x1f\x7f]/.test(body)) return generic
+  if (m[1] === "=") return null
+  // M1: "bash:*" o "bash:git *" no son patrones; como prefijo literal no coincidirían con nada (un deny inútil).
+  if (PREFIX_GLOB.test(body))
+    return `"bash:" rules are literal command prefixes, so * ? [ ] { } ~ are not supported; use "bash" to match every command, or "bash:<command prefix>" such as "bash:git push"`
+  return BASH_PREFIX.test(body) ? null : generic
+}
+
+/** ¿Regla válida? (ver ruleProblem) */
+export function validRule(r: string): boolean {
+  return ruleProblem(r) === null
 }
 
 function ruleList(x: unknown, path: string, key: string): string[] {
   if (x === undefined) return []
   if (!Array.isArray(x) || !x.every((s) => typeof s === "string"))
     throw new ConfigError(`${path}: "permissions.${key}" must be an array of strings`)
-  for (const r of x)
-    if (!validRule(r))
-      throw new ConfigError(
-        `${path}: invalid rule ${JSON.stringify(r)} in "permissions.${key}" (expected a tool name — ${[...TOOL_NAMES].join(", ")} —, "bash:<command prefix>" or "bash=<exact command>")`,
-      )
+  for (const r of x) {
+    const problem = ruleProblem(r)
+    if (problem) throw new ConfigError(`${path}: invalid rule ${JSON.stringify(r)} in "permissions.${key}" (${problem})`)
+  }
   return [...x]
 }
 
@@ -249,6 +262,13 @@ export function saveConfigPatch(patch: Partial<ChimpConfig>, path = configPath()
     next[k] = v
   }
   applyConfig(defaultConfig({ HOME: "/" }), next, path)
-  mkdirSync(dirname(path), { recursive: true })
-  writeAtomic(path, JSON.stringify(next, null, 2) + "\n")
+  // M2: un fallo al escribir (EACCES, EROFS, ENOSPC, o el ToolError de writeAtomic) también es ConfigError.
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    writeAtomic(path, JSON.stringify(next, null, 2) + "\n")
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException | undefined)?.code
+    const msg = (e as Error | undefined)?.message ?? String(e)
+    throw new ConfigError(`${path}: cannot save the configuration (${code && !msg.includes(code) ? `${code}: ` : ""}${msg})`)
+  }
 }

@@ -23,11 +23,16 @@
 // texto armado, alias de git…) puede ejecutar cualquier cosa. Si existe alguna regla deny de bash y el
 // comando tiene sintaxis que no se puede analizar ($, `, ;, |…) o menciona el prefijo negado en otro
 // lugar, se pregunta en vez de permitir.
-import { existsSync, lstatSync, realpathSync, statSync, type Stats } from "node:fs"
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+//
+// Programa ejecutado: un comando auto-permitido solo se acepta si el PATH que usará la herramienta bash tiene
+// solo entradas absolutas (una vacía o relativa es el directorio de la llamada: un `cat` plantado en el
+// repositorio se ejecutaría) y si `setsid`, `bash` y el programa se encuentran fuera del directorio de trabajo.
+import { accessSync, constants, lstatSync, realpathSync, statSync, type Dirent, type Stats } from "node:fs"
+import { readdir } from "node:fs/promises"
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
 import { configPath } from "./config"
 import type { Args, Tool } from "./tools/types"
-import { isInside, resolvePath } from "./tools/util"
+import { isInside, resolvePath, targetIdentity } from "./tools/util"
 
 export type GitEnv = Record<string, string | undefined>
 
@@ -261,8 +266,8 @@ const P: Val = "path"
 const texts = (s: string): Record<string, Val> => Object.fromEntries(s.split(" ").map((k) => [k, T]))
 const digitsFor = (s: string): Record<string, Val> => Object.fromEntries(s.split(" ").map((k) => [k, DIGITS]))
 
-/** head/tail: solo cuentas (-n 5, -n +5, -c 10K…), nunca modos de seguimiento ni la forma vieja +N. */
-const COUNT = /^[+-]?\d+[A-Za-z]{0,3}$/
+/** head/tail: solo cuentas (-n 5, -n +5, -c 10K, -c 1MiB…) con sufijos de GNU, nunca modos de seguimiento ni la forma vieja +N. */
+const COUNT = /^[+-]?\d+(b|[kKMGTPEZYRQ]|[kKMGTPEZYRQ]B|[KMGTPEZYRQ]iB)?$/
 
 /** Comandos de solo lectura (GNU coreutils, grep, ripgrep, findutils, git). */
 const READ_ONLY: Record<string, CmdSpec> = {
@@ -537,9 +542,74 @@ function mergedEnv(extra: GitEnv, dropGit = false): Record<string, string> {
   return env
 }
 
-/** Corre git sin entrada, con tope de tiempo; la salida estándar si termina bien, o null. */
-async function runGit(args: string[], cwd: string, env: Record<string, string>): Promise<string | null> {
-  const spawn = () => Bun.spawn(["git", ...args], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "ignore" })
+// ---------------------------------------------------------------------------------------------------
+// El programa que ejecutará bash (PATH)
+
+/** Builtins de bash de la lista: no se buscan en el PATH. */
+const BASH_BUILTINS = new Set(["echo", "pwd"])
+
+/** Valor de una variable en el entorno de la herramienta bash: el del proceso con `extra` (Decision.env) encima. */
+function effectiveVar(name: string, extra?: GitEnv): string | undefined {
+  return extra && Object.hasOwn(extra, name) ? extra[name] : process.env[name]
+}
+
+/**
+ * Entradas del PATH que usará la herramienta bash, solo si TODAS son absolutas. null si el PATH falta, está
+ * vacío o tiene una entrada vacía (`:x`, `x:`, `a::b`) o relativa (`.`, `bin`): bash las busca desde el
+ * directorio de la llamada, donde el repositorio puede plantar un `cat` o un `git`.
+ */
+export function absolutePathEntries(extra?: GitEnv): string[] | null {
+  const path = effectiveVar("PATH", extra)
+  if (!path) return null
+  const entries = path.split(":")
+  return entries.every((e) => e.startsWith("/")) ? entries : null
+}
+
+/** Como bash: el primer archivo regular ejecutable `<entrada>/<prog>` del PATH, o null. */
+function lookPath(prog: string, entries: string[]): string | null {
+  for (const e of entries) {
+    const f = join(e, prog)
+    try {
+      if (!statSync(f).isFile()) continue
+      accessSync(f, constants.X_OK)
+      return f
+    } catch {
+      // no está aquí, o no es ejecutable
+    }
+  }
+  return null
+}
+
+/**
+ * El programa que ejecutará bash para `prog` si es confiable, o null: `prog` sin `/`, PATH solo con entradas
+ * absolutas, BASH_ENV (lo lee `bash -c`) ausente o absoluto, y el archivo encontrado (ruta real) fuera de `cwd`.
+ * Para un builtin (echo, pwd) devuelve el nombre.
+ */
+export function trustedProgram(prog: string, cwd: string, extra?: GitEnv): string | null {
+  if (prog === "" || prog.includes("/")) return null
+  const entries = absolutePathEntries(extra)
+  if (!entries) return null
+  const bashEnv = effectiveVar("BASH_ENV", extra)
+  if (bashEnv && !bashEnv.startsWith("/")) return null
+  if (BASH_BUILTINS.has(prog)) return prog
+  const found = lookPath(prog, entries)
+  if (!found) return null
+  try {
+    if (isInside(realpathSync(found), cwd)) return null
+  } catch {
+    return null
+  }
+  return found
+}
+
+/** ¿La herramienta bash ejecutaría `prog` (y antes setsid y bash) desde fuera de `cwd`? */
+function launchTrusted(prog: string, cwd: string, extra?: GitEnv): boolean {
+  return ["setsid", "bash", prog].every((p) => trustedProgram(p, cwd, extra) !== null)
+}
+
+/** Corre git (ruta absoluta) sin entrada, con tope de tiempo; la salida estándar si termina bien, o null. */
+async function runGit(git: string, args: string[], cwd: string, env: Record<string, string>): Promise<string | null> {
+  const spawn = () => Bun.spawn([git, ...args], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "ignore" })
   let proc: ReturnType<typeof spawn>
   try {
     proc = spawn()
@@ -574,11 +644,15 @@ const lst = (p: string): Stats | null => {
  * propio git (`git config --file … --no-includes --list -z`, solo ese archivo), no uno propio. El archivo
  * debe ser regular (no enlace, FIFO ni dispositivo) y de a lo más 1 MiB. Error o tope de tiempo → false.
  */
-export async function gitConfigFileTrusted(file: string): Promise<boolean> {
+export async function gitConfigFileTrusted(file: string, git?: string): Promise<boolean> {
   const st = lst(file)
   if (!st || !st.isFile() || st.size > MAX_GIT_FILE) return false
+  // Sin `git` dado: el primero de un PATH con solo entradas absolutas (nunca uno buscado desde un directorio relativo).
+  const entries = git ? null : absolutePathEntries()
+  const bin = git ?? (entries ? lookPath("git", entries) : null)
+  if (!bin) return false
   const env = mergedEnv({ ...gitHardeningEnv(), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" }, true)
-  const out = await runGit(["config", "--file", file, "--no-includes", "--list", "-z"], "/", env)
+  const out = await runGit(bin, ["config", "--file", file, "--no-includes", "--list", "-z"], "/", env)
   if (out === null) return false
   const keys = out.split("\0").filter((e) => e !== "").map((e) => e.split("\n", 1)[0]!)
   return gitConfigKeysTrusted(keys)
@@ -595,12 +669,125 @@ function looksLikeGitDir(d: string): boolean {
   return lst(join(d, "HEAD")) !== null && (lst(join(d, "objects")) !== null || lst(join(d, "refs")) !== null || lst(join(d, "commondir")) !== null)
 }
 
+/** Topes del recorrido de .git: entradas por carpeta de referencias/estado, en objects/, y profundidad. */
+export const GIT_WALK_LIMITS = { refs: 5000, objects: 20000, depth: 32 }
+
+/** Carpetas de .git que se recorren completas (git las lee en status/log/branch…). objects/ va aparte. */
+const GIT_WALKED_DIRS = new Set(["refs", "logs", "info", "worktrees", "reftable", "rebase-merge", "rebase-apply", "sequencer"])
+
+/** Archivos del toplevel que git abre por su cuenta: deben faltar o ser archivos regulares (no enlace, FIFO…). */
+const GIT_WORKTREE_FILES = [".gitignore", ".gitattributes", ".mailmap"]
+
+/** Tipo de una entrada sin seguir enlaces; si readdir no lo sabe (DT_UNKNOWN), con lstat. */
+function entryKind(e: Dirent, p: string): "dir" | "file" | "other" {
+  if (e.isDirectory()) return "dir"
+  if (e.isFile()) return "file"
+  if (e.isSymbolicLink() || e.isFIFO() || e.isSocket() || e.isCharacterDevice() || e.isBlockDevice()) return "other"
+  const st = lst(p)
+  return st?.isDirectory() ? "dir" : st?.isFile() ? "file" : "other"
+}
+
+/**
+ * Recorre `dir` sin seguir enlaces: ¿solo hay carpetas y archivos regulares? false si hay un enlace, FIFO,
+ * dispositivo o socket, si no se puede leer, o si pasa de `budget.n` entradas o de `depth` niveles.
+ */
+async function onlyRegularTree(dir: string, budget: { n: number }, depth: number): Promise<boolean> {
+  let entries: Dirent[]
+  try {
+    entries = await readdir(dir, { withFileTypes: true })
+  } catch {
+    return false
+  }
+  budget.n -= entries.length
+  if (budget.n < 0) return false
+  const subdirs: string[] = []
+  for (const e of entries) {
+    const p = join(dir, e.name)
+    const kind = entryKind(e, p)
+    if (kind === "other") return false
+    if (kind === "dir") {
+      if (depth <= 0) return false
+      subdirs.push(p)
+    }
+  }
+  // En paralelo: en drvfs (/mnt/…) cada readdir tarda ~3 ms; el tope de entradas limita cuántos hay.
+  return (await Promise.all(subdirs.map((s) => onlyRegularTree(s, budget, depth - 1)))).every(Boolean)
+}
+
+/**
+ * objects/: cada entrada (las hasta 256 carpetas ??, pack, info…) es carpeta real o archivo regular, con el
+ * tipo que da un solo readdir (lstat solo si el sistema no lo da). pack/, info/ y cualquier otra carpeta que
+ * no sea ?? se recorren completas. El CONTENIDO de cada ?? (objetos sueltos) no se lista: en drvfs cuesta ~3 ms
+ * por carpeta (~800 ms en total); un objeto suelto enlazado de otro repositorio exige conocer su hash (riesgo
+ * residual documentado).
+ */
+async function objectsTrusted(dir: string): Promise<boolean> {
+  let entries: Dirent[]
+  try {
+    entries = await readdir(dir, { withFileTypes: true })
+  } catch {
+    return false
+  }
+  const budget = { n: GIT_WALK_LIMITS.objects - entries.length }
+  if (budget.n < 0) return false
+  const walks: Promise<boolean>[] = []
+  for (const e of entries) {
+    const p = join(dir, e.name)
+    const kind = entryKind(e, p)
+    if (kind === "other") return false
+    if (kind === "dir" && !/^[0-9a-f]{2}$/.test(e.name)) walks.push(onlyRegularTree(p, budget, 3))
+  }
+  return (await Promise.all(walks)).every(Boolean)
+}
+
+/**
+ * I-A/M3: la carpeta de git `gitdir` (real, no enlace) no lleva a git fuera de ella ni lo cuelga. Sin seguir
+ * enlaces: cada entrada de primer nivel (HEAD, config, index, packed-refs, shallow, FETCH_HEAD…) es archivo
+ * regular o carpeta; refs, logs, info, worktrees, reftable y el estado de rebase/cherry-pick se recorren
+ * completos (tope de entradas); objects/ con objectsTrusted. Como ningún componente revisado es un enlace, la
+ * ruta real de todo queda dentro de `gitdir`. hooks/ y otras carpetas no se recorren (los hooks están
+ * desactivados por el entorno; git no lee lo demás), pero deben ser carpetas reales.
+ */
+export async function gitDirLayoutTrusted(gitdir: string): Promise<boolean> {
+  let top: Dirent[]
+  try {
+    top = await readdir(gitdir, { withFileTypes: true })
+  } catch {
+    return false
+  }
+  if (top.length > GIT_WALK_LIMITS.refs) return false
+  const walks: Promise<boolean>[] = []
+  const has = { HEAD: false, objects: false, refs: false }
+  for (const e of top) {
+    const p = join(gitdir, e.name)
+    const kind = entryKind(e, p)
+    if (kind === "other") return false
+    // git necesita HEAD (archivo), objects y refs (carpetas); si faltan no es un repositorio que se reconozca aquí.
+    if (e.name === "HEAD") has.HEAD = kind === "file"
+    if (kind !== "dir") continue
+    if (e.name === "objects") {
+      has.objects = true
+      walks.push(objectsTrusted(p))
+    } else if (GIT_WALKED_DIRS.has(e.name)) {
+      if (e.name === "refs") has.refs = true
+      walks.push(onlyRegularTree(p, { n: GIT_WALK_LIMITS.refs }, GIT_WALK_LIMITS.depth))
+    }
+  }
+  if (!has.HEAD || !has.objects || !has.refs) return false
+  return (await Promise.all(walks)).every(Boolean)
+}
+
 /**
  * ¿Es seguro auto-permitir un git de solo lectura que corre en `dir` (dentro de `cwd`)? Solo si:
- * - el repositorio es una carpeta real `.git` (no archivo `gitdir:`, no enlace) en un toplevel que es el
- *   cwd o un ancestro suyo, sin nada que parezca carpeta de git en el camino (repositorios "bare");
- * - no es un worktree enlazado (commondir), no tiene submódulos (.gitmodules, .git/modules) ni
- *   objetos prestados (objects/info/alternates);
+ * - el toplevel del repositorio ES el directorio de trabajo (M4): con cwd en una subcarpeta, git mostraría
+ *   contenido de fuera de cwd; un repositorio anidado dentro de cwd tampoco;
+ * - `.git` es una carpeta real (no archivo `gitdir:`, no enlace) y nada entre `dir` y cwd parece carpeta de
+ *   git (repositorios "bare");
+ * - no es un worktree enlazado (commondir), no tiene submódulos (.gitmodules, .git/modules) ni objetos
+ *   prestados (objects/info/alternates);
+ * - dentro de .git no hay enlaces, FIFOs ni dispositivos (gitDirLayoutTrusted), y .gitignore, .gitattributes
+ *   y .mailmap del toplevel faltan o son archivos regulares;
+ * - el `git` que se ejecutará (PATH) es confiable y está fuera de cwd (trustedProgram);
  * - .git/config y .git/config.worktree, leídos por git, solo tienen claves de la lista;
  * - `git rev-parse` (con el entorno de endurecimiento) confirma: no bare, no dentro de la carpeta de git,
  *   toplevel y carpeta de git iguales a los encontrados.
@@ -615,33 +802,31 @@ export async function gitRepoTrusted(dir: string, cwd: string): Promise<boolean>
   } catch {
     return false
   }
-  if (hasGitComponent(d)) return false
-  let top: string | null = null
-  for (let x = d; ; ) {
-    if (lst(join(x, ".git"))) {
-      top = x
-      break
-    }
-    if (looksLikeGitDir(x)) return false
-    const parent = dirname(x)
-    if (parent === x) return false // no hay repositorio
-    x = parent
+  if (hasGitComponent(d) || !within(d, c)) return false
+  for (let x = d; x !== c; x = dirname(x)) {
+    if (lst(join(x, ".git")) || looksLikeGitDir(x)) return false // repositorio anidado o "bare" dentro de cwd
+    if (dirname(x) === x) return false
   }
-  if (!within(c, top)) return false
-  const gitdir = join(top, ".git")
+  const gitdir = join(c, ".git")
   if (!lst(gitdir)?.isDirectory()) return false
   for (const extra of ["commondir", "modules", join("objects", "info", "alternates")]) if (lst(join(gitdir, extra))) return false
-  if (lst(join(top, ".gitmodules"))) return false
-  for (const name of ["config", "config.worktree"]) {
-    const f = join(gitdir, name)
-    if (lst(f) && !(await gitConfigFileTrusted(f))) return false
+  if (lst(join(c, ".gitmodules"))) return false
+  for (const name of GIT_WORKTREE_FILES) {
+    const st = lst(join(c, name))
+    if (st && !st.isFile()) return false
   }
-  const out = await runGit(["rev-parse", "--is-bare-repository", "--is-inside-git-dir", "--show-toplevel", "--absolute-git-dir"], d, mergedEnv(gitHardeningEnv()))
+  const git = trustedProgram("git", c, gitHardeningEnv())
+  if (!git) return false
+  // El recorrido de .git y la lectura de la configuración por git, en paralelo.
+  const configs = ["config", "config.worktree"].map((n) => join(gitdir, n)).filter((f) => lst(f))
+  const checks = await Promise.all([gitDirLayoutTrusted(gitdir), ...configs.map((f) => gitConfigFileTrusted(f, git))])
+  if (!checks.every(Boolean)) return false
+  const out = await runGit(git, ["rev-parse", "--is-bare-repository", "--is-inside-git-dir", "--show-toplevel", "--absolute-git-dir"], d, mergedEnv(gitHardeningEnv()))
   if (out === null) return false
   const lines = out.split("\n")
   if (lines.length < 4 || lines[0] !== "false" || lines[1] !== "false") return false
   try {
-    return realpathSync(lines[2]!) === top && realpathSync(lines[3]!) === gitdir
+    return realpathSync(lines[2]!) === c && realpathSync(lines[3]!) === gitdir
   } catch {
     return false
   }
@@ -697,8 +882,8 @@ export function readOnlyCheck(command: string, cwd: string, dir: string = cwd): 
     case "one-path":
       return ok(ops.length <= 1 && ops.every(inside))
     case "head-tail":
-      // "+N" como operando es la forma vieja de tail (+1f sigue el archivo): se pregunta.
-      return ok(ops.every((o) => !o.startsWith("+") && inside(o)))
+      // "+N" como operando es la forma vieja de tail (+1f sigue el archivo): se pregunta. "-" (entrada estándar), también.
+      return ok(ops.every((o) => !o.startsWith("+") && o !== "-" && inside(o)))
     case "pattern-paths": {
       const given = p.opts.some((o) => ["-e", "-f", "--regexp", "--file", "--files"].includes(o.name))
       return ok((given ? ops : ops.slice(1)).every(inside))
@@ -711,10 +896,14 @@ export function readOnlyCheck(command: string, cwd: string, dir: string = cwd): 
   }
 }
 
-/** ¿Es un comando de solo lectura de la lista, sin rutas fuera de cwd y, si es git, en un repositorio confiable? */
+/**
+ * ¿Es un comando de solo lectura de la lista, sin rutas fuera de cwd, cuyo programa se encuentra fuera de cwd
+ * en un PATH de solo entradas absolutas y, si es git, en un repositorio confiable?
+ */
 export async function isReadOnlyCommand(command: string, cwd: string, dir: string = cwd): Promise<boolean> {
   const r = readOnlyCheck(command, cwd, dir)
-  return r.ok && (!r.git || (await gitRepoTrusted(dir, cwd)))
+  if (!r.ok || !launchTrusted(parseCommand(command)!.words[0]!, cwd, r.git ? gitHardeningEnv() : undefined)) return false
+  return !r.git || (await gitRepoTrusted(dir, cwd))
 }
 
 function isDir(p: string): boolean {
@@ -945,25 +1134,6 @@ function bashDeny(rules: string[], command: string): DenyResult {
 // ---------------------------------------------------------------------------------------------------
 // Rutas protegidas para escritura
 
-/** Como isInside: la ruta real siguiendo enlaces, o la del primer ancestro que exista. */
-function realish(p: string): string {
-  let cur = p
-  const rest: string[] = []
-  while (!existsSync(cur)) {
-    const parent = dirname(cur)
-    if (parent === cur) break
-    rest.unshift(basename(cur))
-    cur = parent
-  }
-  let base = cur
-  try {
-    base = realpathSync(cur)
-  } catch {
-    // sin permiso: se usa tal cual
-  }
-  return rest.length ? resolve(base, ...rest) : base
-}
-
 /** ¿Algún componente es una carpeta .git (también .GIT, ".git." o el nombre corto GIT~1 de Windows)? */
 function hasGitComponent(p: string): boolean {
   return p.split(/[\\/]/).some((c) => {
@@ -1006,7 +1176,9 @@ export class PermissionPolicy {
   /** Motivo por el que una escritura siempre pregunta (.git, configuración de chimp, enlace duro), o null. */
   private protectedWrite(paths: string[]): string | null {
     for (const p of paths) {
-      const real = realish(p)
+      // Donde terminaría la escritura, con el mismo resolvedor que las herramientas (sigue un enlace final;
+      // un enlace colgante incluye su destino en el texto).
+      const real = targetIdentity(p)
       if (hasGitComponent(p) || hasGitComponent(real)) return "writes inside a .git directory always ask"
       for (const d of this.protectedDirs) if (isInside(p, d)) return "writes to the chimp configuration always ask"
       try {
@@ -1041,7 +1213,9 @@ export class PermissionPolicy {
       if (inCwd) for (const [r, src] of rules) if (matchesBashRule(r, args)) return { kind: "allow", reason: `rule "${r}" (${src})` }
       if (inCwd && !hasDotDot(String(args.cwd ?? ""))) {
         const ro = readOnlyCheck(cmd, this.cwd, paths[0] ?? this.cwd)
-        if (ro.ok) return ro.git ? { kind: "git", dir: paths[0] ?? this.cwd, rule: ruleFor(tool, args) } : { kind: "allow", reason: "read-only command" }
+        // I-B: solo si bash encontraría el programa (y setsid y bash) fuera de cwd, con un PATH de entradas absolutas.
+        if (ro.ok && launchTrusted(parseCommand(cmd)!.words[0]!, this.cwd, ro.git ? gitHardeningEnv() : undefined))
+          return ro.git ? { kind: "git", dir: paths[0] ?? this.cwd, rule: ruleFor(tool, args) } : { kind: "allow", reason: "read-only command" }
       }
       return { kind: "ask", rule: ruleFor(tool, args) }
     }
@@ -1098,7 +1272,8 @@ export class PermissionPolicy {
       `config allow: ${this.cfg.allow.join(", ") || "(none)"}`,
       `config deny: ${this.cfg.deny.join(", ") || "(none)"}`,
       `session: ${[...this.sessionRules].join(", ") || "(none)"}`,
-      `always allowed: reads inside ${this.cwd}; read-only commands (${Object.keys(READ_ONLY).join(", ")}, find, git ${Object.keys(GIT_READ_ONLY).join("/")}) with listed options only`,
+      `always allowed: reads inside ${this.cwd}; read-only commands (${Object.keys(READ_ONLY).join(", ")}, find) with listed options only, when PATH has only absolute entries and the program is found outside the working directory`,
+      `read-only git (${Object.keys(GIT_READ_ONLY).join("/")}) only when the repository's top level is the working directory itself (not a parent), with a plain .git directory (no symlinks, FIFOs or devices inside, no worktree/submodules/alternates) and a trusted local config; otherwise it asks`,
       "always asked: writes inside .git directories, to hard-linked files and to the chimp configuration",
     ]
   }

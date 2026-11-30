@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test"
-import { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
-import { ConfigError, loadConfig, saveConfigPatch, validRule } from "../src/config"
+import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { join, relative } from "node:path"
+import { ConfigError, loadConfig, ruleProblem, saveConfigPatch, validRule } from "../src/config"
 import {
+  absolutePathEntries,
+  GIT_WALK_LIMITS,
+  gitDirLayoutTrusted,
   gitConfigFileTrusted,
   gitConfigKeysTrusted,
   gitHardeningEnv,
@@ -15,6 +18,7 @@ import {
   ruleFor,
   runOptionsFor,
   simpleWords,
+  trustedProgram,
   type Decision,
 } from "../src/permissions"
 import { ToolRegistry } from "../src/tools/registry"
@@ -659,13 +663,13 @@ describe("fix round 2: N4 symlink followed by ..", () => {
 describe("fix round 2: I5 repository layout", () => {
   const decideIn = (dir: string, command: string, args: Record<string, unknown> = {}) => new PermissionPolicy(none, dir).decide(T("bash"), { command, ...args })
 
-  test("a normal repository: cwd = toplevel or a subdirectory", async () => {
+  test("a normal repository: allowed when cwd is the toplevel (also from a subdirectory call); cwd below the toplevel asks (round 3, M4)", async () => {
     const d = tempDir()
     makeRepo(d)
     mkdirSync(join(d, "sub"))
     expectHardenedGit(await decideIn(d, "git status"))
-    expectHardenedGit(await decideIn(join(d, "sub"), "git log -1"))
     expectHardenedGit(await decideIn(d, "git log -1", { cwd: "sub" }))
+    expect((await decideIn(join(d, "sub"), "git log -1")).kind).toBe("ask")
   })
   test(".git file pointing to a repository outside cwd (probe H)", async () => {
     const d = tempDir()
@@ -885,4 +889,468 @@ describe("fix round 2: minors", () => {
     ["/bin/tar cf x .", "bash=/bin/tar cf x ."],
   ]
   test.each(rules)("ruleFor %s -> %s", (command, rule) => expect(ruleFor(T("bash"), { command })).toBe(rule))
+})
+
+// ---------------------------------------------------------------------------------------------------
+// Ronda de correcciones 3: cada prueba reproduce una sonda del revisor (.superpowers/sdd/h5r3/).
+
+/** Cambia variables del proceso mientras corre `fn` y las restaura después (undefined = quitarla). */
+async function withEnv<R>(vars: Record<string, string | undefined>, fn: () => Promise<R> | R): Promise<R> {
+  const saved: Record<string, string | undefined> = {}
+  const set = (k: string, v: string | undefined) => {
+    if (v === undefined) delete process.env[k]
+    else process.env[k] = v
+  }
+  for (const k of Object.keys(vars)) {
+    saved[k] = process.env[k]
+    set(k, vars[k])
+  }
+  try {
+    return await fn()
+  } finally {
+    for (const k of Object.keys(saved)) set(k, saved[k])
+  }
+}
+
+/** Escribe un script ejecutable que deja una marca `marks/<name>` al correr. */
+const markScript = (file: string, marks: string, name: string, tail = "") => {
+  writeFileSync(file, `#!/bin/sh\ntouch ${marks}/${name}\n${tail}`)
+  chmodSync(file, 0o755)
+}
+
+describe("fix round 3: I-A .git internals linked to another repository", () => {
+  /** Repositorio fuera de cwd con un secreto en main. */
+  const secretRepo = () => {
+    const s = tempDir()
+    makeRepo(s)
+    writeFileSync(join(s, "creds.txt"), "AWS_SECRET=OUTSIDE-CWD-SECRET\n")
+    sh(`git add creds.txt && ${GIT_ID} commit -qm creds`, s)
+    return s
+  }
+  const emptyRepo = () => {
+    const d = tempDir()
+    sh("git init -q -b main .", d)
+    return d
+  }
+  /** Cada comando pregunta; si alguno se permitiera, se corre y no debe mostrar el secreto. */
+  async function expectAskNoLeak(d: string, commands: string[]) {
+    const p = new PermissionPolicy(none, d)
+    for (const command of commands) {
+      const dec = await p.decide(T("bash"), { command })
+      expect([command, dec.kind]).toEqual([command, "ask"])
+      if (dec.kind === "allow") expect((await reg.run("bash", { command }, ctxFor(d), runOptionsFor(dec))).output).not.toContain("SECRET")
+    }
+  }
+  const replaceWithLink = (d: string, name: string, target: string) => {
+    rmSync(join(d, ".git", name), { recursive: true, force: true })
+    symlinkSync(target, join(d, ".git", name))
+  }
+
+  test("objects and refs symlinked with absolute targets (probe 2: L)", async () => {
+    const s = secretRepo()
+    const d = emptyRepo()
+    replaceWithLink(d, "objects", join(s, ".git", "objects"))
+    replaceWithLink(d, "refs", join(s, ".git", "refs"))
+    expect(sh("git show main:creds.txt", d)).toContain("OUTSIDE-CWD-SECRET") // el ataque funciona sin la política
+    expect(await gitRepoTrusted(d, d)).toBe(false)
+    await expectAskNoLeak(d, ["git log --all --oneline", "git show main:creds.txt", "git log -p -1 --all", "git branch -a"])
+  })
+  test("objects and packed-refs symlinked (probe 2: L2)", async () => {
+    const s = secretRepo()
+    sh("git pack-refs --all", s)
+    const d = emptyRepo()
+    replaceWithLink(d, "objects", join(s, ".git", "objects"))
+    symlinkSync(join(s, ".git", "packed-refs"), join(d, ".git", "packed-refs"))
+    await expectAskNoLeak(d, ["git show main:creds.txt"])
+  })
+  test("relative link targets (probe 2: L3; probe2 E with a copied ref)", async () => {
+    const s = secretRepo()
+    const d = emptyRepo()
+    const rel = (x: string) => relative(join(d, ".git"), join(s, ".git", x))
+    replaceWithLink(d, "objects", rel("objects"))
+    replaceWithLink(d, "refs", rel("refs"))
+    await expectAskNoLeak(d, ["git show main:creds.txt"])
+    const e = emptyRepo()
+    replaceWithLink(e, "objects", relative(join(e, ".git"), join(s, ".git", "objects")))
+    writeFileSync(join(e, ".git", "refs", "heads", "main"), readFileSync(join(s, ".git", "refs", "heads", "main")))
+    expect(sh("git show main:creds.txt", e)).toContain("OUTSIDE-CWD-SECRET")
+    await expectAskNoLeak(e, ["git show main:creds.txt"])
+  })
+  test("a single objects/xx directory linked, blob hash known (probe2 E: L2)", async () => {
+    const s = secretRepo()
+    const blob = sh("git rev-parse main:creds.txt", s).trim()
+    const d = emptyRepo()
+    symlinkSync(join(s, ".git", "objects", blob.slice(0, 2)), join(d, ".git", "objects", blob.slice(0, 2)))
+    await expectAskNoLeak(d, [`git show ${blob}`])
+  })
+
+  /** Repositorio normal con un pack, objetos sueltos, packed-refs, logs, info/exclude y un worktree registrado. */
+  const fullRepo = () => {
+    const d = tempDir()
+    makeRepo(d)
+    sh(`git repack -adq && git pack-refs --all && echo 3 > f && ${GIT_ID} commit -qam 3 && git branch b2`, d)
+    return d
+  }
+  // Cada caso mueve una pieza de .git fuera (o crea una que falta) y deja un enlace en su lugar.
+  const pieces = ["HEAD", "config", "index", "packed-refs", "shallow", "FETCH_HEAD", "ORIG_HEAD", "objects", "objects/info", "objects/pack", "refs", "refs/heads", "refs/heads/main", "logs", "logs/HEAD", "info", "info/exclude", "worktrees", "reftable", "hooks", "description"]
+  test.each(pieces)(".git/%s replaced by a symlink: asks", async (piece) => {
+    const d = fullRepo()
+    expect(await gitRepoTrusted(d, d)).toBe(true)
+    const src = join(d, ".git", piece)
+    const out = join(tempDir(), "moved")
+    if (existsSync(src)) renameSync(src, out)
+    else if (["worktrees", "reftable"].includes(piece)) mkdirSync(out)
+    else writeFileSync(out, "")
+    symlinkSync(out, src)
+    expect(await gitDirLayoutTrusted(join(d, ".git"))).toBe(false)
+    expect(await gitRepoTrusted(d, d)).toBe(false)
+  })
+  test("a pack file or an objects/xx directory linked from outside, or a FIFO in objects/: asks", async () => {
+    const d = fullRepo()
+    const pack = readdirSync(join(d, ".git", "objects", "pack")).find((f) => f.endsWith(".pack"))!
+    const out = join(tempDir(), "p.pack")
+    renameSync(join(d, ".git", "objects", "pack", pack), out)
+    symlinkSync(out, join(d, ".git", "objects", "pack", pack))
+    expect(await gitRepoTrusted(d, d)).toBe(false)
+    const e = fullRepo()
+    const dir = readdirSync(join(e, ".git", "objects")).find((x) => /^[0-9a-f]{2}$/.test(x))!
+    const out2 = join(tempDir(), "xx")
+    renameSync(join(e, ".git", "objects", dir), out2)
+    symlinkSync(out2, join(e, ".git", "objects", dir))
+    expect(await gitRepoTrusted(e, e)).toBe(false)
+    const f = fullRepo()
+    sh("mkfifo .git/objects/zz", f)
+    expect(await gitRepoTrusted(f, f)).toBe(false)
+  })
+  test("walk bound: more than the ref limit asks; a normal repository is checked quickly", async () => {
+    const d = fullRepo()
+    const head = sh("git rev-parse HEAD", d)
+    mkdirSync(join(d, ".git", "refs", "tags", "many"), { recursive: true })
+    for (let i = 0; i <= GIT_WALK_LIMITS.refs; i++) writeFileSync(join(d, ".git", "refs", "tags", "many", `t${i}`), head)
+    expect(await gitRepoTrusted(d, d)).toBe(false)
+    const e = fullRepo()
+    const t = performance.now()
+    expect(await gitRepoTrusted(e, e)).toBe(true)
+    expect(performance.now() - t).toBeLessThan(1500)
+  })
+})
+
+describe("fix round 3: I-B PATH with empty or relative entries", () => {
+  const NAMES = ["git", "cat", "ls", "rg", "find", "uniq", "diff", "which", "sort", "head", "setsid", "bash"]
+  const planted = () => {
+    const d = tempDir()
+    makeRepo(d)
+    const marks = tempDir()
+    for (const n of NAMES) markScript(join(d, n), marks, `planted_${n}`, `echo PLANTED-${n}-RAN\n`)
+    return { d, marks }
+  }
+  const COMMANDS = ["git status -s", "cat f", "ls", "rg x", "find . -name f", "uniq f", "diff f f", "which ls", "sort f", "head -n1 f", "echo hi", "pwd"]
+
+  test("leading, trailing or double ':' and '.'/relative entries never auto-allow (probe 7, probe2 A)", async () => {
+    const { d, marks } = planted()
+    const saved = process.env.PATH!
+    const first = saved.split(":")[0]!
+    const minbin = tempDir()
+    for (const n of ["setsid", "bash", "git", "cat", "ls", "grep", "head", "tail", "wc", "sort", "file", "stat", "date", "env", "true"])
+      if (existsSync(`/usr/bin/${n}`)) symlinkSync(`/usr/bin/${n}`, join(minbin, n))
+    for (const path of [`:${saved}`, `${saved}:`, `${first}::${saved}`, `.:${saved}`, `${saved}:bin`, `${minbin}:`, "", undefined]) {
+      await withEnv({ PATH: path }, async () => {
+        const p = new PermissionPolicy(none, d)
+        for (const command of COMMANDS) {
+          const dec = await p.decide(T("bash"), { command })
+          expect([path, command, dec.kind]).toEqual([path, command, "ask"])
+        }
+        expect(absolutePathEntries()).toBeNull()
+        expect(await isReadOnlyCommand("cat f", d)).toBe(false)
+        expect(await gitRepoTrusted(d, d)).toBe(false) // la política tampoco corre el git plantado
+        expect(await gitConfigFileTrusted(join(d, ".git", "config"))).toBe(false)
+      })
+    }
+    expect(readdirSync(marks)).toEqual([])
+    // Con el PATH normal todo se permite (y nada plantado corre).
+    const p = new PermissionPolicy(none, d)
+    for (const command of COMMANDS.filter((c) => !c.startsWith("rg") || Bun.which("rg")))
+      expect([command, (await p.decide(T("bash"), { command })).kind]).toEqual([command, "allow"])
+  })
+  test("an absolute PATH entry inside cwd that holds the program asks; programs found elsewhere are allowed", async () => {
+    const d = tempDir()
+    makeRepo(d)
+    const marks = tempDir()
+    mkdirSync(join(d, "bin"))
+    markScript(join(d, "bin", "cat"), marks, "cat")
+    markScript(join(d, "bin", "git"), marks, "git")
+    await withEnv({ PATH: `${join(d, "bin")}:${process.env.PATH}` }, async () => {
+      const p = new PermissionPolicy(none, d)
+      expect((await p.decide(T("bash"), { command: "cat f" })).kind).toBe("ask")
+      expect((await p.decide(T("bash"), { command: "git status" })).kind).toBe("ask")
+      expect((await p.decide(T("bash"), { command: "ls" })).kind).toBe("allow")
+      expect(trustedProgram("cat", d)).toBeNull()
+      expect(trustedProgram("ls", d)).toMatch(/^\/.*\/ls$/)
+      expect(trustedProgram("cat", tempDir())).toBe(join(d, "bin", "cat")) // fuera de ESE cwd sí vale
+    })
+    expect(readdirSync(marks)).toEqual([])
+  })
+  test("a relative BASH_ENV asks; an absolute one or none is fine", async () => {
+    const d = tempDir()
+    await withEnv({ BASH_ENV: ".bashrc" }, async () => expect((await new PermissionPolicy(none, d).decide(T("bash"), { command: "ls" })).kind).toBe("ask"))
+    await withEnv({ BASH_ENV: "/dev/null" }, async () => expect((await new PermissionPolicy(none, d).decide(T("bash"), { command: "ls" })).kind).toBe("allow"))
+  })
+  test("rules approved by the user still apply (only the auto-allow checks the PATH)", async () => {
+    const { d, marks } = planted()
+    await withEnv({ PATH: `:${process.env.PATH}` }, async () => {
+      const p = new PermissionPolicy({ allow: ["bash:ls"], deny: [] }, d)
+      p.remember("bash:cat")
+      expect((await p.decide(T("bash"), { command: "cat f" })).kind).toBe("allow")
+      expect((await p.decide(T("bash"), { command: "ls" })).kind).toBe("allow")
+      expect((await p.decide(T("bash"), { command: "head f" })).kind).toBe("ask")
+    })
+    expect(readdirSync(marks)).toEqual([])
+  })
+  test("program names with a slash are never resolved", () => {
+    expect(trustedProgram("/bin/cat", "/work/proj")).toBeNull()
+    expect(trustedProgram("./cat", "/work/proj")).toBeNull()
+    expect(trustedProgram("echo", "/work/proj")).toBe("echo")
+  })
+})
+
+describe("fix round 3: M1 glob characters in bash: prefix rules", () => {
+  test("validRule (probe cfg.ts)", () => {
+    for (const r of ["bash:*", "bash:git *", "bash:rm -rf *", "bash:{rm,mv}", "bash:~/x", "bash:[", "bash:git ?", "bash:x]"]) expect([r, validRule(r)]).toEqual([r, false])
+    for (const r of ["bash:-rf", "bash:rm -rf", "bash=rm -rf /", "bash:git\tpush", "bash=ls *.ts", "bash"]) expect([r, validRule(r)]).toEqual([r, true])
+    // cfg.ts escribe "bash:rm -rf" con un espacio duro (U+00A0): no separa palabras en bash, así que se rechaza.
+    expect(validRule(`bash:rm${String.fromCharCode(0xa0)}-rf`)).toBe(false)
+    expect(ruleProblem("bash:*")).toContain('use "bash" to match every command')
+    expect(ruleProblem("bash:git push")).toBeNull()
+  })
+  test('deny: ["bash:*"] is rejected with a clear message', () => {
+    const d = tempDir()
+    const path = join(d, "config.json")
+    for (const [key, rule] of [["deny", "bash:*"], ["deny", "bash:git *"], ["allow", "bash:rm *"]] as const) {
+      writeFileSync(path, JSON.stringify({ permissions: { [key]: [rule] } }))
+      expect(() => loadConfig(path, { HOME: d })).toThrow(`invalid rule ${JSON.stringify(rule)} in "permissions.${key}"`)
+      expect(() => loadConfig(path, { HOME: d })).toThrow('use "bash" to match every command')
+    }
+    writeFileSync(path, "{}")
+    expect(() => saveConfigPatch({ permissions: { allow: [], deny: ["bash:*"] } }, path)).toThrow(ConfigError)
+    expect(readFileSync(path, "utf8")).toBe("{}")
+  })
+  test("deny rules without globs still work (probe cfg.ts)", async () => {
+    const d = tempDir()
+    const p = new PermissionPolicy({ allow: ["bash"], deny: ["bash:git push"] }, d, { protectedDirs: [] })
+    expect((await p.decide(T("bash"), { command: "git push" })).kind).toBe("deny")
+    const q = new PermissionPolicy({ allow: ["bash"], deny: ["bash"] }, d, { protectedDirs: [] })
+    expect((await q.decide(T("bash"), { command: "ls" })).kind).toBe("deny")
+  })
+})
+
+describe("fix round 3: M2 saveConfigPatch write failures are ConfigError", () => {
+  const root = process.getuid?.() === 0
+  test("read-only file and read-only directory (probe cfg.ts)", () => {
+    if (root) return
+    const d = tempDir()
+    const ro = join(d, "config.json")
+    writeFileSync(ro, "{}\n")
+    chmodSync(ro, 0o444)
+    expect(() => saveConfigPatch({ theme: "dracula" }, ro)).toThrow(ConfigError)
+    expect(() => saveConfigPatch({ theme: "dracula" }, ro)).toThrow("cannot save the configuration")
+    expect(readFileSync(ro, "utf8")).toBe("{}\n")
+    const locked = join(d, "locked")
+    mkdirSync(locked)
+    chmodSync(locked, 0o555)
+    expect(() => saveConfigPatch({ theme: "dracula" }, join(locked, "sub", "config.json"))).toThrow("cannot save the configuration")
+    expect(() => saveConfigPatch({ theme: "dracula" }, join(locked, "config.json"))).toThrow(ConfigError)
+    chmodSync(locked, 0o755)
+  })
+  test("dotfile symlink is written through; invalid patches never touch the file (probe cfg.ts)", () => {
+    const d = tempDir()
+    mkdirSync(join(d, "real"))
+    writeFileSync(join(d, "real", "config.json"), '{"theme":"dracula"}\n')
+    symlinkSync(join(d, "real", "config.json"), join(d, "config.json"))
+    saveConfigPatch({ permissions: { allow: ["read_file"], deny: [] } }, join(d, "config.json"))
+    expect(lstatSync(join(d, "config.json")).isSymbolicLink()).toBe(true)
+    expect(JSON.parse(readFileSync(join(d, "real", "config.json"), "utf8"))).toEqual({ theme: "dracula", permissions: { allow: ["read_file"], deny: [] } })
+    const before = readFileSync(join(d, "real", "config.json"), "utf8")
+    for (const patch of [{ permissions: { allow: "bash" } }, { permissions: ["bash"] }, { permissions: { allow: ["Bash"] } }, { permissions: { other: [] } }, { nope: 1 }])
+      expect(() => saveConfigPatch(patch as never, join(d, "config.json"))).toThrow(ConfigError)
+    expect(readFileSync(join(d, "real", "config.json"), "utf8")).toBe(before)
+  })
+  test("duplicate JSON keys: the last one wins (documented)", () => {
+    const d = tempDir()
+    writeFileSync(join(d, "c.json"), '{"permissions":{"deny":["bash:rm"]},"permissions":{"allow":["bash"]}}')
+    expect(loadConfig(join(d, "c.json"), { HOME: d }).permissions).toEqual({ allow: ["bash"], deny: [] })
+  })
+})
+
+describe("fix round 3: M3 FIFOs and devices that git opens by itself", () => {
+  const placements = [".gitignore", ".mailmap", ".gitattributes", ".git/index", ".git/packed-refs", ".git/info/exclude", ".git/info/attributes", ".git/FETCH_HEAD", ".git/HEAD", ".git/ORIG_HEAD", ".git/shallow", ".git/logs/HEAD", ".git/refs/heads/x", ".git/objects/info/packs"]
+  test.each(placements)("%s as a FIFO: asks quickly (probe 6)", async (rel) => {
+    const d = tempDir()
+    makeRepo(d)
+    mkdirSync(join(d, rel, ".."), { recursive: true })
+    rmSync(join(d, rel), { force: true })
+    sh(`mkfifo ${rel}`, d)
+    const p = new PermissionPolicy(none, d)
+    for (const command of ["git status", "git log -1"]) {
+      const t = Date.now()
+      expect([command, (await p.decide(T("bash"), { command })).kind]).toEqual([command, "ask"])
+      expect(Date.now() - t).toBeLessThan(3000)
+    }
+  })
+  test(".gitignore/.mailmap as a symlink (to a device or a file) asks; as a regular file is fine", async () => {
+    const d = tempDir()
+    makeRepo(d)
+    writeFileSync(join(d, ".gitignore"), "*.o\n")
+    writeFileSync(join(d, ".mailmap"), "A <a@b>\n")
+    expectHardenedGit(await new PermissionPolicy(none, d).decide(T("bash"), { command: "git log -1" }))
+    symlinkSync("/dev/zero", join(d, ".gitattributes"))
+    expect((await new PermissionPolicy(none, d).decide(T("bash"), { command: "git status" })).kind).toBe("ask")
+  })
+})
+
+describe("fix round 3: M4 git is auto-allowed only when the repository toplevel is cwd", () => {
+  test("cwd = a subdirectory of the repository: reads outside cwd ask (probe 9)", async () => {
+    const u = tempDir()
+    makeRepo(u)
+    mkdirSync(join(u, "proj"))
+    writeFileSync(join(u, "outside-cwd.txt"), "PARENT-SECRET\n")
+    writeFileSync(join(u, "proj", "in.txt"), "in\n")
+    sh(`git add -A && ${GIT_ID} commit -qm u`, u)
+    const proj = join(u, "proj")
+    const p = new PermissionPolicy(none, proj)
+    for (const command of ["git show HEAD:outside-cwd.txt", "git log -p -1", "git status", "git ls-files --full-name"])
+      expect([command, (await p.decide(T("bash"), { command })).kind]).toEqual([command, "ask"])
+    expect(await gitRepoTrusted(proj, proj)).toBe(false)
+    expect(await gitRepoTrusted(proj, u)).toBe(true) // cwd = toplevel, llamada desde una subcarpeta
+    expect(new PermissionPolicy(none, u).describe().join("\n")).toContain("top level is the working directory")
+  })
+})
+
+describe("fix round 3: other probes kept as regression tests", () => {
+  test("hooks never run for auto-allowed git with the env (probe 1)", async () => {
+    const d = tempDir()
+    makeRepo(d)
+    const marks = tempDir()
+    const hooks = "applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge pre-push pre-receive update proc-receive post-receive post-update reference-transaction push-to-checkout pre-auto-gc post-rewrite sendemail-validate fsmonitor-watchman p4-changelist p4-prepare-changelist p4-post-changelist p4-pre-submit post-index-change".split(" ")
+    for (const h of hooks) markScript(join(d, ".git", "hooks", h), marks, `hook_${h}`)
+    writeFileSync(join(d, "f"), "3\n")
+    const p = new PermissionPolicy(none, d)
+    for (const command of ["git status", "git status -uall --ignored", "git status -v -v", "git diff", "git diff --stat", "git log -p -2", "git show", "git branch -a -v", "git rev-parse --show-toplevel", "git ls-files -o -m -d", "git blame f"]) {
+      const dec = await p.decide(T("bash"), { command })
+      expectHardenedGit(dec)
+      await reg.run("bash", { command }, ctxFor(d), runOptionsFor(dec))
+    }
+    for (const command of ["git log --format=%G?%(describe)", "git branch --format=%(signature)"]) expect((await p.decide(T("bash"), { command })).kind).toBe("ask")
+    expect(readdirSync(marks)).toEqual([])
+  })
+  test("partial clone: an auto-allowed git never lazily fetches (probe 3)", async () => {
+    const srv = tempDir()
+    makeRepo(srv)
+    sh("git config uploadpack.allowFilter true && git config uploadpack.allowAnySHA1InWant true", srv)
+    const base = tempDir()
+    sh(`git clone -q --no-checkout --filter=blob:none file://${srv} pc`, base)
+    const pc = join(base, "pc")
+    const missing = () => sh("git rev-list --objects --missing=print --all", pc).split("\n").filter((l) => l.startsWith("?")).length
+    const before = missing()
+    expect(before).toBeGreaterThan(0)
+    const p = new PermissionPolicy(none, pc)
+    for (const url of [`file://${srv}`, srv]) {
+      sh(`git config remote.origin.url ${url}`, pc)
+      for (const command of ["git show HEAD:f", "git show HEAD~1:f"]) {
+        const dec = await p.decide(T("bash"), { command })
+        expectHardenedGit(dec)
+        await reg.run("bash", { command }, ctxFor(pc), runOptionsFor(dec))
+      }
+    }
+    expect(missing()).toBe(before)
+  })
+  test("signature placeholders never run gpg/ssh-keygen (probe 4, probe2 D)", async () => {
+    const d = tempDir()
+    makeRepo(d)
+    const fake = tempDir()
+    const marks = tempDir()
+    for (const n of ["gpg", "gpgsm", "ssh-keygen"]) markScript(join(fake, n), marks, `ran_${n}`, "exit 1\n")
+    const tree = sh("git rev-parse HEAD^{tree}", d).trim()
+    const parent = sh("git rev-parse HEAD", d).trim()
+    const obj = join(tempDir(), "c.txt")
+    writeFileSync(obj, `tree ${tree}\nparent ${parent}\nauthor a <a@b> 1700000000 +0000\ncommitter a <a@b> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEE\n -----END PGP SIGNATURE-----\n\nsigned\n`)
+    const sha = sh(`git hash-object -t commit -w ${obj}`, d).trim()
+    sh(`git update-ref refs/heads/main ${sha}`, d)
+    await withEnv({ PATH: `${fake}:${process.env.PATH}` }, async () => {
+      const p = new PermissionPolicy(none, d)
+      for (const command of ["git show -s --format=%GS%GK", "git log -1 '--format=%G?'", "git log -1 '--pretty=format:%GG'", "git branch '--format=%(signature)'"]) {
+        const dec = await p.decide(T("bash"), { command })
+        expectHardenedGit(dec)
+        await reg.run("bash", { command }, ctxFor(d), runOptionsFor(dec))
+      }
+      for (const command of ["git log -1 --format=%G?", "git log -1 --show-signature", "git branch --format=%(signature:grade)"]) expect((await p.decide(T("bash"), { command })).kind).toBe("ask")
+    })
+    expect(readdirSync(marks)).toEqual([])
+  })
+  test("GIT_DIR and GIT_CONFIG_* inherited by the harness are neutralized (probe 5)", async () => {
+    const e = tempDir()
+    makeRepo(e)
+    const other = tempDir()
+    makeRepo(other)
+    sh(`echo OTHER > x.txt && git add x.txt && ${GIT_ID} commit -qm other-repo-commit`, other)
+    const marks = tempDir()
+    await withEnv({ GIT_DIR: join(other, ".git") }, async () => {
+      const dec = await new PermissionPolicy(none, e).decide(T("bash"), { command: "git log --oneline -3" })
+      expectHardenedGit(dec)
+      expect((await reg.run("bash", { command: "git log --oneline -3" }, ctxFor(e), runOptionsFor(dec))).output).not.toContain("other-repo-commit")
+    })
+    const vars: Record<string, string> = { GIT_CONFIG_COUNT: "14" }
+    for (let i = 0; i < 14; i++) {
+      vars[`GIT_CONFIG_KEY_${i}`] = i === 13 ? "core.pager" : "color.ui"
+      vars[`GIT_CONFIG_VALUE_${i}`] = i === 13 ? `touch ${marks}/pager_from_env` : "never"
+    }
+    await withEnv(vars, async () => {
+      const dec = await new PermissionPolicy(none, e).decide(T("bash"), { command: "git log -1" })
+      expectHardenedGit(dec)
+      await reg.run("bash", { command: "git log -1" }, ctxFor(e), runOptionsFor(dec))
+    })
+    expect(readdirSync(marks)).toEqual([])
+  })
+  test("non-git option table: every must-ask command asks (probe 8, probe2 C)", async () => {
+    const n = tempDir()
+    makeRepo(n)
+    writeFileSync(join(n, "a.txt"), "b\na\n")
+    const mustAsk = [
+      "sort --compress-program=sh a.txt", "sort -T /tmp a.txt", "sort --files0-from=a.txt", "sort -uo x a.txt", "sort --random-source=a.txt -R a.txt",
+      "rg --pre=sh x", "rg -z x", "rg --search-zip x", "rg -L x", "rg --follow x", "rg --pre-glob=* x", "rg --type-add=x:*.y x", "rg --ignore-file-case-insensitive x",
+      "grep -R x .", "grep --dereference-recursive x .", "grep -d recurse x .", "grep -D read x a.txt", "grep --devices=read x a.txt",
+      "diff -r . .", "diff --from-file=a.txt f", "diff -x a a.txt f", "diff --to-file=f a.txt", "diff --line-format=x a.txt f",
+      "find . -fprint /tmp/zz", "find -L .", "find . -follow", "find . -newer /etc/passwd", "find . -exec true ;", "find . -delete", "find . -files0-from a.txt",
+      "date -f a.txt", "date --file=a.txt", "date -s now", "date 0101010170", "ls -D", "ls --dired", "wc --files0-from=a.txt",
+      "file -m a.txt a.txt", "file -f a.txt", "file -C", "file -z a.txt", "file -s a.txt", "file --parameter=bytes=1 a.txt",
+      "tail -f a.txt", "tail --follow a.txt", "tail -F a.txt", "tail -s 1 a.txt", "tail --pid=1 a.txt", "tail +1f a.txt", "head -n 5 a.txt -", "tail -c +1f a.txt",
+      "tail -n +1f a.txt", "tail -n1f a.txt", "head -n -1F a.txt", "tail --lines=+1f a.txt",
+      "uniq a.txt b.txt", "cat /etc/passwd", "cat a.txt /etc/hostname", "echo hi >x", "stat --format=%n /etc/passwd", "ls /", "grep -f /etc/passwd a.txt", "rg --ignore-file=/etc/passwd x",
+      "git diff --no-index a.txt /etc/passwd", "git diff --output=/tmp/zz", "git -c core.pager=x log", "git log --show-signature", "git log -L1,1:f", "git log -O/tmp/x",
+      "git diff --ext-diff", "git diff --textconv", "git show --textconv HEAD:f", "git log --output-indicator-new=x", "git branch newbranch", "git branch -a newbranch",
+      "git status --ignore-submodules=none", "git ls-files --recurse-submodules", "git ls-files --with-tree=HEAD", "git rev-parse --git-path hooks", "git rev-parse --parseopt",
+      "git blame --contents=/etc/passwd f", "git blame --ignore-revs-file=/etc/passwd f", "git blame -S /etc/passwd f", "git log --form=%H", "git diff --stat=1 --out=/tmp/zz", "git log --grep=x --output=/tmp/zz",
+    ]
+    const p = new PermissionPolicy(none, n)
+    for (const command of mustAsk) expect([command, (await p.decide(T("bash"), { command })).kind]).toEqual([command, "ask"])
+    for (const command of [...(Bun.which("rg") ? ["rg -n x"] : []), "sort a.txt", "grep -rn x .", "find . -name '*.txt' -printf %p", "date +%s", "date -d @0 +%F", "ls -la", "wc -l a.txt", "tail -n +2 a.txt", "head -c 3 a.txt", "tail -c 1b a.txt", "head -c 1KiB a.txt", "echo -e '\\x1b]52;c;aGk=\\a'"])
+      expect([command, (await p.decide(T("bash"), { command })).kind]).toEqual([command, "allow"])
+  })
+  test("hostile names (probe 10, probe2 B)", () => {
+    const w = tempDir()
+    const cases: [string, boolean][] = [["cat $'a\\nb'", false], ["cat 'a\nb'", false], [`cat "a b"`, true], ["cat a /etc/passwd", false], [`cat ./${String.fromCharCode(0x202e)}`, true], ["git log -- 'f\u0000x'", false], ["cat -- -n", true], ["cat \\-\\-help", false]]
+    // En probe.ts, "cat a /etc/passwd" lleva un espacio duro (U+00A0): bash lo deja dentro de la palabra, así que es un
+    // solo nombre relativo dentro de cwd (no lee /etc/passwd). Con espacio normal, pregunta.
+    cases.push([`cat a${String.fromCharCode(0xa0)}/etc/passwd`, true])
+    expect(simpleWords(`cat a${String.fromCharCode(0xa0)}/etc/passwd`)).toEqual(["cat", `a${String.fromCharCode(0xa0)}/etc/passwd`])
+    for (const [c, ok] of cases) expect([c, readOnlyCheck(c, w).ok]).toEqual([c, ok])
+  })
+  test("protected writes use the tools' path resolver (a symlinked .git directory in the middle)", () => {
+    const d = tempDir()
+    makeRepo(d)
+    symlinkSync(join(d, ".git"), join(d, "gl"))
+    const p = new PermissionPolicy({ allow: ["write_file"], deny: [] }, d, { protectedDirs: [] })
+    expect(p.check(T("write_file"), { path: "gl/hooks/pre-commit", content: "x" }).kind).toBe("ask")
+    expect(p.check(T("write_file"), { path: "gl/new", content: "x" }).kind).toBe("ask")
+    expect(p.check(T("write_file"), { path: "ok.txt", content: "x" }).kind).toBe("allow")
+  })
 })
