@@ -12,6 +12,10 @@
 // - Un diálogo cancelado sin respuesta (motor caído, chimp saliendo) se registra como omitido (CANCELLED_NOTE), nunca
 //   como negación del usuario, y omite el resto de la respuesta con la misma nota.
 // - La espera del diálogo no cuenta en `durationMs` (va aparte en `waitMs`).
+// - Las guardias nunca pierden resultados ni amplían permisos: una que lanza en `afterRun`/`afterBatch` deja el
+//   resultado real con una nota; `afterBatch` solo cambia `content` (sin 0x00); un Esc durante `beforeRun` impide la
+//   llamada; lo aprobado tras subir allow → ask corre con las opciones de la decisión original; y sus reglas de sesión
+//   llevan el prefijo `guard:` (nunca coinciden con una regla de la política).
 import type { AgentEvent, AgentStatus, PermissionReply, PermissionRequest } from "../agent/events"
 import { noNul } from "../agent/template"
 import type { ChimpConfig } from "../config"
@@ -81,6 +85,14 @@ export interface ToolGuard {
 type Finish = (ok: boolean, output: string, extra?: { denied?: boolean; skipped?: boolean; display?: Preview }) => void
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+/** Prefijo de las reglas de sesión que vienen de una guardia (`check` → ask): así una guardia nunca agrega una regla
+ * de la política ("bash", "write_file"…) que ampliaría los permisos al contestar "esta sesión". */
+export const GUARD_RULE_PREFIX = "guard:"
+const guardRule = (rule: string) => (rule.startsWith(GUARD_RULE_PREFIX) ? rule : GUARD_RULE_PREFIX + rule)
+
+/** Nota corta para el resultado cuando una guardia lanza (afterRun, afterBatch): el resultado real se conserva. */
+const guardFailedNote = (g: ToolGuard, e: unknown) => `[guard ${g.name} failed: ${errMsg(e).slice(0, 200)}]`
 
 export class ToolRunner {
   readonly guards: ToolGuard[] = []
@@ -203,7 +215,27 @@ export class ToolRunner {
         finish(false, `Error: ${errMsg(e)}`)
       }
     }
-    for (const g of this.guards) if (g.afterBatch) await g.afterBatch(ran, results) // guardias
+    // guardias: todas las llamadas de la respuesta. Solo cambian `content` (sin 0x00); los estados y el resto de cada
+    // resultado son los reales. Una guardia que lanza no pierde resultados: se quedan como estaban antes de ella, con una
+    // nota en los de las llamadas que recibió.
+    for (const g of this.guards) {
+      if (!g.afterBatch) continue
+      const before = results.map((r) => ({ ...r }))
+      let failed: string | null = null
+      try {
+        await g.afterBatch(ran, results)
+      } catch (e) {
+        failed = guardFailedNote(g, e)
+      }
+      const now = results.slice()
+      results.length = 0
+      for (let i = 0; i < before.length; i++) {
+        const b = before[i]!
+        const c = failed === null ? now[i]?.content : undefined
+        results.push({ ...b, content: noNul(typeof c === "string" ? c : b.content) })
+      }
+      if (failed !== null) for (const c of ran) if (results[c.index]) results[c.index]!.content += "\n\n" + noNul(failed)
+    }
     return results
   }
 
@@ -248,6 +280,11 @@ export class ToolRunner {
     const gc: GuardCall = { id, tool, name: c.name, args, index, ...(c.callId ? { callId: c.callId } : {}) }
     ran.push(gc)
     let guardNote: string | undefined
+    /** La decisión "allow" original cuando una guardia la sube a "ask": lo aprobado corre con sus opciones (entorno
+     * saneado, tope de 30 s, git endurecido), no con el entorno completo de una regla del usuario. */
+    let upgraded: Decision | undefined
+    /** La regla que ve el usuario en el diálogo cuando la puso una guardia (sin el prefijo). */
+    let shownRule: string | undefined
     for (const g of this.guards) {
       const v = g.check ? await g.check(gc, d) : undefined
       if (!v) continue
@@ -260,7 +297,12 @@ export class ToolRunner {
         return
       }
       if (v.kind === "ask") {
-        if (d.kind === "allow" && !this.h.policy.sessionRules.has(v.rule)) d = { kind: "ask", rule: v.rule }
+        const rule = guardRule(v.rule)
+        if (d.kind === "allow" && !this.h.policy.sessionRules.has(rule)) {
+          upgraded = d
+          d = { kind: "ask", rule }
+          shownRule = v.rule
+        }
         guardNote = v.note
       }
       if (v.kind === "note") guardNote = guardNote ? `${guardNote}\n${v.note}` : v.note
@@ -294,7 +336,7 @@ export class ToolRunner {
       const t0 = performance.now()
       let ans: PermissionReply | null
       try {
-        ans = await this.askUser({ id, tool: c.name, icon: tool.icon, summary, preview, ...(note ? { note } : {}), rule: d.rule })
+        ans = await this.askUser({ id, tool: c.name, icon: tool.icon, summary, preview, ...(note ? { note } : {}), rule: shownRule ?? d.rule })
       } finally {
         timing.waited(performance.now() - t0)
       }
@@ -324,17 +366,30 @@ export class ToolRunner {
         return
       }
     }
+    // un Esc mientras esperaban las guardias: la llamada no corre
+    if (this.h.interrupted) {
+      finish(false, SKIPPED_NOTE, { skipped: true })
+      return
+    }
     timing.started()
     const r = await this.h.tools.run(c.name, args, this.toolCtx(), {
-      ...runOptionsFor(d),
+      ...runOptionsFor(upgraded ?? d),
       ...(expectedHash !== undefined ? { expectedHash } : {}),
     })
-    // guardias: corrió, bien o mal (cada guardia decide con `out.ok`); su texto se agrega al resultado
+    // guardias: corrió, bien o mal (cada guardia decide con `out.ok`); su texto se agrega al resultado. Una guardia que
+    // lanza no cambia el resultado real (salida, ok, display): solo agrega una nota.
+    const { ok, display } = r
     let output = r.output
     for (const g of this.guards) {
-      const extra = g.afterRun ? await g.afterRun(gc, r) : undefined
-      if (extra) output += "\n\n" + extra
+      if (!g.afterRun) continue
+      let extra: string | void
+      try {
+        extra = await g.afterRun(gc, { ...r })
+      } catch (e) {
+        extra = guardFailedNote(g, e)
+      }
+      if (typeof extra === "string" && extra) output += "\n\n" + extra
     }
-    finish(r.ok, output, { display: r.display })
+    finish(ok, output, { display })
   }
 }

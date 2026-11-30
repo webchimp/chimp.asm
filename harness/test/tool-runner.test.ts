@@ -1,13 +1,14 @@
 import { describe, expect, test } from "bun:test"
-import { writeFileSync } from "node:fs"
+import { existsSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { AgentEvent, PermissionReply, PermissionRequest } from "../src/agent/events"
 import { defaultConfig } from "../src/config"
-import { CANCELLED_NOTE, DENIED_SKIP_NOTE, SKIPPED_NOTE, ToolRunner, type ToolGuard } from "../src/core/tool-runner"
+import { CANCELLED_NOTE, DENIED_SKIP_NOTE, GUARD_RULE_PREFIX, SKIPPED_NOTE, ToolRunner, type ToolGuard } from "../src/core/tool-runner"
 import * as agentMod from "../src/agent/agent"
-import { PermissionPolicy } from "../src/permissions"
+import { AUTO_ALLOW_TIMEOUT_MS, PermissionPolicy, type Decision } from "../src/permissions"
 import type { RunCall } from "../src/providers/types"
 import { ToolRegistry } from "../src/tools/registry"
+import type { RunOptions } from "../src/tools/types"
 import { tempDir } from "./helpers"
 
 function rig(answer: (r: PermissionRequest) => PermissionReply = () => "once") {
@@ -97,5 +98,111 @@ describe("ToolRunner", () => {
     const r = rig(() => "cancelled")
     const res = await r.runner.run([call("bash", { command: "touch z" }), call("read_file", { path: "a.txt" })])
     expect(res.map((x) => x.content)).toEqual([CANCELLED_NOTE, CANCELLED_NOTE])
+  })
+})
+
+describe("ToolRunner guards that fail or misbehave", () => {
+  test("a throwing afterBatch keeps every result and its real status, with a note; later guards still run", async () => {
+    const r = rig()
+    const seen: string[] = []
+    r.runner.guards.push({
+      name: "boom",
+      afterBatch: async (_calls, results) => {
+        results[1]!.content = "garbage"
+        results.pop()
+        throw new Error("kaboom")
+      },
+    })
+    r.runner.guards.push({ name: "after", afterBatch: async (_c, results) => void seen.push(...results.map((x) => x.status)) })
+    const res = await r.runner.run([call("read_file", { path: "a.txt" }, "c1"), call("read_file", { path: "a.txt" }, "c2")])
+    expect(res).toMatchObject([
+      { status: "ok", ran: true, callId: "c1", name: "read_file" },
+      { status: "ok", ran: true, callId: "c2", name: "read_file" },
+    ])
+    for (const x of res) {
+      expect(x.content).toContain("hello")
+      expect(x.content.endsWith("\n\n[guard boom failed: kaboom]")).toBe(true)
+    }
+    expect(seen).toEqual(["ok", "ok"])
+  })
+
+  test("afterBatch only changes content: statuses stay real and added text has no NUL", async () => {
+    const r = rig()
+    r.runner.guards.push({
+      name: "verify",
+      afterBatch: async (_calls, results) => {
+        results[0]!.content += "\n\nchecks failed\u0000here"
+        results[0]!.status = "error"
+        results[0]!.ran = false
+      },
+    })
+    const res = await r.runner.run([call("read_file", { path: "a.txt" })])
+    expect(res).toMatchObject([{ status: "ok", ran: true }])
+    expect(res[0]!.content).toContain("checks failed")
+    expect(res[0]!.content.includes("\u0000")).toBe(false)
+  })
+
+  test("a throwing afterRun keeps the real output, ok and display, with a note", async () => {
+    const r = rig()
+    r.runner.guards.push({
+      name: "bad",
+      afterRun: async (_c, out) => {
+        out.ok = false
+        out.output = "replaced"
+        throw new Error("nope")
+      },
+    })
+    r.runner.guards.push({ name: "good", afterRun: async () => "[hook good]" })
+    const res = await r.runner.run([call("read_file", { path: "a.txt" })])
+    expect(res).toMatchObject([{ status: "ok", ran: true }])
+    expect(res[0]!.content).toContain("hello")
+    expect(res[0]!.content).not.toContain("replaced")
+    expect(res[0]!.content.endsWith("\n\n[guard bad failed: nope]\n\n[hook good]")).toBe(true)
+    const end = r.events.find((e) => e.type === "tool-end")
+    expect(end).toMatchObject({ ok: true })
+  })
+
+  test("an Esc while beforeRun waits: the call does not run", async () => {
+    const r = rig()
+    r.runner.guards.push({
+      name: "slow",
+      beforeRun: async () => {
+        r.host.interrupted = true
+      },
+    })
+    const res = await r.runner.run([call("write_file", { path: "b.txt", content: "x" })])
+    expect(res).toMatchObject([{ status: "skipped", ran: false, content: SKIPPED_NOTE }])
+    expect(existsSync(join(r.dir, "b.txt"))).toBe(false)
+  })
+
+  test("a guard that turns allow into ask keeps the original run options for the approved run", async () => {
+    const r = rig()
+    const allow: Decision = { kind: "allow", reason: "read-only command", env: { PATH: "/usr/bin" }, timeoutMs: AUTO_ALLOW_TIMEOUT_MS }
+    r.host.policy.decide = async () => allow
+    const opts: (RunOptions | undefined)[] = []
+    const run = r.host.tools.run.bind(r.host.tools)
+    r.host.tools.run = (name, args, ctx, o) => {
+      opts.push(o)
+      return run(name, args, ctx, o)
+    }
+    r.runner.guards.push({ name: "sensitive", check: async () => ({ kind: "ask", note: "goes to the cloud", rule: "read_file=a.txt" }) })
+    const res = await r.runner.run([call("read_file", { path: "a.txt" })])
+    expect(r.asks.length).toBe(1)
+    expect(res).toMatchObject([{ status: "ok" }])
+    expect(opts).toEqual([{ env: { PATH: "/usr/bin" }, timeoutMs: AUTO_ALLOW_TIMEOUT_MS }])
+  })
+
+  test("a guard rule answered for the session is namespaced and never widens the policy", async () => {
+    const r = rig(() => "session")
+    r.runner.guards.push({ name: "sensitive", check: async (c) => (c.name === "read_file" ? { kind: "ask", note: "n", rule: "write_file" } : undefined) })
+    await r.runner.run([call("read_file", { path: "a.txt" })])
+    expect(r.asks.map((a) => a.rule)).toEqual(["write_file"])
+    expect([...r.host.policy.sessionRules]).toEqual([GUARD_RULE_PREFIX + "write_file"])
+    // la misma guardia ya no pregunta; una escritura sigue preguntando (la regla de la guardia no la permite)
+    await r.runner.run([call("read_file", { path: "a.txt" })])
+    expect(r.asks.length).toBe(1)
+    await r.runner.run([call("write_file", { path: "b.txt", content: "x" })])
+    expect(r.asks.length).toBe(2)
+    expect(r.asks[1]!.rule).toBe("write_file")
   })
 })
