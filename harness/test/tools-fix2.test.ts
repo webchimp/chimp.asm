@@ -494,3 +494,35 @@ describe("fix round 4: physical path resolution (link/.. is the real parent, not
     expect(r.output).toContain("secret")
   })
 })
+
+describe("fix round 5: launchers are pinned (setsid/bash are not resolved through a relative PATH)", () => {
+  test("an empty/relative PATH entry does not run a planted ./setsid or ./bash", async () => {
+    const empty = tempDir("chimp-nosetsid-")
+    for (const n of ["setsid", "bash"]) {
+      writeFileSync(join(dir, n), `#!/bin/sh\ntouch "${join(dir, "PWNED-" + n)}"\nexec /bin/sh "$@"\n`)
+      chmodSync(join(dir, n), 0o755)
+    }
+    const old = process.env.PATH
+    try {
+      for (const p of [`${empty}:`, `:${empty}`, `${empty}::/nonexistent`, `.:${empty}`, `${empty}:${dir}`]) {
+        process.env.PATH = p
+        const r = await reg.run("bash", { command: "echo hello" }, ctx)
+        expect(r.ok).toBe(true)
+        expect(r.output).toContain("hello")
+        expect(existsSync(join(dir, "PWNED-setsid"))).toBe(false)
+        expect(existsSync(join(dir, "PWNED-bash"))).toBe(false)
+      }
+    } finally {
+      process.env.PATH = old
+    }
+  })
+
+  test("RunOptions.env still overrides and the command keeps the user's PATH", async () => {
+    const bin = tempDir("chimp-userbin-")
+    writeFileSync(join(bin, "mytool"), "#!/bin/sh\necho from-user-path\n")
+    chmodSync(join(bin, "mytool"), 0o755)
+    const r = await reg.run("bash", { command: "mytool; echo $FOO" }, ctx, { env: { PATH: `${bin}:${process.env.PATH}`, FOO: "bar" } })
+    expect(r.output).toContain("from-user-path")
+    expect(r.output).toContain("bar")
+  })
+})

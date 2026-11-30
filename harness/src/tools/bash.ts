@@ -1,12 +1,41 @@
 // bash: corre un comando en su propio grupo de procesos (setsid) para poder matarlo completo
 // por timeout o por Esc. La salida se lee con tope de memoria (principio + final).
 import { statSync } from "node:fs"
+import { isAbsolute, join } from "node:path"
 import { ToolError, type Tool } from "./types"
-import { int, resolvePath, str, userPath } from "./util"
+import { int, isInside, resolvePath, str, userPath } from "./util"
 
 const MAX_TIMEOUT = 600_000
 /** Tras terminar el proceso principal, tiempo que se espera por el resto de la salida antes de matar al grupo. */
 const DRAIN_GRACE_MS = 300
+
+const WELL_KNOWN = ["/usr/bin", "/bin", "/usr/local/bin"]
+
+/**
+ * Busca un ejecutable por nombre y devuelve su ruta ABSOLUTA. Primero los sitios del sistema; luego solo
+ * las entradas absolutas del PATH (se saltan vacías y relativas, p. ej. un `:` al final) y que no queden
+ * dentro de ninguno de los directorios de trabajo `avoid`. Así un `setsid`/`bash` plantado en el proyecto
+ * nunca se ejecuta. Devuelve undefined si no hay ninguno.
+ */
+function pinLauncher(name: string, avoid: string[], pathVar: string | undefined): string | undefined {
+  const ok = (p: string) => {
+    try {
+      const st = statSync(p)
+      return st.isFile() && (st.mode & 0o111) !== 0
+    } catch {
+      return false
+    }
+  }
+  for (const d of WELL_KNOWN) if (ok(`${d}/${name}`)) return `${d}/${name}`
+  for (const d of (pathVar ?? "").split(":")) {
+    if (!d || !isAbsolute(d)) continue
+    const p = join(d, name)
+    if (!ok(p)) continue
+    if (avoid.some((a) => isInside(p, a))) continue
+    return p
+  }
+  return undefined
+}
 
 function groupAlive(pid: number): boolean {
   try {
@@ -102,7 +131,13 @@ export const bash: Tool = {
     const env: Record<string, string | undefined> = { ...process.env, TERM: "dumb", NO_COLOR: "1", PAGER: "cat", GIT_PAGER: "cat", ...opts?.env }
     for (const k of Object.keys(env)) if (env[k] === undefined) delete env[k]
     // El comando va como un único argumento de `bash -c`; nada del modelo se interpola en otra cadena de shell.
-    const proc = Bun.spawn(["setsid", "bash", "-c", "--", str(a, "command")], {
+    // Los lanzadores (setsid, bash) se fijan a rutas absolutas fuera del proyecto; el comando sí usa el PATH del usuario.
+    const avoid = [ctx.cwd, cwd]
+    const setsid = pinLauncher("setsid", avoid, env.PATH)
+    const bashBin = pinLauncher("bash", avoid, env.PATH)
+    if (!setsid) throw new ToolError("cannot find a trusted setsid (looked in /usr/bin, /bin and the absolute PATH entries outside the project)")
+    if (!bashBin) throw new ToolError("cannot find a trusted bash (looked in /usr/bin, /bin and the absolute PATH entries outside the project)")
+    const proc = Bun.spawn([setsid, bashBin, "-c", "--", str(a, "command")], {
       cwd,
       stdin: "ignore",
       stdout: "pipe",
