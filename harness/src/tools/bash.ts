@@ -1,12 +1,21 @@
 // bash: corre un comando en su propio grupo de procesos (setsid) para poder matarlo completo
 // por timeout o por Esc. La salida se lee con tope de memoria (principio + final).
-import { existsSync } from "node:fs"
+import { statSync } from "node:fs"
 import { ToolError, type Tool } from "./types"
-import { int, resolvePath, str } from "./util"
+import { int, resolvePath, str, userPath } from "./util"
 
 const MAX_TIMEOUT = 600_000
 /** Tras terminar el proceso principal, tiempo que se espera por el resto de la salida antes de matar al grupo. */
 const DRAIN_GRACE_MS = 300
+
+function groupAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
 
 function killGroup(pid: number, sig: NodeJS.Signals) {
   try {
@@ -80,11 +89,17 @@ export const bash: Tool = {
     return { kind: "command", command: str(a, "command"), cwd: resolvePath(str(a, "cwd", "."), ctx.cwd) }
   },
   async run(a, ctx) {
-    const cwd = resolvePath(str(a, "cwd", "."), ctx.cwd)
-    if (!existsSync(cwd)) throw new ToolError(`directory not found: ${cwd}`)
+    const cwd = userPath(str(a, "cwd", "."), ctx.cwd)
+    let cst
+    try {
+      cst = statSync(cwd)
+    } catch {
+      throw new ToolError(`directory not found: ${cwd}`)
+    }
+    if (!cst.isDirectory()) throw new ToolError(`${cwd} is not a directory`)
     const timeout = Math.min(MAX_TIMEOUT, Math.max(1000, int(a, "timeout_ms", ctx.bashTimeoutMs)))
     // El comando va como un único argumento de `bash -c`; nada del modelo se interpola en otra cadena de shell.
-    const proc = Bun.spawn(["setsid", "bash", "-c", str(a, "command")], {
+    const proc = Bun.spawn(["setsid", "bash", "-c", "--", str(a, "command")], {
       cwd,
       stdin: "ignore",
       stdout: "pipe",
@@ -92,11 +107,13 @@ export const bash: Tool = {
       env: { ...process.env, TERM: "dumb", NO_COLOR: "1", PAGER: "cat", GIT_PAGER: "cat" },
     })
     const st = { why: "" as "" | "timeout" | "interrupted" }
+    let killTimer: ReturnType<typeof setTimeout> | undefined
     const stop = (reason: "timeout" | "interrupted") => {
       if (st.why) return
       st.why = reason
       killGroup(proc.pid, "SIGTERM")
-      setTimeout(() => killGroup(proc.pid, "SIGKILL"), 2000).unref()
+      killTimer = setTimeout(() => killGroup(proc.pid, "SIGKILL"), 2000)
+      killTimer.unref()
     }
     const timer = setTimeout(() => stop("timeout"), timeout)
     const onAbort = () => stop("interrupted")
@@ -116,14 +133,18 @@ export const bash: Tool = {
       err.cancel()
     }
     clearTimeout(timer)
+    // Si ya no queda nadie en el grupo, el SIGKILL diferido sobra (y el pid podría reutilizarse).
+    if (killTimer && !groupAlive(proc.pid)) clearTimeout(killTimer)
     ctx.signal.removeEventListener("abort", onAbort)
     let s = out.text().replace(/\s+$/, "")
     const e = err.text().replace(/\s+$/, "")
     if (e.trim()) s += (s ? "\n" : "") + "[stderr]\n" + e
     if (!s) s = "(no output)"
+    if (!drained) s += "\n[background processes were stopped when the command finished; run long-lived servers outside chimp]"
     if (st.why === "timeout") s += `\n[timed out after ${timeout} ms]`
     else if (st.why === "interrupted") s += "\n[interrupted by the user]"
+    else if (proc.signalCode) s += `\n[killed by signal ${proc.signalCode}]`
     else if (code !== 0) s += `\n[exit code ${code}]`
-    return { ok: code === 0 && !st.why, output: s }
+    return { ok: code === 0 && !proc.signalCode && !st.why, output: s }
   },
 }

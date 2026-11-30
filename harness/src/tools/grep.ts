@@ -3,23 +3,27 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { join, relative } from "node:path"
 import { SKIP_DIRS } from "./fs"
 import { ToolError, type Args, type Tool, type ToolContext, type ToolOutput } from "./types"
-import { bool, int, isBinary, resolvePath, str } from "./util"
+import { bool, int, isBinary, resolvePath, str, userPath } from "./util"
 
 const MAX_COL = 300
 const MAX_FILE_BYTES = 2 * 1024 * 1024
 const MAX_FILES = 20000
+
+/** Aviso de rg ("binary file matches (found "\0" byte around offset N)"): no es una coincidencia. */
+const BINARY_NOTICE = /^(?:.*?:)?binary file matches\b/i
 
 function clip(line: string): string {
   return line.length > MAX_COL ? line.slice(0, MAX_COL) + " …" : line
 }
 
 async function withRg(rg: string, a: Args, ctx: ToolContext, max: number): Promise<ToolOutput> {
-  const args = [rg, "--line-number", "--no-heading", "--color", "never", "--hidden", "--max-filesize", "2M", "--glob", "!.git", "--glob", "!node_modules"]
+  const args = [rg, "--with-filename", "--line-number", "--no-heading", "--color", "never", "--hidden", "--max-filesize", "2M", "--glob", "!.git", "--glob", "!node_modules"]
   if (bool(a, "ignore_case")) args.push("-i")
   const g = str(a, "glob")
   if (g) args.push("--glob", g)
   args.push("-e", str(a, "pattern"))
   if (str(a, "path")) args.push("--", str(a, "path"))
+  if (ctx.signal.aborted) return { ok: false, output: "[interrupted by the user]" }
   const proc = Bun.spawn(args, { cwd: ctx.cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore" })
   const abort = () => proc.kill("SIGKILL")
   ctx.signal.addEventListener("abort", abort)
@@ -34,7 +38,7 @@ async function withRg(rg: string, a: Args, ctx: ToolContext, max: number): Promi
       pending += dec.decode(chunk, { stream: true })
       const parts = pending.split("\n")
       pending = parts.pop()!
-      for (const p of parts) if (p !== "") lines.push(p)
+      for (const p of parts) if (p !== "" && !BINARY_NOTICE.test(p)) lines.push(p)
       if (lines.length > max) {
         capped = true
         proc.kill("SIGKILL")
@@ -44,7 +48,8 @@ async function withRg(rg: string, a: Args, ctx: ToolContext, max: number): Promi
   } finally {
     ctx.signal.removeEventListener("abort", abort)
   }
-  if (!capped && pending !== "") lines.push(pending)
+  if (!capped && pending !== "" && !BINARY_NOTICE.test(pending)) lines.push(pending)
+  if (ctx.signal.aborted) return { ok: false, output: "[interrupted by the user]" }
   const [err, code] = await Promise.all([errP, proc.exited])
   if (code === 2 && !capped && lines.length === 0) throw new ToolError(`rg: ${err.trim()}`)
   return format(lines, max, capped)
@@ -133,15 +138,25 @@ class Ignorer {
 }
 
 /** Recorre root (sin seguir enlaces simbólicos, respetando .gitignore) y devuelve archivos ordenados. */
-function listFiles(root: string, ctx: ToolContext): string[] {
-  if (statSync(root).isFile()) return [root]
+function listFiles(root: string, ctx: ToolContext): { files: string[]; truncated: boolean; skipped: number } {
+  const rst = statSync(root)
+  if (rst.isFile()) return { files: [root], truncated: false, skipped: 0 }
+  if (!rst.isDirectory()) throw new ToolError(`${root} is not a regular file or directory`)
   const files: string[] = []
+  let skipped = 0
   const ign = new Ignorer(root)
   const stack = [root]
   while (stack.length && files.length < MAX_FILES && !ctx.signal.aborted) {
     const dir = stack.pop()!
     ign.enter(dir)
-    for (const e of readdirSync(dir, { withFileTypes: true })) {
+    let ents
+    try {
+      ents = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      skipped++
+      continue
+    }
+    for (const e of ents) {
       const p = join(dir, e.name)
       // Dirent no sigue enlaces: un enlace no es ni archivo ni carpeta aquí, así que se omite.
       if (e.isDirectory()) {
@@ -151,11 +166,11 @@ function listFiles(root: string, ctx: ToolContext): string[] {
       }
     }
   }
-  return files.sort()
+  return { files: files.sort(), truncated: stack.length > 0 && files.length >= MAX_FILES, skipped }
 }
 
 export function grepFallback(a: Args, ctx: ToolContext, max: number): ToolOutput {
-  const root = resolvePath(str(a, "path", "."), ctx.cwd)
+  const root = userPath(str(a, "path", "."), ctx.cwd)
   if (!existsSync(root)) throw new ToolError(`path not found: ${root}`)
   let re: RegExp
   try {
@@ -166,19 +181,32 @@ export function grepFallback(a: Args, ctx: ToolContext, max: number): ToolOutput
   const g = str(a, "glob")
   const matcher = g ? new Bun.Glob(g) : null
   const lines: string[] = []
-  for (const abs of listFiles(root, ctx)) {
+  const listing = listFiles(root, ctx)
+  for (const abs of listing.files) {
     if (ctx.signal.aborted || lines.length > max) break
     const rel = relative(ctx.cwd, abs) || abs
     if (matcher && !matcher.match(rel) && !matcher.match(abs.split("/").at(-1)!)) continue
-    if (statSync(abs).size > MAX_FILE_BYTES) continue
-    const buf = readFileSync(abs)
+    let buf: Buffer
+    try {
+      const st = statSync(abs)
+      // Solo archivos regulares: leer un FIFO o un dispositivo congelaría el proceso.
+      if (!st.isFile() || st.size > MAX_FILE_BYTES) continue
+      buf = readFileSync(abs)
+    } catch {
+      continue
+    }
     if (isBinary(buf)) continue
     const text = buf.toString("utf8").split("\n")
     for (let i = 0; i < text.length && lines.length <= max; i++) {
       if (re.test(text[i]!)) lines.push(`${rel}:${i + 1}:${text[i]}`)
     }
   }
-  return format(lines, max)
+  const out = format(lines, max)
+  const notes: string[] = []
+  if (listing.truncated) notes.push(`search stopped after ${MAX_FILES} files; narrow path or glob`)
+  if (listing.skipped) notes.push(`${listing.skipped} director${listing.skipped === 1 ? "y" : "ies"} skipped (permission denied)`)
+  return notes.length ? { ...out, output: out.output + `
+(${notes.join("; ")})` } : out
 }
 
 export const grep: Tool = {
@@ -204,6 +232,8 @@ export const grep: Tool = {
   paths: (a, cwd) => [resolvePath(str(a, "path", "."), cwd)],
   async run(a, ctx) {
     const max = Math.max(1, int(a, "max_results", 200))
+    if (str(a, "path")) userPath(str(a, "path"), ctx.cwd)
+    if (ctx.signal.aborted) return { ok: false, output: "[interrupted by the user]" }
     const rg = Bun.which("rg")
     return rg ? withRg(rg, a, ctx, max) : grepFallback(a, ctx, max)
   },

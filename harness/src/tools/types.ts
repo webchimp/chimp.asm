@@ -9,7 +9,7 @@ export interface ToolContext {
 
 /** Lo que se muestra en el diálogo de permisos y en la tarjeta de la herramienta. */
 export type Preview =
-  | { kind: "diff"; path: string; diff: string; filetype?: string }
+  | { kind: "diff"; path: string; diff: string; filetype?: string; note?: string; baseHash?: string }
   | { kind: "command"; command: string; cwd: string }
   | { kind: "path"; path: string }
   | { kind: "error"; message: string }
@@ -33,7 +33,15 @@ export interface Tool {
   /** Rutas absolutas que la herramienta va a tocar (para los permisos; usar isInside para saber si salen del cwd). */
   paths(args: Args, cwd: string): string[]
   preview?(args: Args, ctx: ToolContext): Promise<Preview>
-  run(args: Args, ctx: ToolContext): Promise<ToolOutput>
+  run(args: Args, ctx: ToolContext, opts?: RunOptions): Promise<ToolOutput>
 }
 
 export class ToolError extends Error {}
+
+/**
+ * Opciones de ejecución. `expectedHash`: el `baseHash` de la vista previa aprobada; write_file y edit_file
+ * fallan si el archivo ya no tiene ese contenido (ver contentHash en util.ts).
+ */
+export interface RunOptions {
+  expectedHash?: string
+}

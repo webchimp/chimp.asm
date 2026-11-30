@@ -2,7 +2,7 @@ import type { ToolSpec } from "../agent/template"
 import { bash } from "./bash"
 import { editFile, glob, listDir, readFile, writeFile } from "./fs"
 import { grep } from "./grep"
-import { ToolError, type Args, type Tool, type ToolContext, type ToolOutput } from "./types"
+import { ToolError, type Args, type RunOptions, type Tool, type ToolContext, type ToolOutput } from "./types"
 import { truncateMiddle, validateArgs } from "./util"
 
 export const ALL_TOOLS: Tool[] = [readFile, writeFile, editFile, listDir, glob, grep, bash]
@@ -19,15 +19,16 @@ export class ToolRegistry {
     return [...this.byName.values()].map((t) => t.spec)
   }
   /** Ejecuta con validación; cualquier error se vuelve una salida con ok=false para el modelo. */
-  async run(name: string, args: Args, ctx: ToolContext): Promise<ToolOutput> {
+  async run(name: string, args: Args, ctx: ToolContext, opts?: RunOptions): Promise<ToolOutput> {
     const t = this.byName.get(name)
     if (!t) return { ok: false, output: `Error: unknown tool "${name}". Available: ${[...this.byName.keys()].join(", ")}` }
     try {
+      if (typeof args !== "object" || args === null || Array.isArray(args)) throw new ToolError("arguments must be a JSON object")
       validateArgs(t.spec, args)
-      const r = await t.run(args, ctx)
+      const r = await t.run(args, ctx, opts)
       return { ...r, output: truncateMiddle(r.output, ctx.maxOutputChars) }
     } catch (e) {
-      const msg = e instanceof ToolError ? e.message : `${(e as Error).name}: ${(e as Error).message}`
+      const msg = e instanceof Error ? e.message : String(e)
       return { ok: false, output: `Error: ${msg}` }
     }
   }
