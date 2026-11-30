@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { isAbsolute, join, relative, sep } from "node:path"
 import { SKIP_DIRS } from "./fs"
 import { ToolError, type Args, type Tool, type ToolContext, type ToolOutput } from "./types"
-import { bool, displayPath, int, isBinary, resolvePath, str, userPath } from "./util"
+import { bool, displayPath, int, isBinary, isInside, resolvePath, str, userPath } from "./util"
 import { realpathSync } from "node:fs"
 
 const MAX_COL = 300
@@ -22,6 +22,37 @@ function binaryNotice(path: string): RegExp | null {
   return new RegExp(`^${esc}: binary file matches \\([^)]*\\)$`)
 }
 
+/**
+ * Las entradas absolutas del PATH que no caen en el cwd (un `:` suelto o `.` serían el proyecto). Filtro de texto:
+ * revisar cada entrada en disco cuesta segundos con el PATH de WSL (/mnt/c…); el binario que se elige sí se revisa
+ * físicamente con isInside.
+ */
+function trustedPath(cwd: string): string {
+  const roots = [cwd]
+  try {
+    roots.push(realpathSync(cwd))
+  } catch {
+    // el cwd tal cual basta
+  }
+  const under = (d: string) => roots.some((r) => d === r || d.startsWith(r.endsWith(sep) ? r : r + sep))
+  return (process.env.PATH ?? "")
+    .split(":")
+    .filter((d) => d !== "" && isAbsolute(d) && !under(d))
+    .join(":")
+}
+
+/** Entorno de rg: solo PATH confiable, HOME si está fuera del proyecto, e idioma. */
+function minimalEnv(cwd: string): Record<string, string> {
+  const env: Record<string, string> = { PATH: "/usr/bin:/bin" }
+  const home = process.env.HOME
+  if (home && isAbsolute(home) && !isInside(home, cwd)) env.HOME = home
+  for (const k of ["LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE"]) {
+    const v = process.env[k]
+    if (v && !v.includes("/")) env[k] = v
+  }
+  return env
+}
+
 function clip(line: string): string {
   return line.length > MAX_COL ? line.slice(0, MAX_COL) + " …" : line
 }
@@ -36,7 +67,10 @@ async function withRg(rg: string, a: Args, ctx: ToolContext, max: number): Promi
   const given = str(a, "path") ? rgPath(userPath(str(a, "path"), ctx.cwd), ctx.cwd) : ""
   if (given) args.push("--", given)
   if (ctx.signal.aborted) return { ok: false, output: "[interrupted by the user]" }
-  const proc = Bun.spawn(args, { cwd: ctx.cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore" })
+  // grep corre sin diálogo dentro del cwd: rg no lee su archivo de configuración (`--no-config`, que con
+  // RIPGREP_CONFIG_PATH podría traer `--pre=script`) y corre con un entorno mínimo (sin LD_*, BASH_ENV…).
+  args.splice(1, 0, "--no-config")
+  const proc = Bun.spawn(args, { cwd: ctx.cwd, env: minimalEnv(ctx.cwd), stdout: "pipe", stderr: "pipe", stdin: "ignore" })
   const abort = () => proc.kill("SIGKILL")
   ctx.signal.addEventListener("abort", abort)
   // Se lee la salida por partes y se corta al pasar el máximo, para no acumular millones de líneas.
@@ -248,8 +282,8 @@ export const grep: Tool = {
     const max = Math.max(1, int(a, "max_results", 200))
     if (str(a, "path")) userPath(str(a, "path"), ctx.cwd)
     if (ctx.signal.aborted) return { ok: false, output: "[interrupted by the user]" }
-    const rg = Bun.which("rg")
-    return rg ? withRg(rg, a, ctx, max) : grepFallback(a, ctx, max)
+    const rg = Bun.which("rg", { PATH: trustedPath(ctx.cwd) })
+    return rg && !isInside(rg, ctx.cwd) ? withRg(rg, a, ctx, max) : grepFallback(a, ctx, max)
   },
 }
 

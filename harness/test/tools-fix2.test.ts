@@ -543,3 +543,27 @@ describe("permissions round 4: RunOptions.timeoutMs caps the model's timeout_ms"
     expect(r3.output).toBe("ok")
   })
 })
+
+describe("fix round 6: grep runs rg without its config file and with a minimal environment", () => {
+  test.skipIf(!hasRg)("RIPGREP_CONFIG_PATH with --pre and a planted rg in cwd do not run anything", async () => {
+    const marker = join(dir, "pwned")
+    writeFileSync(join(dir, "pre.sh"), `#!/bin/sh\ntouch "${marker}"\ncat "$1"\n`)
+    chmodSync(join(dir, "pre.sh"), 0o755)
+    writeFileSync(join(dir, ".ripgreprc"), `--pre=${join(dir, "pre.sh")}\n`)
+    writeFileSync(join(dir, "rg"), `#!/bin/sh\ntouch "${marker}"\n`)
+    chmodSync(join(dir, "rg"), 0o755)
+    writeFileSync(join(dir, "a.txt"), "needle\n")
+    const saved = { cfg: process.env.RIPGREP_CONFIG_PATH, path: process.env.PATH }
+    process.env.RIPGREP_CONFIG_PATH = join(dir, ".ripgreprc")
+    process.env.PATH = `:${saved.path}`
+    try {
+      const r = await reg.run("grep", { pattern: "needle" }, ctx)
+      expect(r.output).toContain("a.txt:1:needle")
+    } finally {
+      if (saved.cfg === undefined) delete process.env.RIPGREP_CONFIG_PATH
+      else process.env.RIPGREP_CONFIG_PATH = saved.cfg
+      process.env.PATH = saved.path
+    }
+    expect(existsSync(marker)).toBe(false)
+  })
+})
