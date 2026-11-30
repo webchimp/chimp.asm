@@ -96,8 +96,259 @@
     </nav>
     <article class="prose">
       <h1>MoE and router</h1>
-      <p class="lead">Content in progress.</p>
-      <p data-stub>This page is written in its section's content task.</p>
+      <p class="lead">Qwen3-30B-A3B has 128 experts per layer and uses 8 per token. An F32 router picks which ones, the engine computes only those 8 and adds their weighted outputs to <code>x</code>.</p>
+      <figure class="diagram">
+        <div class="diagram-scroll">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 490" role="img" aria-labelledby="moe-title moe-desc">
+  <title id="moe-title">The MoE block</title>
+  <desc id="moe-desc">On the left, the router: xb, the RMSNorm output, is multiplied by the 2048 × 128 F32 matrix Wr with gemv_f32_range; softmax turns the 128 scores into probabilities; 8 of the 128 experts in the grid are chosen (the example highlights 8 squares in green), with ties going to the lower index; the 8 weights are renormalized as wᵢ = pᵢ / Σ p_top8. On the right, each chosen expert e₁ … e₈ computes gate and up (768 + 768 rows) on xq = Q8_K(xb), then SiLU(g) ⊙ u, the Q8_K quantization of h and down (2,048 rows), and its output is scaled by wᵢ. Gate and up of the 8 experts form a single job of 12,288 rows and down another of 16,384; SiLU and the quantization of h run on the main thread. The 8 weighted outputs are added to x in slot order with saxpy_f32_avx2.</desc>
+  <style>
+    .dg-box { fill: #0a0a0a; stroke: #6b6b6b; stroke-width: 1; }
+    .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
+    .dg-ok-box { fill: #0a0a0a; stroke: #9ece6a; stroke-width: 1.5; }
+    .dg-amb-box { fill: #0a0a0a; stroke: #e0af68; stroke-width: 1.5; }
+    .dg-pur-box { fill: #0a0a0a; stroke: #bb9af7; stroke-width: 1.5; }
+    .dg-t { fill: #fafafa; font: 600 16px "Geist", ui-sans-serif, system-ui, sans-serif; }
+    .dg-m { fill: #a1a1a1; font: 13px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-n { fill: #a1a1a1; font: 12px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-acc { fill: #7aa2f7; }
+    .dg-ok { fill: #9ece6a; }
+    .dg-amb { fill: #e0af68; }
+    .dg-pur { fill: #bb9af7; }
+    .dg-line { stroke: #a1a1a1; stroke-width: 1.5; fill: none; }
+  </style>
+  <defs>
+    <marker id="moe-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#a1a1a1"/>
+    </marker>
+  </defs>
+  <text class="dg-m" x="210" y="28" text-anchor="middle">xb = RMSNorm(x, ffn_norm)</text>
+  <line class="dg-line" x1="210" y1="35" x2="210" y2="51" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-box" x="20" y="54" width="380" height="60" rx="10"/>
+  <text class="dg-t" x="210" y="80" text-anchor="middle">Router: Wr · xb</text>
+  <text class="dg-m" x="210" y="102" text-anchor="middle">F32, 2048 × 128 · gemv_f32_range</text>
+  <line class="dg-line" x1="210" y1="116" x2="210" y2="136" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-box" x="130" y="140" width="160" height="48" rx="10"/>
+  <text class="dg-t" x="210" y="162" text-anchor="middle">softmax</text>
+  <text class="dg-n" x="210" y="180" text-anchor="middle">128 probabilities</text>
+  <line class="dg-line" x1="210" y1="190" x2="210" y2="207" marker-end="url(#moe-arrow)"/>
+  <g fill="#262626" stroke="#6b6b6b" stroke-width="1">
+    <rect x="52" y="212" width="16" height="16" rx="3"/><rect x="72" y="212" width="16" height="16" rx="3"/><rect x="92" y="212" width="16" height="16" rx="3"/><rect x="132" y="212" width="16" height="16" rx="3"/><rect x="152" y="212" width="16" height="16" rx="3"/><rect x="172" y="212" width="16" height="16" rx="3"/><rect x="192" y="212" width="16" height="16" rx="3"/><rect x="212" y="212" width="16" height="16" rx="3"/><rect x="232" y="212" width="16" height="16" rx="3"/><rect x="252" y="212" width="16" height="16" rx="3"/><rect x="272" y="212" width="16" height="16" rx="3"/><rect x="292" y="212" width="16" height="16" rx="3"/><rect x="312" y="212" width="16" height="16" rx="3"/><rect x="332" y="212" width="16" height="16" rx="3"/><rect x="352" y="212" width="16" height="16" rx="3"/>
+    <rect x="52" y="232" width="16" height="16" rx="3"/><rect x="92" y="232" width="16" height="16" rx="3"/><rect x="112" y="232" width="16" height="16" rx="3"/><rect x="132" y="232" width="16" height="16" rx="3"/><rect x="152" y="232" width="16" height="16" rx="3"/><rect x="172" y="232" width="16" height="16" rx="3"/><rect x="192" y="232" width="16" height="16" rx="3"/><rect x="212" y="232" width="16" height="16" rx="3"/><rect x="232" y="232" width="16" height="16" rx="3"/><rect x="252" y="232" width="16" height="16" rx="3"/><rect x="272" y="232" width="16" height="16" rx="3"/><rect x="292" y="232" width="16" height="16" rx="3"/><rect x="312" y="232" width="16" height="16" rx="3"/><rect x="352" y="232" width="16" height="16" rx="3"/>
+    <rect x="52" y="252" width="16" height="16" rx="3"/><rect x="72" y="252" width="16" height="16" rx="3"/><rect x="92" y="252" width="16" height="16" rx="3"/><rect x="112" y="252" width="16" height="16" rx="3"/><rect x="132" y="252" width="16" height="16" rx="3"/><rect x="152" y="252" width="16" height="16" rx="3"/><rect x="172" y="252" width="16" height="16" rx="3"/><rect x="192" y="252" width="16" height="16" rx="3"/><rect x="212" y="252" width="16" height="16" rx="3"/><rect x="232" y="252" width="16" height="16" rx="3"/><rect x="252" y="252" width="16" height="16" rx="3"/><rect x="272" y="252" width="16" height="16" rx="3"/><rect x="292" y="252" width="16" height="16" rx="3"/><rect x="312" y="252" width="16" height="16" rx="3"/><rect x="352" y="252" width="16" height="16" rx="3"/>
+    <rect x="52" y="272" width="16" height="16" rx="3"/><rect x="72" y="272" width="16" height="16" rx="3"/><rect x="92" y="272" width="16" height="16" rx="3"/><rect x="112" y="272" width="16" height="16" rx="3"/><rect x="132" y="272" width="16" height="16" rx="3"/><rect x="152" y="272" width="16" height="16" rx="3"/><rect x="172" y="272" width="16" height="16" rx="3"/><rect x="192" y="272" width="16" height="16" rx="3"/><rect x="212" y="272" width="16" height="16" rx="3"/><rect x="232" y="272" width="16" height="16" rx="3"/><rect x="252" y="272" width="16" height="16" rx="3"/><rect x="292" y="272" width="16" height="16" rx="3"/><rect x="312" y="272" width="16" height="16" rx="3"/><rect x="332" y="272" width="16" height="16" rx="3"/><rect x="352" y="272" width="16" height="16" rx="3"/>
+    <rect x="52" y="292" width="16" height="16" rx="3"/><rect x="72" y="292" width="16" height="16" rx="3"/><rect x="92" y="292" width="16" height="16" rx="3"/><rect x="112" y="292" width="16" height="16" rx="3"/><rect x="132" y="292" width="16" height="16" rx="3"/><rect x="152" y="292" width="16" height="16" rx="3"/><rect x="172" y="292" width="16" height="16" rx="3"/><rect x="192" y="292" width="16" height="16" rx="3"/><rect x="212" y="292" width="16" height="16" rx="3"/><rect x="232" y="292" width="16" height="16" rx="3"/><rect x="252" y="292" width="16" height="16" rx="3"/><rect x="272" y="292" width="16" height="16" rx="3"/><rect x="292" y="292" width="16" height="16" rx="3"/><rect x="332" y="292" width="16" height="16" rx="3"/><rect x="352" y="292" width="16" height="16" rx="3"/>
+    <rect x="52" y="312" width="16" height="16" rx="3"/><rect x="72" y="312" width="16" height="16" rx="3"/><rect x="92" y="312" width="16" height="16" rx="3"/><rect x="112" y="312" width="16" height="16" rx="3"/><rect x="132" y="312" width="16" height="16" rx="3"/><rect x="152" y="312" width="16" height="16" rx="3"/><rect x="172" y="312" width="16" height="16" rx="3"/><rect x="192" y="312" width="16" height="16" rx="3"/><rect x="212" y="312" width="16" height="16" rx="3"/><rect x="232" y="312" width="16" height="16" rx="3"/><rect x="252" y="312" width="16" height="16" rx="3"/><rect x="272" y="312" width="16" height="16" rx="3"/><rect x="292" y="312" width="16" height="16" rx="3"/><rect x="312" y="312" width="16" height="16" rx="3"/><rect x="332" y="312" width="16" height="16" rx="3"/><rect x="352" y="312" width="16" height="16" rx="3"/>
+    <rect x="52" y="332" width="16" height="16" rx="3"/><rect x="72" y="332" width="16" height="16" rx="3"/><rect x="112" y="332" width="16" height="16" rx="3"/><rect x="132" y="332" width="16" height="16" rx="3"/><rect x="152" y="332" width="16" height="16" rx="3"/><rect x="172" y="332" width="16" height="16" rx="3"/><rect x="192" y="332" width="16" height="16" rx="3"/><rect x="212" y="332" width="16" height="16" rx="3"/><rect x="232" y="332" width="16" height="16" rx="3"/><rect x="252" y="332" width="16" height="16" rx="3"/><rect x="272" y="332" width="16" height="16" rx="3"/><rect x="292" y="332" width="16" height="16" rx="3"/><rect x="312" y="332" width="16" height="16" rx="3"/><rect x="332" y="332" width="16" height="16" rx="3"/><rect x="352" y="332" width="16" height="16" rx="3"/>
+    <rect x="52" y="352" width="16" height="16" rx="3"/><rect x="72" y="352" width="16" height="16" rx="3"/><rect x="92" y="352" width="16" height="16" rx="3"/><rect x="112" y="352" width="16" height="16" rx="3"/><rect x="132" y="352" width="16" height="16" rx="3"/><rect x="152" y="352" width="16" height="16" rx="3"/><rect x="172" y="352" width="16" height="16" rx="3"/><rect x="192" y="352" width="16" height="16" rx="3"/><rect x="232" y="352" width="16" height="16" rx="3"/><rect x="252" y="352" width="16" height="16" rx="3"/><rect x="272" y="352" width="16" height="16" rx="3"/><rect x="292" y="352" width="16" height="16" rx="3"/><rect x="312" y="352" width="16" height="16" rx="3"/><rect x="332" y="352" width="16" height="16" rx="3"/><rect x="352" y="352" width="16" height="16" rx="3"/>
+  </g>
+  <g fill="#9ece6a">
+    <rect x="112" y="212" width="16" height="16" rx="3"/><rect x="72" y="232" width="16" height="16" rx="3"/><rect x="332" y="232" width="16" height="16" rx="3"/><rect x="332" y="252" width="16" height="16" rx="3"/><rect x="272" y="272" width="16" height="16" rx="3"/><rect x="312" y="292" width="16" height="16" rx="3"/><rect x="92" y="332" width="16" height="16" rx="3"/><rect x="212" y="352" width="16" height="16" rx="3"/>
+  </g>
+  <text class="dg-m dg-amb" x="210" y="390" text-anchor="middle">top-8 of 128 (ties → lower index)</text>
+  <line class="dg-line" x1="210" y1="398" x2="210" y2="416" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-amb-box" x="50" y="420" width="320" height="52" rx="10"/>
+  <text class="dg-t" x="210" y="444" text-anchor="middle">wᵢ = pᵢ / Σ p_top8</text>
+  <text class="dg-m dg-amb" x="210" y="463" text-anchor="middle">norm_topk_prob</text>
+  <path class="dg-line" d="M370 290 H420 V83"/>
+  <line class="dg-line" x1="420" y1="83" x2="436" y2="83" marker-end="url(#moe-arrow)"/>
+  <line class="dg-line" x1="420" y1="147" x2="436" y2="147" marker-end="url(#moe-arrow)"/>
+  <line class="dg-line" x1="420" y1="259" x2="436" y2="259" marker-end="url(#moe-arrow)"/>
+  <text class="dg-n" x="374" y="308">idx[i]</text>
+  <text class="dg-m" x="444" y="30">for each chosen expert eᵢ, with xq = Q8_K(xb)</text>
+  <text class="dg-m dg-ok" x="444" y="88">e₁</text>
+  <rect class="dg-acc-box" x="470" y="60" width="92" height="46" rx="10"/>
+  <text class="dg-m" x="516" y="80" text-anchor="middle">gate + up</text>
+  <text class="dg-n dg-acc" x="516" y="97" text-anchor="middle">768 + 768</text>
+  <rect class="dg-box" x="582" y="60" width="96" height="46" rx="10"/>
+  <text class="dg-m" x="630" y="80" text-anchor="middle">SiLU(g)</text>
+  <text class="dg-m" x="630" y="97" text-anchor="middle">⊙ u</text>
+  <rect class="dg-box" x="698" y="60" width="50" height="46" rx="10"/>
+  <text class="dg-m" x="723" y="88" text-anchor="middle">Q8_K</text>
+  <rect class="dg-acc-box" x="768" y="60" width="66" height="46" rx="10"/>
+  <text class="dg-m" x="801" y="80" text-anchor="middle">down</text>
+  <text class="dg-n dg-acc" x="801" y="97" text-anchor="middle">2,048</text>
+  <rect class="dg-box" x="854" y="60" width="48" height="46" rx="10"/>
+  <text class="dg-m" x="878" y="88" text-anchor="middle">× w₁</text>
+  <line class="dg-line" x1="564" y1="83" x2="578" y2="83" marker-end="url(#moe-arrow)"/>
+  <line class="dg-line" x1="680" y1="83" x2="694" y2="83" marker-end="url(#moe-arrow)"/>
+  <line class="dg-line" x1="750" y1="83" x2="764" y2="83" marker-end="url(#moe-arrow)"/>
+  <line class="dg-line" x1="836" y1="83" x2="850" y2="83" marker-end="url(#moe-arrow)"/>
+  <text class="dg-m dg-ok" x="444" y="152">e₂</text>
+  <rect class="dg-acc-box" x="470" y="124" width="92" height="46" rx="10"/>
+  <text class="dg-m" x="516" y="144" text-anchor="middle">gate + up</text>
+  <text class="dg-n dg-acc" x="516" y="161" text-anchor="middle">768 + 768</text>
+  <rect class="dg-box" x="582" y="124" width="96" height="46" rx="10"/>
+  <text class="dg-m" x="630" y="144" text-anchor="middle">SiLU(g)</text>
+  <text class="dg-m" x="630" y="161" text-anchor="middle">⊙ u</text>
+  <rect class="dg-box" x="698" y="124" width="50" height="46" rx="10"/>
+  <text class="dg-m" x="723" y="152" text-anchor="middle">Q8_K</text>
+  <rect class="dg-acc-box" x="768" y="124" width="66" height="46" rx="10"/>
+  <text class="dg-m" x="801" y="144" text-anchor="middle">down</text>
+  <text class="dg-n dg-acc" x="801" y="161" text-anchor="middle">2,048</text>
+  <rect class="dg-box" x="854" y="124" width="48" height="46" rx="10"/>
+  <text class="dg-m" x="878" y="152" text-anchor="middle">× w₂</text>
+  <line class="dg-line" x1="564" y1="147" x2="578" y2="147" marker-end="url(#moe-arrow)"/>
+  <line class="dg-line" x1="680" y1="147" x2="694" y2="147" marker-end="url(#moe-arrow)"/>
+  <line class="dg-line" x1="750" y1="147" x2="764" y2="147" marker-end="url(#moe-arrow)"/>
+  <line class="dg-line" x1="836" y1="147" x2="850" y2="147" marker-end="url(#moe-arrow)"/>
+  <text class="dg-m dg-ok" x="444" y="208">…</text>
+  <text class="dg-n" x="686" y="208" text-anchor="middle">e₃ … e₇: the same</text>
+  <text class="dg-m dg-ok" x="444" y="264">e₈</text>
+  <rect class="dg-acc-box" x="470" y="236" width="92" height="46" rx="10"/>
+  <text class="dg-m" x="516" y="256" text-anchor="middle">gate + up</text>
+  <text class="dg-n dg-acc" x="516" y="273" text-anchor="middle">768 + 768</text>
+  <rect class="dg-box" x="582" y="236" width="96" height="46" rx="10"/>
+  <text class="dg-m" x="630" y="256" text-anchor="middle">SiLU(g)</text>
+  <text class="dg-m" x="630" y="273" text-anchor="middle">⊙ u</text>
+  <rect class="dg-box" x="698" y="236" width="50" height="46" rx="10"/>
+  <text class="dg-m" x="723" y="264" text-anchor="middle">Q8_K</text>
+  <rect class="dg-acc-box" x="768" y="236" width="66" height="46" rx="10"/>
+  <text class="dg-m" x="801" y="256" text-anchor="middle">down</text>
+  <text class="dg-n dg-acc" x="801" y="273" text-anchor="middle">2,048</text>
+  <rect class="dg-box" x="854" y="236" width="48" height="46" rx="10"/>
+  <text class="dg-m" x="878" y="264" text-anchor="middle">× w₈</text>
+  <line class="dg-line" x1="564" y1="259" x2="578" y2="259" marker-end="url(#moe-arrow)"/>
+  <line class="dg-line" x1="680" y1="259" x2="694" y2="259" marker-end="url(#moe-arrow)"/>
+  <line class="dg-line" x1="750" y1="259" x2="764" y2="259" marker-end="url(#moe-arrow)"/>
+  <line class="dg-line" x1="836" y1="259" x2="850" y2="259" marker-end="url(#moe-arrow)"/>
+  <path class="dg-line" d="M904 83 H920 V416" marker-end="url(#moe-arrow)"/>
+  <path class="dg-line" d="M904 147 H920"/>
+  <path class="dg-line" d="M904 259 H920"/>
+  <text class="dg-m dg-acc" x="444" y="324">gate + up of all 8: one job of 12,288 rows</text>
+  <text class="dg-m dg-acc" x="444" y="346">down of all 8: one job of 16,384 rows</text>
+  <text class="dg-m" x="444" y="368">SiLU(g) ⊙ u and Q8_K of h: main thread</text>
+  <rect class="dg-ok-box" x="600" y="420" width="340" height="52" rx="10"/>
+  <text class="dg-t" x="770" y="444" text-anchor="middle">x += Σ wᵢ·yᵢ</text>
+  <text class="dg-m dg-ok" x="770" y="463" text-anchor="middle">in slot order · saxpy_f32_avx2</text>
+  <line class="dg-line" x1="372" y1="446" x2="596" y2="446" marker-end="url(#moe-arrow)"/>
+  <text class="dg-m" x="484" y="438" text-anchor="middle">w₁ … w₈</text>
+</svg>
+        </div>
+        <figcaption>The MoE block of one layer: the router picks 8 of 128 experts (the green squares are an example) and their outputs are added with the renormalized weights.</figcaption>
+      </figure>
+
+      <h2 id="router">The router<a class="anchor" href="#router" aria-label="Link to this section">#</a></h2>
+      <p>The router is each layer's <code>ffn_gate_inp</code> matrix: F32, 2048 × 128 (one row per expert). It takes <code>xb = RMSNorm(x, ffn_norm)</code> in f32, unquantized, and <code>gemv_f32_range</code> computes the 128 scores <code>r = Wr·xb</code> with <code>dot_f32_avx2</code>. It is the only matrix product in the forward pass that neither uses Q8_K nor goes through the pool: it runs on the main thread (<code>forward.asm</code>, lines 164-170).</p>
+      <p>Of the 128 experts, 8 are active per token. Qwen3-30B-A3B has no shared expert: the whole MoE block comes from those 8.</p>
+
+      <h2 id="top-k">Top-8 with tie-breaking<a class="anchor" href="#top-k" aria-label="Link to this section">#</a></h2>
+      <p><code>router_topk</code> applies softmax to the 128 scores (in place, with <code>softmax_avx2</code>) and then makes 8 passes. Each pass looks for the highest probability with a strict comparison (<code>jbe</code> skips anything not greater), so between two equal values the lower index wins, because it was found first. The winner is overwritten with -1.0 so no later pass picks it again: probabilities are never negative.</p>
+      <figure class="code-block">
+        <figcaption>moe/router.asm · router_topk (lines 43-66)</figcaption>
+        <pre data-copy><code>    <span class="k">call</span>    <span class="f">softmax_avx2</span>                <span class="c">; rdi = logits, rsi = n</span>
+
+    <span class="k">xor</span>     <span class="r">r8d</span>, <span class="r">r8d</span>                    <span class="c">; i</span>
+<span class="f">.sel_lp:</span>
+    <span class="k">cmp</span>     <span class="r">r8</span>, <span class="r">r13</span>
+    <span class="k">jae</span>     <span class="f">.sel_done</span>
+    <span class="k">vmovss</span>  <span class="r">xmm0</span>, [rel f_neg_one]       <span class="c">; best (chosen entries hold -1.0)</span>
+    <span class="k">xor</span>     <span class="r">r9d</span>, <span class="r">r9d</span>                    <span class="c">; best index</span>
+    <span class="k">xor</span>     <span class="r">ecx</span>, <span class="r">ecx</span>                    <span class="c">; j</span>
+<span class="f">.scan:</span>
+    <span class="c">; ▸ walks the n = 128 probabilities; only a strictly greater value replaces the best</span>
+    <span class="k">vmovss</span>  <span class="r">xmm1</span>, [<span class="r">rbx</span> + <span class="r">rcx</span> * <span class="n">4</span>]
+    <span class="k">vucomiss</span> <span class="r">xmm1</span>, <span class="r">xmm0</span>
+    <span class="k">jbe</span>     <span class="f">.scan_next</span>                  <span class="c">; not strictly greater (or NaN)</span>
+    <span class="k">vmovaps</span> <span class="r">xmm0</span>, <span class="r">xmm1</span>
+    <span class="k">mov</span>     <span class="r">r9</span>, <span class="r">rcx</span>
+<span class="f">.scan_next:</span>
+    <span class="k">inc</span>     <span class="r">rcx</span>
+    <span class="k">cmp</span>     <span class="r">rcx</span>, <span class="r">r12</span>
+    <span class="k">jb</span>      <span class="f">.scan</span>
+    <span class="c">; ▸ idx[i] = winning index, w[i] = its probability; then it is marked as taken</span>
+    <span class="k">mov</span>     [<span class="r">r14</span> + <span class="r">r8</span> * <span class="n">4</span>], <span class="r">r9d</span>
+    <span class="k">vmovss</span>  [<span class="r">r15</span> + <span class="r">r8</span> * <span class="n">4</span>], <span class="r">xmm0</span>
+    <span class="k">mov</span>     dword [<span class="r">rbx</span> + <span class="r">r9</span> * <span class="n">4</span>], <span class="n">0xBF800000</span>    <span class="c">; -1.0f: taken</span>
+    <span class="k">inc</span>     <span class="r">r8</span>
+    <span class="k">jmp</span>     <span class="f">.sel_lp</span></code></pre>
+      </figure>
+      <p>The 8 winners end up sorted by probability, highest first: <code>idx[0]</code> is the most likely. The weighted sum later uses this slot order. The function header documents a precondition: all 128 scores must be finite; a NaN is not checked.</p>
+
+      <h2 id="renormalization">Renormalization<a class="anchor" href="#renormalization" aria-label="Link to this section">#</a></h2>
+      <p>Qwen3-30B-A3B uses <code>norm_topk_prob = true</code>: the 8 weights are divided by their sum so they add up to 1, <code>wᵢ = pᵢ / Σ p_top8</code>. The <code>.asmbin</code> flags this with bit 1 of <code>flags</code> (<code>H3_FLAG_NORM_TOPK_PROB</code>) and the forward pass passes it to <code>router_topk</code> in <code>r9</code>. The sum runs in order, slot 0 to 7, and then each weight is divided by it:</p>
+      <figure class="code-block">
+        <figcaption>moe/router.asm · router_topk (lines 67-87)</figcaption>
+        <pre data-copy><code><span class="f">.sel_done:</span>
+    <span class="k">test</span>    <span class="r">rbp</span>, <span class="r">rbp</span>
+    <span class="k">jz</span>      <span class="f">.done</span>
+    <span class="k">vxorps</span>  <span class="r">xmm0</span>, <span class="r">xmm0</span>, <span class="r">xmm0</span>
+    <span class="k">xor</span>     <span class="r">ecx</span>, <span class="r">ecx</span>
+<span class="f">.sum_lp:</span>
+    <span class="k">cmp</span>     <span class="r">rcx</span>, <span class="r">r13</span>
+    <span class="k">jae</span>     <span class="f">.div</span>
+    <span class="k">vaddss</span>  <span class="r">xmm0</span>, <span class="r">xmm0</span>, [<span class="r">r15</span> + <span class="r">rcx</span> * <span class="n">4</span>]
+    <span class="k">inc</span>     <span class="r">rcx</span>
+    <span class="k">jmp</span>     <span class="f">.sum_lp</span>
+<span class="f">.div:</span>
+    <span class="k">xor</span>     <span class="r">ecx</span>, <span class="r">ecx</span>
+<span class="f">.div_lp:</span>
+    <span class="k">cmp</span>     <span class="r">rcx</span>, <span class="r">r13</span>
+    <span class="k">jae</span>     <span class="f">.done</span>
+    <span class="k">vmovss</span>  <span class="r">xmm1</span>, [<span class="r">r15</span> + <span class="r">rcx</span> * <span class="n">4</span>]
+    <span class="k">vdivss</span>  <span class="r">xmm1</span>, <span class="r">xmm1</span>, <span class="r">xmm0</span>
+    <span class="k">vmovss</span>  [<span class="r">r15</span> + <span class="r">rcx</span> * <span class="n">4</span>], <span class="r">xmm1</span>
+    <span class="k">inc</span>     <span class="r">rcx</span>
+    <span class="k">jmp</span>     <span class="f">.div_lp</span></code></pre>
+      </figure>
+
+      <h2 id="experts">The experts<a class="anchor" href="#experts" aria-label="Link to this section">#</a></h2>
+      <p>Each expert has three matrices: <code>gate</code> and <code>up</code> take the 2,048 input values down to 768, and <code>down</code> brings them back to 2,048. For each chosen expert <code>eᵢ</code>, with <code>xq = quantize_q8_k(xb)</code>:</p>
+      <ol>
+        <li><code>g = Wg[eᵢ]·xq</code> and <code>u = Wu[eᵢ]·xq</code>, 768 values each. All 8 experts go into a single job of 12,288 rows (8 × (768 + 768)), one segment per matrix and per expert.</li>
+        <li><code>h = SiLU(g) ⊙ u</code> with <code>silu_mul_avx2</code>, which writes <code>h</code> over <code>g</code>, and <code>hq = quantize_q8_k(h)</code>, on the main thread.</li>
+        <li><code>yᵢ = Wd[eᵢ]·hq</code>, 2,048 values. All 8 go into another job of 16,384 rows (8 × 2,048).</li>
+      </ol>
+      <p><code>ffn_gate_exps</code> and <code>ffn_up_exps</code> are Q4_K in all 48 layers; <code>ffn_down_exps</code> is Q4_K in 24 layers and Q6_K in the other 24. Each segment carries its own type and <code>matmul_kq_range</code> picks the kernel per segment (<a href="kernels.html#matmul">AVX2 kernels</a>).</p>
+
+      <h2 id="weighted-sum">Weighted sum<a class="anchor" href="#weighted-sum" aria-label="Link to this section">#</a></h2>
+      <p>Finally, <code>x += Σ wᵢ · yᵢ</code>: <code>saxpy_f32_avx2</code> adds each <code>yᵢ</code> times its weight, one expert after another and always in slot order. Since the order is fixed, the result does not depend on how many threads computed the <code>yᵢ</code>.</p>
+      <figure class="code-block">
+        <figcaption>moe/forward.asm · moe_forward (lines 250-266)</figcaption>
+        <pre data-copy><code>    <span class="c">; x += sum_i w_i * y_i, in slot order</span>
+    <span class="k">xor</span>     <span class="r">r13d</span>, <span class="r">r13d</span>
+<span class="f">.acc_lp:</span>
+    <span class="k">mov</span>     <span class="r">rdi</span>, [<span class="r">rbx</span> + CTX_BUF_X]
+    <span class="k">mov</span>     <span class="r">rsi</span>, <span class="r">r13</span>
+    <span class="k">imul</span>    <span class="r">rsi</span>, [<span class="r">rbx</span> + CTX_DIM]
+    <span class="k">shl</span>     <span class="r">rsi</span>, <span class="n">2</span>
+    <span class="k">add</span>     <span class="r">rsi</span>, [<span class="r">rbx</span> + CTX3_BUF_Y]
+    <span class="k">mov</span>     <span class="r">rdx</span>, [<span class="r">rbx</span> + CTX_DIM]
+    <span class="k">mov</span>     <span class="r">rax</span>, [<span class="r">rbx</span> + CTX3_BUF_SEL]
+    <span class="k">mov</span>     <span class="r">rcx</span>, [<span class="r">rbx</span> + CTX3_N_EXP_USED]
+    <span class="k">lea</span>     <span class="r">rax</span>, [<span class="r">rax</span> + <span class="r">rcx</span> * <span class="n">4</span>]        <span class="c">; w</span>
+    <span class="k">vmovss</span>  <span class="r">xmm0</span>, [<span class="r">rax</span> + <span class="r">r13</span> * <span class="n">4</span>]
+    <span class="k">call</span>    <span class="f">saxpy_f32_avx2</span>
+    <span class="k">inc</span>     <span class="r">r13</span>
+    <span class="k">cmp</span>     <span class="r">r13</span>, [<span class="r">rbx</span> + CTX3_N_EXP_USED]
+    <span class="k">jb</span>      <span class="f">.acc_lp</span></code></pre>
+      </figure>
+
+      <h2 id="expert-layout">Where each expert lives<a class="anchor" href="#expert-layout" aria-label="Link to this section">#</a></h2>
+      <p>The three expert tensors of each layer (<code>ne2</code> = 128) store the 128 experts one after another, with rows in the same order as in the GGUF. Expert <code>e</code> takes the block <code class="msg">[e · rows · row_bytes, (e+1) · rows · row_bytes)</code> from the tensor's offset (<a href="../format/asmbin.html#weights">.asmbin v3</a>). <code>job_add_kq</code> takes the expert index and computes the start of its matrix right there:</p>
+      <figure class="code-block">
+        <figcaption>moe/jobs.asm · job_add_kq (lines 33-40 and 57-62)</figcaption>
+        <pre data-copy><code><span class="c">; void job_add_kq(void *job, const void *desc, uint64 expert, uint64 rows,</span>
+<span class="c">;                 const void *xq, float *out)</span>
+<span class="c">; rdi = job, rsi = tensor descriptor (TD_* layout: offset in the file, type, row_bytes),</span>
+<span class="c">; rdx = expert index (0 for dense tensors), rcx = rows of one expert (or of the matrix),</span>
+<span class="c">; r8 = Q8_K input, r9 = f32 out[rows].</span>
+<span class="c">; Appends a SEG_KQ segment with W = CTX_MMAP_BASE + offset + expert * rows * row_bytes and</span>
+<span class="c">; K = row_bytes / block_bytes * 256 (Q4_K 144 B, Q6_K 210 B; any other type: row_bytes / 4,</span>
+<span class="c">; and matmul_kq_range writes NaN). The caller keeps JOB_NSEG &lt;= JOB_MAX_SEGS.</span>
+    <span class="c">; …</span>
+    <span class="k">imul</span>    <span class="r">rdx</span>, <span class="r">rcx</span>                    <span class="c">; expert * rows</span>
+    <span class="k">imul</span>    <span class="r">rdx</span>, <span class="r">r11</span>                    <span class="c">; * row_bytes</span>
+    <span class="k">add</span>     <span class="r">rdx</span>, [<span class="r">rsi</span> + TD_OFFSET]
+    <span class="k">lea</span>     <span class="r">r8</span>, [rel g_ctx]
+    <span class="k">add</span>     <span class="r">rdx</span>, [<span class="r">r8</span> + CTX_MMAP_BASE]
+    <span class="k">mov</span>     [<span class="r">r10</span> + SEG_W], <span class="r">rdx</span></code></pre>
+      </figure>
+      <p>So choosing an expert copies nothing: the segment points straight at that expert's rows inside the mapped file, and only those rows are read.</p>
+
+      <h2 id="validation">How it is validated<a class="anchor" href="#validation" aria-label="Link to this section">#</a></h2>
+      <p>Level 2 compares every layer against a NumPy reference that reads the weights from the GGUF (<code>tools/ref_numpy.py</code>). In <em>forced</em> mode it requires the same 8 experts in every layer for 16 tokens. If the margin between the 8th and 9th probability is below <code>1e-4</code> (<code>SEL_MARGIN</code>), a different choice counts as a warning rather than a failure: with a margin that small, rounding can decide the tie.</p>
+      <p>On the real model, the result was the same set of 8 experts in each of the 48 layers, with indices up to 127 (README). The details are in <a href="../validation/levels.html#level-2">Levels 1–3</a>.</p>
     </article>
     <nav class="pager" aria-label="Previous and next">
       <a class="prev" rel="prev" href="../architecture/forward.html"><span>Previous</span>The forward pass</a>
@@ -108,6 +359,13 @@
   <aside class="toc" aria-label="On this page">
     <p class="toc-title">On this page</p>
     <ul>
+      <li><a href="#router">The router</a></li>
+      <li><a href="#top-k">Top-8 with tie-breaking</a></li>
+      <li><a href="#renormalization">Renormalization</a></li>
+      <li><a href="#experts">The experts</a></li>
+      <li><a href="#weighted-sum">Weighted sum</a></li>
+      <li><a href="#expert-layout">Where each expert lives</a></li>
+      <li><a href="#validation">How it is validated</a></li>
     </ul>
   </aside>
 </div>

@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" role="img" aria-labelledby="forward-title forward-desc">
+  <title id="forward-title">One layer of the chimp.asm forward pass</title>
+  <desc id="forward-desc">The vector x starts as the token embedding. Attention block: RMSNorm with attn_norm, Q8_K quantization, a QKV job of 5,120 rows, per-head QK-Norm and RoPE, k and v stored in the KV cache, an attention job of 32 heads, Q8_K of its output, a Wo job of 2,048 rows and the add into x. MoE block: RMSNorm with ffn_norm, the F32 router over 128 experts, top-8, Q8_K, a gate + up job of 12,288 rows, SiLU(g) times u and Q8_K of h, a down job of 16,384 rows and the weighted sum x += Σ wᵢ·yᵢ. The loop runs over all 48 layers. Blue boxes are pool jobs (pool_run) split across the threads; the rest runs on the main thread. After layer 48, RMSNorm, Q8_K and the output matrix (Q6_K, 151,936 rows) produce the logits.</desc>
+  <style>
+    .dg-box { fill: #0a0a0a; stroke: #6b6b6b; stroke-width: 1; }
+    .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
+    .dg-ok-box { fill: #0a0a0a; stroke: #9ece6a; stroke-width: 1.5; }
+    .dg-amb-box { fill: #0a0a0a; stroke: #e0af68; stroke-width: 1.5; }
+    .dg-pur-box { fill: #0a0a0a; stroke: #bb9af7; stroke-width: 1.5; }
+    .dg-t { fill: #fafafa; font: 600 16px "Geist", ui-sans-serif, system-ui, sans-serif; }
+    .dg-m { fill: #a1a1a1; font: 13px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-n { fill: #a1a1a1; font: 12px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-acc { fill: #7aa2f7; }
+    .dg-ok { fill: #9ece6a; }
+    .dg-amb { fill: #e0af68; }
+    .dg-pur { fill: #bb9af7; }
+    .dg-line { stroke: #a1a1a1; stroke-width: 1.5; fill: none; }
+  </style>
+  <defs>
+    <marker id="forward-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#a1a1a1"/>
+    </marker>
+  </defs>
+  <text class="dg-m" x="80" y="24">x = token_embd[token] · Q4_K → f32</text>
+  <line class="dg-line" x1="150" y1="31" x2="150" y2="47" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-box" x="80" y="50" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="150" y="78" text-anchor="middle">RMSNorm</text>
+  <text class="dg-m" x="150" y="100" text-anchor="middle">attn_norm</text>
+  <rect class="dg-box" x="260" y="50" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="330" y="78" text-anchor="middle">Q8_K</text>
+  <text class="dg-m" x="330" y="100" text-anchor="middle">xb → xq</text>
+  <rect class="dg-acc-box" x="440" y="50" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="510" y="78" text-anchor="middle">QKV</text>
+  <text class="dg-m dg-acc" x="510" y="100" text-anchor="middle">5,120 rows</text>
+  <rect class="dg-box" x="620" y="50" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="690" y="78" text-anchor="middle">QK-Norm + RoPE</text>
+  <text class="dg-m" x="690" y="100" text-anchor="middle">per head</text>
+  <rect class="dg-pur-box" x="800" y="50" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="870" y="78" text-anchor="middle">KV cache</text>
+  <text class="dg-m dg-pur" x="870" y="100" text-anchor="middle">kv_store</text>
+  <line class="dg-line" x1="222" y1="82" x2="256" y2="82" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="402" y1="82" x2="436" y2="82" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="582" y1="82" x2="616" y2="82" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="762" y1="82" x2="796" y2="82" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="870" y1="116" x2="870" y2="150" marker-end="url(#forward-arrow)"/>
+  <text class="dg-m" x="150" y="190" text-anchor="middle">attention block</text>
+  <rect class="dg-acc-box" x="800" y="154" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="870" y="182" text-anchor="middle">Attention</text>
+  <text class="dg-m dg-acc" x="870" y="204" text-anchor="middle">32 heads</text>
+  <rect class="dg-box" x="620" y="154" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="690" y="182" text-anchor="middle">Q8_K</text>
+  <text class="dg-m" x="690" y="204" text-anchor="middle">att → attq</text>
+  <rect class="dg-acc-box" x="440" y="154" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="510" y="182" text-anchor="middle">Wo</text>
+  <text class="dg-m dg-acc" x="510" y="204" text-anchor="middle">2,048 rows</text>
+  <rect class="dg-box" x="260" y="154" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="330" y="182" text-anchor="middle">x +=</text>
+  <text class="dg-m" x="330" y="204" text-anchor="middle">Wo · attq</text>
+  <line class="dg-line" x1="798" y1="186" x2="764" y2="186" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="618" y1="186" x2="584" y2="186" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="438" y1="186" x2="404" y2="186" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="330" y1="220" x2="330" y2="274" marker-end="url(#forward-arrow)"/>
+  <text class="dg-m" x="150" y="314" text-anchor="middle">MoE block</text>
+  <rect class="dg-box" x="260" y="278" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="330" y="306" text-anchor="middle">RMSNorm</text>
+  <text class="dg-m" x="330" y="328" text-anchor="middle">ffn_norm</text>
+  <rect class="dg-box" x="440" y="278" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="510" y="306" text-anchor="middle">Router</text>
+  <text class="dg-m" x="510" y="328" text-anchor="middle">F32 · 128</text>
+  <rect class="dg-amb-box" x="620" y="278" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="690" y="306" text-anchor="middle">top-8</text>
+  <text class="dg-m dg-amb" x="690" y="328" text-anchor="middle">router_topk</text>
+  <rect class="dg-box" x="800" y="278" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="870" y="306" text-anchor="middle">Q8_K</text>
+  <text class="dg-m" x="870" y="328" text-anchor="middle">xb → xq</text>
+  <line class="dg-line" x1="402" y1="310" x2="436" y2="310" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="582" y1="310" x2="616" y2="310" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="762" y1="310" x2="796" y2="310" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="870" y1="344" x2="870" y2="378" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-acc-box" x="800" y="382" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="870" y="410" text-anchor="middle">gate + up</text>
+  <text class="dg-m dg-acc" x="870" y="432" text-anchor="middle">12,288 rows</text>
+  <rect class="dg-box" x="620" y="382" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="690" y="410" text-anchor="middle">SiLU(g) ⊙ u</text>
+  <text class="dg-m" x="690" y="432" text-anchor="middle">+ Q8_K of h</text>
+  <rect class="dg-acc-box" x="440" y="382" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="510" y="410" text-anchor="middle">down</text>
+  <text class="dg-m dg-acc" x="510" y="432" text-anchor="middle">16,384 rows</text>
+  <rect class="dg-ok-box" x="260" y="382" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="330" y="410" text-anchor="middle">x += Σ wᵢ·yᵢ</text>
+  <text class="dg-m dg-ok" x="330" y="432" text-anchor="middle">saxpy_f32_avx2</text>
+  <line class="dg-line" x1="798" y1="414" x2="764" y2="414" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="618" y1="414" x2="584" y2="414" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="438" y1="414" x2="404" y2="414" marker-end="url(#forward-arrow)"/>
+  <path class="dg-line" d="M258 414 H40 V82 H76" marker-end="url(#forward-arrow)"/>
+  <text class="dg-m dg-amb" x="150" y="404" text-anchor="middle">× 48 layers</text>
+  <rect class="dg-acc-box" x="80" y="472" width="16" height="16" rx="4"/>
+  <text class="dg-m" x="106" y="485">pool job (pool_run), split across threads</text>
+  <rect class="dg-box" x="560" y="472" width="16" height="16" rx="4"/>
+  <text class="dg-m" x="586" y="485">other boxes: main thread</text>
+  <text class="dg-m" x="80" y="522">after layer 48: RMSNorm → Q8_K → output (Q6_K, 151,936 rows, pool_run) → logits</text>
+</svg>

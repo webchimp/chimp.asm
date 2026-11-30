@@ -51,6 +51,13 @@ REQUIRED_IDS = {
     "docs/guide/sampling.html": ["modes", "greedy", "temperature", "top-p", "seed", "determinism"],
     "docs/guide/troubleshooting.html": ["cpu", "model-file", "memory", "threads", "context", "ctrl-c",
                                         "long-prompts", "tokenization"],
+    "docs/architecture/forward.html": ["overview", "embedding", "attention-block", "moe-block", "logits", "arena",
+                                       "kv-cache", "memory-traffic"],
+    "docs/architecture/moe.html": ["router", "top-k", "renormalization", "experts", "weighted-sum", "expert-layout",
+                                   "validation"],
+    "docs/architecture/attention.html": ["heads", "qk-norm", "rope", "kv-layout", "attention-math", "parallelism"],
+    "docs/architecture/threads.html": ["pool", "jobs", "split", "barriers", "determinism", "thread-count"],
+    "docs/architecture/kernels.html": ["block-formats", "q8k", "q4k-dot", "q6k-dot", "matmul", "throughput"],
 }
 
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}

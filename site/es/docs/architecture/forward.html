@@ -96,8 +96,310 @@
     </nav>
     <article class="prose">
       <h1>El forward</h1>
-      <p class="lead">Contenido en preparación.</p>
-      <p data-stub>Esta página se escribe en la tarea de contenido de su sección.</p>
+      <p class="lead"><code>moe/forward.asm</code> procesa un token por llamada: lo pasa por las 48 capas de Qwen3-30B-A3B, guarda su k y su v en la caché KV y, cuando hacen falta, calcula los logits del token siguiente.</p>
+
+      <h2 id="overview">Panorama<a class="anchor" href="#overview" aria-label="Enlace a esta sección">#</a></h2>
+      <figure class="diagram">
+        <div class="diagram-scroll">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" role="img" aria-labelledby="forward-title forward-desc">
+  <title id="forward-title">Una capa del forward de chimp.asm</title>
+  <desc id="forward-desc">El vector x entra desde el embedding del token. Bloque de atención: RMSNorm con attn_norm, cuantización Q8_K, trabajo QKV de 5,120 filas, QK-Norm y RoPE por cabeza, guardado de k y v en la caché KV, trabajo de atención de 32 cabezas, Q8_K de la salida, trabajo Wo de 2,048 filas y suma a x. Bloque MoE: RMSNorm con ffn_norm, enrutador F32 de 128 expertos, top-8, Q8_K, trabajo gate + up de 12,288 filas, SiLU(g) por u y Q8_K de h, trabajo down de 16,384 filas y suma ponderada x += Σ wᵢ·yᵢ. El ciclo se repite en las 48 capas. Las cajas azules son trabajos del pool (pool_run) repartidos entre los hilos; las demás corren en el hilo principal. Después de la capa 48, RMSNorm, Q8_K y la matriz output (Q6_K, 151,936 filas) dan los logits.</desc>
+  <style>
+    .dg-box { fill: #0a0a0a; stroke: #6b6b6b; stroke-width: 1; }
+    .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
+    .dg-ok-box { fill: #0a0a0a; stroke: #9ece6a; stroke-width: 1.5; }
+    .dg-amb-box { fill: #0a0a0a; stroke: #e0af68; stroke-width: 1.5; }
+    .dg-pur-box { fill: #0a0a0a; stroke: #bb9af7; stroke-width: 1.5; }
+    .dg-t { fill: #fafafa; font: 600 16px "Geist", ui-sans-serif, system-ui, sans-serif; }
+    .dg-m { fill: #a1a1a1; font: 13px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-n { fill: #a1a1a1; font: 12px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-acc { fill: #7aa2f7; }
+    .dg-ok { fill: #9ece6a; }
+    .dg-amb { fill: #e0af68; }
+    .dg-pur { fill: #bb9af7; }
+    .dg-line { stroke: #a1a1a1; stroke-width: 1.5; fill: none; }
+  </style>
+  <defs>
+    <marker id="forward-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#a1a1a1"/>
+    </marker>
+  </defs>
+  <text class="dg-m" x="80" y="24">x = token_embd[token] · Q4_K → f32</text>
+  <line class="dg-line" x1="150" y1="31" x2="150" y2="47" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-box" x="80" y="50" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="150" y="78" text-anchor="middle">RMSNorm</text>
+  <text class="dg-m" x="150" y="100" text-anchor="middle">attn_norm</text>
+  <rect class="dg-box" x="260" y="50" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="330" y="78" text-anchor="middle">Q8_K</text>
+  <text class="dg-m" x="330" y="100" text-anchor="middle">xb → xq</text>
+  <rect class="dg-acc-box" x="440" y="50" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="510" y="78" text-anchor="middle">QKV</text>
+  <text class="dg-m dg-acc" x="510" y="100" text-anchor="middle">5,120 filas</text>
+  <rect class="dg-box" x="620" y="50" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="690" y="78" text-anchor="middle">QK-Norm + RoPE</text>
+  <text class="dg-m" x="690" y="100" text-anchor="middle">por cabeza</text>
+  <rect class="dg-pur-box" x="800" y="50" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="870" y="78" text-anchor="middle">caché KV</text>
+  <text class="dg-m dg-pur" x="870" y="100" text-anchor="middle">kv_store</text>
+  <line class="dg-line" x1="222" y1="82" x2="256" y2="82" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="402" y1="82" x2="436" y2="82" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="582" y1="82" x2="616" y2="82" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="762" y1="82" x2="796" y2="82" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="870" y1="116" x2="870" y2="150" marker-end="url(#forward-arrow)"/>
+  <text class="dg-m" x="150" y="190" text-anchor="middle">bloque de atención</text>
+  <rect class="dg-acc-box" x="800" y="154" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="870" y="182" text-anchor="middle">Atención</text>
+  <text class="dg-m dg-acc" x="870" y="204" text-anchor="middle">32 cabezas</text>
+  <rect class="dg-box" x="620" y="154" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="690" y="182" text-anchor="middle">Q8_K</text>
+  <text class="dg-m" x="690" y="204" text-anchor="middle">att → attq</text>
+  <rect class="dg-acc-box" x="440" y="154" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="510" y="182" text-anchor="middle">Wo</text>
+  <text class="dg-m dg-acc" x="510" y="204" text-anchor="middle">2,048 filas</text>
+  <rect class="dg-box" x="260" y="154" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="330" y="182" text-anchor="middle">x +=</text>
+  <text class="dg-m" x="330" y="204" text-anchor="middle">Wo · attq</text>
+  <line class="dg-line" x1="798" y1="186" x2="764" y2="186" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="618" y1="186" x2="584" y2="186" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="438" y1="186" x2="404" y2="186" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="330" y1="220" x2="330" y2="274" marker-end="url(#forward-arrow)"/>
+  <text class="dg-m" x="150" y="314" text-anchor="middle">bloque MoE</text>
+  <rect class="dg-box" x="260" y="278" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="330" y="306" text-anchor="middle">RMSNorm</text>
+  <text class="dg-m" x="330" y="328" text-anchor="middle">ffn_norm</text>
+  <rect class="dg-box" x="440" y="278" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="510" y="306" text-anchor="middle">Enrutador</text>
+  <text class="dg-m" x="510" y="328" text-anchor="middle">F32 · 128</text>
+  <rect class="dg-amb-box" x="620" y="278" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="690" y="306" text-anchor="middle">top-8</text>
+  <text class="dg-m dg-amb" x="690" y="328" text-anchor="middle">router_topk</text>
+  <rect class="dg-box" x="800" y="278" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="870" y="306" text-anchor="middle">Q8_K</text>
+  <text class="dg-m" x="870" y="328" text-anchor="middle">xb → xq</text>
+  <line class="dg-line" x1="402" y1="310" x2="436" y2="310" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="582" y1="310" x2="616" y2="310" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="762" y1="310" x2="796" y2="310" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="870" y1="344" x2="870" y2="378" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-acc-box" x="800" y="382" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="870" y="410" text-anchor="middle">gate + up</text>
+  <text class="dg-m dg-acc" x="870" y="432" text-anchor="middle">12,288 filas</text>
+  <rect class="dg-box" x="620" y="382" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="690" y="410" text-anchor="middle">SiLU(g) ⊙ u</text>
+  <text class="dg-m" x="690" y="432" text-anchor="middle">+ Q8_K de h</text>
+  <rect class="dg-acc-box" x="440" y="382" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="510" y="410" text-anchor="middle">down</text>
+  <text class="dg-m dg-acc" x="510" y="432" text-anchor="middle">16,384 filas</text>
+  <rect class="dg-ok-box" x="260" y="382" width="140" height="64" rx="10"/>
+  <text class="dg-t" x="330" y="410" text-anchor="middle">x += Σ wᵢ·yᵢ</text>
+  <text class="dg-m dg-ok" x="330" y="432" text-anchor="middle">saxpy_f32_avx2</text>
+  <line class="dg-line" x1="798" y1="414" x2="764" y2="414" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="618" y1="414" x2="584" y2="414" marker-end="url(#forward-arrow)"/>
+  <line class="dg-line" x1="438" y1="414" x2="404" y2="414" marker-end="url(#forward-arrow)"/>
+  <path class="dg-line" d="M258 414 H40 V82 H76" marker-end="url(#forward-arrow)"/>
+  <text class="dg-m dg-amb" x="150" y="404" text-anchor="middle">× 48 capas</text>
+  <rect class="dg-acc-box" x="80" y="472" width="16" height="16" rx="4"/>
+  <text class="dg-m" x="106" y="485">trabajo del pool (pool_run), repartido entre hilos</text>
+  <rect class="dg-box" x="560" y="472" width="16" height="16" rx="4"/>
+  <text class="dg-m" x="586" y="485">otras cajas: hilo principal</text>
+  <text class="dg-m" x="80" y="522">tras la capa 48: RMSNorm → Q8_K → output (Q6_K, 151,936 filas, pool_run) → logits</text>
+</svg>
+        </div>
+        <figcaption>Una capa: arriba el bloque de atención y abajo el bloque MoE; las cajas azules son los cinco trabajos que el pool reparte entre los hilos.</figcaption>
+      </figure>
+      <p><code>moe_forward</code> recibe tres argumentos en registros, como dice su encabezado:</p>
+      <figure class="code-block">
+        <figcaption>moe/forward.asm · moe_forward (líneas 54-57)</figcaption>
+        <pre data-copy><code><span class="c">; void moe_forward(uint64 token, uint64 pos, uint64 want_logits)</span>
+<span class="c">; rdi = token id, rsi = position (&lt; CTX_MAX_SEQ), rdx = 1 to leave the logits in</span>
+<span class="c">; CTX_BUF_LOGITS. Stores k, v of every layer at `pos` in the KV cache. With --dump it</span>
+<span class="c">; appends one record (dump_token_begin + per layer x_att, idx/w, x_moe + logits).</span></code></pre>
+      </figure>
+      <p>Cada capa tiene dos bloques, atención y MoE, y cada uno suma su resultado a <code>x</code>. Las multiplicaciones por matrices cuantizadas y la atención van en cinco trabajos por capa que el pool reparte entre los hilos con <code>pool_run</code>; las normas, el enrutador, <code>SiLU(g) ⊙ u</code>, la cuantización de <code>h</code> y la suma ponderada corren en el hilo principal, entre un trabajo y otro (encabezado de <code>forward.asm</code>). Después de la última capa, los logits son un trabajo más. Cómo se reparte cada trabajo está en <a href="threads.html">Hilos deterministas</a>.</p>
+
+      <h2 id="embedding">Embedding y RoPE<a class="anchor" href="#embedding" aria-label="Enlace a esta sección">#</a></h2>
+      <p>El estado del token es <code>x</code>, un vector f32 de 2,048 valores (<code>dim</code>). Arranca como la fila del token en <code>token_embd</code>, que está en Q4_K: <code>dequant_row_q4_k</code> la convierte a f32. Luego <code>compute_rope_cs</code> calcula el coseno y el seno de RoPE para esta posición (<code>head_dim / 2</code> = 64 pares). Se calculan una sola vez por token y las 48 capas los comparten.</p>
+      <figure class="code-block">
+        <figcaption>moe/forward.asm · moe_forward (líneas 74-89)</figcaption>
+        <pre data-copy><code>    <span class="c">; x = dequant(token_embd[token])</span>
+    <span class="k">mov</span>     <span class="r">rdi</span>, [<span class="r">rsp</span>]
+    <span class="k">imul</span>    <span class="r">rdi</span>, [<span class="r">rbx</span> + CTX3_EMB_ROW_BYTES]
+    <span class="k">add</span>     <span class="r">rdi</span>, [<span class="r">rbx</span> + CTX_EMB_PTR]
+    <span class="k">mov</span>     <span class="r">rsi</span>, [<span class="r">rbx</span> + CTX_BUF_X]
+    <span class="k">mov</span>     <span class="r">rdx</span>, [<span class="r">rbx</span> + CTX_DIM]
+    <span class="k">call</span>    <span class="f">dequant_row_q4_k</span>
+
+    <span class="c">; cos / sin of this position, shared by every layer</span>
+    <span class="k">mov</span>     <span class="r">rdi</span>, [<span class="r">rbx</span> + CTX_BUF_COS]
+    <span class="k">mov</span>     <span class="r">rsi</span>, [<span class="r">rbx</span> + CTX_BUF_SIN]
+    <span class="k">mov</span>     <span class="r">rdx</span>, [<span class="r">rbx</span> + CTX_BUF_INV_FREQ]
+    <span class="k">mov</span>     <span class="r">rcx</span>, [<span class="r">rbx</span> + CTX_HEAD_DIM]
+    <span class="k">shr</span>     <span class="r">rcx</span>, <span class="n">1</span>
+    <span class="k">mov</span>     <span class="r">r8</span>, [<span class="r">rsp</span> + <span class="n">8</span>]
+    <span class="k">call</span>    <span class="f">compute_rope_cs</span></code></pre>
+      </figure>
+      <p>De <code>token_embd</code> (2048 × 151936 en el GGUF) solo se lee una fila por token. Con <code>output</code>, la matriz de los logits, pasa lo contrario: se lee completa cada vez que se piden los logits.</p>
+
+      <h2 id="attention-block">Bloque de atención<a class="anchor" href="#attention-block" aria-label="Enlace a esta sección">#</a></h2>
+      <ol>
+        <li><code>xb = RMSNorm(x, attn_norm)</code> y <code>xq = quantize_q8_k(xb)</code>: las matrices Q4_K y Q6_K se multiplican contra activaciones en <a href="kernels.html#q8k">Q8_K</a>.</li>
+        <li><code>q = Wq·xq</code> (4,096 valores), <code>k = Wk·xq</code> (512) y <code>v = Wv·xq</code> (512) en un solo trabajo de 5,120 filas; cada segmento usa el kernel de su tipo (<code>attn_v</code> es Q4_K en 24 capas y Q6_K en las otras 24).</li>
+        <li>QK-Norm por cabeza y RoPE NeoX sobre <code>q</code> y <code>k</code> (<code>qk_norm_rope</code>).</li>
+        <li><code>kv_store</code> guarda <code>k</code> y <code>v</code> en la caché, y el trabajo de atención reparte las 32 cabezas entre los hilos y deja <code>att</code> (4,096 valores).</li>
+        <li><code>attq = quantize_q8_k(att)</code>; un trabajo de 2,048 filas calcula <code>Wo·attq</code> y <code>vec_add_avx2</code> lo suma a <code>x</code>.</li>
+      </ol>
+      <p>El primer trabajo se arma con tres segmentos, uno por matriz, y corre con una sola llamada a <code>pool_run</code>. Las líneas marcadas con ▸ son notas de esta página:</p>
+      <figure class="code-block">
+        <figcaption>moe/forward.asm · moe_forward (líneas 99-117)</figcaption>
+        <pre data-copy><code>    <span class="c">; ---- attention ----</span>
+    <span class="k">mov</span>     <span class="r">rdi</span>, [<span class="r">rbx</span> + CTX_BUF_XB]
+    <span class="k">mov</span>     <span class="r">rsi</span>, [<span class="r">rbx</span> + CTX_BUF_X]
+    <span class="k">TENSOR_PTR</span> T_ATTN_NORM, <span class="r">rdx</span>
+    <span class="k">mov</span>     <span class="r">rcx</span>, [<span class="r">rbx</span> + CTX_DIM]
+    <span class="k">vmovss</span>  <span class="r">xmm0</span>, [<span class="r">rbx</span> + CTX_RMS_EPS]
+    <span class="k">call</span>    <span class="f">rmsnorm_avx2</span>
+    <span class="c">; ▸ xb = RMSNorm(x, attn_norm); ahora xq = Q8_K(xb)</span>
+    <span class="k">mov</span>     <span class="r">rdi</span>, [<span class="r">rbx</span> + CTX_BUF_XB]
+    <span class="k">mov</span>     <span class="r">rsi</span>, [<span class="r">rbx</span> + CTX3_BUF_XQ8]
+    <span class="k">mov</span>     <span class="r">rdx</span>, [<span class="r">rbx</span> + CTX_DIM]
+    <span class="k">call</span>    <span class="f">quantize_q8_k</span>
+
+    <span class="c">; ▸ un trabajo, tres segmentos: Wq (q_dim filas), Wk y Wv (kv_dim cada uno)</span>
+    <span class="k">mov</span>     <span class="r">rdi</span>, <span class="r">r12</span>
+    <span class="k">call</span>    <span class="f">job_reset</span>
+    <span class="k">ADD_KQ</span>  T_ATTN_Q, <span class="n">0</span>, [<span class="r">rbx</span> + CTX_Q_DIM], [<span class="r">rbx</span> + CTX3_BUF_XQ8], [<span class="r">rbx</span> + CTX_BUF_Q]
+    <span class="k">ADD_KQ</span>  T_ATTN_K, <span class="n">0</span>, [<span class="r">rbx</span> + CTX_KV_DIM], [<span class="r">rbx</span> + CTX3_BUF_XQ8], [<span class="r">rbx</span> + CTX_BUF_K]
+    <span class="k">ADD_KQ</span>  T_ATTN_V, <span class="n">0</span>, [<span class="r">rbx</span> + CTX_KV_DIM], [<span class="r">rbx</span> + CTX3_BUF_XQ8], [<span class="r">rbx</span> + CTX_BUF_V]
+    <span class="k">mov</span>     <span class="r">rdi</span>, <span class="r">r12</span>
+    <span class="k">call</span>    <span class="f">pool_run</span>                    <span class="c">; job 1: q_dim + 2 * kv_dim rows</span></code></pre>
+      </figure>
+      <p>Las cabezas, QK-Norm, RoPE y el layout de la caché se explican en <a href="attention.html">Atención GQA</a>.</p>
+
+      <h2 id="moe-block">Bloque MoE<a class="anchor" href="#moe-block" aria-label="Enlace a esta sección">#</a></h2>
+      <ol>
+        <li><code>xb = RMSNorm(x, ffn_norm)</code>.</li>
+        <li>Enrutador: <code>r = Wr·xb</code> con pesos F32, softmax, los 8 expertos más probables (empate: índice menor) y <code>wᵢ = pᵢ / Σ p_top8</code>.</li>
+        <li><code>xq = quantize_q8_k(xb)</code>.</li>
+        <li>Para cada experto elegido <code>eᵢ</code>: <code>g = Wg[eᵢ]·xq</code> y <code>u = Wu[eᵢ]·xq</code> (768 valores cada uno), <code>h = SiLU(g) ⊙ u</code>, <code>hq = quantize_q8_k(h)</code> y <code>yᵢ = Wd[eᵢ]·hq</code> (2,048). Gate y up de los 8 expertos forman un trabajo de 12,288 filas; down, otro de 16,384.</li>
+        <li><code>x += Σ wᵢ · yᵢ</code>.</li>
+      </ol>
+      <p>El enrutador no pasa por Q8_K: <code>gemv_f32_range</code> multiplica los pesos F32 por <code>xb</code> tal cual. Después, el trabajo 4 junta gate y up de los 8 expertos, con un segmento por matriz y por experto:</p>
+      <figure class="code-block">
+        <figcaption>moe/forward.asm · moe_forward (líneas 164-170 y 185-205)</figcaption>
+        <pre data-copy><code>    <span class="k">TENSOR_PTR</span> T_FFN_GATE_INP, <span class="r">rdi</span>
+    <span class="k">mov</span>     <span class="r">rsi</span>, [<span class="r">rbx</span> + CTX_BUF_XB]
+    <span class="k">mov</span>     <span class="r">rdx</span>, [<span class="r">rbx</span> + CTX3_BUF_ROUTER]
+    <span class="k">mov</span>     <span class="r">rcx</span>, [<span class="r">rbx</span> + CTX_DIM]
+    <span class="k">xor</span>     <span class="r">r8d</span>, <span class="r">r8d</span>
+    <span class="k">mov</span>     <span class="r">r9</span>, [<span class="r">rbx</span> + CTX3_N_EXPERTS]
+    <span class="k">call</span>    <span class="f">gemv_f32_range</span>              <span class="c">; router logits (F32 weights, f32 xb)</span>
+    <span class="c">; …</span>
+    <span class="c">; job 4: gate and up of every chosen expert; slot i writes</span>
+    <span class="c">; GU[i][0][0..ff) = gate, GU[i][1][0..ff) = up</span>
+    <span class="k">mov</span>     <span class="r">rdi</span>, <span class="r">r12</span>
+    <span class="k">call</span>    <span class="f">job_reset</span>
+    <span class="k">xor</span>     <span class="r">r13d</span>, <span class="r">r13d</span>                  <span class="c">; slot i</span>
+<span class="f">.gu_lp:</span>
+    <span class="k">mov</span>     <span class="r">rax</span>, [<span class="r">rbx</span> + CTX3_BUF_SEL]
+    <span class="k">mov</span>     <span class="r">ebp</span>, [<span class="r">rax</span> + <span class="r">r13</span> * <span class="n">4</span>]        <span class="c">; expert e</span>
+    <span class="k">mov</span>     <span class="r">r14</span>, <span class="r">r13</span>
+    <span class="k">imul</span>    <span class="r">r14</span>, [<span class="r">rbx</span> + CTX3_EXPERT_FF]
+    <span class="k">shl</span>     <span class="r">r14</span>, <span class="n">3</span>
+    <span class="k">add</span>     <span class="r">r14</span>, [<span class="r">rbx</span> + CTX3_BUF_GU]    <span class="c">; &amp;GU[i][0]</span>
+    <span class="k">ADD_KQ</span>  T_FFN_GATE_EXPS, <span class="r">rbp</span>, [<span class="r">rbx</span> + CTX3_EXPERT_FF], [<span class="r">rbx</span> + CTX3_BUF_XQ8], <span class="r">r14</span>
+    <span class="k">mov</span>     <span class="r">r9</span>, [<span class="r">rbx</span> + CTX3_EXPERT_FF]
+    <span class="k">lea</span>     <span class="r">r9</span>, [<span class="r">r14</span> + <span class="r">r9</span> * <span class="n">4</span>]          <span class="c">; &amp;GU[i][1]</span>
+    <span class="k">ADD_KQ</span>  T_FFN_UP_EXPS, <span class="r">rbp</span>, [<span class="r">rbx</span> + CTX3_EXPERT_FF], [<span class="r">rbx</span> + CTX3_BUF_XQ8], <span class="r">r9</span>
+    <span class="k">inc</span>     <span class="r">r13</span>
+    <span class="k">cmp</span>     <span class="r">r13</span>, [<span class="r">rbx</span> + CTX3_N_EXP_USED]
+    <span class="k">jb</span>      <span class="f">.gu_lp</span>
+    <span class="k">mov</span>     <span class="r">rdi</span>, <span class="r">r12</span>
+    <span class="k">call</span>    <span class="f">pool_run</span>                    <span class="c">; 2 * n_used * ff rows</span></code></pre>
+      </figure>
+      <p>El enrutador, el top-8, los expertos y la suma ponderada se explican en <a href="moe.html">MoE y enrutador</a>.</p>
+
+      <h2 id="logits">Logits<a class="anchor" href="#logits" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Cuando <code>want_logits</code> vale 1, al salir de la capa 48 se calcula <code>xb = RMSNorm(x, output_norm)</code>, se cuantiza a Q8_K y un último trabajo multiplica por <code>output</code> (Q6_K, 151,936 filas, una por token del vocabulario) para dejar los logits en <code>CTX_BUF_LOGITS</code>:</p>
+      <figure class="code-block">
+        <figcaption>moe/forward.asm · moe_forward (líneas 281-283 y 294-304)</figcaption>
+        <pre data-copy><code><span class="f">.layers_done:</span>
+    <span class="k">cmp</span>     qword [<span class="r">rsp</span> + <span class="n">16</span>], <span class="n">0</span>
+    <span class="k">je</span>      <span class="f">.done</span>
+    <span class="c">; …</span>
+    <span class="k">mov</span>     <span class="r">rdi</span>, <span class="r">r12</span>
+    <span class="k">call</span>    <span class="f">job_reset</span>
+    <span class="k">mov</span>     <span class="r">rdi</span>, <span class="r">r12</span>
+    <span class="k">lea</span>     <span class="r">rsi</span>, [<span class="r">rbx</span> + CTX3_OUT_DESC]
+    <span class="k">xor</span>     <span class="r">edx</span>, <span class="r">edx</span>
+    <span class="k">mov</span>     <span class="r">rcx</span>, [<span class="r">rbx</span> + CTX_VOCAB_SIZE]
+    <span class="k">mov</span>     <span class="r">r8</span>, [<span class="r">rbx</span> + CTX3_BUF_XQ8]
+    <span class="k">mov</span>     <span class="r">r9</span>, [<span class="r">rbx</span> + CTX_BUF_LOGITS]
+    <span class="k">call</span>    <span class="f">job_add_kq</span>
+    <span class="k">mov</span>     <span class="r">rdi</span>, <span class="r">r12</span>
+    <span class="k">call</span>    <span class="f">pool_run</span>                    <span class="c">; output: vocab rows</span></code></pre>
+      </figure>
+      <p>Al procesar un prompt, <code>session_feed</code> pide los logits solo para el último token; los demás tokens únicamente llenan la caché y se ahorran los 255 MB de <code>output</code>. Al generar, cada forward los pide, porque de ellos sale el token siguiente (<a href="../guide/sampling.html">Muestreo</a>).</p>
+
+      <h2 id="arena">La arena<a class="anchor" href="#arena" aria-label="Enlace a esta sección">#</a></h2>
+      <p><code>model3_alloc</code> reserva con un solo <code>mmap</code> anónimo (lleno de ceros) una arena con todos los buffers de activaciones y la caché KV. El macro <code>ALLOC</code> alinea cada buffer a 64 bytes; al final, el tamaño se redondea a 4,096 bytes y los desplazamientos se convierten en punteros de <code>g_ctx</code>.</p>
+      <figure class="code-block">
+        <figcaption>moe/model.asm · ALLOC (líneas 430-437)</figcaption>
+        <pre data-copy><code><span class="c">; Reserve %2 bytes (register or immediate) for the g_ctx pointer field %1 at the</span>
+<span class="c">; 64-byte aligned running offset rbp (relative until relocated).</span>
+<span class="d">%macro</span> ALLOC <span class="n">2</span>
+    <span class="k">add</span>     <span class="r">rbp</span>, <span class="n">63</span>
+    <span class="k">and</span>     <span class="r">rbp</span>, <span class="n">-64</span>
+    <span class="k">mov</span>     [<span class="r">rbx</span> + %<span class="n">1</span>], <span class="r">rbp</span>
+    <span class="k">add</span>     <span class="r">rbp</span>, %<span class="n">2</span>
+<span class="d">%endmacro</span></code></pre>
+      </figure>
+      <p>Los buffers, en el orden en que se reservan. En los tamaños, <code>dim</code> = 2048, <code>q_dim</code> = 4096, <code>kv_dim</code> = 512, <code>head_dim</code> = 128, <code>vocab</code> = 151,936, <code>n_used</code> = 8, <code>expert_ff</code> = 768 y <code>ctx</code> es el contexto en tokens.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Buffer</th><th scope="col">Contenido</th><th scope="col">Tamaño</th></tr></thead>
+          <tbody>
+            <tr><td><code>CTX_BUF_X</code></td><td><code>x</code>, el estado del token</td><td><code>dim · 4 B</code></td></tr>
+            <tr><td><code>CTX_BUF_XB</code></td><td><code>xb</code>: salida de RMSNorm y de <code>Wo</code></td><td><code>dim · 4 B</code></td></tr>
+            <tr><td><code>CTX_BUF_Q</code></td><td><code>q</code></td><td><code>q_dim · 4 B</code></td></tr>
+            <tr><td><code>CTX_BUF_ATT_OUT</code></td><td><code>att</code>, salida de la atención</td><td><code>q_dim · 4 B</code></td></tr>
+            <tr><td><code>CTX_BUF_K</code>, <code>CTX_BUF_V</code></td><td><code>k</code> y <code>v</code> del token</td><td><code>kv_dim · 4 B</code> cada uno</td></tr>
+            <tr><td><code>CTX_BUF_ATT_SCR</code></td><td>Puntajes de la atención, privados por cabeza</td><td><code>n_heads · ctx · 4 B</code></td></tr>
+            <tr><td><code>CTX_BUF_LOGITS</code></td><td>Logits</td><td><code>vocab · 4 B</code></td></tr>
+            <tr><td><code>CTX_BUF_PROBS</code></td><td>Probabilidades y espacio de trabajo del muestreo</td><td><code>2 · vocab · 4 B</code></td></tr>
+            <tr><td><code>CTX_BUF_INV_FREQ</code></td><td>Frecuencias inversas de RoPE, en f64</td><td><code>head_dim / 2 · 8 B</code></td></tr>
+            <tr><td><code>CTX_BUF_COS</code>, <code>CTX_BUF_SIN</code></td><td>Coseno y seno de la posición</td><td><code>head_dim / 2 · 4 B</code> cada uno</td></tr>
+            <tr><td><code>CTX3_BUF_XQ8</code></td><td>Activaciones en Q8_K (<code>xq</code>, <code>attq</code>)</td><td><code>max(dim, q_dim) / 256 · 292 B</code></td></tr>
+            <tr><td><code>CTX3_BUF_ROUTER</code></td><td>Puntajes y probabilidades del enrutador</td><td><code>n_experts · 4 B</code></td></tr>
+            <tr><td><code>CTX3_BUF_SEL</code></td><td><code>idx</code> (u32) y <code>w</code> (f32) de los elegidos</td><td><code>n_used · 8 B</code></td></tr>
+            <tr><td><code>CTX3_BUF_GU</code></td><td>Gate y up de cada elegido, en f32; <code>h</code> se escribe sobre gate</td><td><code>n_used · 2 · expert_ff · 4 B</code></td></tr>
+            <tr><td><code>CTX3_BUF_HQ</code></td><td><code>h</code> de cada elegido en Q8_K</td><td><code>n_used · expert_ff / 256 · 292 B</code></td></tr>
+            <tr><td><code>CTX3_BUF_Y</code></td><td><code>yᵢ</code> de cada elegido</td><td><code>n_used · dim · 4 B</code></td></tr>
+            <tr><td><code>CTX3_BUF_JOB</code></td><td>El descriptor de un trabajo</td><td><code>JOB_SIZE</code></td></tr>
+            <tr><td><code>CTX_BUF_K_CACHE</code>, <code>CTX_BUF_V_CACHE</code></td><td>La caché KV</td><td><code>n_layers · n_kv_heads · ctx · head_dim · 4 B</code> cada una</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Solo la caché y los puntajes de la atención crecen con <code>ctx</code>; los demás buffers dependen únicamente del modelo. Si no hay memoria para la arena del contexto pedido, el motor sale con código 5 y sugiere un <code>--ctx</code> menor (<a href="../guide/troubleshooting.html#memory">problemas de memoria</a>).</p>
+
+      <h2 id="kv-cache">La caché KV<a class="anchor" href="#kv-cache" aria-label="Enlace a esta sección">#</a></h2>
+      <p>La caché guarda <code>k</code> y <code>v</code> de cada capa y de cada posición ya procesada, en f32, con layout <code>[capa][kv_head][pos][head_dim]</code>. K y V son dos buffers separados con el mismo layout. <code>model3_alloc</code> calcula los pasos entre cabezas y entre capas antes de reservarlos:</p>
+      <figure class="code-block">
+        <figcaption>moe/model.asm · model3_alloc (líneas 516-524)</figcaption>
+        <pre data-copy><code>    <span class="k">mov</span>     <span class="r">rax</span>, [<span class="r">rbx</span> + CTX_HEAD_DIM]
+    <span class="k">shl</span>     <span class="r">rax</span>, <span class="n">2</span>
+    <span class="k">imul</span>    <span class="r">rax</span>, [<span class="r">rbx</span> + CTX_MAX_SEQ]
+    <span class="k">mov</span>     [<span class="r">rbx</span> + CTX3_KV_HEAD_STRIDE], <span class="r">rax</span>
+    <span class="k">imul</span>    <span class="r">rax</span>, [<span class="r">rbx</span> + CTX_N_KV_HEADS]
+    <span class="k">mov</span>     [<span class="r">rbx</span> + CTX3_KV_LAYER_STRIDE], <span class="r">rax</span>
+    <span class="k">imul</span>    <span class="r">rax</span>, [<span class="r">rbx</span> + CTX_N_LAYERS]
+    <span class="k">ALLOC</span>   CTX_BUF_K_CACHE, <span class="r">rax</span>
+    <span class="k">ALLOC</span>   CTX_BUF_V_CACHE, <span class="r">rax</span></code></pre>
+      </figure>
+      <p><code>CTX3_KV_HEAD_STRIDE</code> (<code>ctx · head_dim · 4 B</code>) separa un <code>kv_head</code> del siguiente y <code>CTX3_KV_LAYER_STRIDE</code> (<code>n_kv_heads</code> veces lo anterior) separa una capa de la siguiente. Dentro de un <code>kv_head</code>, las posiciones son contiguas, de 512 bytes cada una, así que la atención recorre los <code>k</code> de una cabeza en orden (<a href="attention.html#kv-layout">layout de la caché</a>).</p>
+      <p>Cada token ocupa 48 · 2 · 512 · 4 B = 196,608 bytes (48 capas; K y V; 4 cabezas de 128 valores; f32): 1.5&nbsp;GiB con el contexto por omisión de 8,192 tokens. <code>--ctx</code> cambia ese tamaño (<a href="../guide/cli.html#options">opciones</a>).</p>
+
+      <h2 id="memory-traffic">Memoria leída por token<a class="anchor" href="#memory-traffic" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Cada token lee unos 1.9&nbsp;GB de pesos: ≈33&nbsp;MB por capa, porque de los 128 expertos solo se leen los 8 elegidos, más los 255&nbsp;MB de <code>output</code> cuando se piden los logits (spec del motor, §5).</p>
+      <p>Por eso el archivo completo debe caber en la page cache: los expertos cambian de un token a otro, y uno que no esté en memoria obliga a leer del disco. El motor mapea el archivo con <code>mmap</code> y, ya validados los argumentos, lo precarga con <code>madvise(MADV_POPULATE_READ)</code> para no tener fallos de página en expertos fríos (<a href="../guide/troubleshooting.html#memory">memoria y .wslconfig</a>).</p>
     </article>
     <nav class="pager" aria-label="Anterior y siguiente">
       <a class="prev" rel="prev" href="../guide/troubleshooting.html"><span>Anterior</span>Problemas comunes</a>
@@ -108,6 +410,14 @@
   <aside class="toc" aria-label="En esta página">
     <p class="toc-title">En esta página</p>
     <ul>
+      <li><a href="#overview">Panorama</a></li>
+      <li><a href="#embedding">Embedding y RoPE</a></li>
+      <li><a href="#attention-block">Bloque de atención</a></li>
+      <li><a href="#moe-block">Bloque MoE</a></li>
+      <li><a href="#logits">Logits</a></li>
+      <li><a href="#arena">La arena</a></li>
+      <li><a href="#kv-cache">La caché KV</a></li>
+      <li><a href="#memory-traffic">Memoria leída por token</a></li>
     </ul>
   </aside>
 </div>

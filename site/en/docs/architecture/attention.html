@@ -96,8 +96,207 @@
     </nav>
     <article class="prose">
       <h1>GQA attention</h1>
-      <p class="lead">Content in progress.</p>
-      <p data-stub>This page is written in its section's content task.</p>
+      <p class="lead">Qwen3-30B-A3B uses grouped-query attention (GQA): 32 query heads share 4 key/value heads. Before going into the cache, q and k pass through QK-Norm and RoPE.</p>
+
+      <h2 id="heads">Heads<a class="anchor" href="#heads" aria-label="Link to this section">#</a></h2>
+      <p>Each head has <code>head_dim</code> = 128 values. The QKV job leaves <code>q</code> with 32 heads (4,096 values) and <code>k</code> and <code>v</code> with 4 heads each (512 values). Every group of 8 query heads shares one K/V head: head <code>h</code> uses <code>kv_h = h / 8</code>, because <code>gqa_ratio</code> = 32 / 4. That way the cache stores 4 heads per layer instead of 32.</p>
+      <figure class="diagram">
+        <div class="diagram-scroll">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 450" role="img" aria-labelledby="gqa-title gqa-desc">
+  <title id="gqa-title">Grouped-query attention: 32 heads, 4 for K/V</title>
+  <desc id="gqa-desc">At the top, the 32 query heads q0 to q31 in four groups of 8, one color per group. Each group of 8 queries shares one key/value head: q0 to q7 use kv0, q8 to q15 use kv1, q16 to q23 use kv2 and q24 to q31 use kv3, because kv_h = h / 8. q has 32 × 128 = 4,096 values; k and v have 4 × 128 = 512 each. At the bottom, the f32 K cache of one layer with layout [kv_head][pos][head_dim]: four spans, one per kv_head, each holding positions 0 to ctx−1; each position is 128 contiguous f32 (512 B) and one kv_head is ctx · 128 · 4 B away from the next. The V cache has the same layout. The score of head h at position t is q_h · k_t times 1/√128, with a softmax over t = 0 … pos.</desc>
+  <style>
+    .dg-box { fill: #0a0a0a; stroke: #6b6b6b; stroke-width: 1; }
+    .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
+    .dg-ok-box { fill: #0a0a0a; stroke: #9ece6a; stroke-width: 1.5; }
+    .dg-amb-box { fill: #0a0a0a; stroke: #e0af68; stroke-width: 1.5; }
+    .dg-pur-box { fill: #0a0a0a; stroke: #bb9af7; stroke-width: 1.5; }
+    .dg-t { fill: #fafafa; font: 600 16px "Geist", ui-sans-serif, system-ui, sans-serif; }
+    .dg-m { fill: #a1a1a1; font: 13px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-n { fill: #a1a1a1; font: 12px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-acc { fill: #7aa2f7; }
+    .dg-ok { fill: #9ece6a; }
+    .dg-amb { fill: #e0af68; }
+    .dg-pur { fill: #bb9af7; }
+    .dg-line { stroke: #a1a1a1; stroke-width: 1.5; fill: none; }
+  </style>
+  <text class="dg-m dg-acc" x="130" y="32" text-anchor="middle">q0 … q7</text>
+  <text class="dg-m dg-ok" x="363" y="32" text-anchor="middle">q8 … q15</text>
+  <text class="dg-m dg-amb" x="596" y="32" text-anchor="middle">q16 … q23</text>
+  <text class="dg-m dg-pur" x="829" y="32" text-anchor="middle">q24 … q31</text>
+  <line class="dg-line" x1="32" y1="72" x2="130" y2="140"/><line class="dg-line" x1="60" y1="72" x2="130" y2="140"/><line class="dg-line" x1="88" y1="72" x2="130" y2="140"/><line class="dg-line" x1="116" y1="72" x2="130" y2="140"/><line class="dg-line" x1="144" y1="72" x2="130" y2="140"/><line class="dg-line" x1="172" y1="72" x2="130" y2="140"/><line class="dg-line" x1="200" y1="72" x2="130" y2="140"/><line class="dg-line" x1="228" y1="72" x2="130" y2="140"/>
+  <line class="dg-line" x1="265" y1="72" x2="363" y2="140"/><line class="dg-line" x1="293" y1="72" x2="363" y2="140"/><line class="dg-line" x1="321" y1="72" x2="363" y2="140"/><line class="dg-line" x1="349" y1="72" x2="363" y2="140"/><line class="dg-line" x1="377" y1="72" x2="363" y2="140"/><line class="dg-line" x1="405" y1="72" x2="363" y2="140"/><line class="dg-line" x1="433" y1="72" x2="363" y2="140"/><line class="dg-line" x1="461" y1="72" x2="363" y2="140"/>
+  <line class="dg-line" x1="498" y1="72" x2="596" y2="140"/><line class="dg-line" x1="526" y1="72" x2="596" y2="140"/><line class="dg-line" x1="554" y1="72" x2="596" y2="140"/><line class="dg-line" x1="582" y1="72" x2="596" y2="140"/><line class="dg-line" x1="610" y1="72" x2="596" y2="140"/><line class="dg-line" x1="638" y1="72" x2="596" y2="140"/><line class="dg-line" x1="666" y1="72" x2="596" y2="140"/><line class="dg-line" x1="694" y1="72" x2="596" y2="140"/>
+  <line class="dg-line" x1="731" y1="72" x2="829" y2="140"/><line class="dg-line" x1="759" y1="72" x2="829" y2="140"/><line class="dg-line" x1="787" y1="72" x2="829" y2="140"/><line class="dg-line" x1="815" y1="72" x2="829" y2="140"/><line class="dg-line" x1="843" y1="72" x2="829" y2="140"/><line class="dg-line" x1="871" y1="72" x2="829" y2="140"/><line class="dg-line" x1="899" y1="72" x2="829" y2="140"/><line class="dg-line" x1="927" y1="72" x2="829" y2="140"/>
+  <rect class="dg-acc-box" x="20" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="32" y="62" text-anchor="middle">0</text>
+  <rect class="dg-acc-box" x="48" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="60" y="62" text-anchor="middle">1</text>
+  <rect class="dg-acc-box" x="76" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="88" y="62" text-anchor="middle">2</text>
+  <rect class="dg-acc-box" x="104" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="116" y="62" text-anchor="middle">3</text>
+  <rect class="dg-acc-box" x="132" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="144" y="62" text-anchor="middle">4</text>
+  <rect class="dg-acc-box" x="160" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="172" y="62" text-anchor="middle">5</text>
+  <rect class="dg-acc-box" x="188" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="200" y="62" text-anchor="middle">6</text>
+  <rect class="dg-acc-box" x="216" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="228" y="62" text-anchor="middle">7</text>
+  <rect class="dg-ok-box" x="253" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="265" y="62" text-anchor="middle">8</text>
+  <rect class="dg-ok-box" x="281" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="293" y="62" text-anchor="middle">9</text>
+  <rect class="dg-ok-box" x="309" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="321" y="62" text-anchor="middle">10</text>
+  <rect class="dg-ok-box" x="337" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="349" y="62" text-anchor="middle">11</text>
+  <rect class="dg-ok-box" x="365" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="377" y="62" text-anchor="middle">12</text>
+  <rect class="dg-ok-box" x="393" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="405" y="62" text-anchor="middle">13</text>
+  <rect class="dg-ok-box" x="421" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="433" y="62" text-anchor="middle">14</text>
+  <rect class="dg-ok-box" x="449" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="461" y="62" text-anchor="middle">15</text>
+  <rect class="dg-amb-box" x="486" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="498" y="62" text-anchor="middle">16</text>
+  <rect class="dg-amb-box" x="514" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="526" y="62" text-anchor="middle">17</text>
+  <rect class="dg-amb-box" x="542" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="554" y="62" text-anchor="middle">18</text>
+  <rect class="dg-amb-box" x="570" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="582" y="62" text-anchor="middle">19</text>
+  <rect class="dg-amb-box" x="598" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="610" y="62" text-anchor="middle">20</text>
+  <rect class="dg-amb-box" x="626" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="638" y="62" text-anchor="middle">21</text>
+  <rect class="dg-amb-box" x="654" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="666" y="62" text-anchor="middle">22</text>
+  <rect class="dg-amb-box" x="682" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="694" y="62" text-anchor="middle">23</text>
+  <rect class="dg-pur-box" x="719" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="731" y="62" text-anchor="middle">24</text>
+  <rect class="dg-pur-box" x="747" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="759" y="62" text-anchor="middle">25</text>
+  <rect class="dg-pur-box" x="775" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="787" y="62" text-anchor="middle">26</text>
+  <rect class="dg-pur-box" x="803" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="815" y="62" text-anchor="middle">27</text>
+  <rect class="dg-pur-box" x="831" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="843" y="62" text-anchor="middle">28</text>
+  <rect class="dg-pur-box" x="859" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="871" y="62" text-anchor="middle">29</text>
+  <rect class="dg-pur-box" x="887" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="899" y="62" text-anchor="middle">30</text>
+  <rect class="dg-pur-box" x="915" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="927" y="62" text-anchor="middle">31</text>
+  <rect class="dg-acc-box" x="60" y="142" width="140" height="50" rx="10"/>
+  <text class="dg-t" x="130" y="164" text-anchor="middle">kv0</text>
+  <text class="dg-n" x="130" y="183" text-anchor="middle">k 128 · v 128</text>
+  <rect class="dg-ok-box" x="293" y="142" width="140" height="50" rx="10"/>
+  <text class="dg-t" x="363" y="164" text-anchor="middle">kv1</text>
+  <text class="dg-n" x="363" y="183" text-anchor="middle">k 128 · v 128</text>
+  <rect class="dg-amb-box" x="526" y="142" width="140" height="50" rx="10"/>
+  <text class="dg-t" x="596" y="164" text-anchor="middle">kv2</text>
+  <text class="dg-n" x="596" y="183" text-anchor="middle">k 128 · v 128</text>
+  <rect class="dg-pur-box" x="759" y="142" width="140" height="50" rx="10"/>
+  <text class="dg-t" x="829" y="164" text-anchor="middle">kv3</text>
+  <text class="dg-n" x="829" y="183" text-anchor="middle">k 128 · v 128</text>
+  <text class="dg-m" x="20" y="220">head h → kv_h = h / 8 (gqa_ratio = 32 / 4)</text>
+  <text class="dg-m" x="20" y="240">q: 32 × 128 = 4,096 values · k and v: 4 × 128 = 512 each</text>
+  <text class="dg-m" x="20" y="278">K cache of layer l, f32 [kv_head][pos][head_dim] (the V cache has the same layout)</text>
+  <rect class="dg-acc-box" x="20" y="288" width="224" height="48" rx="8"/>
+  <rect class="dg-ok-box" x="252" y="288" width="224" height="48" rx="8"/>
+  <rect class="dg-amb-box" x="484" y="288" width="224" height="48" rx="8"/>
+  <rect class="dg-pur-box" x="716" y="288" width="224" height="48" rx="8"/>
+  <g fill="#262626" stroke="#6b6b6b" stroke-width="1">
+    <rect x="28" y="297" width="40" height="30" rx="4"/><rect x="72" y="297" width="40" height="30" rx="4"/><rect x="116" y="297" width="40" height="30" rx="4"/><rect x="184" y="297" width="52" height="30" rx="4"/>
+    <rect x="260" y="297" width="40" height="30" rx="4"/><rect x="304" y="297" width="40" height="30" rx="4"/><rect x="348" y="297" width="40" height="30" rx="4"/><rect x="416" y="297" width="52" height="30" rx="4"/>
+    <rect x="492" y="297" width="40" height="30" rx="4"/><rect x="536" y="297" width="40" height="30" rx="4"/><rect x="580" y="297" width="40" height="30" rx="4"/><rect x="648" y="297" width="52" height="30" rx="4"/>
+    <rect x="724" y="297" width="40" height="30" rx="4"/><rect x="768" y="297" width="40" height="30" rx="4"/><rect x="812" y="297" width="40" height="30" rx="4"/><rect x="880" y="297" width="52" height="30" rx="4"/>
+  </g>
+  <text class="dg-n" x="48" y="317" text-anchor="middle">0</text><text class="dg-n" x="92" y="317" text-anchor="middle">1</text><text class="dg-n" x="136" y="317" text-anchor="middle">2</text><text class="dg-n" x="170" y="317" text-anchor="middle">…</text><text class="dg-n" x="210" y="317" text-anchor="middle">ctx−1</text>
+  <text class="dg-n" x="280" y="317" text-anchor="middle">0</text><text class="dg-n" x="324" y="317" text-anchor="middle">1</text><text class="dg-n" x="368" y="317" text-anchor="middle">2</text><text class="dg-n" x="402" y="317" text-anchor="middle">…</text><text class="dg-n" x="442" y="317" text-anchor="middle">ctx−1</text>
+  <text class="dg-n" x="512" y="317" text-anchor="middle">0</text><text class="dg-n" x="556" y="317" text-anchor="middle">1</text><text class="dg-n" x="600" y="317" text-anchor="middle">2</text><text class="dg-n" x="634" y="317" text-anchor="middle">…</text><text class="dg-n" x="674" y="317" text-anchor="middle">ctx−1</text>
+  <text class="dg-n" x="744" y="317" text-anchor="middle">0</text><text class="dg-n" x="788" y="317" text-anchor="middle">1</text><text class="dg-n" x="832" y="317" text-anchor="middle">2</text><text class="dg-n" x="866" y="317" text-anchor="middle">…</text><text class="dg-n" x="906" y="317" text-anchor="middle">ctx−1</text>
+  <text class="dg-m dg-acc" x="132" y="356" text-anchor="middle">kv_head 0 · pos</text>
+  <text class="dg-m dg-ok" x="364" y="356" text-anchor="middle">kv_head 1 · pos</text>
+  <text class="dg-m dg-amb" x="596" y="356" text-anchor="middle">kv_head 2 · pos</text>
+  <text class="dg-m dg-pur" x="828" y="356" text-anchor="middle">kv_head 3 · pos</text>
+  <text class="dg-m" x="20" y="388">each position: head_dim = 128 contiguous f32 = 512 B</text>
+  <text class="dg-m" x="20" y="408">from one kv_head to the next: CTX3_KV_HEAD_STRIDE = ctx · 128 · 4 B</text>
+  <text class="dg-m dg-amb" x="20" y="436">score(h, t) = (q_h · k_t) · 1/√128, softmax over t = 0 … pos</text>
+</svg>
+        </div>
+        <figcaption>Each group of 8 queries reads the same K/V head; below, how one layer is laid out in the cache.</figcaption>
+      </figure>
+
+      <h2 id="qk-norm">QK-Norm<a class="anchor" href="#qk-norm" aria-label="Link to this section">#</a></h2>
+      <p>Qwen3 normalizes every head of <code>q</code> and <code>k</code> before RoPE: an RMSNorm over its 128 values with the <code>attn_q_norm</code> or <code>attn_k_norm</code> weights (F32, 128 values, shared by all heads of the layer) and ε = 1e-6, the same as the other RMSNorms. <code>qk_norm_rope</code> does it in place on the <code>q</code> and <code>k</code> buffers:</p>
+      <figure class="code-block">
+        <figcaption>moe/attn.asm · qk_norm_rope (lines 172-176)</figcaption>
+        <pre data-copy><code><span class="c">; void qk_norm_rope(const float *q_norm_w, const float *k_norm_w)</span>
+<span class="c">; rdi = attn_q_norm weights f32[head_dim], rsi = attn_k_norm weights f32[head_dim]</span>
+<span class="c">; In place on CTX_BUF_Q (n_heads heads) and CTX_BUF_K (n_kv_heads heads): RMSNorm of</span>
+<span class="c">; every head with eps = CTX_RMS_EPS, then NeoX RoPE with CTX_BUF_COS / CTX_BUF_SIN</span>
+<span class="c">; (compute_rope_cs must have run for this position).</span></code></pre>
+      </figure>
+
+      <h2 id="rope">RoPE<a class="anchor" href="#rope" aria-label="Link to this section">#</a></h2>
+      <p>RoPE is NeoX style, split in halves: each head is cut into <code>x1</code> (values 0 to 63) and <code>x2</code> (64 to 127), and each pair is rotated by the angle of its frequency. θ = 1,000,000. The inverse frequencies, <code>θ^(−2i/128)</code>, are computed in f64 once when the arena is set up (<code>init_rope_freqs</code>); the cosine and sine of each position are computed once per token at the start of the forward pass (<code>compute_rope_cs</code>, <a href="forward.html#embedding">The forward pass</a>) and reused by all 48 layers.</p>
+      <figure class="code-block">
+        <figcaption>shared/math.asm · rope_apply_avx2 (lines 335-337)</figcaption>
+        <pre data-copy><code><span class="c">; Split-half (NeoX / Qwen3) RoPE:</span>
+<span class="c">;   out1 = x1 * cos - x2 * sin</span>
+<span class="c">;   out2 = x2 * cos + x1 * sin</span></code></pre>
+      </figure>
+
+      <h2 id="kv-layout">KV cache layout<a class="anchor" href="#kv-layout" aria-label="Link to this section">#</a></h2>
+      <p>The cache is f32 with layout <code>[layer][kv_head][pos][head_dim]</code>, in two buffers of the same size: one for K and one for V. <code>kv_store</code> copies the current token's <code>k</code> and <code>v</code> to their position, head by head:</p>
+      <figure class="code-block">
+        <figcaption>moe/attn.asm · kv_store (lines 238-242)</figcaption>
+        <pre data-copy><code><span class="c">; void kv_store(uint64 layer, uint64 pos)</span>
+<span class="c">; Copies CTX_BUF_K / CTX_BUF_V (n_kv_heads x head_dim) to</span>
+<span class="c">; cache + layer * CTX3_KV_LAYER_STRIDE + kv_head * CTX3_KV_HEAD_STRIDE + pos * head_dim * 4.</span>
+<span class="c">; Requires head_dim to be a multiple of 8 (copies in 32-byte ymm steps); model3_init</span>
+<span class="c">; already enforces head_dim % 32 == 0.</span></code></pre>
+      </figure>
+      <p>With <code>pos</code> as the second-to-last index, all positions of a head sit next to each other, 512 bytes apart: attention reads its head's <code>k</code> vectors (and then its <code>v</code> vectors) in order, with no jumps. Each token takes 196,608 bytes of cache; the math and the <code>CTX3_KV_HEAD_STRIDE</code> and <code>CTX3_KV_LAYER_STRIDE</code> strides are in <a href="forward.html#kv-cache">The forward pass</a>.</p>
+
+      <h2 id="attention-math">The computation<a class="anchor" href="#attention-math" aria-label="Link to this section">#</a></h2>
+      <p><code>gqa_attn_range</code> comes unchanged from <code>shared/transformer.asm</code> in llm.asm (header of <code>attn.asm</code>). It computes heads <code>[h0, h1)</code>; for each head <code>h</code>:</p>
+      <ol>
+        <li>It picks its K/V head, <code>kv_h = h / gqa_ratio</code>.</li>
+        <li>For each position <code>t</code> from 0 to <code>pos</code>, the score is <code>(q_h · k_t) · 1/√128</code>, with <code>dot_f32_avx2</code>. Scores go to a buffer private to the head, so two threads never write to the same place.</li>
+        <li>It applies softmax to the <code>pos + 1</code> scores.</li>
+        <li>It zeroes its slice of <code>att</code> and adds each <code>v_t</code> times its probability with <code>saxpy_f32_avx2</code>, from <code>t</code> = 0 to <code>pos</code>.</li>
+      </ol>
+      <p>No causal mask is needed: only positions 0 to <code>pos</code> are read. The <code>1/√head_dim</code> scale and <code>gqa_ratio</code> are computed once in <code>model3_alloc</code> and travel together in <code>CTX3_ATT_PACK</code> (the ratio in the high 32 bits and the f32 scale in the low ones).</p>
+      <figure class="code-block">
+        <figcaption>moe/attn.asm · gqa_attn_range (lines 72-78 and 86-111)</figcaption>
+        <pre data-copy><code>    <span class="c">; kv_h = h / gqa_ratio; r13 = layer_kv_base + kv_h * kv_head_stride</span>
+    <span class="k">mov</span>     <span class="r">eax</span>, <span class="r">r12d</span>
+    <span class="k">xor</span>     <span class="r">edx</span>, <span class="r">edx</span>
+    <span class="k">div</span>     dword [<span class="r">rsp</span> + <span class="n">20</span>]
+    <span class="k">imul</span>    <span class="r">rax</span>, [<span class="r">rsp</span> + <span class="n">32</span>]
+    <span class="k">add</span>     <span class="r">rax</span>, [<span class="r">rsp</span> + <span class="n">0</span>]
+    <span class="k">mov</span>     <span class="r">r13</span>, <span class="r">rax</span>
+    <span class="c">; …</span>
+    <span class="c">; Private score buffer scr_h = buf_att_scr + h * max_seq * 4</span>
+    <span class="k">mov</span>     <span class="r">r11</span>, <span class="r">r12</span>
+    <span class="k">imul</span>    <span class="r">r11</span>, [<span class="r">rbx</span> + CTX_MAX_SEQ]
+    <span class="k">shl</span>     <span class="r">r11</span>, <span class="n">2</span>
+    <span class="k">add</span>     <span class="r">r11</span>, [<span class="r">rbx</span> + CTX_BUF_ATT_SCR]
+
+    <span class="c">; Scores[0..pos]: dot(q_head, k_cache[l, kv_h, t]) * att_scale</span>
+    <span class="k">mov</span>     <span class="r">r15</span>, [<span class="r">rbx</span> + CTX_BUF_K_CACHE]
+    <span class="k">add</span>     <span class="r">r15</span>, <span class="r">r13</span>
+    <span class="k">xor</span>     <span class="r">ecx</span>, <span class="r">ecx</span>
+<span class="f">.sc_lp:</span>
+    <span class="k">cmp</span>     <span class="r">rcx</span>, [<span class="r">rsp</span> + <span class="n">8</span>]
+    <span class="k">ja</span>      <span class="f">.sc_done</span>
+    <span class="k">push</span>    <span class="r">rcx</span>
+    <span class="k">push</span>    <span class="r">r11</span>
+    <span class="k">mov</span>     <span class="r">rdi</span>, <span class="r">r14</span>
+    <span class="k">mov</span>     <span class="r">rsi</span>, <span class="r">r15</span>
+    <span class="k">mov</span>     <span class="r">rdx</span>, [<span class="r">rbx</span> + CTX_HEAD_DIM]
+    <span class="k">call</span>    <span class="f">dot_f32_avx2</span>
+    <span class="k">pop</span>     <span class="r">r11</span>
+    <span class="k">pop</span>     <span class="r">rcx</span>
+    <span class="k">vmulss</span>  <span class="r">xmm0</span>, <span class="r">xmm0</span>, [<span class="r">rsp</span> + <span class="n">16</span>]
+    <span class="k">vmovss</span>  [<span class="r">r11</span> + <span class="r">rcx</span>*<span class="n">4</span>], <span class="r">xmm0</span>
+    <span class="k">add</span>     <span class="r">r15</span>, <span class="r">rbp</span>                    <span class="c">; contiguous +512B!</span>
+    <span class="k">inc</span>     <span class="r">rcx</span>
+    <span class="k">jmp</span>     <span class="f">.sc_lp</span></code></pre>
+      </figure>
+      <p>The computation is f32 from start to finish: the cache is not quantized and attention does not use the K-quant kernels.</p>
+
+      <h2 id="parallelism">Attention in parallel<a class="anchor" href="#parallelism" aria-label="Link to this section">#</a></h2>
+      <p>Attention is the second job of each layer. <code>job_add_attn</code> adds a single segment with the 32 heads as its "rows", and the pool splits that range just like the rows of a matrix: with 8 threads, each one computes 4 whole heads.</p>
+      <figure class="code-block">
+        <figcaption>moe/forward.asm · moe_forward (lines 126-135)</figcaption>
+        <pre data-copy><code>    <span class="k">mov</span>     <span class="r">rdi</span>, <span class="r">r12</span>
+    <span class="k">call</span>    <span class="f">job_reset</span>
+    <span class="k">mov</span>     <span class="r">rdi</span>, <span class="r">r12</span>
+    <span class="k">mov</span>     <span class="r">rsi</span>, [<span class="r">rsp</span> + <span class="n">24</span>]
+    <span class="k">imul</span>    <span class="r">rsi</span>, [<span class="r">rbx</span> + CTX3_KV_LAYER_STRIDE]
+    <span class="k">mov</span>     <span class="r">rdx</span>, [<span class="r">rsp</span> + <span class="n">8</span>]
+    <span class="k">mov</span>     <span class="r">rcx</span>, [<span class="r">rbx</span> + CTX_N_HEADS]
+    <span class="k">call</span>    <span class="f">job_add_attn</span>
+    <span class="k">mov</span>     <span class="r">rdi</span>, <span class="r">r12</span>
+    <span class="k">call</span>    <span class="f">pool_run</span>                    <span class="c">; job 2: n_heads heads</span></code></pre>
+      </figure>
+      <p>A head is never split between threads, so each one is always computed with the same summation order (<a href="threads.html#jobs">segment jobs</a>).</p>
     </article>
     <nav class="pager" aria-label="Previous and next">
       <a class="prev" rel="prev" href="../architecture/moe.html"><span>Previous</span>MoE and router</a>
@@ -108,6 +307,12 @@
   <aside class="toc" aria-label="On this page">
     <p class="toc-title">On this page</p>
     <ul>
+      <li><a href="#heads">Heads</a></li>
+      <li><a href="#qk-norm">QK-Norm</a></li>
+      <li><a href="#rope">RoPE</a></li>
+      <li><a href="#kv-layout">KV cache layout</a></li>
+      <li><a href="#attention-math">The computation</a></li>
+      <li><a href="#parallelism">Attention in parallel</a></li>
     </ul>
   </aside>
 </div>

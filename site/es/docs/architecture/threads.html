@@ -96,8 +96,190 @@
     </nav>
     <article class="prose">
       <h1>Hilos deterministas</h1>
-      <p class="lead">Contenido en preparación.</p>
-      <p data-stub>Esta página se escribe en la tarea de contenido de su sección.</p>
+      <p class="lead">El motor reparte cada multiplicación grande entre los hilos de un pool propio, hecho con <code>clone</code> y <code>futex</code>. El reparto está pensado para que la salida sea idéntica byte a byte con cualquier número de hilos.</p>
+
+      <h2 id="pool">El pool<a class="anchor" href="#pool" aria-label="Enlace a esta sección">#</a></h2>
+      <p><code>moe/pool.asm</code> está adaptado de <code>shared/threads.asm</code> de llm.asm: el mismo arranque, la misma espera "primero girar, luego dormir" y una línea de caché por trabajador para avisar que terminó. La diferencia es que un trabajador ya no ejecuta una multiplicación Q8_0 fija, sino su tramo de cualquier trabajo.</p>
+      <ul>
+        <li><strong>Arranque:</strong> <code>pool_init(N)</code> crea N−1 trabajadores con la syscall <code>clone</code> (<code>CLONE_VM</code>, <code>CLONE_FS</code>, <code>CLONE_FILES</code>, <code>CLONE_SIGHAND</code>, <code>CLONE_THREAD</code>), cada uno con su propia pila de 64&nbsp;KiB (<code>WORKER_STACK_SIZE</code> = 65,536) reservada con <code>mmap</code>. El hilo que llama es el hilo 0. N queda entre 1 y <code>MAX_THREADS</code> = 64; si un <code>clone</code> falla, el pool sigue con los hilos que ya tiene.</li>
+        <li><strong>Espera:</strong> un trabajador libre revisa el contador de generación <code>pool_gen</code> hasta 200,000 veces (<code>SPIN_LIMIT</code>), con <code>pause</code> entre lecturas; si no llega trabajo, se duerme con <code>FUTEX_WAIT</code>. <code>pool_run</code> incrementa <code>pool_gen</code> y solo llama a <code>FUTEX_WAKE</code> si hay trabajadores dormidos.</li>
+        <li><strong>Fin de un trabajo:</strong> cada trabajador escribe la generación terminada en su propia línea de 64 bytes de <code>pool_done</code>, y el hilo principal gira sobre esas líneas hasta ver a todos.</li>
+        <li><strong>Cierre:</strong> <code>pool_shutdown</code> solo avisa a los trabajadores que terminen (<code>SYS_exit</code>); no espera a que salgan, así que un proceso crea el pool una sola vez.</li>
+      </ul>
+      <figure class="code-block">
+        <figcaption>moe/pool.asm · trabajador (líneas 101-124)</figcaption>
+        <pre data-copy><code><span class="f">.wait:</span>
+    <span class="k">mov</span>     <span class="r">ecx</span>, SPIN_LIMIT
+<span class="f">.spin:</span>
+    <span class="k">mov</span>     <span class="r">eax</span>, [rel pool_gen]
+    <span class="k">cmp</span>     <span class="r">eax</span>, <span class="r">r13d</span>
+    <span class="k">jne</span>     <span class="f">.got_job</span>
+    <span class="k">pause</span>
+    <span class="k">dec</span>     <span class="r">ecx</span>
+    <span class="k">jnz</span>     <span class="f">.spin</span>
+    <span class="c">; ▸ sin trabajo tras SPIN_LIMIT vueltas: se anota como dormido y llama a futex</span>
+    <span class="k">lock</span> inc dword [rel pool_waiters]
+    <span class="k">mov</span>     <span class="r">eax</span>, [rel pool_gen]
+    <span class="k">cmp</span>     <span class="r">eax</span>, <span class="r">r13d</span>
+    <span class="k">jne</span>     <span class="f">.unwait</span>
+    <span class="k">lea</span>     <span class="r">rdi</span>, [rel pool_gen]
+    <span class="k">mov</span>     <span class="r">esi</span>, FUTEX_WAIT_PRIVATE
+    <span class="k">mov</span>     <span class="r">edx</span>, <span class="r">r13d</span>
+    <span class="k">xor</span>     <span class="r">r10d</span>, <span class="r">r10d</span>
+    <span class="k">xor</span>     <span class="r">r8d</span>, <span class="r">r8d</span>
+    <span class="k">xor</span>     <span class="r">r9d</span>, <span class="r">r9d</span>
+    <span class="k">mov</span>     <span class="r">eax</span>, SYS_futex
+    <span class="k">syscall</span>
+<span class="f">.unwait:</span>
+    <span class="k">lock</span> dec dword [rel pool_waiters]
+    <span class="k">jmp</span>     <span class="f">.wait</span></code></pre>
+      </figure>
+
+      <h2 id="jobs">Trabajos por segmentos<a class="anchor" href="#jobs" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Un trabajo (<code>moe/jobs.asm</code>) es una lista de segmentos. Un segmento describe una matriz y lo que hay que hacer con ella: el puntero <code>W</code> a sus pesos, su tipo (Q4_K o Q6_K), <code>row_bytes</code>, la entrada en Q8_K, la salida f32 y cuántas filas tiene. Las filas de todos los segmentos se numeran seguidas, en orden, y <code>job_run_range(job, g0, g1)</code> calcula cualquier subrango <code>[g0, g1)</code> de esa numeración global: si el subrango toca varios segmentos, llama a <code>matmul_kq_range</code> una vez por segmento, con el tipo de cada uno. Un segmento de atención funciona igual, con cabezas en lugar de filas.</p>
+      <p>Cada capa tiene cinco trabajos (spec del motor, §7):</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Trabajo</th><th scope="col">Segmentos</th><th scope="col" class="num">Unidades</th></tr></thead>
+          <tbody>
+            <tr><td>1. QKV</td><td><code>Wq</code>, <code>Wk</code> y <code>Wv</code>, cada uno con su tipo</td><td class="num">5,120 filas</td></tr>
+            <tr><td>2. Atención</td><td>Uno, con las cabezas de consulta</td><td class="num">32 cabezas</td></tr>
+            <tr><td>3. Wo</td><td><code>attn_output</code></td><td class="num">2,048 filas</td></tr>
+            <tr><td>4. Expertos gate + up</td><td>16: gate y up de los 8 expertos (8 × (768 + 768))</td><td class="num">12,288 filas</td></tr>
+            <tr><td>5. Expertos down</td><td>8: down de cada experto (8 × 2,048)</td><td class="num">16,384 filas</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Después de la capa 48, los logits son un trabajo más, de 151,936 filas, cuando se piden (<a href="forward.html#logits">El forward</a>).</p>
+
+      <h2 id="split">El reparto<a class="anchor" href="#split" aria-label="Enlace a esta sección">#</a></h2>
+      <p>El pool parte el rango global de <code>T</code> filas de un trabajo en <code>N</code> tramos casi iguales. Al hilo <code>tid</code> le toca:</p>
+      <figure class="code-block">
+        <figcaption>moe/pool.asm · encabezado (líneas 8-11)</figcaption>
+        <pre data-copy><code><span class="c">; Slice of thread tid (0 = the caller of pool_run) among N for a job of T rows:</span>
+<span class="c">;   [ceil(tid * T / N), ceil((tid + 1) * T / N))</span>
+<span class="c">; Every row is computed by exactly one job_run_range call with the same kernel, so the</span>
+<span class="c">; output is bit-identical for any N.</span></code></pre>
+      </figure>
+      <p>El hilo 0 es el que llamó a <code>pool_run</code>: calcula su tramo como cualquier otro y luego espera a los demás. Con el trabajo QKV y 8 hilos, cada tramo mide exactamente 640 filas, y dos de ellos cruzan de un segmento a otro:</p>
+      <figure class="diagram">
+        <div class="diagram-scroll">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 340" role="img" aria-labelledby="threads-title threads-desc">
+  <title id="threads-title">Reparto del trabajo QKV entre 8 hilos</title>
+  <desc id="threads-desc">Una barra de 5,120 filas, el trabajo QKV de una capa, dividida en tres segmentos de ancho proporcional: Wq de 4,096 filas (0 a 4,096), Wk de 512 (4,096 a 4,608) y Wv de 512 (4,608 a 5,120). Debajo, ocho tramos de 640 filas, uno por hilo, con los límites 0, 640, 1,280, 1,920, 2,560, 3,200, 3,840, 4,480 y 5,120, que salen de la fórmula [ceil(tid·T/N), ceil((tid+1)·T/N)) con T = 5,120 y N = 8. Los hilos 0 a 5 caen dentro de Wq. El hilo 6, filas 3,840 a 4,480, cruza de Wq a Wk: calcula las filas 3,840 a 4,096 de Wq y las 0 a 384 de Wk. El hilo 7, filas 4,480 a 5,120, cruza de Wk a Wv. Un tramo que cruza segmentos llama a matmul_kq_range una vez por segmento, con el tipo de cada uno. El hilo 0 es el que llama a pool_run.</desc>
+  <style>
+    .dg-box { fill: #0a0a0a; stroke: #6b6b6b; stroke-width: 1; }
+    .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
+    .dg-ok-box { fill: #0a0a0a; stroke: #9ece6a; stroke-width: 1.5; }
+    .dg-amb-box { fill: #0a0a0a; stroke: #e0af68; stroke-width: 1.5; }
+    .dg-pur-box { fill: #0a0a0a; stroke: #bb9af7; stroke-width: 1.5; }
+    .dg-t { fill: #fafafa; font: 600 16px "Geist", ui-sans-serif, system-ui, sans-serif; }
+    .dg-m { fill: #a1a1a1; font: 13px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-n { fill: #a1a1a1; font: 12px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-acc { fill: #7aa2f7; }
+    .dg-ok { fill: #9ece6a; }
+    .dg-amb { fill: #e0af68; }
+    .dg-pur { fill: #bb9af7; }
+    .dg-line { stroke: #a1a1a1; stroke-width: 1.5; fill: none; }
+  </style>
+  <text class="dg-m" x="40" y="26">trabajo QKV de una capa: T = 5,120 filas, N = 8 hilos</text>
+  <text class="dg-n" x="40" y="56" text-anchor="middle">0</text>
+  <text class="dg-n dg-ok" x="744" y="56" text-anchor="middle">4,096</text>
+  <text class="dg-n dg-amb" x="832" y="56" text-anchor="middle">4,608</text>
+  <text class="dg-n" x="920" y="56" text-anchor="middle">5,120</text>
+  <rect class="dg-acc-box" x="40" y="64" width="704" height="44" rx="4"/>
+  <rect class="dg-ok-box" x="744" y="64" width="88" height="44" rx="4"/>
+  <rect class="dg-amb-box" x="832" y="64" width="88" height="44" rx="4"/>
+  <text class="dg-m dg-acc" x="392" y="91" text-anchor="middle">Wq · 4,096 filas</text>
+  <text class="dg-m dg-ok" x="788" y="91" text-anchor="middle">Wk · 512</text>
+  <text class="dg-m dg-amb" x="876" y="91" text-anchor="middle">Wv · 512</text>
+  <path class="dg-line" d="M43 120 V130 H147 V120"/>
+  <path class="dg-line" d="M153 120 V130 H257 V120"/>
+  <path class="dg-line" d="M263 120 V130 H367 V120"/>
+  <path class="dg-line" d="M373 120 V130 H477 V120"/>
+  <path class="dg-line" d="M483 120 V130 H587 V120"/>
+  <path class="dg-line" d="M593 120 V130 H697 V120"/>
+  <path d="M703 120 V130 H744" fill="none" stroke="#7aa2f7" stroke-width="2"/>
+  <path d="M744 130 H807 V120" fill="none" stroke="#9ece6a" stroke-width="2"/>
+  <path d="M813 120 V130 H832" fill="none" stroke="#9ece6a" stroke-width="2"/>
+  <path d="M832 130 H917 V120" fill="none" stroke="#e0af68" stroke-width="2"/>
+  <text class="dg-n" x="40" y="150" text-anchor="middle">0</text>
+  <text class="dg-n" x="150" y="150" text-anchor="middle">640</text>
+  <text class="dg-n" x="260" y="150" text-anchor="middle">1,280</text>
+  <text class="dg-n" x="370" y="150" text-anchor="middle">1,920</text>
+  <text class="dg-n" x="480" y="150" text-anchor="middle">2,560</text>
+  <text class="dg-n" x="590" y="150" text-anchor="middle">3,200</text>
+  <text class="dg-n" x="700" y="150" text-anchor="middle">3,840</text>
+  <text class="dg-n" x="810" y="150" text-anchor="middle">4,480</text>
+  <text class="dg-n" x="920" y="150" text-anchor="middle">5,120</text>
+  <text class="dg-m" x="95" y="172" text-anchor="middle">hilo 0</text>
+  <text class="dg-m" x="205" y="172" text-anchor="middle">hilo 1</text>
+  <text class="dg-m" x="315" y="172" text-anchor="middle">hilo 2</text>
+  <text class="dg-m" x="425" y="172" text-anchor="middle">hilo 3</text>
+  <text class="dg-m" x="535" y="172" text-anchor="middle">hilo 4</text>
+  <text class="dg-m" x="645" y="172" text-anchor="middle">hilo 5</text>
+  <text class="dg-t" x="755" y="174" text-anchor="middle">hilo 6</text>
+  <text class="dg-t" x="865" y="174" text-anchor="middle">hilo 7</text>
+  <rect class="dg-box" x="40" y="196" width="880" height="130" rx="10"/>
+  <text class="dg-m" x="60" y="222">hilo tid de N: filas [ceil(tid·T/N), ceil((tid+1)·T/N)); el hilo 0 es el que llama a pool_run</text>
+  <text class="dg-m" x="60" y="246">T = 5,120 y N = 8: 640 filas por hilo</text>
+  <text class="dg-m" x="60" y="270">hilo 6: [3,840, 4,480) = <tspan class="dg-acc">Wq [3,840, 4,096)</tspan> + <tspan class="dg-ok">Wk [0, 384)</tspan></text>
+  <text class="dg-m" x="60" y="292">hilo 7: [4,480, 5,120) = <tspan class="dg-ok">Wk [384, 512)</tspan> + <tspan class="dg-amb">Wv [0, 512)</tspan></text>
+  <text class="dg-m" x="60" y="314">un tramo que cruza segmentos llama a matmul_kq_range una vez por segmento, con su tipo</text>
+</svg>
+        </div>
+        <figcaption>Los ocho tramos de 640 filas del trabajo QKV; el hilo 6 calcula el final de <code>Wq</code> y el principio de <code>Wk</code>, y el hilo 7 el final de <code>Wk</code> y todo <code>Wv</code>.</figcaption>
+      </figure>
+      <p>Cada trabajador calcula sus límites con dos divisiones enteras, redondeando hacia arriba (sumar <code>N − 1</code> antes de dividir):</p>
+      <figure class="code-block">
+        <figcaption>moe/pool.asm · trabajador (líneas 130-151)</figcaption>
+        <pre data-copy><code>    <span class="k">mov</span>     <span class="r">rbx</span>, [rel pool_job]
+    <span class="k">mov</span>     <span class="r">rcx</span>, [<span class="r">rbx</span> + JOB_TOTAL]      <span class="c">; T</span>
+    <span class="k">mov</span>     <span class="r">r8</span>, [rel pool_n]            <span class="c">; N</span>
+    <span class="k">lea</span>     <span class="r">r9</span>, [<span class="r">r8</span> - <span class="n">1</span>]
+    <span class="k">mov</span>     <span class="r">rax</span>, <span class="r">rcx</span>
+    <span class="k">imul</span>    <span class="r">rax</span>, <span class="r">r12</span>
+    <span class="k">add</span>     <span class="r">rax</span>, <span class="r">r9</span>
+    <span class="k">xor</span>     <span class="r">edx</span>, <span class="r">edx</span>
+    <span class="k">div</span>     <span class="r">r8</span>
+    <span class="k">mov</span>     <span class="r">r14</span>, <span class="r">rax</span>                    <span class="c">; g0 = ceil(tid * T / N)</span>
+    <span class="k">lea</span>     <span class="r">rax</span>, [<span class="r">r12</span> + <span class="n">1</span>]
+    <span class="k">imul</span>    <span class="r">rax</span>, <span class="r">rcx</span>
+    <span class="k">add</span>     <span class="r">rax</span>, <span class="r">r9</span>
+    <span class="k">xor</span>     <span class="r">edx</span>, <span class="r">edx</span>
+    <span class="k">div</span>     <span class="r">r8</span>
+    <span class="k">mov</span>     <span class="r">r15</span>, <span class="r">rax</span>                    <span class="c">; g1 = ceil((tid + 1) * T / N)</span>
+    <span class="k">cmp</span>     <span class="r">r15</span>, <span class="r">r14</span>
+    <span class="k">jbe</span>     <span class="f">.job_done</span>
+    <span class="k">mov</span>     <span class="r">rdi</span>, <span class="r">rbx</span>
+    <span class="k">mov</span>     <span class="r">rsi</span>, <span class="r">r14</span>
+    <span class="k">mov</span>     <span class="r">rdx</span>, <span class="r">r15</span>
+    <span class="k">call</span>    <span class="f">job_run_range</span></code></pre>
+      </figure>
+      <p>Con <code>T</code> menor que <code>N</code>, algunos tramos quedan vacíos y ese hilo no calcula nada. En la atención, <code>T</code> son las 32 cabezas: con 8 hilos, 4 cabezas por hilo.</p>
+
+      <h2 id="barriers">Barreras<a class="anchor" href="#barriers" aria-label="Enlace a esta sección">#</a></h2>
+      <p><code>pool_run</code> no regresa hasta que todos los hilos terminan su tramo, así que cada trabajo es una barrera: unas 5 por capa. Entre un trabajo y el siguiente, el hilo principal hace el resto: las normas, la cuantización a Q8_K, QK-Norm, RoPE y <code>kv_store</code>, el enrutador, <code>SiLU(g) ⊙ u</code>, la cuantización de <code>h</code> y la suma ponderada. Mientras tanto, los trabajadores esperan el siguiente trabajo, primero girando y luego dormidos en <code>futex</code>.</p>
+
+      <h2 id="determinism">Determinismo<a class="anchor" href="#determinism" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Cada fila de cada matriz (y cada cabeza de atención) la calcula un solo hilo, con una sola llamada al mismo kernel, que suma en el mismo orden sin importar cuántos hilos haya. El resultado de una fila no depende de qué hilo la calculó ni de dónde cayó el límite del tramo, así que la salida del forward es idéntica bit a bit con 1 o con N hilos. Lo que sí se suma entre expertos, <code>x += Σ wᵢ · yᵢ</code>, corre en el hilo principal en el orden fijo de los slots.</p>
+      <p>El muestreo también corre en el hilo principal, después del forward. Por eso, con la misma semilla, la salida es la misma con cualquier <code>-t</code>; el número de hilos solo cambia la velocidad (<a href="../guide/sampling.html#determinism">Muestreo</a>).</p>
+
+      <h2 id="thread-count">Cuántos hilos<a class="anchor" href="#thread-count" aria-label="Enlace a esta sección">#</a></h2>
+      <p>El valor por omisión es 8 (<code>DEFAULT_THREADS</code>). Se eligió con la medición M4 (64 tokens generados, 3 corridas por fila, en el Ryzen 7 5700G):</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col" class="num">Hilos</th><th scope="col" class="num">tok/s (tg64)</th></tr></thead>
+          <tbody>
+            <tr><td class="num">4</td><td class="num">10.43 ± 4.47</td></tr>
+            <tr><td class="num">6</td><td class="num">12.70 ± 0.43</td></tr>
+            <tr><td class="num">8</td><td class="num">13.09 ± 0.04</td></tr>
+            <tr><td class="num">12</td><td class="num">9.83 ± 0.25</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Con 8 hilos se tiene la mejor media y la más estable; coincide con la mejor fila de llama.cpp en la misma medición y con los 8 núcleos físicos del 5700G (<a href="../validation/benchmarks.html">Benchmarks</a>).</p>
+      <p><code>-t N</code> lo cambia. El tope es el menor entre los CPUs de la máscara de afinidad del proceso (<code>sched_getaffinity</code>) y 64; si <code>-t</code> pide más, el motor avisa y usa el tope. Si es el valor por omisión el que pasa del tope, usa todos los CPUs sin avisar (<a href="../guide/cli.html#defaults">valores por omisión</a>).</p>
     </article>
     <nav class="pager" aria-label="Anterior y siguiente">
       <a class="prev" rel="prev" href="../architecture/attention.html"><span>Anterior</span>Atención GQA</a>
@@ -108,6 +290,12 @@
   <aside class="toc" aria-label="En esta página">
     <p class="toc-title">En esta página</p>
     <ul>
+      <li><a href="#pool">El pool</a></li>
+      <li><a href="#jobs">Trabajos por segmentos</a></li>
+      <li><a href="#split">El reparto</a></li>
+      <li><a href="#barriers">Barreras</a></li>
+      <li><a href="#determinism">Determinismo</a></li>
+      <li><a href="#thread-count">Cuántos hilos</a></li>
     </ul>
   </aside>
 </div>

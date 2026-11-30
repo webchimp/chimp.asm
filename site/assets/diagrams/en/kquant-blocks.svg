@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" role="img" aria-labelledby="kquant-blocks-title kquant-blocks-desc">
+  <title id="kquant-blocks-title">256-weight blocks: Q4_K, Q6_K and Q8_K</title>
+  <desc id="kquant-blocks-desc">Three bars whose widths are proportional to the bytes of one block of 256 values. Q4_K, for weights, takes 144 B: d as f16 (2 B), dmin as f16 (2 B), scales[12] (12 B, 8 scales and 8 mins of 6 bits, packed) and qs[128] (128 B, 256 4-bit nibbles). Q6_K, for weights, takes 210 B: ql[128] with the low 4 bits, qh[64] with the high 2 bits, scales[16] as int8 and d as f16. Q8_K, for activations, takes 292 B: d as f32 (4 B), qs[256] as int8 and bsums[16] as int16 (32 B), the sum of each 16 qs.</desc>
+  <style>
+    .dg-box { fill: #0a0a0a; stroke: #6b6b6b; stroke-width: 1; }
+    .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
+    .dg-ok-box { fill: #0a0a0a; stroke: #9ece6a; stroke-width: 1.5; }
+    .dg-amb-box { fill: #0a0a0a; stroke: #e0af68; stroke-width: 1.5; }
+    .dg-pur-box { fill: #0a0a0a; stroke: #bb9af7; stroke-width: 1.5; }
+    .dg-t { fill: #fafafa; font: 600 16px "Geist", ui-sans-serif, system-ui, sans-serif; }
+    .dg-m { fill: #a1a1a1; font: 13px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-n { fill: #a1a1a1; font: 12px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-acc { fill: #7aa2f7; }
+    .dg-ok { fill: #9ece6a; }
+    .dg-amb { fill: #e0af68; }
+    .dg-pur { fill: #bb9af7; }
+    .dg-line { stroke: #a1a1a1; stroke-width: 1.5; fill: none; }
+  </style>
+  <text class="dg-t" x="40" y="30">Q4_K · 144 B <tspan class="dg-m">weights</tspan></text>
+  <rect x="40" y="44" width="5.5" height="40" fill="#e0af68"/>
+  <rect x="46.5" y="44" width="5.5" height="40" fill="#e0af68"/>
+  <rect x="52" y="44" width="36" height="40" fill="#bb9af7"/>
+  <rect class="dg-box" x="88" y="44" width="384" height="40" rx="4"/>
+  <text class="dg-m" x="280" y="69" text-anchor="middle">qs[128] · 256 4-bit nibbles</text>
+  <path class="dg-line" d="M70 86 V100 H104"/>
+  <text class="dg-m dg-pur" x="108" y="104">scales[12] · 8 scales + 8 mins, 6 bits each</text>
+  <path class="dg-line" d="M49 86 V118 H104"/>
+  <text class="dg-m dg-amb" x="108" y="122">dmin · f16</text>
+  <path class="dg-line" d="M43 86 V136 H104"/>
+  <text class="dg-m dg-amb" x="108" y="140">d · f16</text>
+  <text class="dg-t" x="40" y="180">Q6_K · 210 B <tspan class="dg-m">weights</tspan></text>
+  <rect class="dg-box" x="40" y="192" width="384" height="40" rx="4"/>
+  <text class="dg-m" x="232" y="217" text-anchor="middle">ql[128] · low 4 bits</text>
+  <rect class="dg-box" x="424" y="192" width="192" height="40" rx="4"/>
+  <text class="dg-m" x="520" y="217" text-anchor="middle">qh[64] · high 2 bits</text>
+  <rect x="616" y="192" width="48" height="40" fill="#bb9af7"/>
+  <rect x="664" y="192" width="6" height="40" fill="#e0af68"/>
+  <path class="dg-line" d="M640 190 V180 H686"/>
+  <text class="dg-m dg-pur" x="690" y="184">scales[16] · int8</text>
+  <path class="dg-line" d="M667 234 V244 H686"/>
+  <text class="dg-m dg-amb" x="690" y="248">d · f16</text>
+  <text class="dg-t" x="40" y="290">Q8_K · 292 B <tspan class="dg-m">activations</tspan></text>
+  <rect x="40" y="302" width="12" height="40" fill="#e0af68"/>
+  <rect class="dg-box" x="52" y="302" width="768" height="40" rx="4"/>
+  <text class="dg-m" x="436" y="327" text-anchor="middle">qs[256] · int8</text>
+  <rect class="dg-ok-box" x="820" y="302" width="96" height="40" rx="4"/>
+  <text class="dg-n dg-ok" x="868" y="319" text-anchor="middle">bsums[16]</text>
+  <text class="dg-n dg-ok" x="868" y="335" text-anchor="middle">int16</text>
+  <path class="dg-line" d="M46 344 V358 H70"/>
+  <text class="dg-m dg-amb" x="74" y="362">d · f32</text>
+  <text class="dg-m dg-ok" x="916" y="362" text-anchor="end">bsums: sum of each 16 qs</text>
+  <text class="dg-m" x="40" y="400">each block covers QK_K = 256 values; each field is drawn in proportion to its bytes</text>
+</svg>

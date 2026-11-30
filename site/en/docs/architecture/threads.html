@@ -96,8 +96,190 @@
     </nav>
     <article class="prose">
       <h1>Deterministic threads</h1>
-      <p class="lead">Content in progress.</p>
-      <p data-stub>This page is written in its section's content task.</p>
+      <p class="lead">The engine splits every large matrix product across the threads of its own pool, built on <code>clone</code> and <code>futex</code>. The split is designed so the output is byte-for-byte identical with any number of threads.</p>
+
+      <h2 id="pool">The pool<a class="anchor" href="#pool" aria-label="Link to this section">#</a></h2>
+      <p><code>moe/pool.asm</code> is adapted from <code>shared/threads.asm</code> in llm.asm: the same startup, the same "spin first, then sleep" wait and one cache line per worker to signal completion. The difference is that a worker no longer runs a fixed Q8_0 matmul but its slice of any job.</p>
+      <ul>
+        <li><strong>Startup:</strong> <code>pool_init(N)</code> creates N−1 workers with the <code>clone</code> syscall (<code>CLONE_VM</code>, <code>CLONE_FS</code>, <code>CLONE_FILES</code>, <code>CLONE_SIGHAND</code>, <code>CLONE_THREAD</code>), each with its own 64&nbsp;KiB stack (<code>WORKER_STACK_SIZE</code> = 65,536) allocated with <code>mmap</code>. The calling thread is thread 0. N is clamped between 1 and <code>MAX_THREADS</code> = 64; if a <code>clone</code> fails, the pool keeps the threads it already has.</li>
+        <li><strong>Waiting:</strong> an idle worker polls the generation counter <code>pool_gen</code> up to 200,000 times (<code>SPIN_LIMIT</code>), with <code>pause</code> between reads; if no job arrives, it goes to sleep with <code>FUTEX_WAIT</code>. <code>pool_run</code> bumps <code>pool_gen</code> and only calls <code>FUTEX_WAKE</code> if some worker is asleep.</li>
+        <li><strong>Job completion:</strong> each worker writes the finished generation to its own 64-byte line in <code>pool_done</code>, and the main thread spins on those lines until it has seen all of them.</li>
+        <li><strong>Shutdown:</strong> <code>pool_shutdown</code> only tells the workers to exit (<code>SYS_exit</code>); it does not wait for them, so a process creates the pool only once.</li>
+      </ul>
+      <figure class="code-block">
+        <figcaption>moe/pool.asm · worker (lines 101-124)</figcaption>
+        <pre data-copy><code><span class="f">.wait:</span>
+    <span class="k">mov</span>     <span class="r">ecx</span>, SPIN_LIMIT
+<span class="f">.spin:</span>
+    <span class="k">mov</span>     <span class="r">eax</span>, [rel pool_gen]
+    <span class="k">cmp</span>     <span class="r">eax</span>, <span class="r">r13d</span>
+    <span class="k">jne</span>     <span class="f">.got_job</span>
+    <span class="k">pause</span>
+    <span class="k">dec</span>     <span class="r">ecx</span>
+    <span class="k">jnz</span>     <span class="f">.spin</span>
+    <span class="c">; ▸ no job after SPIN_LIMIT rounds: register as a sleeper and call futex</span>
+    <span class="k">lock</span> inc dword [rel pool_waiters]
+    <span class="k">mov</span>     <span class="r">eax</span>, [rel pool_gen]
+    <span class="k">cmp</span>     <span class="r">eax</span>, <span class="r">r13d</span>
+    <span class="k">jne</span>     <span class="f">.unwait</span>
+    <span class="k">lea</span>     <span class="r">rdi</span>, [rel pool_gen]
+    <span class="k">mov</span>     <span class="r">esi</span>, FUTEX_WAIT_PRIVATE
+    <span class="k">mov</span>     <span class="r">edx</span>, <span class="r">r13d</span>
+    <span class="k">xor</span>     <span class="r">r10d</span>, <span class="r">r10d</span>
+    <span class="k">xor</span>     <span class="r">r8d</span>, <span class="r">r8d</span>
+    <span class="k">xor</span>     <span class="r">r9d</span>, <span class="r">r9d</span>
+    <span class="k">mov</span>     <span class="r">eax</span>, SYS_futex
+    <span class="k">syscall</span>
+<span class="f">.unwait:</span>
+    <span class="k">lock</span> dec dword [rel pool_waiters]
+    <span class="k">jmp</span>     <span class="f">.wait</span></code></pre>
+      </figure>
+
+      <h2 id="jobs">Segment jobs<a class="anchor" href="#jobs" aria-label="Link to this section">#</a></h2>
+      <p>A job (<code>moe/jobs.asm</code>) is a list of segments. A segment describes one matrix and what to do with it: the pointer <code>W</code> to its weights, its type (Q4_K or Q6_K), <code>row_bytes</code>, the Q8_K input, the f32 output and how many rows it has. The rows of all segments are numbered consecutively, in order, and <code>job_run_range(job, g0, g1)</code> computes any sub-range <code>[g0, g1)</code> of that global numbering: if the sub-range touches several segments, it calls <code>matmul_kq_range</code> once per segment, with each one's type. An attention segment works the same way, with heads instead of rows.</p>
+      <p>Each layer has five jobs (engine spec, §7):</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Job</th><th scope="col">Segments</th><th scope="col" class="num">Units</th></tr></thead>
+          <tbody>
+            <tr><td>1. QKV</td><td><code>Wq</code>, <code>Wk</code> and <code>Wv</code>, each with its own type</td><td class="num">5,120 rows</td></tr>
+            <tr><td>2. Attention</td><td>One, with the query heads</td><td class="num">32 heads</td></tr>
+            <tr><td>3. Wo</td><td><code>attn_output</code></td><td class="num">2,048 rows</td></tr>
+            <tr><td>4. Experts gate + up</td><td>16: gate and up of the 8 experts (8 × (768 + 768))</td><td class="num">12,288 rows</td></tr>
+            <tr><td>5. Experts down</td><td>8: down of each expert (8 × 2,048)</td><td class="num">16,384 rows</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>After layer 48, the logits are one more job of 151,936 rows, when they are requested (<a href="forward.html#logits">The forward pass</a>).</p>
+
+      <h2 id="split">The split<a class="anchor" href="#split" aria-label="Link to this section">#</a></h2>
+      <p>The pool cuts a job's global range of <code>T</code> rows into <code>N</code> nearly equal slices. Thread <code>tid</code> gets:</p>
+      <figure class="code-block">
+        <figcaption>moe/pool.asm · header (lines 8-11)</figcaption>
+        <pre data-copy><code><span class="c">; Slice of thread tid (0 = the caller of pool_run) among N for a job of T rows:</span>
+<span class="c">;   [ceil(tid * T / N), ceil((tid + 1) * T / N))</span>
+<span class="c">; Every row is computed by exactly one job_run_range call with the same kernel, so the</span>
+<span class="c">; output is bit-identical for any N.</span></code></pre>
+      </figure>
+      <p>Thread 0 is the one that called <code>pool_run</code>: it computes its slice like any other and then waits for the rest. With the QKV job and 8 threads, every slice is exactly 640 rows, and two of them cross from one segment into the next:</p>
+      <figure class="diagram">
+        <div class="diagram-scroll">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 340" role="img" aria-labelledby="threads-title threads-desc">
+  <title id="threads-title">Splitting the QKV job across 8 threads</title>
+  <desc id="threads-desc">A bar of 5,120 rows, the QKV job of one layer, split into three segments of proportional width: Wq with 4,096 rows (0 to 4,096), Wk with 512 (4,096 to 4,608) and Wv with 512 (4,608 to 5,120). Below it, eight slices of 640 rows, one per thread, with the bounds 0, 640, 1,280, 1,920, 2,560, 3,200, 3,840, 4,480 and 5,120, given by the formula [ceil(tid·T/N), ceil((tid+1)·T/N)) with T = 5,120 and N = 8. Threads 0 to 5 fall inside Wq. Thread 6, rows 3,840 to 4,480, crosses from Wq into Wk: it computes rows 3,840 to 4,096 of Wq and rows 0 to 384 of Wk. Thread 7, rows 4,480 to 5,120, crosses from Wk into Wv. A slice that spans segments calls matmul_kq_range once per segment, with each segment's type. Thread 0 is the caller of pool_run.</desc>
+  <style>
+    .dg-box { fill: #0a0a0a; stroke: #6b6b6b; stroke-width: 1; }
+    .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
+    .dg-ok-box { fill: #0a0a0a; stroke: #9ece6a; stroke-width: 1.5; }
+    .dg-amb-box { fill: #0a0a0a; stroke: #e0af68; stroke-width: 1.5; }
+    .dg-pur-box { fill: #0a0a0a; stroke: #bb9af7; stroke-width: 1.5; }
+    .dg-t { fill: #fafafa; font: 600 16px "Geist", ui-sans-serif, system-ui, sans-serif; }
+    .dg-m { fill: #a1a1a1; font: 13px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-n { fill: #a1a1a1; font: 12px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-acc { fill: #7aa2f7; }
+    .dg-ok { fill: #9ece6a; }
+    .dg-amb { fill: #e0af68; }
+    .dg-pur { fill: #bb9af7; }
+    .dg-line { stroke: #a1a1a1; stroke-width: 1.5; fill: none; }
+  </style>
+  <text class="dg-m" x="40" y="26">QKV job of one layer: T = 5,120 rows, N = 8 threads</text>
+  <text class="dg-n" x="40" y="56" text-anchor="middle">0</text>
+  <text class="dg-n dg-ok" x="744" y="56" text-anchor="middle">4,096</text>
+  <text class="dg-n dg-amb" x="832" y="56" text-anchor="middle">4,608</text>
+  <text class="dg-n" x="920" y="56" text-anchor="middle">5,120</text>
+  <rect class="dg-acc-box" x="40" y="64" width="704" height="44" rx="4"/>
+  <rect class="dg-ok-box" x="744" y="64" width="88" height="44" rx="4"/>
+  <rect class="dg-amb-box" x="832" y="64" width="88" height="44" rx="4"/>
+  <text class="dg-m dg-acc" x="392" y="91" text-anchor="middle">Wq · 4,096 rows</text>
+  <text class="dg-m dg-ok" x="788" y="91" text-anchor="middle">Wk · 512</text>
+  <text class="dg-m dg-amb" x="876" y="91" text-anchor="middle">Wv · 512</text>
+  <path class="dg-line" d="M43 120 V130 H147 V120"/>
+  <path class="dg-line" d="M153 120 V130 H257 V120"/>
+  <path class="dg-line" d="M263 120 V130 H367 V120"/>
+  <path class="dg-line" d="M373 120 V130 H477 V120"/>
+  <path class="dg-line" d="M483 120 V130 H587 V120"/>
+  <path class="dg-line" d="M593 120 V130 H697 V120"/>
+  <path d="M703 120 V130 H744" fill="none" stroke="#7aa2f7" stroke-width="2"/>
+  <path d="M744 130 H807 V120" fill="none" stroke="#9ece6a" stroke-width="2"/>
+  <path d="M813 120 V130 H832" fill="none" stroke="#9ece6a" stroke-width="2"/>
+  <path d="M832 130 H917 V120" fill="none" stroke="#e0af68" stroke-width="2"/>
+  <text class="dg-n" x="40" y="150" text-anchor="middle">0</text>
+  <text class="dg-n" x="150" y="150" text-anchor="middle">640</text>
+  <text class="dg-n" x="260" y="150" text-anchor="middle">1,280</text>
+  <text class="dg-n" x="370" y="150" text-anchor="middle">1,920</text>
+  <text class="dg-n" x="480" y="150" text-anchor="middle">2,560</text>
+  <text class="dg-n" x="590" y="150" text-anchor="middle">3,200</text>
+  <text class="dg-n" x="700" y="150" text-anchor="middle">3,840</text>
+  <text class="dg-n" x="810" y="150" text-anchor="middle">4,480</text>
+  <text class="dg-n" x="920" y="150" text-anchor="middle">5,120</text>
+  <text class="dg-m" x="95" y="172" text-anchor="middle">thread 0</text>
+  <text class="dg-m" x="205" y="172" text-anchor="middle">thread 1</text>
+  <text class="dg-m" x="315" y="172" text-anchor="middle">thread 2</text>
+  <text class="dg-m" x="425" y="172" text-anchor="middle">thread 3</text>
+  <text class="dg-m" x="535" y="172" text-anchor="middle">thread 4</text>
+  <text class="dg-m" x="645" y="172" text-anchor="middle">thread 5</text>
+  <text class="dg-t" x="755" y="174" text-anchor="middle">thread 6</text>
+  <text class="dg-t" x="865" y="174" text-anchor="middle">thread 7</text>
+  <rect class="dg-box" x="40" y="196" width="880" height="130" rx="10"/>
+  <text class="dg-m" x="60" y="222">thread tid of N: rows [ceil(tid·T/N), ceil((tid+1)·T/N)); thread 0 is the caller of pool_run</text>
+  <text class="dg-m" x="60" y="246">T = 5,120 and N = 8: 640 rows per thread</text>
+  <text class="dg-m" x="60" y="270">thread 6: [3,840, 4,480) = <tspan class="dg-acc">Wq [3,840, 4,096)</tspan> + <tspan class="dg-ok">Wk [0, 384)</tspan></text>
+  <text class="dg-m" x="60" y="292">thread 7: [4,480, 5,120) = <tspan class="dg-ok">Wk [384, 512)</tspan> + <tspan class="dg-amb">Wv [0, 512)</tspan></text>
+  <text class="dg-m" x="60" y="314">a slice that spans segments calls matmul_kq_range once per segment, with its type</text>
+</svg>
+        </div>
+        <figcaption>The eight 640-row slices of the QKV job; thread 6 computes the end of <code>Wq</code> and the start of <code>Wk</code>, and thread 7 the end of <code>Wk</code> and all of <code>Wv</code>.</figcaption>
+      </figure>
+      <p>Each worker computes its bounds with two integer divisions, rounding up (adding <code>N − 1</code> before dividing):</p>
+      <figure class="code-block">
+        <figcaption>moe/pool.asm · worker (lines 130-151)</figcaption>
+        <pre data-copy><code>    <span class="k">mov</span>     <span class="r">rbx</span>, [rel pool_job]
+    <span class="k">mov</span>     <span class="r">rcx</span>, [<span class="r">rbx</span> + JOB_TOTAL]      <span class="c">; T</span>
+    <span class="k">mov</span>     <span class="r">r8</span>, [rel pool_n]            <span class="c">; N</span>
+    <span class="k">lea</span>     <span class="r">r9</span>, [<span class="r">r8</span> - <span class="n">1</span>]
+    <span class="k">mov</span>     <span class="r">rax</span>, <span class="r">rcx</span>
+    <span class="k">imul</span>    <span class="r">rax</span>, <span class="r">r12</span>
+    <span class="k">add</span>     <span class="r">rax</span>, <span class="r">r9</span>
+    <span class="k">xor</span>     <span class="r">edx</span>, <span class="r">edx</span>
+    <span class="k">div</span>     <span class="r">r8</span>
+    <span class="k">mov</span>     <span class="r">r14</span>, <span class="r">rax</span>                    <span class="c">; g0 = ceil(tid * T / N)</span>
+    <span class="k">lea</span>     <span class="r">rax</span>, [<span class="r">r12</span> + <span class="n">1</span>]
+    <span class="k">imul</span>    <span class="r">rax</span>, <span class="r">rcx</span>
+    <span class="k">add</span>     <span class="r">rax</span>, <span class="r">r9</span>
+    <span class="k">xor</span>     <span class="r">edx</span>, <span class="r">edx</span>
+    <span class="k">div</span>     <span class="r">r8</span>
+    <span class="k">mov</span>     <span class="r">r15</span>, <span class="r">rax</span>                    <span class="c">; g1 = ceil((tid + 1) * T / N)</span>
+    <span class="k">cmp</span>     <span class="r">r15</span>, <span class="r">r14</span>
+    <span class="k">jbe</span>     <span class="f">.job_done</span>
+    <span class="k">mov</span>     <span class="r">rdi</span>, <span class="r">rbx</span>
+    <span class="k">mov</span>     <span class="r">rsi</span>, <span class="r">r14</span>
+    <span class="k">mov</span>     <span class="r">rdx</span>, <span class="r">r15</span>
+    <span class="k">call</span>    <span class="f">job_run_range</span></code></pre>
+      </figure>
+      <p>When <code>T</code> is smaller than <code>N</code>, some slices are empty and that thread computes nothing. For attention, <code>T</code> is the 32 heads: with 8 threads, 4 heads per thread.</p>
+
+      <h2 id="barriers">Barriers<a class="anchor" href="#barriers" aria-label="Link to this section">#</a></h2>
+      <p><code>pool_run</code> does not return until every thread has finished its slice, so each job is a barrier: about 5 per layer. Between one job and the next, the main thread does the rest: the norms, the Q8_K quantization, QK-Norm, RoPE and <code>kv_store</code>, the router, <code>SiLU(g) ⊙ u</code>, the quantization of <code>h</code> and the weighted sum. Meanwhile the workers wait for the next job, spinning first and then asleep in <code>futex</code>.</p>
+
+      <h2 id="determinism">Determinism<a class="anchor" href="#determinism" aria-label="Link to this section">#</a></h2>
+      <p>Every row of every matrix (and every attention head) is computed by a single thread, in a single call to the same kernel, which sums in the same order no matter how many threads there are. A row's result does not depend on which thread computed it or on where a slice boundary fell, so the forward pass output is bit-identical with 1 or N threads. What is summed across experts, <code>x += Σ wᵢ · yᵢ</code>, runs on the main thread in the fixed slot order.</p>
+      <p>Sampling also runs on the main thread, after the forward pass. That is why, with the same seed, the output is the same with any <code>-t</code>; the thread count only changes the speed (<a href="../guide/sampling.html#determinism">Sampling</a>).</p>
+
+      <h2 id="thread-count">How many threads<a class="anchor" href="#thread-count" aria-label="Link to this section">#</a></h2>
+      <p>The default is 8 (<code>DEFAULT_THREADS</code>). It was chosen from the M4 measurement (64 generated tokens, 3 runs per row, on the Ryzen 7 5700G):</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col" class="num">Threads</th><th scope="col" class="num">tok/s (tg64)</th></tr></thead>
+          <tbody>
+            <tr><td class="num">4</td><td class="num">10.43 ± 4.47</td></tr>
+            <tr><td class="num">6</td><td class="num">12.70 ± 0.43</td></tr>
+            <tr><td class="num">8</td><td class="num">13.09 ± 0.04</td></tr>
+            <tr><td class="num">12</td><td class="num">9.83 ± 0.25</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>8 threads give the best mean and the most stable one; it matches llama.cpp's best row in the same measurement and the 8 physical cores of the 5700G (<a href="../validation/benchmarks.html">Benchmarks</a>).</p>
+      <p><code>-t N</code> changes it. The cap is the smaller of the CPUs in the process's affinity mask (<code>sched_getaffinity</code>) and 64; if <code>-t</code> asks for more, the engine prints a warning and uses the cap. If it is the default that exceeds the cap, the engine quietly uses all the CPUs (<a href="../guide/cli.html#defaults">defaults</a>).</p>
     </article>
     <nav class="pager" aria-label="Previous and next">
       <a class="prev" rel="prev" href="../architecture/attention.html"><span>Previous</span>GQA attention</a>
@@ -108,6 +290,12 @@
   <aside class="toc" aria-label="On this page">
     <p class="toc-title">On this page</p>
     <ul>
+      <li><a href="#pool">The pool</a></li>
+      <li><a href="#jobs">Segment jobs</a></li>
+      <li><a href="#split">The split</a></li>
+      <li><a href="#barriers">Barriers</a></li>
+      <li><a href="#determinism">Determinism</a></li>
+      <li><a href="#thread-count">How many threads</a></li>
     </ul>
   </aside>
 </div>

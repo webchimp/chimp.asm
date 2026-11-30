@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 450" role="img" aria-labelledby="gqa-title gqa-desc">
+  <title id="gqa-title">Atención con consultas agrupadas: 32 cabezas, 4 de K/V</title>
+  <desc id="gqa-desc">Arriba, las 32 cabezas de consulta q0 a q31 en cuatro grupos de 8, cada grupo de un color. Cada grupo de 8 consultas comparte una cabeza de clave y valor: q0 a q7 usan kv0, q8 a q15 usan kv1, q16 a q23 usan kv2 y q24 a q31 usan kv3, porque kv_h = h / 8. q tiene 32 × 128 = 4,096 valores; k y v, 4 × 128 = 512 cada uno. Abajo, la caché K de una capa en f32 con layout [kv_head][pos][head_dim]: cuatro tramos, uno por kv_head, cada uno con las posiciones 0 a ctx−1; cada posición son 128 f32 contiguos (512 B) y de un kv_head al siguiente hay ctx · 128 · 4 B. La caché V tiene el mismo layout. El puntaje de la cabeza h con la posición t es q_h · k_t por 1/√128, con softmax sobre t = 0 … pos.</desc>
+  <style>
+    .dg-box { fill: #0a0a0a; stroke: #6b6b6b; stroke-width: 1; }
+    .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
+    .dg-ok-box { fill: #0a0a0a; stroke: #9ece6a; stroke-width: 1.5; }
+    .dg-amb-box { fill: #0a0a0a; stroke: #e0af68; stroke-width: 1.5; }
+    .dg-pur-box { fill: #0a0a0a; stroke: #bb9af7; stroke-width: 1.5; }
+    .dg-t { fill: #fafafa; font: 600 16px "Geist", ui-sans-serif, system-ui, sans-serif; }
+    .dg-m { fill: #a1a1a1; font: 13px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-n { fill: #a1a1a1; font: 12px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-acc { fill: #7aa2f7; }
+    .dg-ok { fill: #9ece6a; }
+    .dg-amb { fill: #e0af68; }
+    .dg-pur { fill: #bb9af7; }
+    .dg-line { stroke: #a1a1a1; stroke-width: 1.5; fill: none; }
+  </style>
+  <text class="dg-m dg-acc" x="130" y="32" text-anchor="middle">q0 … q7</text>
+  <text class="dg-m dg-ok" x="363" y="32" text-anchor="middle">q8 … q15</text>
+  <text class="dg-m dg-amb" x="596" y="32" text-anchor="middle">q16 … q23</text>
+  <text class="dg-m dg-pur" x="829" y="32" text-anchor="middle">q24 … q31</text>
+  <line class="dg-line" x1="32" y1="72" x2="130" y2="140"/><line class="dg-line" x1="60" y1="72" x2="130" y2="140"/><line class="dg-line" x1="88" y1="72" x2="130" y2="140"/><line class="dg-line" x1="116" y1="72" x2="130" y2="140"/><line class="dg-line" x1="144" y1="72" x2="130" y2="140"/><line class="dg-line" x1="172" y1="72" x2="130" y2="140"/><line class="dg-line" x1="200" y1="72" x2="130" y2="140"/><line class="dg-line" x1="228" y1="72" x2="130" y2="140"/>
+  <line class="dg-line" x1="265" y1="72" x2="363" y2="140"/><line class="dg-line" x1="293" y1="72" x2="363" y2="140"/><line class="dg-line" x1="321" y1="72" x2="363" y2="140"/><line class="dg-line" x1="349" y1="72" x2="363" y2="140"/><line class="dg-line" x1="377" y1="72" x2="363" y2="140"/><line class="dg-line" x1="405" y1="72" x2="363" y2="140"/><line class="dg-line" x1="433" y1="72" x2="363" y2="140"/><line class="dg-line" x1="461" y1="72" x2="363" y2="140"/>
+  <line class="dg-line" x1="498" y1="72" x2="596" y2="140"/><line class="dg-line" x1="526" y1="72" x2="596" y2="140"/><line class="dg-line" x1="554" y1="72" x2="596" y2="140"/><line class="dg-line" x1="582" y1="72" x2="596" y2="140"/><line class="dg-line" x1="610" y1="72" x2="596" y2="140"/><line class="dg-line" x1="638" y1="72" x2="596" y2="140"/><line class="dg-line" x1="666" y1="72" x2="596" y2="140"/><line class="dg-line" x1="694" y1="72" x2="596" y2="140"/>
+  <line class="dg-line" x1="731" y1="72" x2="829" y2="140"/><line class="dg-line" x1="759" y1="72" x2="829" y2="140"/><line class="dg-line" x1="787" y1="72" x2="829" y2="140"/><line class="dg-line" x1="815" y1="72" x2="829" y2="140"/><line class="dg-line" x1="843" y1="72" x2="829" y2="140"/><line class="dg-line" x1="871" y1="72" x2="829" y2="140"/><line class="dg-line" x1="899" y1="72" x2="829" y2="140"/><line class="dg-line" x1="927" y1="72" x2="829" y2="140"/>
+  <rect class="dg-acc-box" x="20" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="32" y="62" text-anchor="middle">0</text>
+  <rect class="dg-acc-box" x="48" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="60" y="62" text-anchor="middle">1</text>
+  <rect class="dg-acc-box" x="76" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="88" y="62" text-anchor="middle">2</text>
+  <rect class="dg-acc-box" x="104" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="116" y="62" text-anchor="middle">3</text>
+  <rect class="dg-acc-box" x="132" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="144" y="62" text-anchor="middle">4</text>
+  <rect class="dg-acc-box" x="160" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="172" y="62" text-anchor="middle">5</text>
+  <rect class="dg-acc-box" x="188" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="200" y="62" text-anchor="middle">6</text>
+  <rect class="dg-acc-box" x="216" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="228" y="62" text-anchor="middle">7</text>
+  <rect class="dg-ok-box" x="253" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="265" y="62" text-anchor="middle">8</text>
+  <rect class="dg-ok-box" x="281" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="293" y="62" text-anchor="middle">9</text>
+  <rect class="dg-ok-box" x="309" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="321" y="62" text-anchor="middle">10</text>
+  <rect class="dg-ok-box" x="337" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="349" y="62" text-anchor="middle">11</text>
+  <rect class="dg-ok-box" x="365" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="377" y="62" text-anchor="middle">12</text>
+  <rect class="dg-ok-box" x="393" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="405" y="62" text-anchor="middle">13</text>
+  <rect class="dg-ok-box" x="421" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="433" y="62" text-anchor="middle">14</text>
+  <rect class="dg-ok-box" x="449" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="461" y="62" text-anchor="middle">15</text>
+  <rect class="dg-amb-box" x="486" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="498" y="62" text-anchor="middle">16</text>
+  <rect class="dg-amb-box" x="514" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="526" y="62" text-anchor="middle">17</text>
+  <rect class="dg-amb-box" x="542" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="554" y="62" text-anchor="middle">18</text>
+  <rect class="dg-amb-box" x="570" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="582" y="62" text-anchor="middle">19</text>
+  <rect class="dg-amb-box" x="598" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="610" y="62" text-anchor="middle">20</text>
+  <rect class="dg-amb-box" x="626" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="638" y="62" text-anchor="middle">21</text>
+  <rect class="dg-amb-box" x="654" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="666" y="62" text-anchor="middle">22</text>
+  <rect class="dg-amb-box" x="682" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="694" y="62" text-anchor="middle">23</text>
+  <rect class="dg-pur-box" x="719" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="731" y="62" text-anchor="middle">24</text>
+  <rect class="dg-pur-box" x="747" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="759" y="62" text-anchor="middle">25</text>
+  <rect class="dg-pur-box" x="775" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="787" y="62" text-anchor="middle">26</text>
+  <rect class="dg-pur-box" x="803" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="815" y="62" text-anchor="middle">27</text>
+  <rect class="dg-pur-box" x="831" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="843" y="62" text-anchor="middle">28</text>
+  <rect class="dg-pur-box" x="859" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="871" y="62" text-anchor="middle">29</text>
+  <rect class="dg-pur-box" x="887" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="899" y="62" text-anchor="middle">30</text>
+  <rect class="dg-pur-box" x="915" y="44" width="24" height="26" rx="4"/><text class="dg-n" x="927" y="62" text-anchor="middle">31</text>
+  <rect class="dg-acc-box" x="60" y="142" width="140" height="50" rx="10"/>
+  <text class="dg-t" x="130" y="164" text-anchor="middle">kv0</text>
+  <text class="dg-n" x="130" y="183" text-anchor="middle">k 128 · v 128</text>
+  <rect class="dg-ok-box" x="293" y="142" width="140" height="50" rx="10"/>
+  <text class="dg-t" x="363" y="164" text-anchor="middle">kv1</text>
+  <text class="dg-n" x="363" y="183" text-anchor="middle">k 128 · v 128</text>
+  <rect class="dg-amb-box" x="526" y="142" width="140" height="50" rx="10"/>
+  <text class="dg-t" x="596" y="164" text-anchor="middle">kv2</text>
+  <text class="dg-n" x="596" y="183" text-anchor="middle">k 128 · v 128</text>
+  <rect class="dg-pur-box" x="759" y="142" width="140" height="50" rx="10"/>
+  <text class="dg-t" x="829" y="164" text-anchor="middle">kv3</text>
+  <text class="dg-n" x="829" y="183" text-anchor="middle">k 128 · v 128</text>
+  <text class="dg-m" x="20" y="220">cabeza h → kv_h = h / 8 (gqa_ratio = 32 / 4)</text>
+  <text class="dg-m" x="20" y="240">q: 32 × 128 = 4,096 valores · k y v: 4 × 128 = 512 cada uno</text>
+  <text class="dg-m" x="20" y="278">caché K de la capa l, f32 [kv_head][pos][head_dim] (la caché V tiene el mismo layout)</text>
+  <rect class="dg-acc-box" x="20" y="288" width="224" height="48" rx="8"/>
+  <rect class="dg-ok-box" x="252" y="288" width="224" height="48" rx="8"/>
+  <rect class="dg-amb-box" x="484" y="288" width="224" height="48" rx="8"/>
+  <rect class="dg-pur-box" x="716" y="288" width="224" height="48" rx="8"/>
+  <g fill="#262626" stroke="#6b6b6b" stroke-width="1">
+    <rect x="28" y="297" width="40" height="30" rx="4"/><rect x="72" y="297" width="40" height="30" rx="4"/><rect x="116" y="297" width="40" height="30" rx="4"/><rect x="184" y="297" width="52" height="30" rx="4"/>
+    <rect x="260" y="297" width="40" height="30" rx="4"/><rect x="304" y="297" width="40" height="30" rx="4"/><rect x="348" y="297" width="40" height="30" rx="4"/><rect x="416" y="297" width="52" height="30" rx="4"/>
+    <rect x="492" y="297" width="40" height="30" rx="4"/><rect x="536" y="297" width="40" height="30" rx="4"/><rect x="580" y="297" width="40" height="30" rx="4"/><rect x="648" y="297" width="52" height="30" rx="4"/>
+    <rect x="724" y="297" width="40" height="30" rx="4"/><rect x="768" y="297" width="40" height="30" rx="4"/><rect x="812" y="297" width="40" height="30" rx="4"/><rect x="880" y="297" width="52" height="30" rx="4"/>
+  </g>
+  <text class="dg-n" x="48" y="317" text-anchor="middle">0</text><text class="dg-n" x="92" y="317" text-anchor="middle">1</text><text class="dg-n" x="136" y="317" text-anchor="middle">2</text><text class="dg-n" x="170" y="317" text-anchor="middle">…</text><text class="dg-n" x="210" y="317" text-anchor="middle">ctx−1</text>
+  <text class="dg-n" x="280" y="317" text-anchor="middle">0</text><text class="dg-n" x="324" y="317" text-anchor="middle">1</text><text class="dg-n" x="368" y="317" text-anchor="middle">2</text><text class="dg-n" x="402" y="317" text-anchor="middle">…</text><text class="dg-n" x="442" y="317" text-anchor="middle">ctx−1</text>
+  <text class="dg-n" x="512" y="317" text-anchor="middle">0</text><text class="dg-n" x="556" y="317" text-anchor="middle">1</text><text class="dg-n" x="600" y="317" text-anchor="middle">2</text><text class="dg-n" x="634" y="317" text-anchor="middle">…</text><text class="dg-n" x="674" y="317" text-anchor="middle">ctx−1</text>
+  <text class="dg-n" x="744" y="317" text-anchor="middle">0</text><text class="dg-n" x="788" y="317" text-anchor="middle">1</text><text class="dg-n" x="832" y="317" text-anchor="middle">2</text><text class="dg-n" x="866" y="317" text-anchor="middle">…</text><text class="dg-n" x="906" y="317" text-anchor="middle">ctx−1</text>
+  <text class="dg-m dg-acc" x="132" y="356" text-anchor="middle">kv_head 0 · pos</text>
+  <text class="dg-m dg-ok" x="364" y="356" text-anchor="middle">kv_head 1 · pos</text>
+  <text class="dg-m dg-amb" x="596" y="356" text-anchor="middle">kv_head 2 · pos</text>
+  <text class="dg-m dg-pur" x="828" y="356" text-anchor="middle">kv_head 3 · pos</text>
+  <text class="dg-m" x="20" y="388">cada posición: head_dim = 128 f32 contiguos = 512 B</text>
+  <text class="dg-m" x="20" y="408">de un kv_head al siguiente: CTX3_KV_HEAD_STRIDE = ctx · 128 · 4 B</text>
+  <text class="dg-m dg-amb" x="20" y="436">puntaje(h, t) = (q_h · k_t) · 1/√128, softmax sobre t = 0 … pos</text>
+</svg>

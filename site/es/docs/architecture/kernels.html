@@ -96,8 +96,211 @@
     </nav>
     <article class="prose">
       <h1>Kernels AVX2</h1>
-      <p class="lead">Contenido en preparación.</p>
-      <p data-stub>Esta página se escribe en la tarea de contenido de su sección.</p>
+      <p class="lead"><code>moe/kquants.asm</code> tiene los kernels que hacen casi todo el trabajo del forward: cuantizan las activaciones a Q8_K y calculan productos punto de filas Q4_K y Q6_K contra ellas, con AVX2, FMA y F16C.</p>
+
+      <h2 id="block-formats">Formatos de bloque<a class="anchor" href="#block-formats" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Los tres formatos agrupan los valores en bloques de 256 (<code>QK_K</code>). Los pesos están en Q4_K y Q6_K, copiados sin cambios del GGUF; las activaciones se cuantizan a Q8_K justo antes de cada multiplicación. Todas las dimensiones K del modelo (2048, 4096 y 768) son múltiplos de 256, así que una fila siempre es un número entero de bloques.</p>
+      <figure class="diagram">
+        <div class="diagram-scroll">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" role="img" aria-labelledby="kquant-blocks-title kquant-blocks-desc">
+  <title id="kquant-blocks-title">Bloques de 256 pesos: Q4_K, Q6_K y Q8_K</title>
+  <desc id="kquant-blocks-desc">Tres barras con ancho proporcional a los bytes de un bloque de 256 valores. Q4_K, de pesos, ocupa 144 B: d en f16 (2 B), dmin en f16 (2 B), scales[12] (12 B, 8 escalas y 8 mínimos de 6 bits empacados) y qs[128] (128 B, 256 nibbles de 4 bits). Q6_K, de pesos, ocupa 210 B: ql[128] con los 4 bits bajos, qh[64] con los 2 bits altos, scales[16] en int8 y d en f16. Q8_K, de activaciones, ocupa 292 B: d en f32 (4 B), qs[256] en int8 y bsums[16] en int16 (32 B), la suma de cada 16 qs.</desc>
+  <style>
+    .dg-box { fill: #0a0a0a; stroke: #6b6b6b; stroke-width: 1; }
+    .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
+    .dg-ok-box { fill: #0a0a0a; stroke: #9ece6a; stroke-width: 1.5; }
+    .dg-amb-box { fill: #0a0a0a; stroke: #e0af68; stroke-width: 1.5; }
+    .dg-pur-box { fill: #0a0a0a; stroke: #bb9af7; stroke-width: 1.5; }
+    .dg-t { fill: #fafafa; font: 600 16px "Geist", ui-sans-serif, system-ui, sans-serif; }
+    .dg-m { fill: #a1a1a1; font: 13px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-n { fill: #a1a1a1; font: 12px "Geist Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .dg-acc { fill: #7aa2f7; }
+    .dg-ok { fill: #9ece6a; }
+    .dg-amb { fill: #e0af68; }
+    .dg-pur { fill: #bb9af7; }
+    .dg-line { stroke: #a1a1a1; stroke-width: 1.5; fill: none; }
+  </style>
+  <text class="dg-t" x="40" y="30">Q4_K · 144 B <tspan class="dg-m">pesos</tspan></text>
+  <rect x="40" y="44" width="5.5" height="40" fill="#e0af68"/>
+  <rect x="46.5" y="44" width="5.5" height="40" fill="#e0af68"/>
+  <rect x="52" y="44" width="36" height="40" fill="#bb9af7"/>
+  <rect class="dg-box" x="88" y="44" width="384" height="40" rx="4"/>
+  <text class="dg-m" x="280" y="69" text-anchor="middle">qs[128] · 256 nibbles de 4 bits</text>
+  <path class="dg-line" d="M70 86 V100 H104"/>
+  <text class="dg-m dg-pur" x="108" y="104">scales[12] · 8 escalas + 8 mínimos de 6 bits</text>
+  <path class="dg-line" d="M49 86 V118 H104"/>
+  <text class="dg-m dg-amb" x="108" y="122">dmin · f16</text>
+  <path class="dg-line" d="M43 86 V136 H104"/>
+  <text class="dg-m dg-amb" x="108" y="140">d · f16</text>
+  <text class="dg-t" x="40" y="180">Q6_K · 210 B <tspan class="dg-m">pesos</tspan></text>
+  <rect class="dg-box" x="40" y="192" width="384" height="40" rx="4"/>
+  <text class="dg-m" x="232" y="217" text-anchor="middle">ql[128] · 4 bits bajos</text>
+  <rect class="dg-box" x="424" y="192" width="192" height="40" rx="4"/>
+  <text class="dg-m" x="520" y="217" text-anchor="middle">qh[64] · 2 bits altos</text>
+  <rect x="616" y="192" width="48" height="40" fill="#bb9af7"/>
+  <rect x="664" y="192" width="6" height="40" fill="#e0af68"/>
+  <path class="dg-line" d="M640 190 V180 H686"/>
+  <text class="dg-m dg-pur" x="690" y="184">scales[16] · int8</text>
+  <path class="dg-line" d="M667 234 V244 H686"/>
+  <text class="dg-m dg-amb" x="690" y="248">d · f16</text>
+  <text class="dg-t" x="40" y="290">Q8_K · 292 B <tspan class="dg-m">activaciones</tspan></text>
+  <rect x="40" y="302" width="12" height="40" fill="#e0af68"/>
+  <rect class="dg-box" x="52" y="302" width="768" height="40" rx="4"/>
+  <text class="dg-m" x="436" y="327" text-anchor="middle">qs[256] · int8</text>
+  <rect class="dg-ok-box" x="820" y="302" width="96" height="40" rx="4"/>
+  <text class="dg-n dg-ok" x="868" y="319" text-anchor="middle">bsums[16]</text>
+  <text class="dg-n dg-ok" x="868" y="335" text-anchor="middle">int16</text>
+  <path class="dg-line" d="M46 344 V358 H70"/>
+  <text class="dg-m dg-amb" x="74" y="362">d · f32</text>
+  <text class="dg-m dg-ok" x="916" y="362" text-anchor="end">bsums: suma de cada 16 qs</text>
+  <text class="dg-m" x="40" y="400">cada bloque cubre QK_K = 256 valores; el ancho de cada campo es proporcional a sus bytes</text>
+</svg>
+        </div>
+        <figcaption>Un bloque de cada formato, con el ancho de cada campo proporcional a sus bytes.</figcaption>
+      </figure>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Formato</th><th scope="col" class="num">Bytes</th><th scope="col">Campos</th><th scope="col">Se usa en</th></tr></thead>
+          <tbody>
+            <tr><td>Q4_K</td><td class="num">144</td><td><code>d</code> f16, <code>dmin</code> f16, <code>scales[12]</code>, <code>qs[128]</code></td><td>Casi todas las matrices</td></tr>
+            <tr><td>Q6_K</td><td class="num">210</td><td><code>ql[128]</code>, <code>qh[64]</code>, <code>scales[16]</code> int8, <code>d</code> f16</td><td><code>attn_v</code> y <code>ffn_down_exps</code> en 24 capas; <code>output</code></td></tr>
+            <tr><td>Q8_K</td><td class="num">292</td><td><code>d</code> f32, <code>qs[256]</code> int8, <code>bsums[16]</code> int16</td><td>Activaciones</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Los kernels son ports a NASM de los algoritmos AVX2 de <code>ggml-quants.c</code> de llama.cpp (MIT), con la misma aritmética, para que los resultados coincidan con los de llama.cpp hasta el redondeo de las sumas. El encabezado del archivo resume los layouts:</p>
+      <figure class="code-block">
+        <figcaption>moe/kquants.asm · encabezado (líneas 4-7)</figcaption>
+        <pre data-copy><code><span class="c">; Ports of the llama.cpp ggml-quants.c algorithms (MIT). Block layouts:</span>
+<span class="c">;   Q8_K (292 B): d f32 | qs[256] int8 | bsums[16] int16 (sum of each 16 qs)</span>
+<span class="c">;   Q4_K (144 B): d f16 | dmin f16 | scales[12] (6-bit scale+min x 8) | qs[128]</span>
+<span class="c">;   Q6_K (210 B): ql[128] | qh[64] | scales[16] int8 | d f16</span></code></pre>
+      </figure>
+
+      <h2 id="q8k">Cuantizar a Q8_K<a class="anchor" href="#q8k" aria-label="Enlace a esta sección">#</a></h2>
+      <p><code>quantize_q8_k</code> convierte un vector f32 en bloques Q8_K, bit a bit igual que <code>quantize_row_q8_K_ref</code> de llama.cpp:</p>
+      <figure class="code-block">
+        <figcaption>moe/kquants.asm · quantize_q8_k (líneas 70-74)</figcaption>
+        <pre data-copy><code><span class="c">; void quantize_q8_k(const float *x, void *out, uint64 K)</span>
+<span class="c">; rdi = x, rsi = out, rdx = K (multiple of 256)</span>
+<span class="c">; Bit-exact with quantize_row_q8_K_ref: iscale = -127/max (max = first value with</span>
+<span class="c">; the largest |x|), q = min(127, rint(iscale*x)), d = 1/iscale. All-zero blocks</span>
+<span class="c">; get d = 0, qs = 0, bsums = 0.</span></code></pre>
+      </figure>
+      <p>Por bloque, una primera pasada busca el valor con el mayor <code>|x|</code> (el primero, si hay empate) y guarda su signo: ese valor queda en −127. La segunda pasada multiplica de 8 en 8 por <code>iscale</code> y redondea al par más cercano con <code>vcvtps2dq</code>, con un tope de 127. Al final, <code>bsums[j]</code> guarda la suma de los 16 <code>qs</code> del sub-bloque <code>j</code>: los productos punto los usan para aplicar los mínimos de Q4_K y el desplazamiento −32 de Q6_K sin recorrer los valores otra vez. El nivel 1 de validación exige que este Q8_K sea idéntico byte a byte al de la referencia (<a href="../validation/levels.html">Niveles 1–3</a>).</p>
+
+      <h2 id="q4k-dot">Producto punto Q4_K × Q8_K<a class="anchor" href="#q4k-dot" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Un bloque Q4_K guarda 8 sub-bloques de 32 valores. Cada uno tiene una escala <code>sc[j]</code> y un mínimo <code>m[j]</code> de 6 bits, empacados en los 12 bytes de <code>scales</code>; cada valor del sub-bloque vale <code>d·sc·q − dmin·m</code>, con <code>q</code> de 0 a 15. Así, el producto punto de un bloque se separa en una parte de escalas y una de mínimos:</p>
+      <figure class="code-block">
+        <figcaption>moe/kquants.asm · dot_q4_k_q8_k (líneas 228-231)</figcaption>
+        <pre data-copy><code><span class="c">; float dot_q4_k_q8_k(const void *w, const void *xq, uint64 K) -&gt; xmm0</span>
+<span class="c">; rdi = Q4_K row, rsi = Q8_K activations, rdx = K</span>
+<span class="c">; Per block: sum = d*dy * sum_j sc[j]*&lt;q4_j, q8_j&gt;  -  dmin*dy * sum_j m[j]*bsum32_j</span>
+<span class="c">; The integer parts are exact; float accumulation is lane-wise (8 lanes).</span></code></pre>
+      </figure>
+      <p><code>dy</code> es la <code>d</code> del bloque Q8_K y <code>bsum32_j</code>, la suma de los 32 <code>q8</code> del sub-bloque (dos <code>bsums</code> seguidos). Las escalas y los mínimos se desempacan con el truco <code>utmp</code> de llama.cpp, en el macro <code>Q4K_UNPACK_SCALES</code> (líneas 36-67), que deja 8 escalas y 8 mínimos de un byte en la pila.</p>
+      <p>La parte de las escalas recorre el bloque en 4 tramos de 64 valores. Cada tramo lee 32 bytes de <code>qs</code>: los nibbles bajos son los valores 0 a 31 del tramo (escala <code>sc[2c]</code>) y los altos, los 32 a 63 (escala <code>sc[2c+1]</code>). <code>vpmaddubsw</code> multiplica nibbles sin signo por <code>q8</code> con signo y suma pares en int16; <code>vpmaddwd</code> multiplica esos pares por la escala y los suma en int32:</p>
+      <figure class="code-block">
+        <figcaption>moe/kquants.asm · dot_q4_k_q8_k (líneas 268-289)</figcaption>
+        <pre data-copy><code><span class="f">.chunk:</span>
+    <span class="c">; ▸ escalas sc[2c] (nibbles bajos) y sc[2c+1] (altos), repetidas en 16 palabras</span>
+    <span class="k">movzx</span>   <span class="r">eax</span>, byte [<span class="r">rsp</span> + <span class="r">rcx</span>*<span class="n">2</span>]
+    <span class="k">vmovd</span>   <span class="r">xmm5</span>, <span class="r">eax</span>
+    <span class="k">vpbroadcastw</span> <span class="r">ymm5</span>, <span class="r">xmm5</span>
+    <span class="k">movzx</span>   <span class="r">eax</span>, byte [<span class="r">rsp</span> + <span class="n">1</span> + <span class="r">rcx</span>*<span class="n">2</span>]
+    <span class="k">vmovd</span>   <span class="r">xmm6</span>, <span class="r">eax</span>
+    <span class="k">vpbroadcastw</span> <span class="r">ymm6</span>, <span class="r">xmm6</span>
+    <span class="c">; ▸ 32 bytes de qs: nibbles bajos en ymm7, altos en ymm8 (ymm15 = 0x0F)</span>
+    <span class="k">vmovdqu</span> <span class="r">ymm7</span>, [<span class="r">r8</span>]
+    <span class="k">vpsrlw</span>  <span class="r">ymm8</span>, <span class="r">ymm7</span>, <span class="n">4</span>
+    <span class="k">vpand</span>   <span class="r">ymm7</span>, <span class="r">ymm7</span>, <span class="r">ymm15</span>
+    <span class="k">vpand</span>   <span class="r">ymm8</span>, <span class="r">ymm8</span>, <span class="r">ymm15</span>
+    <span class="k">vpmaddubsw</span> <span class="r">ymm7</span>, <span class="r">ymm7</span>, [<span class="r">r9</span>]         <span class="c">; u8 nibble x s8 -&gt; int16 pairs</span>
+    <span class="k">vpmaddubsw</span> <span class="r">ymm8</span>, <span class="r">ymm8</span>, [<span class="r">r9</span> + <span class="n">32</span>]
+    <span class="k">vpmaddwd</span> <span class="r">ymm7</span>, <span class="r">ymm7</span>, <span class="r">ymm5</span>           <span class="c">; * sc, pair-summed -&gt; int32</span>
+    <span class="k">vpmaddwd</span> <span class="r">ymm8</span>, <span class="r">ymm8</span>, <span class="r">ymm6</span>
+    <span class="k">vpaddd</span>  <span class="r">ymm4</span>, <span class="r">ymm4</span>, <span class="r">ymm7</span>
+    <span class="k">vpaddd</span>  <span class="r">ymm4</span>, <span class="r">ymm4</span>, <span class="r">ymm8</span>
+    <span class="k">add</span>     <span class="r">r8</span>, <span class="n">32</span>
+    <span class="k">add</span>     <span class="r">r9</span>, <span class="n">64</span>
+    <span class="k">inc</span>     <span class="r">ecx</span>
+    <span class="k">cmp</span>     <span class="r">ecx</span>, <span class="n">4</span>
+    <span class="k">jb</span>      <span class="f">.chunk</span></code></pre>
+      </figure>
+      <p>Todo lo de dentro del bloque es aritmética entera, así que es exacta. Al terminar el bloque, las 8 sumas int32 pasan a float y se acumulan con FMA, multiplicadas por <code>d·dy</code>, en un acumulador de 8 carriles; la parte de los mínimos se acumula aparte con <code>dmin·dy</code>. La resta y la suma horizontal de los carriles se hacen una sola vez, al final de la fila.</p>
+
+      <h2 id="q6k-dot">Producto punto Q6_K × Q8_K<a class="anchor" href="#q6k-dot" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Q6_K guarda cada valor en 6 bits: los 4 bajos en <code>ql</code> y los 2 altos en <code>qh</code>. Tiene 16 sub-bloques de 16 valores, cada uno con una escala int8, y una sola <code>d</code> f16 por bloque. El valor real es <code>d·sc·(q − 32)</code>; el kernel reconstruye <code>q</code> de 0 a 63 y aplica el −32 una vez por bloque, con las <code>bsums</code>:</p>
+      <figure class="code-block">
+        <figcaption>moe/kquants.asm · dot_q6_k_q8_k (líneas 318-321)</figcaption>
+        <pre data-copy><code><span class="c">; float dot_q6_k_q8_k(const void *w, const void *xq, uint64 K) -&gt; xmm0</span>
+<span class="c">; rdi = Q6_K row, rsi = Q8_K activations, rdx = K</span>
+<span class="c">; q6 in 0..63; the "-32" offset is applied as 32 * sum_k sc[k] * bsums[k].</span>
+<span class="c">; Sub-block k (16 values) uses scales[k]; each ymm of 32 values spans two of them.</span></code></pre>
+      </figure>
+      <p>El bloque se recorre en dos mitades de 128 valores. En cada mitad, el kernel arma cuatro registros de 32 valores de 6 bits combinando <code>ql</code> y <code>qh</code> con máscaras y desplazamientos, y hace cuatro <code>vpmaddubsw</code> contra los <code>q8</code>. Como cada registro abarca dos sub-bloques, <code>Q6K_SCALE_PAIR</code> arma un vector con la escala de uno en la mitad baja y la del siguiente en la alta:</p>
+      <figure class="code-block">
+        <figcaption>moe/kquants.asm · dot_q6_k_q8_k (líneas 377-392)</figcaption>
+        <pre data-copy><code>    <span class="k">vpmaddubsw</span> <span class="r">ymm6</span>, <span class="r">ymm6</span>, [<span class="r">r9</span>]         <span class="c">; values   0..31  of this half</span>
+    <span class="k">vpmaddubsw</span> <span class="r">ymm7</span>, <span class="r">ymm7</span>, [<span class="r">r9</span> + <span class="n">32</span>]    <span class="c">; values  32..63</span>
+    <span class="k">vpmaddubsw</span> <span class="r">ymm8</span>, <span class="r">ymm8</span>, [<span class="r">r9</span> + <span class="n">64</span>]    <span class="c">; values  64..95</span>
+    <span class="k">vpmaddubsw</span> <span class="r">ymm4</span>, <span class="r">ymm4</span>, [<span class="r">r9</span> + <span class="n">96</span>]    <span class="c">; values  96..127</span>
+
+    <span class="k">Q6K_SCALE_PAIR</span> <span class="n">1</span>, <span class="n">2</span>, <span class="n">0</span>
+    <span class="k">vpmaddwd</span> <span class="r">ymm6</span>, <span class="r">ymm6</span>, <span class="r">ymm1</span>
+    <span class="k">vpaddd</span>  <span class="r">ymm9</span>, <span class="r">ymm9</span>, <span class="r">ymm6</span>
+    <span class="k">Q6K_SCALE_PAIR</span> <span class="n">1</span>, <span class="n">2</span>, <span class="n">2</span>
+    <span class="k">vpmaddwd</span> <span class="r">ymm7</span>, <span class="r">ymm7</span>, <span class="r">ymm1</span>
+    <span class="k">vpaddd</span>  <span class="r">ymm9</span>, <span class="r">ymm9</span>, <span class="r">ymm7</span>
+    <span class="k">Q6K_SCALE_PAIR</span> <span class="n">1</span>, <span class="n">2</span>, <span class="n">4</span>
+    <span class="k">vpmaddwd</span> <span class="r">ymm8</span>, <span class="r">ymm8</span>, <span class="r">ymm1</span>
+    <span class="k">vpaddd</span>  <span class="r">ymm9</span>, <span class="r">ymm9</span>, <span class="r">ymm8</span>
+    <span class="k">Q6K_SCALE_PAIR</span> <span class="n">1</span>, <span class="n">2</span>, <span class="n">6</span>
+    <span class="k">vpmaddwd</span> <span class="r">ymm4</span>, <span class="r">ymm4</span>, <span class="r">ymm1</span>
+    <span class="k">vpaddd</span>  <span class="r">ymm9</span>, <span class="r">ymm9</span>, <span class="r">ymm4</span></code></pre>
+      </figure>
+      <p>El acumulador entero <code>ymm9</code> arranca cada bloque en <code>−32 · Σ sc[k] · bsums[k]</code>, así que al final del bloque ya tiene el desplazamiento aplicado; luego se convierte a float y se acumula con FMA multiplicado por <code>d·dy</code>.</p>
+
+      <h2 id="matmul">De producto punto a matriz<a class="anchor" href="#matmul" aria-label="Enlace a esta sección">#</a></h2>
+      <p><code>matmul_kq_range</code> es lo que llaman los trabajos del pool: calcula las filas <code>[r0, r1)</code> de una matriz, elige el producto punto según el tipo y, antes de cada fila, pide con <code>prefetcht0</code> el principio de la fila siguiente. Su contrato es el que permite repartir filas entre hilos:</p>
+      <figure class="code-block">
+        <figcaption>moe/kquants.asm · matmul_kq_range (líneas 416-425)</figcaption>
+        <pre data-copy><code><span class="c">; void matmul_kq_range(const void *W, uint32 type, uint32 row_bytes, const void *xq,</span>
+<span class="c">;                      float *out, uint64 K, uint64 r0, uint64 r1)</span>
+<span class="c">; rdi = W, esi = type, edx = row_bytes, rcx = xq, r8 = out, r9 = K,</span>
+<span class="c">; [rsp+8] = r0, [rsp+16] = r1 (at entry; 7th/8th args on the stack).</span>
+<span class="c">; Computes rows r in [r0, r1): out[r] = dot(W + r*row_bytes, xq, K).</span>
+<span class="c">;   - W is the base of the WHOLE matrix (row 0), not of row r0.</span>
+<span class="c">;   - out is absolute: results go to out[r], not out[r - r0].</span>
+<span class="c">;   - rows outside [r0, r1) are never touched; r0 == r1 writes nothing.</span>
+<span class="c">;   - unknown type: out[r] = NaN for r in [r0, r1).</span>
+<span class="c">; Contract used to split rows among threads.</span></code></pre>
+      </figure>
+      <p>Las funciones públicas del archivo (spec del motor, §6), todas con la convención System V:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Función</th><th scope="col">Qué hace</th></tr></thead>
+          <tbody>
+            <tr><td><code>quantize_q8_k</code></td><td>f32 → bloques Q8_K de 292 B</td></tr>
+            <tr><td><code>dot_q4_k_q8_k</code></td><td>Producto punto de una fila Q4_K; resultado en <code>xmm0</code></td></tr>
+            <tr><td><code>dot_q6_k_q8_k</code></td><td>Producto punto de una fila Q6_K; resultado en <code>xmm0</code></td></tr>
+            <tr><td><code>matmul_kq_range</code></td><td>Filas <code>[r0, r1)</code>, con despacho por tipo y prefetch de la fila siguiente</td></tr>
+            <tr><td><code>dequant_row_q4_k</code></td><td>Una fila Q4_K a f32, para el embedding</td></tr>
+            <tr><td><code>gemv_f32_range</code></td><td>Filas <code>[r0, r1)</code> de una matriz F32 con <code>dot_f32_avx2</code>, para el enrutador</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p><code>gemv_f32_range</code> no toca Q8_K: el enrutador multiplica pesos F32 por <code>xb</code> en f32 (<a href="moe.html#router">MoE y enrutador</a>).</p>
+
+      <h2 id="throughput">Rendimiento<a class="anchor" href="#throughput" aria-label="Enlace a esta sección">#</a></h2>
+      <p><code>tools/bench_kernels.py</code> mide los dos productos punto en un solo hilo con la operación 9 de <code>build/test_kernels</code>: K = 2048, 64 filas que caben en caché, 3000 repeticiones y el mejor de 3 intentos. Como las filas ya están en caché, mide el cálculo y no la lectura de memoria.</p>
+      <figure class="code-block">
+        <figcaption>docs/benchmarks/llama-cpp-baseline.md · Kernels (un hilo)</figcaption>
+        <pre data-copy><code><span class="p">$ </span>python tools/bench_kernels.py
+<span class="o">Q4_K:  11.87 GB/s de pesos,  21.10 Gpesos/s
+Q6_K:  19.48 GB/s de pesos,  23.75 Gpesos/s</span></code></pre>
+      </figure>
+      <p>Gpesos/s son miles de millones de pesos por segundo. Q6_K procesa más pesos por segundo que Q4_K (23.75 contra 21.10), así que no es el kernel lento por peso; por eso <code>Q6K_SCALE_PAIR</code> no se optimizó más. La velocidad de generación completa, contra llama.cpp, está en <a href="../validation/benchmarks.html">Benchmarks</a>.</p>
     </article>
     <nav class="pager" aria-label="Anterior y siguiente">
       <a class="prev" rel="prev" href="../architecture/threads.html"><span>Anterior</span>Hilos deterministas</a>
@@ -108,6 +311,12 @@
   <aside class="toc" aria-label="En esta página">
     <p class="toc-title">En esta página</p>
     <ul>
+      <li><a href="#block-formats">Formatos de bloque</a></li>
+      <li><a href="#q8k">Cuantizar a Q8_K</a></li>
+      <li><a href="#q4k-dot">Producto punto Q4_K × Q8_K</a></li>
+      <li><a href="#q6k-dot">Producto punto Q6_K × Q8_K</a></li>
+      <li><a href="#matmul">De producto punto a matriz</a></li>
+      <li><a href="#throughput">Rendimiento</a></li>
     </ul>
   </aside>
 </div>
