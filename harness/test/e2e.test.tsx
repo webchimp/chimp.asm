@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { CANCELLED_NOTE } from "../src/agent/agent"
 import { EXIT_SIGNALS, installProcessHandlers, readPersisted, readyTimeoutFor } from "../src/app/controller"
 import { ConfigError } from "../src/config"
 import { EngineError } from "../src/engine/client"
@@ -236,6 +237,77 @@ describe("full app with the fake engine", () => {
     expect(first.alive).toBe(false)
     expect(r.controller.engine!.alive).toBe(true)
     expect(r.controller.agent!.engine).toBe(r.controller.engine!)
+  })
+
+  test("an engine crash with the permission dialog open cancels it: skipped (not a user denial), nothing runs, one error notice", async () => {
+    // repro de la revisión final: antes la llamada quedaba "denied by the user" y las siguientes "denied" también
+    const r = await ui({
+      responses: [
+        reply({
+          text: "Writing.",
+          calls: [
+            { name: "write_file", arguments: { path: "a.txt", content: "x\n" } },
+            { name: "bash", arguments: { command: "echo hi > b.txt" } },
+          ],
+        }),
+        reply({ text: "after restart" }),
+      ],
+    })
+    r.controller.submit("write a file")
+    await r.until(() => r.store.getState().permission !== null, "dialog")
+    ;(r.controller.engine as unknown as { proc: { kill(s: string): void } }).proc.kill("SIGKILL")
+    await r.until(() => notices(r).some((t) => t.startsWith("Engine restarted")), "restart")
+    expect(r.store.getState().permission).toBeNull()
+    expect(r.controller.agent!.messages.filter((m) => m.role === "tool").map((m) => [m.status, m.content])).toEqual([
+      ["skipped", CANCELLED_NOTE],
+      ["skipped", CANCELLED_NOTE],
+    ])
+    const cards = r.store.getState().items.flatMap((it) => (it.kind === "tool" ? [[it.name, it.status]] : []))
+    expect(cards).toEqual([
+      ["write_file", "skipped"],
+      ["bash", "skipped"],
+    ])
+    expect(existsSync(join(r.dir, "a.txt"))).toBe(false)
+    expect(existsSync(join(r.dir, "b.txt"))).toBe(false)
+    // nada dice que el usuario negó: ni la conversación, ni la sesión guardada, ni la pantalla
+    const userDenial = /user denied|denied by the user|"status":\s*"denied"/
+    const sessions = readdirSync(r.sessionsDir).filter((n) => n.endsWith(".json"))
+    expect(sessions.length).toBe(1)
+    expect(readFileSync(join(r.sessionsDir, sessions[0]!), "utf8")).not.toMatch(userDenial)
+    expect(JSON.stringify(r.controller.agent!.messages)).not.toMatch(userDenial)
+    const f = await r.until((f) => f.includes("Engine restarted") && f.includes("ready"), "ready again")
+    expect(f).not.toContain("denied")
+    // una caída, un aviso de error, con la señal que terminó el motor (no "code ?")
+    const errors = r.store.getState().items.flatMap((it) => (it.kind === "notice" && it.level === "error" ? [it.text] : []))
+    expect(errors).toEqual(["The engine stopped (engine exited (signal SIGKILL)). Restarting it…"])
+    // la conversación sigue con el motor nuevo
+    expect(r.controller.engine!.alive).toBe(true)
+    expect(r.controller.agent!.engine).toBe(r.controller.engine!)
+  }, 15000)
+
+  test("quitting (exit or fatal) with the permission dialog open cancels it: skipped, never a user denial, nothing runs", async () => {
+    const calls = [reply({ calls: [{ name: "bash", arguments: { command: "touch made.txt" } }] }), "Ok."]
+    const a = await ui({ responses: calls })
+    a.controller.submit("make a file")
+    await a.until((f) => f.includes("Allow bash?"), "dialog")
+    await a.controller.exit()
+    expect(a.exitArgs()).toEqual([{ code: 0 }])
+    expect(existsSync(join(a.dir, "made.txt"))).toBe(false)
+    const saved = readdirSync(a.sessionsDir).filter((n) => n.endsWith(".json"))
+    expect(saved.length).toBe(1)
+    const s = JSON.parse(readFileSync(join(a.sessionsDir, saved[0]!), "utf8")) as { messages: { role: string; status?: string; content: string }[] }
+    expect(s.messages.filter((m) => m.role === "tool").map((m) => [m.status, m.content])).toEqual([["skipped", CANCELLED_NOTE]])
+
+    const b = await ui({ responses: calls })
+    b.controller.submit("make a file")
+    await b.until((f) => f.includes("Allow bash?"), "dialog")
+    b.controller.fatal(new Error("boom"))
+    expect(b.exitArgs().map((e) => e.code)).toEqual([1])
+    for (let i = 0; i < 200 && b.controller.agent!.busy; i++) await Bun.sleep(10)
+    expect(b.controller.agent!.busy).toBe(false)
+    expect(existsSync(join(b.dir, "made.txt"))).toBe(false)
+    expect(b.controller.agent!.messages.filter((m) => m.role === "tool").map((m) => m.status)).toEqual(["skipped"])
+    expect(JSON.stringify(b.controller.agent!.messages)).not.toMatch(/user denied|denied by the user/)
   })
 
   test('"/" alone and "/ text" show a hint and never reach the model', async () => {

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { DENIED_SKIP_NOTE, FEED_PIECE_BYTES, LOST_BY_ESC, SKIPPED_NOTE, feedCutOk, splitForFeed, splitForTokenize } from "../src/agent/agent"
+import { CANCELLED_NOTE, DENIED_SKIP_NOTE, FEED_PIECE_BYTES, LOST_BY_ESC, SKIPPED_NOTE, feedCutOk, splitForFeed, splitForTokenize } from "../src/agent/agent"
 import type { AgentEvent } from "../src/agent/events"
 import { CONTINUE_TASK, LANGUAGE_RULE, SUMMARY_ACK, SUMMARY_HEADER, SUMMARY_REQUEST, systemPrompt } from "../src/agent/prompt"
 import { REPLACEMENT_CHAR, SPECIAL_TEXTS, renderConversation, renderChunks, type Msg } from "../src/agent/template"
@@ -2025,6 +2025,37 @@ describe("Fix round 11b: prefill progress in pieces, denied calls skip the rest,
       ["skipped", DENIED_SKIP_NOTE],
       ["skipped", DENIED_SKIP_NOTE],
     ])
+    expect(await r.dump()).toBe(r.template())
+    await checkKv(r.agent)
+  })
+
+  test("a cancelled dialog (engine stopped or chimp exiting) is not a user denial: that call and the rest are skipped with their own note", async () => {
+    const r = await rig({
+      responses: [
+        reply({
+          think: "t",
+          calls: [
+            { name: "write_file", arguments: { path: "a.txt", content: "a\n" } },
+            { name: "bash", arguments: { command: "echo ran > ran.txt" } },
+            { name: "read_file", arguments: { path: "README.md" } },
+          ],
+        }),
+        reply({ think: "k", text: "ok" }),
+      ],
+      answer: () => "cancelled",
+    })
+    expect(await r.agent.send("go")).toBe("done")
+    expect(r.asks.map((a) => a.tool)).toEqual(["write_file"])
+    expect(existsSync(join(r.dir, "a.txt"))).toBe(false)
+    expect(existsSync(join(r.dir, "ran.txt"))).toBe(false)
+    const ends = r.events.filter((e): e is Extract<AgentEvent, { type: "tool-end" }> => e.type === "tool-end")
+    expect(ends.map((e) => [e.ok, e.denied, e.skipped ?? false, e.output])).toEqual([
+      [false, false, true, CANCELLED_NOTE],
+      [false, false, true, CANCELLED_NOTE],
+      [false, false, true, CANCELLED_NOTE],
+    ])
+    expect(r.agent.messages.filter((m) => m.role === "tool").map((m) => m.status)).toEqual(["skipped", "skipped", "skipped"])
+    expect(JSON.stringify(r.agent.messages)).not.toMatch(/user denied|denied by the user/)
     expect(await r.dump()).toBe(r.template())
     await checkKv(r.agent)
   })

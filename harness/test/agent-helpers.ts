@@ -3,11 +3,11 @@ import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { Agent, feedCutOk, splitForTokenize } from "../src/agent/agent"
 import { pyJson } from "../src/agent/pyjson"
-import type { AgentEvent, PermissionRequest } from "../src/agent/events"
+import type { AgentEvent, PermissionReply, PermissionRequest } from "../src/agent/events"
 import { SPECIAL_TEXTS, renderConversation, type Wire } from "../src/agent/template"
 import { defaultConfig, type ChimpConfig } from "../src/config"
 import { EngineClient, EngineError } from "../src/engine/client"
-import { PermissionPolicy, type PermissionAnswer } from "../src/permissions"
+import { PermissionPolicy } from "../src/permissions"
 import { ToolRegistry } from "../src/tools/registry"
 import type { Tool } from "../src/tools/types"
 import { fakeCommand, startFake, tempDir, type ScriptItem } from "./helpers"
@@ -87,7 +87,7 @@ export async function makeAgent(o: {
   config?: Partial<ChimpConfig>
   tools?: Tool[]
   system?: string
-  answer?: (r: PermissionRequest, signal: AbortSignal) => PermissionAnswer | Promise<PermissionAnswer>
+  answer?: (r: PermissionRequest, signal: AbortSignal) => PermissionReply | Promise<PermissionReply>
   /** Política propia (por omisión, PermissionPolicy con la configuración y el directorio temporal). */
   policy?: (config: ChimpConfig, dir: string) => PermissionPolicy
   /** Textos que NO son especiales en el motor falso (como el modelo sintético: sin <tool_call>…). */

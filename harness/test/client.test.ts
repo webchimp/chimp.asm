@@ -98,6 +98,22 @@ describe("EngineClient with the fake engine", () => {
     expect(crashed).not.toBeNull()
     expect(c.alive).toBe(false)
     expect(await c.info().catch((x) => x)).toBeInstanceOf(EngineCrashed)
+    // los comandos pedidos después de la caída reciben el mismo error (con el código), no "code ?"
+    expect(((await c.info().catch((x) => x)) as Error).message).toBe((e as Error).message)
+    expect((e as Error).message).toStartWith("engine exited (code 3)")
+  })
+
+  test("an engine killed by a signal is reported with the signal name", async () => {
+    const c = await start({ responses: ["abc"] })
+    let crashed: EngineCrashed | null = null
+    c.onCrash((e) => (crashed = e))
+    ;(c as unknown as { proc: { kill(s: string): void } }).proc.kill("SIGKILL")
+    for (let i = 0; i < 200 && crashed === null; i++) await Bun.sleep(10)
+    expect(crashed!.message).toBe("engine exited (signal SIGKILL)")
+    expect(crashed!.signal).toBe("SIGKILL")
+    const later = (await c.feed("x").catch((x) => x)) as EngineCrashed
+    expect(later.message).toBe("engine exited (signal SIGKILL)")
+    expect(new EngineCrashed(null, []).message).toBe("engine exited")
   })
 
   test("start() rejects if the process dies before READY, with the stderr tail", async () => {

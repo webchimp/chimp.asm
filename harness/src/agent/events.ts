@@ -1,4 +1,5 @@
 import type { EndReason } from "../engine/protocol"
+import type { PermissionAnswer } from "../permissions"
 import type { Args, Preview } from "../tools/types"
 import type { ParsedAssistant } from "./parse"
 
@@ -28,8 +29,9 @@ export type AgentEvent =
   | { type: "tool-status"; id: string; status: "asking" | "running" }
   /**
    * `durationMs`: solo la ejecución de la herramienta (0 si no corrió); `waitMs`: lo que tardó la respuesta
-   * del permiso, si se preguntó. `skipped`: la llamada no corrió por Esc o porque el usuario negó una
-   * llamada anterior de la misma respuesta (ok y denied en false): mostrarla como "omitida", no como error.
+   * del permiso, si se preguntó. `skipped`: la llamada no corrió por Esc, porque el usuario negó una
+   * llamada anterior de la misma respuesta o porque su diálogo (o el de una anterior) se canceló sin
+   * respuesta (ok y denied en false): mostrarla como "omitida", no como error.
    */
   | {
       type: "tool-end"
@@ -51,7 +53,9 @@ export type AgentEvent =
    * siguiente status "idle" o turn-end).
    */
   | { type: "prefill-progress"; done: number; total: number }
-  | { type: "notice"; level: "info" | "warn" | "error"; text: string }
+  /** `engineStopped`: el aviso de que el turno falló porque el motor se cayó (el controlador, que ya avisa de
+   * la caída y reinicia el motor, no lo repite). */
+  | { type: "notice"; level: "info" | "warn" | "error"; text: string; engineStopped?: boolean }
   | { type: "compacted"; before: number; after: number; summary: string }
   /**
    * La caché del motor dejó de reflejar la conversación (`valid: false`, p. ej. Esc a media compactación o a
@@ -74,3 +78,7 @@ export interface PermissionRequest {
    * comandos que un prefijo no limitaría, el comando exacto "bash=<comando>". Mostrarla tal cual. */
   rule: string
 }
+
+/** Lo que devuelve `ask`: la respuesta del usuario, o "cancelled" si el diálogo se cerró sin que contestara
+ * (el motor se cayó o chimp está saliendo). Una cancelación no cuenta como negación del usuario. */
+export type PermissionReply = PermissionAnswer | "cancelled"

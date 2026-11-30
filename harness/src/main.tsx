@@ -150,7 +150,8 @@ async function main() {
     recordLoadMs: !fake,
     resume: args.resume,
     saveConfigPatch: (p) => saveConfigPatch(p),
-    history: new HistoryFile(),
+    // "history": false en config.json: historial solo en memoria (no se lee ni se escribe el archivo)
+    history: new HistoryFile(undefined, undefined, { enabled: config.history }),
     onExit: (code, error) => exitNow(code, error),
   })
   // señales de salida (también SIGINT: OpenTUI solo restaura la terminal con él) y errores no atrapados

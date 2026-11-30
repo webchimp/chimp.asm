@@ -1,12 +1,12 @@
 // Las gramáticas incluidas resaltan sin red: el cliente de Tree-sitter de OpenTUI las lee de assets/grammars/.
 import { afterAll, describe, expect, test } from "bun:test"
 import { TreeSitterClient } from "@opentui/core"
-import { mkdtempSync, readdirSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { readdirSync } from "node:fs"
 import { join } from "node:path"
 import { availableGrammars } from "../src/ui/parsers"
+import { tempDir } from "./helpers"
 
-const dataPath = mkdtempSync(join(tmpdir(), "chimp-ts-"))
+const dataPath = tempDir("chimp-ts-")
 const client = new TreeSitterClient({ dataPath })
 const logs: string[] = []
 client.on("worker:log", (_type: string, msg: string) => logs.push(msg))

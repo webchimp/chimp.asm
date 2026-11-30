@@ -14,7 +14,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { basename, dirname } from "node:path"
 import { Agent } from "../agent/agent"
-import type { AgentEvent, PermissionRequest } from "../agent/events"
+import type { AgentEvent, PermissionReply, PermissionRequest } from "../agent/events"
 import { systemPrompt } from "../agent/prompt"
 import { THEME_NAMES, type ChimpConfig, type ThemeName } from "../config"
 import { EngineClient, type EngineCrashed } from "../engine/client"
@@ -131,7 +131,7 @@ export class Controller implements AppActions {
   private sessionId = newSessionId()
   private createdAt = new Date().toISOString()
   /** La petición de permiso abierta: contestarla (una sola vez) cierra el diálogo. */
-  private pending: { id: string; answer: (a: PermissionAnswer) => void } | null = null
+  private pending: { id: string; answer: (a: PermissionReply) => void } | null = null
   private queue: string[] = []
   private draining = false
   /** Un comando que usa al agente (/clear, /compact, /resume) está corriendo. */
@@ -163,8 +163,11 @@ export class Controller implements AppActions {
     this.store.dispatch({ type: "queue", queued: [...this.queue] })
   }
 
-  /** Los eventos del agente van al store; una pregunta devuelta regresa como la escribió el usuario. */
+  /** Los eventos del agente van al store; una pregunta devuelta regresa como la escribió el usuario. El
+   * aviso del agente de que el turno falló por la caída del motor no se muestra: onCrash() ya avisa de esa
+   * caída (y del reinicio), así que una caída da un solo aviso de error. */
   private onAgentEvent(e: AgentEvent) {
+    if (e.type === "notice" && e.engineStopped) return
     if (e.type === "compacted") this.sawCompacted = true
     if (e.type === "user-returned" && this.turnText && e.text === this.turnText.sent) e = { ...e, text: this.turnText.typed }
     this.store.dispatch(e)
@@ -255,8 +258,9 @@ export class Controller implements AppActions {
     if (this.exiting || this.restarting) return
     const now = Date.now()
     this.restarts = this.restarts.filter((t) => now - t < RESTART_WINDOW_MS)
-    // un permiso abierto ya no sirve: el turno falla con el motor caído
-    this.pending?.answer("deny")
+    // un permiso abierto ya no sirve: el turno falla con el motor caído. Se cancela (la llamada queda
+    // omitida), no se niega: el usuario no contestó
+    this.pending?.answer("cancelled")
     if (this.restarts.length >= MAX_RESTARTS) {
       this.info(`The engine stopped again (${e.message}). Not restarting it: check the model and run chimp again.`, "error")
       return
@@ -297,15 +301,18 @@ export class Controller implements AppActions {
 
   // ---------- permisos ----------
 
-  private ask(r: PermissionRequest, signal: AbortSignal): Promise<PermissionAnswer> {
+  /** Abre el diálogo. "cancelled" (no "deny") cuando se cierra sin respuesta del usuario: chimp sale, el
+   * motor está caído, Esc (el agente ya lo trata como interrupción) u otra petición lo reemplaza. */
+  private ask(r: PermissionRequest, signal: AbortSignal): Promise<PermissionReply> {
     return new Promise((resolve) => {
-      if (signal.aborted || this.exiting) {
-        resolve("deny")
+      // con el motor caído el turno va a fallar: no se pregunta por una llamada que no correría
+      if (signal.aborted || this.exiting || (this.engine !== null && !this.engine.alive)) {
+        resolve("cancelled")
         return
       }
       const entry = {
         id: r.id,
-        answer: (a: PermissionAnswer) => {
+        answer: (a: PermissionReply) => {
           if (this.pending !== entry) return
           this.pending = null
           signal.removeEventListener("abort", onAbort)
@@ -314,8 +321,8 @@ export class Controller implements AppActions {
         },
       }
       // Esc: el agente aborta la señal; el diálogo se cierra (la respuesta ya no cuenta)
-      const onAbort = () => entry.answer("deny")
-      this.pending?.answer("deny")
+      const onAbort = () => entry.answer("cancelled")
+      this.pending?.answer("cancelled")
       this.pending = entry
       signal.addEventListener("abort", onAbort, { once: true })
       this.store.dispatch({ type: "permission", request: r })
@@ -604,7 +611,12 @@ export class Controller implements AppActions {
     this.exitPromise = (async () => {
       try {
         this.queue = []
-        this.pending?.answer("deny")
+        if (this.pending) {
+          this.pending.answer("cancelled")
+          // que el agente reciba la cancelación antes que el Esc de abajo (con el Esc primero la llamada
+          // quedaría como "interrupted by the user")
+          await Bun.sleep(0)
+        }
         this.startAbort.abort()
         const agent = this.agent
         if (agent?.busy) {
@@ -636,7 +648,7 @@ export class Controller implements AppActions {
     this.exiting = true
     this.queue = []
     try {
-      this.pending?.answer("deny")
+      this.pending?.answer("cancelled")
     } catch {
       // seguir
     }

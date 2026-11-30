@@ -309,10 +309,14 @@ describe("paths never resolve against the project", () => {
  * `sig` al proceso principal. Devuelve el código de salida, los procesos que quedaron, las sesiones y si
  * se escribió state.json (--fake no debe guardar la duración de la precarga).
  */
-async function killChimpWith(sig: NodeJS.Signals) {
+async function killChimpWith(sig: NodeJS.Signals, config?: Record<string, unknown>) {
   const proj = tempDir("chimp-sig-")
   writeFileSync(join(proj, "README.md"), "# demo\nhello\n")
   const home = tempDir("chimp-home-")
+  if (config) {
+    mkdirSync(join(home, ".config", "chimp"), { recursive: true })
+    writeFileSync(join(home, ".config", "chimp", "config.json"), JSON.stringify(config))
+  }
   const script = join(tempDir("chimp-sigscript-"), "demo.json")
   writeFileSync(script, readFileSync(join(import.meta.dir, "..", "scripts", "demo.json")))
   const env: Record<string, string> = { HOME: home, PATH: "/usr/bin:/bin", SHELL: "/bin/bash", TERM: "xterm-256color", CHIMP_BUN: process.execPath }
@@ -350,6 +354,7 @@ async function killChimpWith(sig: NodeJS.Signals) {
       enginesAfter: pids(`fake-engine.ts --script ${script}`),
       saved: saved.map((n) => readFileSync(join(sessions, n), "utf8").includes("what is in README?")),
       stateWritten: existsSync(join(home, ".local", "share", "chimp", "state.json")),
+      historyWritten: existsSync(join(home, ".local", "share", "chimp", "history")),
     }
   } finally {
     for (const pid of [...pids(`--fake ${script}`), ...pids(`--script ${script}`)]) {
@@ -364,7 +369,7 @@ async function killChimpWith(sig: NodeJS.Signals) {
   }
 }
 
-const CLEAN_EXIT = { mainBefore: 1, enginesBefore: 1, code: 0, mainAfter: [], enginesAfter: [], saved: [true], stateWritten: false }
+const CLEAN_EXIT = { mainBefore: 1, enginesBefore: 1, code: 0, mainAfter: [], enginesAfter: [], saved: [true], stateWritten: false, historyWritten: true }
 
 describe("signals", () => {
   test("kill -INT from outside the TUI exits cleanly: session saved, engine stopped, exit 0", async () => {
@@ -376,6 +381,10 @@ describe("signals", () => {
     const results = await Promise.all(sigs.map((s) => killChimpWith(s)))
     expect(Object.fromEntries(sigs.map((s, i) => [s, results[i]]))).toEqual(Object.fromEntries(sigs.map((s) => [s, CLEAN_EXIT])))
   }, 60000)
+
+  test('"history": false in config.json keeps the input history in memory: the history file is never written', async () => {
+    expect(await killChimpWith("SIGTERM", { history: false })).toEqual({ ...CLEAN_EXIT, historyWritten: false })
+  }, 40000)
 })
 
 describe("XDG directories", () => {

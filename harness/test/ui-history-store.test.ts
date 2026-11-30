@@ -1,11 +1,11 @@
 // Historial de la entrada en disco: ruta XDG, entradas de varias líneas, tope, permisos y líneas rotas.
 import { describe, expect, test } from "bun:test"
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { ENTRY_MAX_BYTES, HISTORY_MAX, HistoryFile, historyPath, READ_MAX_BYTES } from "../src/ui/history-store"
+import { tempDir as sharedTempDir } from "./helpers"
 
-const tempDir = () => mkdtempSync(join(tmpdir(), "chimp-hist-"))
+const tempDir = () => sharedTempDir("chimp-hist-")
 
 describe("history file", () => {
   test("path: XDG_DATA_HOME first, then HOME/.local/share", () => {

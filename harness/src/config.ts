@@ -30,6 +30,9 @@ export interface ChimpConfig {
   /** Espera mínima del READY del motor (ms). La espera real es la mayor entre esta, el tamaño del modelo leído
    * a 40 MB/s y 3 × la última precarga: un disco lento nunca impide arrancar. 0 = sin límite. */
   readyTimeoutMs: number
+  /** Guardar lo que se escribe en la entrada (↑/↓ entre sesiones) en ~/.local/share/chimp/history. false: el
+   * historial queda solo en memoria durante la sesión (el archivo no se lee ni se escribe). */
+  history: boolean
   permissions: { allow: string[]; deny: string[] }
 }
 
@@ -60,6 +63,7 @@ export function defaultConfig(env: Record<string, string | undefined> = process.
     stripThinkingMaxRefeed: 256,
     maxRefeedTokens: 8192,
     readyTimeoutMs: 120_000,
+    history: true,
     permissions: { allow: [], deny: [] },
   }
 }

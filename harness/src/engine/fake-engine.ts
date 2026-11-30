@@ -124,7 +124,8 @@ async function gen(max: number, stops: Set<number>) {
   const r = responses.shift() ?? { text: "(no more scripted responses)" }
   const ids = r.marked ? fakeTokenizeMarked(r.text) : fakeTokenize(r.text)
   if ((r.stop ?? "eos") === "eos") ids.push(IM_END)
-  const t0 = Date.now()
+  // reloj monotónico: Date.now() puede retroceder (WSL ajusta la hora) y un END con ms negativo rompe el protocolo
+  const t0 = performance.now()
   await yieldLoop()
   interrupted = false
   let n = 0
@@ -163,7 +164,7 @@ async function gen(max: number, stops: Set<number>) {
     out(`END ${reason} muchos ${kv.length} 0\n`) // deliberadamente inválida (solo prueba)
     return
   }
-  out(`END ${reason} ${n} ${kv.length} ${Date.now() - t0}\n`)
+  out(`END ${reason} ${n} ${kv.length} ${Math.round(performance.now() - t0)}\n`)
 }
 
 async function main() {

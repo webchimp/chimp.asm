@@ -23,12 +23,10 @@ import { cutLine, hardWrap, tailRows, visualRows } from "../src/ui/text"
 import { fmtElapsed } from "../src/ui/context"
 import { ARM_MS, dialogCols, previewLines } from "../src/ui/components/PermissionDialog"
 import { showControls, wrapSegments } from "../src/ui/text"
-import { mkdtempSync } from "node:fs"
-import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { tempDir as sharedTempDir } from "./helpers"
 
-/** Directorio temporal propio (test/helpers.ts lo edita otra tarea en paralelo). */
-const tempDir = () => mkdtempSync(join(tmpdir(), "chimp-ui-"))
+const tempDir = () => sharedTempDir("chimp-ui-")
 
 type T = Awaited<ReturnType<typeof testRender>>
 let open: T[] = []
@@ -223,7 +221,14 @@ describe("shared animation clock", () => {
         await t.renderOnce()
         await Bun.sleep(25)
       })
-      const m = /([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) \d+ms/.exec(t.captureCharFrame())
+      // con la animación encendida el renderer puede estar escribiendo (OutputBusy): ese cuadro se salta
+      let frame = ""
+      try {
+        frame = t.captureCharFrame()
+      } catch (e) {
+        if (!String(e).includes("OutputBusy")) throw e
+      }
+      const m = /([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) \d+ms/.exec(frame)
       if (m) seen.add(m[1]!)
     }
     expect(seen.size).toBeGreaterThanOrEqual(3)

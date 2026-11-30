@@ -56,6 +56,18 @@ describe("cli", () => {
       expect(() => loadConfig(path, { HOME: "/h" })).toThrow(ConfigError)
     }
   })
+  test('config "history": a boolean, true by default', () => {
+    expect(defaultConfig({ HOME: "/h" }).history).toBe(true)
+    const path = join(tempDir(), "config.json")
+    writeFileSync(path, JSON.stringify({ history: false }))
+    expect(loadConfig(path, { HOME: "/h" }).history).toBe(false)
+    writeFileSync(path, JSON.stringify({ history: true }))
+    expect(loadConfig(path, { HOME: "/h" }).history).toBe(true)
+    for (const bad of ["false", 0, null, []]) {
+      writeFileSync(path, JSON.stringify({ history: bad }))
+      expect(() => loadConfig(path, { HOME: "/h" })).toThrow(`${path}: "history" must be a boolean`)
+    }
+  })
   test("engine command", () => {
     const cfg = applyArgs(defaultConfig({ HOME: "/h" }), parseArgs(["--engine", "/e/asm-moe", "--model", "/m.asmbin", "-t", "8"]))
     expect(engineCommand(cfg)).toEqual(["/e/asm-moe", "-m", "/m.asmbin", "--serve", "-t", "8"])

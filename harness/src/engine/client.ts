@@ -84,8 +84,11 @@ export class EngineCrashed extends Error {
     readonly exitCode: number | null,
     readonly stderrTail: string[],
     message?: string,
+    /** La señal que terminó el proceso (p. ej. "SIGKILL"), si la hubo. */
+    readonly signal: string | null = null,
   ) {
-    super(message ?? `engine exited (code ${exitCode ?? "?"})${stderrTail.length ? ": " + stderrTail.at(-1) : ""}`)
+    const how = signal ? ` (signal ${signal})` : exitCode !== null ? ` (code ${exitCode})` : ""
+    super(message ?? `engine exited${how}${stderrTail.length ? ": " + stderrTail.at(-1) : ""}`)
   }
 }
 
@@ -132,6 +135,8 @@ export class EngineClient {
   private _alive = true
   private quitting = false
   private fatal: EngineCrashed | null = null
+  /** Cómo salió el proceso: los comandos pedidos después reciben este error (con su código o señal). */
+  private exitErr: EngineCrashed | null = null
 
   private constructor(
     private proc: Subprocess<"pipe", "pipe", "pipe">,
@@ -223,7 +228,8 @@ export class EngineClient {
       proc.exited.then(async (code) => {
         // dejar drenar las tuberías: el END/ERR final y el stderr pueden llegar después del exit
         await Promise.race([Promise.all([stdoutDone, stderrDone]), Bun.sleep(300)])
-        const err = new EngineCrashed(code, [...tail])
+        const sig = proc.signalCode
+        const err = new EngineCrashed(code, [...tail], undefined, sig === null || sig === undefined ? null : String(sig))
         if (!settled) {
           settled = true
           cleanup()
@@ -251,6 +257,7 @@ export class EngineClient {
 
   private onExit(err: EngineCrashed) {
     if (this.fatal) return // ya se declaró muerto por un error fatal
+    this.exitErr = err
     this._alive = false
     const cur = this.current
     this.current = null
@@ -333,7 +340,7 @@ export class EngineClient {
             this.release(slot)
             reject(e)
           }
-          if (!this._alive) return rej(this.fatal ?? new EngineCrashed(null, this.stderrTail))
+          if (!this._alive) return rej(this.fatal ?? this.exitErr ?? new EngineCrashed(null, [...this.stderrTail]))
           let bytes: Uint8Array
           try {
             bytes = encode() // los encoders lanzan con parámetros inválidos

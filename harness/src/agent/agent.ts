@@ -37,11 +37,11 @@
 import type { ChimpConfig } from "../config"
 import { EngineCrashed, EngineError, type EngineClient, type GenResult } from "../engine/client"
 import type { EndReason } from "../engine/protocol"
-import { runOptionsFor, type Decision, type PermissionAnswer, type PermissionPolicy } from "../permissions"
+import { runOptionsFor, type Decision, type PermissionPolicy } from "../permissions"
 import type { ToolRegistry } from "../tools/registry"
 import type { Preview, ToolContext } from "../tools/types"
 import { displayPath, validateArgs } from "../tools/util"
-import type { AgentEvent, AgentStatus, PermissionRequest, TurnEndReason } from "./events"
+import type { AgentEvent, AgentStatus, PermissionReply, PermissionRequest, TurnEndReason } from "./events"
 import { parseAssistant, parseAssistantTokens, type ParsedAssistant, type ParsedCall } from "./parse"
 import {
   CONTINUE_TASK,
@@ -79,8 +79,9 @@ export interface AgentOptions {
   config: ChimpConfig
   cwd: string
   system: string
-  /** `signal` se aborta con interrupt() (Esc): la UI debe cerrar el diálogo; la respuesta tardía se ignora. */
-  ask: (req: PermissionRequest, signal: AbortSignal) => Promise<PermissionAnswer>
+  /** `signal` se aborta con interrupt() (Esc): la UI debe cerrar el diálogo; la respuesta tardía se ignora.
+   * "cancelled": el diálogo se cerró sin respuesta del usuario (motor caído, chimp saliendo). */
+  ask: (req: PermissionRequest, signal: AbortSignal) => Promise<PermissionReply>
   emit: (e: AgentEvent) => void
   /** Bytes máximos de cada MFEED de un texto largo (por omisión FEED_PIECE_BYTES; 0 = nunca partir). */
   feedPieceBytes?: number
@@ -135,6 +136,9 @@ export const LOST_BY_ESC = "interrupted by the user before this result was read"
 /** Resultado de las llamadas que siguen, en la misma respuesta, a una que el usuario negó (p. ej. "editar y
  * luego correr las pruebas": si se niega la edición, las pruebas no corren). */
 export const DENIED_SKIP_NOTE = "Error: not run: an earlier call in this turn was denied by the user."
+/** Resultado de una llamada cuyo diálogo de permiso se canceló sin respuesta (el motor se cayó o chimp salió)
+ * y de las que la siguen en la misma respuesta: no es una negación del usuario. */
+export const CANCELLED_NOTE = "Error: did not run: the engine stopped or chimp exited before the user answered."
 /** Tamaño de cada MFEED de un texto largo: ~60-80 tokens, unos 10 s a ~7 tok/s (prefill token por token);
  * cada pedazo es un evento prefill-progress. */
 export const FEED_PIECE_BYTES = 256
@@ -945,7 +949,11 @@ export class Agent {
     }
     this.pendingResults = undefined
     if (interrupted) return "interrupted"
-    this.safeEmit({ type: "notice", level: "error", text: e instanceof EngineCrashed ? `The engine stopped: ${e.message}` : errMsg(e) })
+    this.safeEmit(
+      e instanceof EngineCrashed
+        ? { type: "notice", level: "error", text: `The engine stopped: ${e.message}`, engineStopped: true }
+        : { type: "notice", level: "error", text: errMsg(e) },
+    )
     return "error"
   }
 
@@ -1172,14 +1180,14 @@ export class Agent {
   }
 
   /** Pregunta al usuario; null si llega un Esc antes de la respuesta (la señal se aborta para la UI). */
-  private askUser(req: PermissionRequest): Promise<PermissionAnswer | null> {
+  private askUser(req: PermissionRequest): Promise<PermissionReply | null> {
     const signal = this.abort.signal
     if (signal.aborted) return Promise.resolve(null)
     return new Promise((resolve, reject) => {
       const onAbort = () => resolve(null)
       signal.addEventListener("abort", onAbort, { once: true })
       const done = () => signal.removeEventListener("abort", onAbort)
-      let p: Promise<PermissionAnswer>
+      let p: Promise<PermissionReply>
       try {
         p = Promise.resolve(this.o.ask(req, signal))
       } catch (e) {
@@ -1202,8 +1210,9 @@ export class Agent {
 
   private async runCalls(calls: ParsedCall[]): Promise<CallResult[]> {
     const results: CallResult[] = []
-    /** El usuario negó una llamada de esta respuesta: las siguientes pueden depender de ella y no corren. */
-    let userDenied = false
+    /** Por qué las llamadas que quedan de esta respuesta no corren: el usuario negó una (pueden depender de
+     * ella) o un diálogo se canceló sin respuesta (el motor se cayó o chimp sale; no es una negación). */
+    let skipRest: string | null = null
     for (const c of calls) {
       const id = this.id("t")
       let tRun: number | undefined
@@ -1231,7 +1240,7 @@ export class Agent {
         finish(false, SKIPPED_NOTE, { skipped: true })
         continue
       }
-      if (userDenied) {
+      if (skipRest !== null) {
         const tool = c.ok ? this.o.tools.get(c.name) : undefined
         let summary = ""
         try {
@@ -1240,7 +1249,7 @@ export class Agent {
           // un resumen roto no importa aquí
         }
         this.safeEmit({ type: "tool-start", id, name: c.ok ? c.name : "invalid", icon: tool?.icon ?? "!", summary, args: c.ok ? c.arguments : {} })
-        finish(false, DENIED_SKIP_NOTE, { skipped: true })
+        finish(false, skipRest, { skipped: true })
         continue
       }
       try {
@@ -1252,7 +1261,8 @@ export class Agent {
             waitMs = ms
           },
         })
-        if (outcome === "user-denied") userDenied = true
+        if (outcome === "user-denied") skipRest = DENIED_SKIP_NOTE
+        else if (outcome === "cancelled") skipRest = CANCELLED_NOTE
       } catch (e) {
         finish(false, `Error: ${errMsg(e)}`)
       }
@@ -1265,7 +1275,7 @@ export class Agent {
     id: string,
     finish: (ok: boolean, output: string, extra?: { denied?: boolean; skipped?: boolean; display?: Preview }) => void,
     timing: { started: () => void; waited: (ms: number) => void },
-  ): Promise<"user-denied" | void> {
+  ): Promise<"user-denied" | "cancelled" | void> {
     if (!c.ok) {
       this.emit({ type: "tool-start", id, name: "invalid", icon: "!", summary: c.raw.slice(0, 80), args: {} })
       finish(false, `Error: ${c.error}. Write the call again as <tool_call>\n{"name": "<tool>", "arguments": {...}}\n</tool_call> with valid JSON.`)
@@ -1322,7 +1332,7 @@ export class Agent {
       }
       const note = preview.kind === "diff" ? preview.note : undefined
       const t0 = performance.now()
-      let ans: PermissionAnswer | null
+      let ans: PermissionReply | null
       try {
         ans = await this.askUser({ id, tool: c.name, icon: tool.icon, summary, preview, ...(note ? { note } : {}), rule: d.rule })
       } finally {
@@ -1331,6 +1341,10 @@ export class Agent {
       if (ans === null || this.interrupted) {
         finish(false, "Error: interrupted by the user; this call did not run.", { denied: true })
         return
+      }
+      if (ans === "cancelled") {
+        finish(false, CANCELLED_NOTE, { skipped: true })
+        return "cancelled"
       }
       if (ans === "deny") {
         finish(false, "Error: the user denied this tool call. Do not retry it; ask the user how to continue.", { denied: true })

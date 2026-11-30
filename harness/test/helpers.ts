@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from "node:fs"
+import { appendFileSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { EngineClient } from "../src/engine/client"
@@ -20,8 +20,31 @@ export interface FakeOpts {
   badLineOnGen?: boolean
 }
 
+/**
+ * Limpieza de los temporales de la corrida. bun test no emite "exit" ni "beforeExit", y un `afterAll` en este
+ * módulo solo correría con el primer archivo que lo importa (el módulo se evalúa una vez por corrida). Por eso
+ * cada tempDir() se anota en una lista y un proceso aparte (test/reap-temp.sh, en su propia sesión) espera a
+ * que termine este proceso y borra esas carpetas. CHIMP_KEEP_TEMP=1 las conserva (para revisar una falla).
+ */
+const TEMP_LIST = join(tmpdir(), `.chimp-test-dirs-${process.pid}`)
+const KEEP_TEMP = process.env.CHIMP_KEEP_TEMP === "1"
+if (!KEEP_TEMP) {
+  try {
+    Bun.spawn(["setsid", "/bin/bash", join(import.meta.dir, "reap-temp.sh"), String(process.pid), TEMP_LIST, tmpdir()], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    }).unref()
+  } catch {
+    // sin setsid/bash los temporales se quedan; las pruebas no dependen de esto
+  }
+}
+
+/** Un directorio temporal nuevo en /tmp; se borra cuando termina la corrida (ver arriba). */
 export function tempDir(prefix = "chimp-test-"): string {
-  return mkdtempSync(join(tmpdir(), prefix))
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  if (!KEEP_TEMP) appendFileSync(TEMP_LIST, dir + "\n")
+  return dir
 }
 
 /** Comando para lanzar el motor falso con un guion. */

@@ -343,8 +343,10 @@ con algún problema lo dice y sale con 1.
   no, es un error al arrancar). Claves: `enginePath`, `modelPath`, `threads` (0 = las que decida el motor),
   `ctx` (0 = 32,768), `theme` (`tokyo-night`, `dracula`, `catppuccin-mocha`, `gruvbox-dark`), `think`,
   `maxTokensPerTurn`, `maxToolSteps`, `toolOutputMaxChars`, `bashTimeoutMs`,
-  `stripThinkingMaxRefeed`, `maxRefeedTokens`, `readyTimeoutMs` (ver "Arranque") y `permissions`.
-  Una clave desconocida o un valor fuera de rango es un error al arrancar. `/theme` guarda el tema elegido.
+  `stripThinkingMaxRefeed`, `maxRefeedTokens`, `readyTimeoutMs` (ver "Arranque"), `history`
+  (`true` por omisión; con `false` el historial de la entrada queda solo en memoria y
+  `~/.local/share/chimp/history` no se lee ni se escribe) y `permissions`. Una clave desconocida, un
+  valor del tipo equivocado o fuera de rango es un error al arrancar. `/theme` guarda el tema elegido.
 
   ```json
   { "modelPath": "/home/yo/models/qwen3-30b-a3b-q4km.asmbin", "threads": 8, "theme": "dracula",
@@ -352,8 +354,14 @@ con algún problema lo dice y sale con 1.
   ```
 - **Arranque:** el logo y la barra de la precarga del modelo. El motor no reporta su avance (lee los
   18.6 GB de una vez), así que la barra se estima con la duración de la precarga anterior (la
-  primera vez solo se mueve de un lado a otro). Al llegar `READY` el agente lee su prompt de
-  sistema y ya se puede escribir. La espera del `READY` es la mayor entre `readyTimeoutMs` (120 s
+  primera vez solo se mueve de un lado a otro). Al llegar `READY` empieza una segunda fase: el
+  agente lee su prompt de sistema (unos 1,360 tokens que, sin prefill por lotes, se leen uno por
+  uno) y la pantalla de arranque muestra `reading the system prompt · N / M tokens · ~T left`
+  (con el tiempo que falta) y su barra; se puede escribir cuando termina. Esc la salta: la app
+  queda lista en seguida y el prompt de sistema se lee antes del primer mensaje (Ctrl+C sale en
+  cualquiera de las dos fases). Las lecturas largas de después (un mensaje o resultados grandes,
+  reconstruir la caché, compactar) muestran su avance en la fila de estado
+  (`reading · 3,200 / 8,000 tokens`). La espera del `READY` es la mayor entre `readyTimeoutMs` (120 s
   por omisión), el tamaño del modelo leído a 40 MB/s (465 s para 18.6 GB, para que la primera
   precarga desde un disco lento no se corte) y 3 × la precarga anterior; `chimp --ready-timeout S`
   (segundos) o `"readyTimeoutMs"` en `config.json` suben ese mínimo y `0` quita el límite. Si no
@@ -366,6 +374,13 @@ con algún problema lo dice y sale con 1.
   preguntan con vista previa (diff o comando): `y` una vez, `a` siempre en esta sesión (por
   herramienta, por prefijo del comando o el comando exacto), `n`/Esc no. Las teclas del diálogo se
   aceptan 0.4 s después de que aparece (para no contestar con lo que se venía escribiendo).
+  Negar una llamada en el diálogo (`n` o Esc) también omite las que siguen en esa misma respuesta
+  del modelo (p. ej. "editar y luego correr las pruebas": sin la edición, las pruebas no corren);
+  quedan como omitidas y el modelo recibe una nota que lo dice. Una regla `deny` de `config.json`
+  no omite el resto: solo esa llamada se rechaza y las demás siguen su curso. El Esc que interrumpe
+  el turno (con el modelo trabajando, fuera del diálogo) es otra cosa: detiene la respuesta y
+  ninguna llamada pendiente corre. Si el motor se cae o chimp sale con el diálogo abierto, esa
+  llamada y las siguientes quedan omitidas (no como negadas por el usuario) y no corren.
   Los comandos de solo lectura (`ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `find`, `diff`,
   `git status`, `git diff`, `git log`, `git show`…, solo con opciones conocidas) no preguntan, pero
   corren con un entorno mínimo (PATH fuera del proyecto, HOME, USER, idioma; sin `LD_*`, `BASH_ENV`,
@@ -392,7 +407,8 @@ con algún problema lo dice y sale con 1.
   para volver a leerla (al retomarla o al reiniciar el motor tras una caída) sigue como resumen en
   una sesión nueva: el archivo original conserva la transcripción completa. `/resume ID` solo
   retoma sesiones de la carpeta actual (una de otra carpeta se rechaza con un aviso que dice cuál
-  es). El historial de la entrada va en `~/.local/share/chimp/history`.
+  es). El historial de la entrada va en `~/.local/share/chimp/history` (`"history": false` en
+  `config.json` lo deja solo en memoria).
 - **Sin red:** el modelo es local y las gramáticas de resaltado extra (Python, Bash, JSON, Rust, C;
   versiones fijas) vienen en `harness/assets/grammars/` (`bun run fetch-grammars` las vuelve a bajar).
 - **Seguridad al arrancar:** Bun leería `.env*` y `bunfig.toml` (que puede precargar código) de la
@@ -415,9 +431,14 @@ con algún problema lo dice y sale con 1.
   y no hay `~/.bun/bin/bun`, el `bun` de ese `bin/` está fuera de la carpeta actual y se usaría.
   Con repositorios ajenos, lanzar `chimp` desde su raíz o tener Bun en `~/.bun/bin/bun` (que va
   antes que el `PATH`), o fijar `CHIMP_BUN`.
-- **Pruebas:** `cd harness && ~/.bun/bin/bun test` (motor falso, sin modelo) y
-  `~/.bun/bin/bun run typecheck`. `bun run snapshot DIR` guarda capturas de la interfaz en texto y
-  HTML.
+- **Pruebas:** `cd harness && ~/.bun/bin/bun test` (motor falso, sin modelo; los temporales que
+  crean se borran al terminar, `CHIMP_KEEP_TEMP=1` los conserva) y `~/.bun/bin/bun run typecheck`.
+  `bash harness/test/run-real.sh` prueba el harness contra el **motor real** sin el modelo grande:
+  compila `build/asm-moe` (`make moe`), arma en un temporal dos modelos sintéticos diminutos
+  (`test/fixtures/make_synth.py`: uno con 5 tokens especiales y otro con los 26 de Qwen3) y corre
+  `test/real-engine.test.ts` y la parte de motor real de `test/engine-marked.test.ts` (protocolo
+  `--serve`, el ciclo del agente, la caché idéntica a la plantilla); falla si alguna prueba se
+  salta. `bun run snapshot DIR` guarda capturas de la interfaz en texto y HTML.
 - **Límites actuales:** sin prefill por lotes, leer cuesta lo mismo que generar; por eso los
   resultados de las herramientas se recortan (12,000 caracteres, 400 líneas por lectura) y retomar
   una sesión larga (o reiniciar el motor tras una caída) la resume en lugar de volver a leerla. Una
