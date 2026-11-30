@@ -32,9 +32,14 @@ class Serve:
         self.log = tempfile.TemporaryFile()
         self.p = subprocess.Popen([BIN, "-m", model, "--serve", *args], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=self.log)
-        m = READY_RE.match(self.line())
-        if not m:
-            raise ProtocolError(f"sin READY: {self.err()}")
+        try:
+            m = READY_RE.match(self.line())
+            if not m:
+                raise ProtocolError(f"sin READY: {self.err()}")
+        except BaseException:
+            self.p.kill()                                # no __exit__ yet: don't leave 18 GB behind
+            self.p.wait()
+            raise
         self.ctx, self.vocab, self.threads = (int(x) for x in m.groups())
 
     def __enter__(self):

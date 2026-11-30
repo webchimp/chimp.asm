@@ -39,13 +39,16 @@ def answer_within(e, secs):
         t.cancel()
 
 
-def answer_interrupting(e, secs):
+def answer_interrupting(e, secs, delay=0.0):
     """e.answer() while resending SIGINT every 25 ms (like the agent's client): a single SIGINT can
-    land before the engine has read the payload and cleared its flag, and would be lost. The engine
+    land before the engine has read the payload and cleared its flag, and would be lost. The first
+    SIGINT waits `delay` seconds (to interrupt the forward passes, not the payload read). The engine
     is killed if nothing comes within secs."""
     stop = threading.Event()
 
     def spam():
+        if stop.wait(delay):
+            return
         while not stop.wait(0.025):
             try:
                 e.sigint()
@@ -345,7 +348,7 @@ def test_sigint_during_feed_restores_the_position(servem):
         a, _ = e.gen(2)
         data = b"x" * 60000                              # 60000 tokens: minutes on one core
         e.send(b"FEED %d\n" % len(data) + data)
-        assert answer_interrupting(e, 120) == ("ERR", "INT")
+        assert answer_interrupting(e, 120, delay=1.0) == ("ERR", "INT")   # mid-forward
         assert e.info() == dict(pos=5, ctx=65536, vocab=synth.VOCAB_SIZE, threads=2, gen=1)
         b, end = e.gen(2)                                 # the logits are those of position 4
     with Serve(path, "--ctx", "64", "-t", "1") as f:
