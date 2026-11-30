@@ -1,6 +1,7 @@
 // grep: usa ripgrep si está instalado; si no, una búsqueda propia equivalente (más lenta).
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
-import { isAbsolute, join, relative, sep } from "node:path"
+import { dirname, isAbsolute, join, relative, sep } from "node:path"
+import { isProcPath, rgIgnoreProblem } from "../permissions"
 import { SKIP_DIRS } from "./fs"
 import { ToolError, type Args, type Tool, type ToolContext, type ToolOutput } from "./types"
 import { bool, displayPath, int, isBinary, isInside, resolvePath, str, userPath } from "./util"
@@ -9,6 +10,8 @@ import { realpathSync } from "node:fs"
 const MAX_COL = 300
 const MAX_FILE_BYTES = 2 * 1024 * 1024
 const MAX_FILES = 20000
+/** Tope de tiempo de rg: un FIFO anidado o un archivo enorme no deben colgar al agente (sin diálogo de por medio). */
+export const GREP_TIMEOUT_MS = 30_000
 
 /**
  * Aviso de rg 14 al buscar en un archivo binario NOMBRADO como ruta (`bin.dat: binary file matches (found "\0" byte
@@ -37,7 +40,7 @@ function trustedPath(cwd: string): string {
   const under = (d: string) => roots.some((r) => d === r || d.startsWith(r.endsWith(sep) ? r : r + sep))
   return (process.env.PATH ?? "")
     .split(":")
-    .filter((d) => d !== "" && isAbsolute(d) && !under(d))
+    .filter((d) => d !== "" && isAbsolute(d) && !under(d) && !isProcPath(d))
     .join(":")
 }
 
@@ -57,7 +60,27 @@ function clip(line: string): string {
   return line.length > MAX_COL ? line.slice(0, MAX_COL) + " …" : line
 }
 
-async function withRg(rg: string, a: Args, ctx: ToolContext, max: number): Promise<ToolOutput> {
+/**
+ * Antes de lanzar rg: la ruta dada debe ser un archivo regular o una carpeta (un FIFO cuelga a rg) y, dentro del
+ * cwd, los archivos de ignorar que rg abre solos (.ignore, .rgignore, .gitignore, .git/info/exclude, de la carpeta
+ * de búsqueda hasta cwd) deben faltar o ser regulares. Los de subcarpetas los acota el tope de tiempo.
+ */
+function checkRgTarget(given: string, ctx: ToolContext): void {
+  const abs = userPath(given || ".", ctx.cwd)
+  let st
+  try {
+    st = statSync(abs)
+  } catch (e) {
+    throw new ToolError(`cannot search ${abs}: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`)
+  }
+  if (!st.isFile() && !st.isDirectory()) throw new ToolError(`${abs} is not a regular file or directory; refusing to search`)
+  if (!isInside(abs, ctx.cwd)) return
+  const bad = rgIgnoreProblem(st.isDirectory() ? abs : dirname(abs), ctx.cwd)
+  if (bad !== null) throw new ToolError(`${bad} is not a regular file; refusing to search`)
+}
+
+export async function withRg(rg: string, a: Args, ctx: ToolContext, max: number, timeoutMs = GREP_TIMEOUT_MS): Promise<ToolOutput> {
+  checkRgTarget(str(a, "path"), ctx)
   const args = [rg, "--with-filename", "--line-number", "--no-heading", "--color", "never", "--hidden", "--max-filesize", "2M", "--glob", "!.git", "--glob", "!node_modules"]
   if (bool(a, "ignore_case")) args.push("-i")
   const g = str(a, "glob")
@@ -73,6 +96,11 @@ async function withRg(rg: string, a: Args, ctx: ToolContext, max: number): Promi
   const proc = Bun.spawn(args, { cwd: ctx.cwd, env: minimalEnv(ctx.cwd), stdout: "pipe", stderr: "pipe", stdin: "ignore" })
   const abort = () => proc.kill("SIGKILL")
   ctx.signal.addEventListener("abort", abort)
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    proc.kill("SIGKILL")
+  }, timeoutMs)
   // Se lee la salida por partes y se corta al pasar el máximo, para no acumular millones de líneas.
   const errP = new Response(proc.stderr).text()
   const lines: string[] = []
@@ -94,11 +122,17 @@ async function withRg(rg: string, a: Args, ctx: ToolContext, max: number): Promi
       }
     }
   } finally {
+    clearTimeout(timer)
     ctx.signal.removeEventListener("abort", abort)
   }
-  if (!capped && keep(pending)) lines.push(pending)
+  if (!capped && !timedOut && keep(pending)) lines.push(pending)
   if (ctx.signal.aborted) return { ok: false, output: "[interrupted by the user]" }
   const [err, code] = await Promise.all([errP, proc.exited])
+  if (timedOut) {
+    const out = format(lines, max, capped)
+    const note = `[search stopped after ${timeoutMs / 1000} s]`
+    return { ...out, output: lines.length ? `${out.output}\n${note}` : note }
+  }
   if (code === 2 && !capped && lines.length === 0) throw new ToolError(`rg: ${err.trim()}`)
   return format(lines, max, capped)
 }
@@ -283,7 +317,7 @@ export const grep: Tool = {
     if (str(a, "path")) userPath(str(a, "path"), ctx.cwd)
     if (ctx.signal.aborted) return { ok: false, output: "[interrupted by the user]" }
     const rg = Bun.which("rg", { PATH: trustedPath(ctx.cwd) })
-    return rg && !isInside(rg, ctx.cwd) ? withRg(rg, a, ctx, max) : grepFallback(a, ctx, max)
+    return rg && !isInside(rg, ctx.cwd) && !isProcPath(rg) ? withRg(rg, a, ctx, max) : grepFallback(a, ctx, max)
   },
 }
 

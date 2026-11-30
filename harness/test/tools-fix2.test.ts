@@ -3,7 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { realpathSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { normalizeGlob } from "../src/tools/fs"
-import { grepFallback } from "../src/tools/grep"
+import { grepFallback, GREP_TIMEOUT_MS, withRg } from "../src/tools/grep"
 import { isInside, physicalPath, resolvePath } from "../src/tools/util"
 import { ToolRegistry } from "../src/tools/registry"
 import type { ToolContext } from "../src/tools/types"
@@ -565,5 +565,98 @@ describe("fix round 6: grep runs rg without its config file and with a minimal e
       process.env.PATH = saved.path
     }
     expect(existsSync(marker)).toBe(false)
+  })
+})
+
+describe("fix round 7: grep never hangs on FIFOs and has a time cap", () => {
+  const mkfifo = (p: string) => {
+    const r = Bun.spawnSync(["mkfifo", p])
+    if (r.exitCode !== 0) throw new Error(`mkfifo ${p}: ${r.stderr.toString()}`)
+  }
+  /** rg falso: nunca debe llegar a lanzarse en los casos de rechazo. */
+  const fakeRg = (body: string) => {
+    const f = join(tempDir("chimp-fakerg-"), "rg")
+    writeFileSync(f, `#!/bin/sh\n${body}\n`)
+    chmodSync(f, 0o755)
+    return f
+  }
+
+  test.each([".ignore", ".rgignore", ".gitignore", ".git/info/exclude"])("%s as a FIFO in cwd or between the search dir and cwd is refused fast", async (name) => {
+    mkdirSync(join(dir, "sub"), { recursive: true })
+    mkdirSync(join(dir, name, ".."), { recursive: true })
+    mkfifo(join(dir, name))
+    const marker = join(dir, "..", `ran-${process.pid}-${Date.now()}`)
+    const rg = fakeRg(`touch ${marker}`)
+    for (const path of [undefined, "sub"]) {
+      const t = Date.now()
+      await expect(withRg(rg, path ? { pattern: "x", path } : { pattern: "x" }, ctx, 200)).rejects.toThrow(/is not a regular file; refusing to search/)
+      expect(Date.now() - t).toBeLessThan(3000)
+    }
+    expect(existsSync(marker)).toBe(false)
+  })
+
+  test("a regular .ignore is fine", async () => {
+    writeFileSync(join(dir, ".ignore"), "nothing\n")
+    writeFileSync(join(dir, "a.txt"), "x\n")
+    const r = await withRg(fakeRg(`echo a.txt:1:x`), { pattern: "x" }, ctx, 200)
+    expect(r.output).toBe("a.txt:1:x")
+  })
+
+  test("an explicit path that is a FIFO (or a link to one) is refused fast", async () => {
+    mkfifo(join(dir, "pipe"))
+    symlinkSync("pipe", join(dir, "link"))
+    for (const path of ["pipe", "link"]) {
+      const t = Date.now()
+      await expect(withRg(fakeRg("sleep 30"), { pattern: "x", path }, ctx, 200)).rejects.toThrow(/not a regular file or directory/)
+      expect(Date.now() - t).toBeLessThan(3000)
+    }
+  })
+
+  test.skipIf(!hasRg)("through the tool: FIFO .ignore and FIFO path return a ToolError result quickly", async () => {
+    writeFileSync(join(dir, "a.txt"), "needle\n")
+    mkfifo(join(dir, "pipe"))
+    const t = Date.now()
+    expect((await reg.run("grep", { pattern: "needle", path: "pipe" }, ctx)).ok).toBe(false)
+    mkfifo(join(dir, ".rgignore"))
+    const r = await reg.run("grep", { pattern: "needle" }, ctx)
+    expect(r.ok).toBe(false)
+    expect(r.output).toContain("refusing to search")
+    expect(Date.now() - t).toBeLessThan(5000)
+  })
+
+  test("the time cap kills a slow rg and returns the partial results with a notice", async () => {
+    expect(GREP_TIMEOUT_MS).toBe(30_000)
+    const rg = fakeRg(`echo a.txt:1:hit\nexec sleep 30`)
+    const t = Date.now()
+    const r = await withRg(rg, { pattern: "x" }, ctx, 200, 700)
+    expect(Date.now() - t).toBeLessThan(10000)
+    expect(r.ok).toBe(true)
+    expect(r.output).toContain("a.txt:1:hit")
+    expect(r.output).toContain("[search stopped after 0.7 s]")
+  })
+
+  test("the time cap with no output yet reports only the notice; a fast rg is not affected", async () => {
+    const slow = await withRg(fakeRg("exec sleep 30"), { pattern: "x" }, ctx, 200, 500)
+    expect(slow).toEqual({ ok: true, output: "[search stopped after 0.5 s]" })
+    const fast = await withRg(fakeRg("echo a:1:b"), { pattern: "x" }, ctx, 200, 5000)
+    expect(fast.output).toBe("a:1:b")
+  })
+
+  test("a /proc PATH entry never finds rg for the tool", async () => {
+    mkdirSync(join(dir, "bin"))
+    writeFileSync(join(dir, "bin", "rg"), `#!/bin/sh\ntouch ${join(dir, "pwned")}\n`)
+    chmodSync(join(dir, "bin", "rg"), 0o755)
+    writeFileSync(join(dir, "a.txt"), "needle\n")
+    const saved = { path: process.env.PATH, cwd: process.cwd() }
+    process.chdir(dir)
+    process.env.PATH = `/proc/self/cwd/bin:${saved.path}`
+    try {
+      const r = await reg.run("grep", { pattern: "needle" }, ctx)
+      expect(r.output).toContain("a.txt:1:needle")
+    } finally {
+      process.env.PATH = saved.path
+      process.chdir(saved.cwd)
+    }
+    expect(existsSync(join(dir, "pwned"))).toBe(false)
   })
 })

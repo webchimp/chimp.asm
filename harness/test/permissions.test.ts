@@ -1674,3 +1674,58 @@ describe("fix round 4: M-1 FIFOs that auto-allowed commands open by themselves",
     for (const c of ["date -d @0 +%F", "date -d tomorrow", "date -u +%s", "date --date=yesterday"]) expect([c, readOnlyCheck(c, d).ok]).toEqual([c, true])
   })
 })
+
+describe("fix round 7: PATH entries under /proc are untrusted", () => {
+  const plant = () => {
+    const d = tempDir()
+    makeRepo(d)
+    mkdirSync(join(d, "sub", "bin"), { recursive: true })
+    const marks = tempDir()
+    for (const n of ["ls", "cat"]) markScript(join(d, "sub", "bin", n), marks, `proc_${n}`, `echo PLANTED-${n}-RAN\n`)
+    return { d, marks }
+  }
+
+  test("/proc/self/cwd/bin is dropped from the rebuilt PATH; the planted ls is never what runs (probe5 P)", async () => {
+    const { d, marks } = plant()
+    const saved = process.env.PATH!
+    await withEnv({ PATH: `/proc/self/cwd/bin:${saved}` }, async () => {
+      const p = new PermissionPolicy(none, d)
+      for (const command of ["ls", "cat f"]) {
+        const dec = await p.decide(T("bash"), { command, cwd: "sub" })
+        if (dec.kind === "allow") {
+          const path = runOptionsFor(dec).env?.PATH ?? ""
+          expect(path.split(":").some((e) => e.startsWith("/proc"))).toBe(false)
+          const r = await reg.run("bash", { command, cwd: "sub" }, ctxFor(d), runOptionsFor(dec))
+          expect(r.output).not.toContain("PLANTED")
+        } else {
+          expect(dec.kind).toBe("ask")
+        }
+      }
+    })
+    expect(readdirSync(marks)).toEqual([])
+  })
+
+  test("autoAllowPath/autoAllowEnv drop /proc entries (also with .. and trailing slashes); a PATH of only /proc entries asks", async () => {
+    const { d } = plant()
+    await withEnv({ PATH: "/proc/self/cwd/bin:/proc/self/root/usr/bin:/usr/bin/../../proc/self/cwd/bin/:/usr/bin:/bin" }, () => {
+      expect(autoAllowPath(d)).toBe("/usr/bin:/bin")
+    })
+    await withEnv({ PATH: "/proc/self/cwd/bin:/proc/1/cwd/bin" }, async () => {
+      expect(autoAllowPath(d)).toBeNull()
+      expect((await new PermissionPolicy(none, d).decide(T("bash"), { command: "ls", cwd: "sub" })).kind).toBe("ask")
+    })
+  })
+
+  test("trustedProgram never trusts a program found under /proc", async () => {
+    const { d } = plant()
+    await withEnv({ PATH: `/proc/self/cwd/bin:${process.env.PATH}` }, () => {
+      const prev = process.cwd()
+      process.chdir(join(d, "sub"))
+      try {
+        expect(trustedProgram("ls", d)).toBeNull()
+      } finally {
+        process.chdir(prev)
+      }
+    })
+  })
+})

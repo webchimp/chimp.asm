@@ -596,12 +596,22 @@ function outsideCwd(p: string, cwd: string): boolean {
 }
 
 /**
+ * ¿`p` está bajo /proc? `/proc/self/cwd/bin` (o /proc/<pid>/cwd, /proc/self/root…) se resuelve distinto en cada
+ * proceso: para nosotros es una ruta fuera de cwd, para el proceso hijo es su propio cwd (donde está el repositorio).
+ * Nunca es confiable.
+ */
+export function isProcPath(p: string): boolean {
+  const a = resolve(p)
+  return a === "/proc" || a.startsWith("/proc/")
+}
+
+/**
  * ¿La entrada de PATH `p` queda, por su TEXTO, fuera de `roots`? Sin `..`, y comparando sin distinguir mayúsculas
  * (drvfs en /mnt/x no las distingue; en otro sistema solo puede quitar de más). Sin llamadas al sistema: con el
  * PATH de WSL (más de 100 entradas en /mnt/c) un stat por entrada costaba ~1,5 s por decisión.
  */
 function pathEntryOutside(p: string, roots: string[]): boolean {
-  if (!p.startsWith("/") || p.split("/").includes("..")) return false
+  if (!p.startsWith("/") || p.split("/").includes("..") || isProcPath(p)) return false
   const a = resolve(p).toLowerCase()
   return roots.every((r) => {
     const c = resolve(r).toLowerCase().replace(/\/+$/, "")
@@ -694,7 +704,7 @@ export function trustedProgram(prog: string, cwd: string, extra?: GitEnv): strin
   if (bashEnv && !bashEnv.startsWith("/")) return null
   if (BASH_BUILTINS.has(prog)) return prog
   const found = lookPath(prog, entries)
-  if (!found) return null
+  if (!found || isProcPath(found)) return null
   try {
     if (isInside(realpathSync(found), cwd)) return null
   } catch {
@@ -1017,24 +1027,29 @@ const RG_IGNORE_FILES = [".ignore", ".rgignore", ".gitignore", join(".git", "inf
  * `dir` hasta cwd, cada uno debe faltar o ser un archivo regular (un FIFO lo cuelga; un enlace a /dev/zero lo
  * hace leer sin fin). Los de subcarpetas no se revisan: el tope de tiempo (AUTO_ALLOW_TIMEOUT_MS) los acota.
  */
-function rgIgnoreFilesRegular(dir: string, cwd: string): boolean {
+export function rgIgnoreFilesRegular(dir: string, cwd: string): boolean {
+  return rgIgnoreProblem(dir, cwd) === null
+}
+
+/** Como rgIgnoreFilesRegular, pero devuelve la ruta del archivo de ignorar que no es regular (o `dir` si no se resuelve); null si todo bien. */
+export function rgIgnoreProblem(dir: string, cwd: string): string | null {
   let x: string
   let c: string
   try {
     x = realpathSync(dir)
     c = realpathSync(cwd)
   } catch {
-    return false
+    return dir
   }
-  if (!within(x, c)) return false
+  if (!within(x, c)) return dir
   for (;;) {
     for (const n of RG_IGNORE_FILES) {
       const st = lst(join(x, n))
-      if (st && !st.isFile()) return false
+      if (st && !st.isFile()) return join(x, n)
     }
-    if (x === c) return true
+    if (x === c) return null
     const up = dirname(x)
-    if (up === x) return false
+    if (up === x) return dir
     x = up
   }
 }
