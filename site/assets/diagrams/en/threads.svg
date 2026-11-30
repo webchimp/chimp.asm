@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 340" role="img" aria-labelledby="threads-title threads-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 388" role="img" aria-labelledby="threads-title threads-desc">
   <title id="threads-title">Splitting the QKV job across 8 threads</title>
   <desc id="threads-desc">A bar of 5,120 rows, the QKV job of one layer, split into three segments of proportional width: Wq with 4,096 rows (0 to 4,096), Wk with 512 (4,096 to 4,608) and Wv with 512 (4,608 to 5,120). Below it, eight slices of 640 rows, one per thread, with the bounds 0, 640, 1,280, 1,920, 2,560, 3,200, 3,840, 4,480 and 5,120, given by the formula [ceil(tid·T/N), ceil((tid+1)·T/N)) with T = 5,120 and N = 8. Threads 0 to 5 fall inside Wq. Thread 6, rows 3,840 to 4,480, crosses from Wq into Wk: it computes rows 3,840 to 4,096 of Wq and rows 0 to 384 of Wk. Thread 7, rows 4,480 to 5,120, crosses from Wk into Wv. A slice that spans segments calls matmul_kq_range once per segment, with each segment's type. Thread 0 is the caller of pool_run.</desc>
   <style>
@@ -15,49 +15,54 @@
     .dg-amb { fill: #e0af68; }
     .dg-pur { fill: #bb9af7; }
     .dg-line { stroke: #a1a1a1; stroke-width: 1.5; fill: none; }
+    .dg-hi { fill: #fafafa; font-weight: 600; }
   </style>
-  <text class="dg-m" x="40" y="26">QKV job of one layer: T = 5,120 rows, N = 8 threads</text>
+  <text class="dg-m" x="40" y="24">QKV job of one layer: T = 5,120 rows, N = 8 threads</text>
   <text class="dg-n" x="40" y="56" text-anchor="middle">0</text>
-  <text class="dg-n dg-ok" x="744" y="56" text-anchor="middle">4,096</text>
-  <text class="dg-n dg-amb" x="832" y="56" text-anchor="middle">4,608</text>
-  <text class="dg-n" x="920" y="56" text-anchor="middle">5,120</text>
-  <rect class="dg-acc-box" x="40" y="64" width="704" height="44" rx="4"/>
-  <rect class="dg-ok-box" x="744" y="64" width="88" height="44" rx="4"/>
-  <rect class="dg-amb-box" x="832" y="64" width="88" height="44" rx="4"/>
-  <text class="dg-m dg-acc" x="392" y="91" text-anchor="middle">Wq · 4,096 rows</text>
-  <text class="dg-m dg-ok" x="788" y="91" text-anchor="middle">Wk · 512</text>
-  <text class="dg-m dg-amb" x="876" y="91" text-anchor="middle">Wv · 512</text>
-  <path class="dg-line" d="M43 120 V130 H147 V120"/>
-  <path class="dg-line" d="M153 120 V130 H257 V120"/>
-  <path class="dg-line" d="M263 120 V130 H367 V120"/>
-  <path class="dg-line" d="M373 120 V130 H477 V120"/>
-  <path class="dg-line" d="M483 120 V130 H587 V120"/>
-  <path class="dg-line" d="M593 120 V130 H697 V120"/>
-  <path d="M703 120 V130 H744" fill="none" stroke="#7aa2f7" stroke-width="2"/>
-  <path d="M744 130 H807 V120" fill="none" stroke="#9ece6a" stroke-width="2"/>
-  <path d="M813 120 V130 H832" fill="none" stroke="#9ece6a" stroke-width="2"/>
-  <path d="M832 130 H917 V120" fill="none" stroke="#e0af68" stroke-width="2"/>
-  <text class="dg-n" x="40" y="150" text-anchor="middle">0</text>
-  <text class="dg-n" x="150" y="150" text-anchor="middle">640</text>
-  <text class="dg-n" x="260" y="150" text-anchor="middle">1,280</text>
-  <text class="dg-n" x="370" y="150" text-anchor="middle">1,920</text>
-  <text class="dg-n" x="480" y="150" text-anchor="middle">2,560</text>
-  <text class="dg-n" x="590" y="150" text-anchor="middle">3,200</text>
-  <text class="dg-n" x="700" y="150" text-anchor="middle">3,840</text>
-  <text class="dg-n" x="810" y="150" text-anchor="middle">4,480</text>
-  <text class="dg-n" x="920" y="150" text-anchor="middle">5,120</text>
-  <text class="dg-m" x="95" y="172" text-anchor="middle">thread 0</text>
-  <text class="dg-m" x="205" y="172" text-anchor="middle">thread 1</text>
-  <text class="dg-m" x="315" y="172" text-anchor="middle">thread 2</text>
-  <text class="dg-m" x="425" y="172" text-anchor="middle">thread 3</text>
-  <text class="dg-m" x="535" y="172" text-anchor="middle">thread 4</text>
-  <text class="dg-m" x="645" y="172" text-anchor="middle">thread 5</text>
-  <text class="dg-t" x="755" y="174" text-anchor="middle">thread 6</text>
-  <text class="dg-t" x="865" y="174" text-anchor="middle">thread 7</text>
-  <rect class="dg-box" x="40" y="196" width="880" height="130" rx="10"/>
-  <text class="dg-m" x="60" y="222">thread tid of N: rows [ceil(tid·T/N), ceil((tid+1)·T/N)); thread 0 is the caller of pool_run</text>
-  <text class="dg-m" x="60" y="246">T = 5,120 and N = 8: 640 rows per thread</text>
-  <text class="dg-m" x="60" y="270">thread 6: [3,840, 4,480) = <tspan class="dg-acc">Wq [3,840, 4,096)</tspan> + <tspan class="dg-ok">Wk [0, 384)</tspan></text>
-  <text class="dg-m" x="60" y="292">thread 7: [4,480, 5,120) = <tspan class="dg-ok">Wk [384, 512)</tspan> + <tspan class="dg-amb">Wv [0, 512)</tspan></text>
-  <text class="dg-m" x="60" y="314">a slice that spans segments calls matmul_kq_range once per segment, with its type</text>
+  <text class="dg-n dg-ok" x="488" y="56" text-anchor="middle">4,096</text>
+  <text class="dg-n dg-amb" x="544" y="56" text-anchor="middle">4,608</text>
+  <text class="dg-n" x="600" y="56" text-anchor="middle">5,120</text>
+  <rect class="dg-acc-box" x="40" y="64" width="448" height="48" rx="4"/>
+  <rect class="dg-ok-box" x="488" y="64" width="56" height="48" rx="4"/>
+  <rect class="dg-amb-box" x="544" y="64" width="56" height="48" rx="4"/>
+  <text class="dg-m dg-acc" x="264" y="93" text-anchor="middle">Wq · 4,096 rows</text>
+  <text class="dg-m dg-ok" x="516" y="84" text-anchor="middle">Wk</text>
+  <text class="dg-n dg-ok" x="516" y="102" text-anchor="middle">512</text>
+  <text class="dg-m dg-amb" x="572" y="84" text-anchor="middle">Wv</text>
+  <text class="dg-n dg-amb" x="572" y="102" text-anchor="middle">512</text>
+  <path class="dg-line" d="M43 124 V134 H107 V124"/>
+  <path class="dg-line" d="M113 124 V134 H177 V124"/>
+  <path class="dg-line" d="M183 124 V134 H247 V124"/>
+  <path class="dg-line" d="M253 124 V134 H317 V124"/>
+  <path class="dg-line" d="M323 124 V134 H387 V124"/>
+  <path class="dg-line" d="M393 124 V134 H457 V124"/>
+  <path d="M463 124 V134 H488" fill="none" stroke="#7aa2f7" stroke-width="2"/>
+  <path d="M488 134 H527 V124" fill="none" stroke="#9ece6a" stroke-width="2"/>
+  <path d="M533 124 V134 H544" fill="none" stroke="#9ece6a" stroke-width="2"/>
+  <path d="M544 134 H597 V124" fill="none" stroke="#e0af68" stroke-width="2"/>
+  <text class="dg-n" x="40" y="154" text-anchor="middle">0</text>
+  <text class="dg-n" x="110" y="154" text-anchor="middle">640</text>
+  <text class="dg-n" x="180" y="154" text-anchor="middle">1,280</text>
+  <text class="dg-n" x="250" y="154" text-anchor="middle">1,920</text>
+  <text class="dg-n" x="320" y="154" text-anchor="middle">2,560</text>
+  <text class="dg-n" x="390" y="154" text-anchor="middle">3,200</text>
+  <text class="dg-n" x="460" y="154" text-anchor="middle">3,840</text>
+  <text class="dg-n" x="530" y="154" text-anchor="middle">4,480</text>
+  <text class="dg-n" x="600" y="154" text-anchor="middle">5,120</text>
+  <text class="dg-n" x="75" y="176" text-anchor="middle">thread 0</text>
+  <text class="dg-n" x="145" y="176" text-anchor="middle">thread 1</text>
+  <text class="dg-n" x="215" y="176" text-anchor="middle">thread 2</text>
+  <text class="dg-n" x="285" y="176" text-anchor="middle">thread 3</text>
+  <text class="dg-n" x="355" y="176" text-anchor="middle">thread 4</text>
+  <text class="dg-n" x="425" y="176" text-anchor="middle">thread 5</text>
+  <text class="dg-n dg-hi" x="495" y="176" text-anchor="middle">thread 6</text>
+  <text class="dg-n dg-hi" x="565" y="176" text-anchor="middle">thread 7</text>
+  <rect class="dg-box" x="20" y="194" width="600" height="174" rx="10"/>
+  <text class="dg-m" x="40" y="220">thread tid of N: rows [ceil(tid·T/N), ceil((tid+1)·T/N))</text>
+  <text class="dg-m" x="40" y="242">thread 0 is the caller of pool_run</text>
+  <text class="dg-m" x="40" y="264">T = 5,120 and N = 8: 640 rows per thread</text>
+  <text class="dg-m" x="40" y="286">thread 6: [3,840, 4,480) = <tspan class="dg-acc">Wq [3,840, 4,096)</tspan> + <tspan class="dg-ok">Wk [0, 384)</tspan></text>
+  <text class="dg-m" x="40" y="308">thread 7: [4,480, 5,120) = <tspan class="dg-ok">Wk [384, 512)</tspan> + <tspan class="dg-amb">Wv [0, 512)</tspan></text>
+  <text class="dg-m" x="40" y="330">a slice that spans segments calls matmul_kq_range</text>
+  <text class="dg-m" x="40" y="352">once per segment, with its type</text>
 </svg>

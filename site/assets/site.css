@@ -372,6 +372,8 @@ h2:hover .anchor, h3:hover .anchor, .anchor:focus { opacity: 1; }
 .diagram { margin: 0 0 1.75rem; }
 .diagram-scroll { overflow-x: auto; padding: 1.25rem; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); }
 .diagram-scroll svg { display: block; width: 100%; min-width: 60rem; height: auto; margin: 0 auto; }
+.prose .diagram-scroll { padding: .75rem; }
+.prose .diagram-scroll svg { width: 40rem; min-width: 40rem; }
 .diagram figcaption { margin-top: .625rem; font-size: .875rem; color: var(--muted); }
 
 /* ---------- search ---------- */

@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" role="img" aria-labelledby="forward-title forward-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 788" role="img" aria-labelledby="forward-title forward-desc">
   <title id="forward-title">Una capa del forward de chimp.asm</title>
-  <desc id="forward-desc">El vector x entra desde el embedding del token. Bloque de atención: RMSNorm con attn_norm, cuantización Q8_K, trabajo QKV de 5,120 filas, QK-Norm y RoPE por cabeza, guardado de k y v en la caché KV, trabajo de atención de 32 cabezas, Q8_K de la salida, trabajo Wo de 2,048 filas y suma a x. Bloque MoE: RMSNorm con ffn_norm, enrutador F32 de 128 expertos, top-8, Q8_K, trabajo gate + up de 12,288 filas, SiLU(g) por u y Q8_K de h, trabajo down de 16,384 filas y suma ponderada x += Σ wᵢ·yᵢ. El ciclo se repite en las 48 capas. Las cajas azules son trabajos del pool (pool_run) repartidos entre los hilos; las demás corren en el hilo principal. Después de la capa 48, RMSNorm, Q8_K y la matriz output (Q6_K, 151,936 filas) dan los logits.</desc>
+  <desc id="forward-desc">Una capa, dibujada en dos columnas. El vector x entra desde el embedding del token. Bloque de atención (columna izquierda): RMSNorm con attn_norm, cuantización Q8_K, trabajo QKV de 5,120 filas, QK-Norm y RoPE por cabeza, guardado de k y v en la caché KV, trabajo de atención de 32 cabezas, Q8_K de la salida, trabajo Wo de 2,048 filas y suma a x. Bloque MoE (columna derecha): RMSNorm con ffn_norm, enrutador F32 de 128 expertos, top-8, Q8_K, trabajo gate + up de 12,288 filas, SiLU(g) por u y Q8_K de h, trabajo down de 16,384 filas y suma ponderada x += Σ wᵢ·yᵢ. El ciclo se repite en las 48 capas. Las cajas azules son trabajos del pool (pool_run) repartidos entre los hilos; las demás corren en el hilo principal. Después de la capa 48, RMSNorm, Q8_K y la matriz output (Q6_K, 151,936 filas) dan los logits.</desc>
   <style>
     .dg-box { fill: #0a0a0a; stroke: #6b6b6b; stroke-width: 1; }
     .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
@@ -21,82 +21,83 @@
       <path d="M0 0 L10 5 L0 10 z" fill="#a1a1a1"/>
     </marker>
   </defs>
-  <text class="dg-m" x="80" y="24">x = token_embd[token] · Q4_K → f32</text>
-  <line class="dg-line" x1="150" y1="31" x2="150" y2="47" marker-end="url(#forward-arrow)"/>
-  <rect class="dg-box" x="80" y="50" width="140" height="64" rx="10"/>
-  <text class="dg-t" x="150" y="78" text-anchor="middle">RMSNorm</text>
-  <text class="dg-m" x="150" y="100" text-anchor="middle">attn_norm</text>
-  <rect class="dg-box" x="260" y="50" width="140" height="64" rx="10"/>
-  <text class="dg-t" x="330" y="78" text-anchor="middle">Q8_K</text>
-  <text class="dg-m" x="330" y="100" text-anchor="middle">xb → xq</text>
-  <rect class="dg-acc-box" x="440" y="50" width="140" height="64" rx="10"/>
-  <text class="dg-t" x="510" y="78" text-anchor="middle">QKV</text>
-  <text class="dg-m dg-acc" x="510" y="100" text-anchor="middle">5,120 filas</text>
-  <rect class="dg-box" x="620" y="50" width="140" height="64" rx="10"/>
-  <text class="dg-t" x="690" y="78" text-anchor="middle">QK-Norm + RoPE</text>
-  <text class="dg-m" x="690" y="100" text-anchor="middle">por cabeza</text>
-  <rect class="dg-pur-box" x="800" y="50" width="140" height="64" rx="10"/>
-  <text class="dg-t" x="870" y="78" text-anchor="middle">caché KV</text>
-  <text class="dg-m dg-pur" x="870" y="100" text-anchor="middle">kv_store</text>
-  <line class="dg-line" x1="222" y1="82" x2="256" y2="82" marker-end="url(#forward-arrow)"/>
-  <line class="dg-line" x1="402" y1="82" x2="436" y2="82" marker-end="url(#forward-arrow)"/>
-  <line class="dg-line" x1="582" y1="82" x2="616" y2="82" marker-end="url(#forward-arrow)"/>
-  <line class="dg-line" x1="762" y1="82" x2="796" y2="82" marker-end="url(#forward-arrow)"/>
-  <line class="dg-line" x1="870" y1="116" x2="870" y2="150" marker-end="url(#forward-arrow)"/>
-  <text class="dg-m" x="150" y="190" text-anchor="middle">bloque de atención</text>
-  <rect class="dg-acc-box" x="800" y="154" width="140" height="64" rx="10"/>
-  <text class="dg-t" x="870" y="182" text-anchor="middle">Atención</text>
-  <text class="dg-m dg-acc" x="870" y="204" text-anchor="middle">32 cabezas</text>
-  <rect class="dg-box" x="620" y="154" width="140" height="64" rx="10"/>
-  <text class="dg-t" x="690" y="182" text-anchor="middle">Q8_K</text>
-  <text class="dg-m" x="690" y="204" text-anchor="middle">att → attq</text>
-  <rect class="dg-acc-box" x="440" y="154" width="140" height="64" rx="10"/>
-  <text class="dg-t" x="510" y="182" text-anchor="middle">Wo</text>
-  <text class="dg-m dg-acc" x="510" y="204" text-anchor="middle">2,048 filas</text>
-  <rect class="dg-box" x="260" y="154" width="140" height="64" rx="10"/>
-  <text class="dg-t" x="330" y="182" text-anchor="middle">x +=</text>
-  <text class="dg-m" x="330" y="204" text-anchor="middle">Wo · attq</text>
-  <line class="dg-line" x1="798" y1="186" x2="764" y2="186" marker-end="url(#forward-arrow)"/>
-  <line class="dg-line" x1="618" y1="186" x2="584" y2="186" marker-end="url(#forward-arrow)"/>
-  <line class="dg-line" x1="438" y1="186" x2="404" y2="186" marker-end="url(#forward-arrow)"/>
-  <line class="dg-line" x1="330" y1="220" x2="330" y2="274" marker-end="url(#forward-arrow)"/>
-  <text class="dg-m" x="150" y="314" text-anchor="middle">bloque MoE</text>
-  <rect class="dg-box" x="260" y="278" width="140" height="64" rx="10"/>
-  <text class="dg-t" x="330" y="306" text-anchor="middle">RMSNorm</text>
-  <text class="dg-m" x="330" y="328" text-anchor="middle">ffn_norm</text>
-  <rect class="dg-box" x="440" y="278" width="140" height="64" rx="10"/>
-  <text class="dg-t" x="510" y="306" text-anchor="middle">Enrutador</text>
-  <text class="dg-m" x="510" y="328" text-anchor="middle">F32 · 128</text>
-  <rect class="dg-amb-box" x="620" y="278" width="140" height="64" rx="10"/>
-  <text class="dg-t" x="690" y="306" text-anchor="middle">top-8</text>
-  <text class="dg-m dg-amb" x="690" y="328" text-anchor="middle">router_topk</text>
-  <rect class="dg-box" x="800" y="278" width="140" height="64" rx="10"/>
-  <text class="dg-t" x="870" y="306" text-anchor="middle">Q8_K</text>
-  <text class="dg-m" x="870" y="328" text-anchor="middle">xb → xq</text>
-  <line class="dg-line" x1="402" y1="310" x2="436" y2="310" marker-end="url(#forward-arrow)"/>
-  <line class="dg-line" x1="582" y1="310" x2="616" y2="310" marker-end="url(#forward-arrow)"/>
-  <line class="dg-line" x1="762" y1="310" x2="796" y2="310" marker-end="url(#forward-arrow)"/>
-  <line class="dg-line" x1="870" y1="344" x2="870" y2="378" marker-end="url(#forward-arrow)"/>
-  <rect class="dg-acc-box" x="800" y="382" width="140" height="64" rx="10"/>
-  <text class="dg-t" x="870" y="410" text-anchor="middle">gate + up</text>
-  <text class="dg-m dg-acc" x="870" y="432" text-anchor="middle">12,288 filas</text>
-  <rect class="dg-box" x="620" y="382" width="140" height="64" rx="10"/>
-  <text class="dg-t" x="690" y="410" text-anchor="middle">SiLU(g) ⊙ u</text>
-  <text class="dg-m" x="690" y="432" text-anchor="middle">+ Q8_K de h</text>
-  <rect class="dg-acc-box" x="440" y="382" width="140" height="64" rx="10"/>
-  <text class="dg-t" x="510" y="410" text-anchor="middle">down</text>
-  <text class="dg-m dg-acc" x="510" y="432" text-anchor="middle">16,384 filas</text>
-  <rect class="dg-ok-box" x="260" y="382" width="140" height="64" rx="10"/>
-  <text class="dg-t" x="330" y="410" text-anchor="middle">x += Σ wᵢ·yᵢ</text>
-  <text class="dg-m dg-ok" x="330" y="432" text-anchor="middle">saxpy_f32_avx2</text>
-  <line class="dg-line" x1="798" y1="414" x2="764" y2="414" marker-end="url(#forward-arrow)"/>
-  <line class="dg-line" x1="618" y1="414" x2="584" y2="414" marker-end="url(#forward-arrow)"/>
-  <line class="dg-line" x1="438" y1="414" x2="404" y2="414" marker-end="url(#forward-arrow)"/>
-  <path class="dg-line" d="M258 414 H40 V82 H76" marker-end="url(#forward-arrow)"/>
-  <text class="dg-m dg-amb" x="150" y="404" text-anchor="middle">× 48 capas</text>
-  <rect class="dg-acc-box" x="80" y="472" width="16" height="16" rx="4"/>
-  <text class="dg-m" x="106" y="485">trabajo del pool (pool_run), repartido entre hilos</text>
-  <rect class="dg-box" x="560" y="472" width="16" height="16" rx="4"/>
-  <text class="dg-m" x="586" y="485">otras cajas: hilo principal</text>
-  <text class="dg-m" x="80" y="522">tras la capa 48: RMSNorm → Q8_K → output (Q6_K, 151,936 filas, pool_run) → logits</text>
+  <text class="dg-m" x="24" y="20">bloque de atención</text>
+  <text class="dg-m" x="344" y="20">bloque MoE</text>
+  <text class="dg-m" x="24" y="44">x = token_embd[token] · Q4_K → f32</text>
+  <line class="dg-line" x1="164" y1="50" x2="164" y2="69" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-box" x="24" y="72" width="280" height="44" rx="10"/>
+  <text class="dg-t" x="40" y="100">RMSNorm</text>
+  <text class="dg-m" x="288" y="99" text-anchor="end">attn_norm</text>
+  <line class="dg-line" x1="164" y1="118" x2="164" y2="133" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-box" x="24" y="136" width="280" height="44" rx="10"/>
+  <text class="dg-t" x="40" y="164">Q8_K</text>
+  <text class="dg-m" x="288" y="163" text-anchor="end">xb → xq</text>
+  <line class="dg-line" x1="164" y1="182" x2="164" y2="197" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-acc-box" x="24" y="200" width="280" height="44" rx="10"/>
+  <text class="dg-t" x="40" y="228">QKV</text>
+  <text class="dg-m dg-acc" x="288" y="227" text-anchor="end">5,120 filas</text>
+  <line class="dg-line" x1="164" y1="246" x2="164" y2="261" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-box" x="24" y="264" width="280" height="44" rx="10"/>
+  <text class="dg-t" x="40" y="292">QK-Norm + RoPE</text>
+  <text class="dg-m" x="288" y="291" text-anchor="end">por cabeza</text>
+  <line class="dg-line" x1="164" y1="310" x2="164" y2="325" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-pur-box" x="24" y="328" width="280" height="44" rx="10"/>
+  <text class="dg-t" x="40" y="356">caché KV</text>
+  <text class="dg-m dg-pur" x="288" y="355" text-anchor="end">kv_store</text>
+  <line class="dg-line" x1="164" y1="374" x2="164" y2="389" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-acc-box" x="24" y="392" width="280" height="44" rx="10"/>
+  <text class="dg-t" x="40" y="420">Atención</text>
+  <text class="dg-m dg-acc" x="288" y="419" text-anchor="end">32 cabezas</text>
+  <line class="dg-line" x1="164" y1="438" x2="164" y2="453" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-box" x="24" y="456" width="280" height="44" rx="10"/>
+  <text class="dg-t" x="40" y="484">Q8_K</text>
+  <text class="dg-m" x="288" y="483" text-anchor="end">att → attq</text>
+  <line class="dg-line" x1="164" y1="502" x2="164" y2="517" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-acc-box" x="24" y="520" width="280" height="44" rx="10"/>
+  <text class="dg-t" x="40" y="548">Wo</text>
+  <text class="dg-m dg-acc" x="288" y="547" text-anchor="end">2,048 filas</text>
+  <line class="dg-line" x1="164" y1="566" x2="164" y2="581" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-box" x="24" y="584" width="280" height="44" rx="10"/>
+  <text class="dg-t" x="40" y="612">x +=</text>
+  <text class="dg-m" x="288" y="611" text-anchor="end">Wo · attq</text>
+  <rect class="dg-box" x="344" y="72" width="280" height="44" rx="10"/>
+  <text class="dg-t" x="360" y="100">RMSNorm</text>
+  <text class="dg-m" x="608" y="99" text-anchor="end">ffn_norm</text>
+  <line class="dg-line" x1="484" y1="118" x2="484" y2="133" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-box" x="344" y="136" width="280" height="44" rx="10"/>
+  <text class="dg-t" x="360" y="164">Enrutador</text>
+  <text class="dg-m" x="608" y="163" text-anchor="end">F32 · 128</text>
+  <line class="dg-line" x1="484" y1="182" x2="484" y2="197" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-amb-box" x="344" y="200" width="280" height="44" rx="10"/>
+  <text class="dg-t" x="360" y="228">top-8</text>
+  <text class="dg-m dg-amb" x="608" y="227" text-anchor="end">router_topk</text>
+  <line class="dg-line" x1="484" y1="246" x2="484" y2="261" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-box" x="344" y="264" width="280" height="44" rx="10"/>
+  <text class="dg-t" x="360" y="292">Q8_K</text>
+  <text class="dg-m" x="608" y="291" text-anchor="end">xb → xq</text>
+  <line class="dg-line" x1="484" y1="310" x2="484" y2="325" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-acc-box" x="344" y="328" width="280" height="44" rx="10"/>
+  <text class="dg-t" x="360" y="356">gate + up</text>
+  <text class="dg-m dg-acc" x="608" y="355" text-anchor="end">12,288 filas</text>
+  <line class="dg-line" x1="484" y1="374" x2="484" y2="389" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-box" x="344" y="392" width="280" height="44" rx="10"/>
+  <text class="dg-t" x="360" y="420">SiLU(g) ⊙ u</text>
+  <text class="dg-m" x="608" y="419" text-anchor="end">+ Q8_K de h</text>
+  <line class="dg-line" x1="484" y1="438" x2="484" y2="453" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-acc-box" x="344" y="456" width="280" height="44" rx="10"/>
+  <text class="dg-t" x="360" y="484">down</text>
+  <text class="dg-m dg-acc" x="608" y="483" text-anchor="end">16,384 filas</text>
+  <line class="dg-line" x1="484" y1="502" x2="484" y2="517" marker-end="url(#forward-arrow)"/>
+  <rect class="dg-ok-box" x="344" y="520" width="280" height="44" rx="10"/>
+  <text class="dg-t" x="360" y="548">x += Σ wᵢ·yᵢ</text>
+  <text class="dg-m dg-ok" x="608" y="547" text-anchor="end">saxpy_f32_avx2</text>
+  <path class="dg-line" d="M306 606 H324 V94 H341" marker-end="url(#forward-arrow)"/>
+  <path class="dg-line" d="M484 566 V648 H10 V94 H21" marker-end="url(#forward-arrow)"/>
+  <text class="dg-m dg-amb" x="164" y="668" text-anchor="middle">× 48 capas</text>
+  <rect class="dg-acc-box" x="24" y="684" width="16" height="16" rx="4"/>
+  <text class="dg-m" x="50" y="697">trabajo del pool (pool_run), repartido entre hilos</text>
+  <rect class="dg-box" x="24" y="708" width="16" height="16" rx="4"/>
+  <text class="dg-m" x="50" y="721">otras cajas: hilo principal</text>
+  <text class="dg-m" x="24" y="752">tras la capa 48: RMSNorm → Q8_K → output</text>
+  <text class="dg-m" x="24" y="772">(Q6_K, 151,936 filas, pool_run) → logits</text>
 </svg>

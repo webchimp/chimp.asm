@@ -102,7 +102,7 @@
       <p>Los tres formatos agrupan los valores en bloques de 256 (<code>QK_K</code>). Los pesos están en Q4_K y Q6_K, copiados sin cambios del GGUF; las activaciones se cuantizan a Q8_K justo antes de cada multiplicación. Todas las dimensiones K del modelo (2048, 4096 y 768) son múltiplos de 256, así que una fila siempre es un número entero de bloques.</p>
       <figure class="diagram">
         <div class="diagram-scroll">
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" role="img" aria-labelledby="kquant-blocks-title kquant-blocks-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 488" role="img" aria-labelledby="kquant-blocks-title kquant-blocks-desc">
   <title id="kquant-blocks-title">Bloques de 256 pesos: Q4_K, Q6_K y Q8_K</title>
   <desc id="kquant-blocks-desc">Tres barras con ancho proporcional a los bytes de un bloque de 256 valores. Q4_K, de pesos, ocupa 144 B: d en f16 (2 B), dmin en f16 (2 B), scales[12] (12 B, 8 escalas y 8 mínimos de 6 bits empacados) y qs[128] (128 B, 256 nibbles de 4 bits). Q6_K, de pesos, ocupa 210 B: ql[128] con los 4 bits bajos, qh[64] con los 2 bits altos, scales[16] en int8 y d en f16. Q8_K, de activaciones, ocupa 292 B: d en f32 (4 B), qs[256] en int8 y bsums[16] en int16 (32 B), la suma de cada 16 qs.</desc>
   <style>
@@ -121,39 +121,43 @@
     .dg-line { stroke: #a1a1a1; stroke-width: 1.5; fill: none; }
   </style>
   <text class="dg-t" x="40" y="30">Q4_K · 144 B <tspan class="dg-m">pesos</tspan></text>
-  <rect x="40" y="44" width="5.5" height="40" fill="#e0af68"/>
-  <rect x="46.5" y="44" width="5.5" height="40" fill="#e0af68"/>
-  <rect x="52" y="44" width="36" height="40" fill="#bb9af7"/>
-  <rect class="dg-box" x="88" y="44" width="384" height="40" rx="4"/>
-  <text class="dg-m" x="280" y="69" text-anchor="middle">qs[128] · 256 nibbles de 4 bits</text>
-  <path class="dg-line" d="M70 86 V100 H104"/>
-  <text class="dg-m dg-pur" x="108" y="104">scales[12] · 8 escalas + 8 mínimos de 6 bits</text>
-  <path class="dg-line" d="M49 86 V118 H104"/>
-  <text class="dg-m dg-amb" x="108" y="122">dmin · f16</text>
-  <path class="dg-line" d="M43 86 V136 H104"/>
-  <text class="dg-m dg-amb" x="108" y="140">d · f16</text>
-  <text class="dg-t" x="40" y="180">Q6_K · 210 B <tspan class="dg-m">pesos</tspan></text>
-  <rect class="dg-box" x="40" y="192" width="384" height="40" rx="4"/>
-  <text class="dg-m" x="232" y="217" text-anchor="middle">ql[128] · 4 bits bajos</text>
-  <rect class="dg-box" x="424" y="192" width="192" height="40" rx="4"/>
-  <text class="dg-m" x="520" y="217" text-anchor="middle">qh[64] · 2 bits altos</text>
-  <rect x="616" y="192" width="48" height="40" fill="#bb9af7"/>
-  <rect x="664" y="192" width="6" height="40" fill="#e0af68"/>
-  <path class="dg-line" d="M640 190 V180 H686"/>
-  <text class="dg-m dg-pur" x="690" y="184">scales[16] · int8</text>
-  <path class="dg-line" d="M667 234 V244 H686"/>
-  <text class="dg-m dg-amb" x="690" y="248">d · f16</text>
-  <text class="dg-t" x="40" y="290">Q8_K · 292 B <tspan class="dg-m">activaciones</tspan></text>
-  <rect x="40" y="302" width="12" height="40" fill="#e0af68"/>
-  <rect class="dg-box" x="52" y="302" width="768" height="40" rx="4"/>
-  <text class="dg-m" x="436" y="327" text-anchor="middle">qs[256] · int8</text>
-  <rect class="dg-ok-box" x="820" y="302" width="96" height="40" rx="4"/>
-  <text class="dg-n dg-ok" x="868" y="319" text-anchor="middle">bsums[16]</text>
-  <text class="dg-n dg-ok" x="868" y="335" text-anchor="middle">int16</text>
-  <path class="dg-line" d="M46 344 V358 H70"/>
-  <text class="dg-m dg-amb" x="74" y="362">d · f32</text>
-  <text class="dg-m dg-ok" x="916" y="362" text-anchor="end">bsums: suma de cada 16 qs</text>
-  <text class="dg-m" x="40" y="400">cada bloque cubre QK_K = 256 valores; el ancho de cada campo es proporcional a sus bytes</text>
+  <rect x="40" y="44" width="3.34" height="44" fill="#e0af68"/>
+  <rect x="43.84" y="44" width="3.34" height="44" fill="#e0af68"/>
+  <rect x="47.68" y="44" width="22.54" height="44" fill="#bb9af7"/>
+  <rect class="dg-box" x="70.72" y="44" width="245.76" height="44" rx="4"/>
+  <text class="dg-m" x="193.6" y="62" text-anchor="middle">qs[128]</text>
+  <text class="dg-m" x="193.6" y="79" text-anchor="middle">256 nibbles de 4 bits</text>
+  <path class="dg-line" d="M59.2 90 V102 H104"/>
+  <text class="dg-m dg-pur" x="108" y="106">scales[12] · 8 escalas + 8 mínimos de 6 bits</text>
+  <path class="dg-line" d="M45.76 90 V120 H104"/>
+  <text class="dg-m dg-amb" x="108" y="124">dmin · f16</text>
+  <path class="dg-line" d="M41.92 90 V138 H104"/>
+  <text class="dg-m dg-amb" x="108" y="142">d · f16</text>
+  <text class="dg-t" x="40" y="190">Q6_K · 210 B <tspan class="dg-m">pesos</tspan></text>
+  <rect class="dg-box" x="40" y="204" width="245.76" height="44" rx="4"/>
+  <rect class="dg-box" x="285.76" y="204" width="122.88" height="44" rx="4"/>
+  <rect x="408.64" y="204" width="30.22" height="44" fill="#bb9af7"/>
+  <rect x="439.36" y="204" width="3.84" height="44" fill="#e0af68"/>
+  <text class="dg-m" x="162.88" y="222" text-anchor="middle">ql[128]</text>
+  <text class="dg-m" x="162.88" y="239" text-anchor="middle">4 bits bajos</text>
+  <text class="dg-m" x="347.2" y="222" text-anchor="middle">qh[64]</text>
+  <text class="dg-m" x="347.2" y="239" text-anchor="middle">2 bits altos</text>
+  <path class="dg-line" d="M424 202 V190 H456"/>
+  <text class="dg-m dg-pur" x="460" y="194">scales[16] · int8</text>
+  <path class="dg-line" d="M441.28 250 V262 H456"/>
+  <text class="dg-m dg-amb" x="460" y="266">d · f16</text>
+  <text class="dg-t" x="40" y="310">Q8_K · 292 B <tspan class="dg-m">activaciones</tspan></text>
+  <rect x="40" y="324" width="7.18" height="44" fill="#e0af68"/>
+  <rect class="dg-box" x="47.68" y="324" width="491.52" height="44" rx="4"/>
+  <text class="dg-m" x="293.44" y="351" text-anchor="middle">qs[256] · int8</text>
+  <rect class="dg-ok-box" x="539.2" y="324" width="61.44" height="44" rx="4"/>
+  <path class="dg-line" d="M43.84 370 V384 H70"/>
+  <text class="dg-m dg-amb" x="74" y="388">d · f32</text>
+  <path class="dg-line" d="M569.92 370 V386"/>
+  <text class="dg-m dg-ok" x="600" y="402" text-anchor="end">bsums[16] · int16</text>
+  <text class="dg-m dg-ok" x="600" y="420" text-anchor="end">suma de cada 16 qs</text>
+  <text class="dg-m" x="40" y="452">cada bloque cubre QK_K = 256 valores;</text>
+  <text class="dg-m" x="40" y="472">el ancho de cada campo es proporcional a sus bytes</text>
 </svg>
         </div>
         <figcaption>Un bloque de cada formato, con el ancho de cada campo proporcional a sus bytes.</figcaption>
@@ -198,7 +202,7 @@
 <span class="c">; Per block: sum = d*dy * sum_j sc[j]*&lt;q4_j, q8_j&gt;  -  dmin*dy * sum_j m[j]*bsum32_j</span>
 <span class="c">; The integer parts are exact; float accumulation is lane-wise (8 lanes).</span></code></pre>
       </figure>
-      <p><code>dy</code> es la <code>d</code> del bloque Q8_K y <code>bsum32_j</code>, la suma de los 32 <code>q8</code> del sub-bloque (dos <code>bsums</code> seguidos). Las escalas y los mínimos se desempacan con el truco <code>utmp</code> de llama.cpp, en el macro <code>Q4K_UNPACK_SCALES</code> (líneas 36-67), que deja 8 escalas y 8 mínimos de un byte en la pila.</p>
+      <p><code>dy</code> es la <code>d</code> del bloque Q8_K y <code>bsum32_j</code>, la suma de los 32 <code>q8</code> del sub-bloque (dos <code>bsums</code> seguidos). Las escalas y los mínimos se desempacan con el truco <code>utmp</code> de llama.cpp, en la macro <code>Q4K_UNPACK_SCALES</code> (líneas 36-67), que deja 8 escalas y 8 mínimos de un byte en la pila.</p>
       <p>La parte de las escalas recorre el bloque en 4 tramos de 64 valores. Cada tramo lee 32 bytes de <code>qs</code>: los nibbles bajos son los valores 0 a 31 del tramo (escala <code>sc[2c]</code>) y los altos, los 32 a 63 (escala <code>sc[2c+1]</code>). <code>vpmaddubsw</code> multiplica nibbles sin signo por <code>q8</code> con signo y suma pares en int16; <code>vpmaddwd</code> multiplica esos pares por la escala y los suma en int32:</p>
       <figure class="code-block">
         <figcaption>moe/kquants.asm · dot_q4_k_q8_k (líneas 268-289)</figcaption>
@@ -240,7 +244,7 @@
       </figure>
       <p>El bloque se recorre en dos mitades de 128 valores. En cada mitad, el kernel arma cuatro registros de 32 valores de 6 bits combinando <code>ql</code> y <code>qh</code> con máscaras y desplazamientos, y hace cuatro <code>vpmaddubsw</code> contra los <code>q8</code>. Como cada registro abarca dos sub-bloques, <code>Q6K_SCALE_PAIR</code> arma un vector con la escala de uno en la mitad baja y la del siguiente en la alta:</p>
       <figure class="code-block">
-        <figcaption>moe/kquants.asm · dot_q6_k_q8_k (líneas 377-392)</figcaption>
+        <figcaption>moe/kquants.asm · dot_q6_k_q8_k (líneas 377-393)</figcaption>
         <pre data-copy><code>    <span class="k">vpmaddubsw</span> <span class="r">ymm6</span>, <span class="r">ymm6</span>, [<span class="r">r9</span>]         <span class="c">; values   0..31  of this half</span>
     <span class="k">vpmaddubsw</span> <span class="r">ymm7</span>, <span class="r">ymm7</span>, [<span class="r">r9</span> + <span class="n">32</span>]    <span class="c">; values  32..63</span>
     <span class="k">vpmaddubsw</span> <span class="r">ymm8</span>, <span class="r">ymm8</span>, [<span class="r">r9</span> + <span class="n">64</span>]    <span class="c">; values  64..95</span>

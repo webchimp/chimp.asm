@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 490" role="img" aria-labelledby="moe-title moe-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 856" role="img" aria-labelledby="moe-title moe-desc">
   <title id="moe-title">El bloque MoE</title>
-  <desc id="moe-desc">A la izquierda, el enrutador: xb, la salida de RMSNorm, se multiplica por la matriz F32 Wr de 2048 × 128 con gemv_f32_range; softmax convierte los 128 puntajes en probabilidades; de una rejilla de 128 expertos se eligen 8 (el ejemplo resalta 8 cuadros en verde), con los empates hacia el índice menor; los 8 pesos se renormalizan como wᵢ = pᵢ / Σ p_top8. A la derecha, cada experto elegido e₁ … e₈ calcula gate y up (768 + 768 filas) sobre xq = Q8_K(xb), luego SiLU(g) ⊙ u, la cuantización Q8_K de h y down (2,048 filas), y su salida se multiplica por wᵢ. Gate y up de los 8 expertos forman un solo trabajo de 12,288 filas y down otro de 16,384; SiLU y la cuantización de h corren en el hilo principal. Las 8 salidas ponderadas se suman a x en el orden de los slots con saxpy_f32_avx2.</desc>
+  <desc id="moe-desc">Arriba, el enrutador: xb, la salida de RMSNorm, se multiplica por la matriz F32 Wr de 2048 × 128 con gemv_f32_range; softmax convierte los 128 puntajes en probabilidades; de una rejilla de 128 expertos se eligen 8 (el ejemplo resalta 8 cuadros en verde), con los empates hacia el índice menor; los 8 pesos se renormalizan como wᵢ = pᵢ / Σ p_top8. Abajo, un carril por experto elegido e₁ … e₈: calcula gate y up (768 + 768 filas) sobre xq = Q8_K(xb), luego SiLU(g) ⊙ u, la cuantización Q8_K de h y down (2,048 filas), y su salida se multiplica por wᵢ. Gate y up de los 8 expertos forman un solo trabajo de 12,288 filas y down otro de 16,384; SiLU y la cuantización de h corren en el hilo principal. Al final, las 8 salidas ponderadas se suman a x en el orden de los slots con saxpy_f32_avx2.</desc>
   <style>
     .dg-box { fill: #0a0a0a; stroke: #6b6b6b; stroke-width: 1; }
     .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
@@ -21,105 +21,97 @@
       <path d="M0 0 L10 5 L0 10 z" fill="#a1a1a1"/>
     </marker>
   </defs>
-  <text class="dg-m" x="210" y="28" text-anchor="middle">xb = RMSNorm(x, ffn_norm)</text>
-  <line class="dg-line" x1="210" y1="35" x2="210" y2="51" marker-end="url(#moe-arrow)"/>
-  <rect class="dg-box" x="20" y="54" width="380" height="60" rx="10"/>
-  <text class="dg-t" x="210" y="80" text-anchor="middle">Enrutador: Wr · xb</text>
-  <text class="dg-m" x="210" y="102" text-anchor="middle">F32, 2048 × 128 · gemv_f32_range</text>
-  <line class="dg-line" x1="210" y1="116" x2="210" y2="136" marker-end="url(#moe-arrow)"/>
-  <rect class="dg-box" x="130" y="140" width="160" height="48" rx="10"/>
-  <text class="dg-t" x="210" y="162" text-anchor="middle">softmax</text>
-  <text class="dg-n" x="210" y="180" text-anchor="middle">128 probabilidades</text>
-  <line class="dg-line" x1="210" y1="190" x2="210" y2="207" marker-end="url(#moe-arrow)"/>
+  <text class="dg-m" x="320" y="24" text-anchor="middle">xb = RMSNorm(x, ffn_norm)</text>
+  <line class="dg-line" x1="320" y1="31" x2="320" y2="49" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-box" x="130" y="52" width="380" height="56" rx="10"/>
+  <text class="dg-t" x="320" y="76" text-anchor="middle">Enrutador: Wr · xb</text>
+  <text class="dg-m" x="320" y="98" text-anchor="middle">F32, 2048 × 128 · gemv_f32_range</text>
+  <line class="dg-line" x1="320" y1="110" x2="320" y2="127" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-box" x="240" y="130" width="160" height="48" rx="10"/>
+  <text class="dg-t" x="320" y="151" text-anchor="middle">softmax</text>
+  <text class="dg-n" x="320" y="170" text-anchor="middle">128 probabilidades</text>
+  <line class="dg-line" x1="320" y1="180" x2="320" y2="197" marker-end="url(#moe-arrow)"/>
   <g fill="#262626" stroke="#6b6b6b" stroke-width="1">
-    <rect x="52" y="212" width="16" height="16" rx="3"/><rect x="72" y="212" width="16" height="16" rx="3"/><rect x="92" y="212" width="16" height="16" rx="3"/><rect x="132" y="212" width="16" height="16" rx="3"/><rect x="152" y="212" width="16" height="16" rx="3"/><rect x="172" y="212" width="16" height="16" rx="3"/><rect x="192" y="212" width="16" height="16" rx="3"/><rect x="212" y="212" width="16" height="16" rx="3"/><rect x="232" y="212" width="16" height="16" rx="3"/><rect x="252" y="212" width="16" height="16" rx="3"/><rect x="272" y="212" width="16" height="16" rx="3"/><rect x="292" y="212" width="16" height="16" rx="3"/><rect x="312" y="212" width="16" height="16" rx="3"/><rect x="332" y="212" width="16" height="16" rx="3"/><rect x="352" y="212" width="16" height="16" rx="3"/>
-    <rect x="52" y="232" width="16" height="16" rx="3"/><rect x="92" y="232" width="16" height="16" rx="3"/><rect x="112" y="232" width="16" height="16" rx="3"/><rect x="132" y="232" width="16" height="16" rx="3"/><rect x="152" y="232" width="16" height="16" rx="3"/><rect x="172" y="232" width="16" height="16" rx="3"/><rect x="192" y="232" width="16" height="16" rx="3"/><rect x="212" y="232" width="16" height="16" rx="3"/><rect x="232" y="232" width="16" height="16" rx="3"/><rect x="252" y="232" width="16" height="16" rx="3"/><rect x="272" y="232" width="16" height="16" rx="3"/><rect x="292" y="232" width="16" height="16" rx="3"/><rect x="312" y="232" width="16" height="16" rx="3"/><rect x="352" y="232" width="16" height="16" rx="3"/>
-    <rect x="52" y="252" width="16" height="16" rx="3"/><rect x="72" y="252" width="16" height="16" rx="3"/><rect x="92" y="252" width="16" height="16" rx="3"/><rect x="112" y="252" width="16" height="16" rx="3"/><rect x="132" y="252" width="16" height="16" rx="3"/><rect x="152" y="252" width="16" height="16" rx="3"/><rect x="172" y="252" width="16" height="16" rx="3"/><rect x="192" y="252" width="16" height="16" rx="3"/><rect x="212" y="252" width="16" height="16" rx="3"/><rect x="232" y="252" width="16" height="16" rx="3"/><rect x="252" y="252" width="16" height="16" rx="3"/><rect x="272" y="252" width="16" height="16" rx="3"/><rect x="292" y="252" width="16" height="16" rx="3"/><rect x="312" y="252" width="16" height="16" rx="3"/><rect x="352" y="252" width="16" height="16" rx="3"/>
-    <rect x="52" y="272" width="16" height="16" rx="3"/><rect x="72" y="272" width="16" height="16" rx="3"/><rect x="92" y="272" width="16" height="16" rx="3"/><rect x="112" y="272" width="16" height="16" rx="3"/><rect x="132" y="272" width="16" height="16" rx="3"/><rect x="152" y="272" width="16" height="16" rx="3"/><rect x="172" y="272" width="16" height="16" rx="3"/><rect x="192" y="272" width="16" height="16" rx="3"/><rect x="212" y="272" width="16" height="16" rx="3"/><rect x="232" y="272" width="16" height="16" rx="3"/><rect x="252" y="272" width="16" height="16" rx="3"/><rect x="292" y="272" width="16" height="16" rx="3"/><rect x="312" y="272" width="16" height="16" rx="3"/><rect x="332" y="272" width="16" height="16" rx="3"/><rect x="352" y="272" width="16" height="16" rx="3"/>
-    <rect x="52" y="292" width="16" height="16" rx="3"/><rect x="72" y="292" width="16" height="16" rx="3"/><rect x="92" y="292" width="16" height="16" rx="3"/><rect x="112" y="292" width="16" height="16" rx="3"/><rect x="132" y="292" width="16" height="16" rx="3"/><rect x="152" y="292" width="16" height="16" rx="3"/><rect x="172" y="292" width="16" height="16" rx="3"/><rect x="192" y="292" width="16" height="16" rx="3"/><rect x="212" y="292" width="16" height="16" rx="3"/><rect x="232" y="292" width="16" height="16" rx="3"/><rect x="252" y="292" width="16" height="16" rx="3"/><rect x="272" y="292" width="16" height="16" rx="3"/><rect x="292" y="292" width="16" height="16" rx="3"/><rect x="332" y="292" width="16" height="16" rx="3"/><rect x="352" y="292" width="16" height="16" rx="3"/>
-    <rect x="52" y="312" width="16" height="16" rx="3"/><rect x="72" y="312" width="16" height="16" rx="3"/><rect x="92" y="312" width="16" height="16" rx="3"/><rect x="112" y="312" width="16" height="16" rx="3"/><rect x="132" y="312" width="16" height="16" rx="3"/><rect x="152" y="312" width="16" height="16" rx="3"/><rect x="172" y="312" width="16" height="16" rx="3"/><rect x="192" y="312" width="16" height="16" rx="3"/><rect x="212" y="312" width="16" height="16" rx="3"/><rect x="232" y="312" width="16" height="16" rx="3"/><rect x="252" y="312" width="16" height="16" rx="3"/><rect x="272" y="312" width="16" height="16" rx="3"/><rect x="292" y="312" width="16" height="16" rx="3"/><rect x="312" y="312" width="16" height="16" rx="3"/><rect x="332" y="312" width="16" height="16" rx="3"/><rect x="352" y="312" width="16" height="16" rx="3"/>
-    <rect x="52" y="332" width="16" height="16" rx="3"/><rect x="72" y="332" width="16" height="16" rx="3"/><rect x="112" y="332" width="16" height="16" rx="3"/><rect x="132" y="332" width="16" height="16" rx="3"/><rect x="152" y="332" width="16" height="16" rx="3"/><rect x="172" y="332" width="16" height="16" rx="3"/><rect x="192" y="332" width="16" height="16" rx="3"/><rect x="212" y="332" width="16" height="16" rx="3"/><rect x="232" y="332" width="16" height="16" rx="3"/><rect x="252" y="332" width="16" height="16" rx="3"/><rect x="272" y="332" width="16" height="16" rx="3"/><rect x="292" y="332" width="16" height="16" rx="3"/><rect x="312" y="332" width="16" height="16" rx="3"/><rect x="332" y="332" width="16" height="16" rx="3"/><rect x="352" y="332" width="16" height="16" rx="3"/>
-    <rect x="52" y="352" width="16" height="16" rx="3"/><rect x="72" y="352" width="16" height="16" rx="3"/><rect x="92" y="352" width="16" height="16" rx="3"/><rect x="112" y="352" width="16" height="16" rx="3"/><rect x="132" y="352" width="16" height="16" rx="3"/><rect x="152" y="352" width="16" height="16" rx="3"/><rect x="172" y="352" width="16" height="16" rx="3"/><rect x="192" y="352" width="16" height="16" rx="3"/><rect x="232" y="352" width="16" height="16" rx="3"/><rect x="252" y="352" width="16" height="16" rx="3"/><rect x="272" y="352" width="16" height="16" rx="3"/><rect x="292" y="352" width="16" height="16" rx="3"/><rect x="312" y="352" width="16" height="16" rx="3"/><rect x="332" y="352" width="16" height="16" rx="3"/><rect x="352" y="352" width="16" height="16" rx="3"/>
+    <rect x="178" y="200" width="14" height="14" rx="3"/><rect x="196" y="200" width="14" height="14" rx="3"/><rect x="214" y="200" width="14" height="14" rx="3"/><rect x="250" y="200" width="14" height="14" rx="3"/><rect x="268" y="200" width="14" height="14" rx="3"/><rect x="286" y="200" width="14" height="14" rx="3"/><rect x="304" y="200" width="14" height="14" rx="3"/><rect x="322" y="200" width="14" height="14" rx="3"/><rect x="340" y="200" width="14" height="14" rx="3"/><rect x="358" y="200" width="14" height="14" rx="3"/><rect x="376" y="200" width="14" height="14" rx="3"/><rect x="394" y="200" width="14" height="14" rx="3"/><rect x="412" y="200" width="14" height="14" rx="3"/><rect x="430" y="200" width="14" height="14" rx="3"/><rect x="448" y="200" width="14" height="14" rx="3"/>
+    <rect x="178" y="218" width="14" height="14" rx="3"/><rect x="214" y="218" width="14" height="14" rx="3"/><rect x="232" y="218" width="14" height="14" rx="3"/><rect x="250" y="218" width="14" height="14" rx="3"/><rect x="268" y="218" width="14" height="14" rx="3"/><rect x="286" y="218" width="14" height="14" rx="3"/><rect x="304" y="218" width="14" height="14" rx="3"/><rect x="322" y="218" width="14" height="14" rx="3"/><rect x="340" y="218" width="14" height="14" rx="3"/><rect x="358" y="218" width="14" height="14" rx="3"/><rect x="376" y="218" width="14" height="14" rx="3"/><rect x="394" y="218" width="14" height="14" rx="3"/><rect x="412" y="218" width="14" height="14" rx="3"/><rect x="448" y="218" width="14" height="14" rx="3"/>
+    <rect x="178" y="236" width="14" height="14" rx="3"/><rect x="196" y="236" width="14" height="14" rx="3"/><rect x="214" y="236" width="14" height="14" rx="3"/><rect x="232" y="236" width="14" height="14" rx="3"/><rect x="250" y="236" width="14" height="14" rx="3"/><rect x="268" y="236" width="14" height="14" rx="3"/><rect x="286" y="236" width="14" height="14" rx="3"/><rect x="304" y="236" width="14" height="14" rx="3"/><rect x="322" y="236" width="14" height="14" rx="3"/><rect x="340" y="236" width="14" height="14" rx="3"/><rect x="358" y="236" width="14" height="14" rx="3"/><rect x="376" y="236" width="14" height="14" rx="3"/><rect x="394" y="236" width="14" height="14" rx="3"/><rect x="412" y="236" width="14" height="14" rx="3"/><rect x="448" y="236" width="14" height="14" rx="3"/>
+    <rect x="178" y="254" width="14" height="14" rx="3"/><rect x="196" y="254" width="14" height="14" rx="3"/><rect x="214" y="254" width="14" height="14" rx="3"/><rect x="232" y="254" width="14" height="14" rx="3"/><rect x="250" y="254" width="14" height="14" rx="3"/><rect x="268" y="254" width="14" height="14" rx="3"/><rect x="286" y="254" width="14" height="14" rx="3"/><rect x="304" y="254" width="14" height="14" rx="3"/><rect x="322" y="254" width="14" height="14" rx="3"/><rect x="340" y="254" width="14" height="14" rx="3"/><rect x="358" y="254" width="14" height="14" rx="3"/><rect x="394" y="254" width="14" height="14" rx="3"/><rect x="412" y="254" width="14" height="14" rx="3"/><rect x="430" y="254" width="14" height="14" rx="3"/><rect x="448" y="254" width="14" height="14" rx="3"/>
+    <rect x="178" y="272" width="14" height="14" rx="3"/><rect x="196" y="272" width="14" height="14" rx="3"/><rect x="214" y="272" width="14" height="14" rx="3"/><rect x="232" y="272" width="14" height="14" rx="3"/><rect x="250" y="272" width="14" height="14" rx="3"/><rect x="268" y="272" width="14" height="14" rx="3"/><rect x="286" y="272" width="14" height="14" rx="3"/><rect x="304" y="272" width="14" height="14" rx="3"/><rect x="322" y="272" width="14" height="14" rx="3"/><rect x="340" y="272" width="14" height="14" rx="3"/><rect x="358" y="272" width="14" height="14" rx="3"/><rect x="376" y="272" width="14" height="14" rx="3"/><rect x="394" y="272" width="14" height="14" rx="3"/><rect x="430" y="272" width="14" height="14" rx="3"/><rect x="448" y="272" width="14" height="14" rx="3"/>
+    <rect x="178" y="290" width="14" height="14" rx="3"/><rect x="196" y="290" width="14" height="14" rx="3"/><rect x="214" y="290" width="14" height="14" rx="3"/><rect x="232" y="290" width="14" height="14" rx="3"/><rect x="250" y="290" width="14" height="14" rx="3"/><rect x="268" y="290" width="14" height="14" rx="3"/><rect x="286" y="290" width="14" height="14" rx="3"/><rect x="304" y="290" width="14" height="14" rx="3"/><rect x="322" y="290" width="14" height="14" rx="3"/><rect x="340" y="290" width="14" height="14" rx="3"/><rect x="358" y="290" width="14" height="14" rx="3"/><rect x="376" y="290" width="14" height="14" rx="3"/><rect x="394" y="290" width="14" height="14" rx="3"/><rect x="412" y="290" width="14" height="14" rx="3"/><rect x="430" y="290" width="14" height="14" rx="3"/><rect x="448" y="290" width="14" height="14" rx="3"/>
+    <rect x="178" y="308" width="14" height="14" rx="3"/><rect x="196" y="308" width="14" height="14" rx="3"/><rect x="232" y="308" width="14" height="14" rx="3"/><rect x="250" y="308" width="14" height="14" rx="3"/><rect x="268" y="308" width="14" height="14" rx="3"/><rect x="286" y="308" width="14" height="14" rx="3"/><rect x="304" y="308" width="14" height="14" rx="3"/><rect x="322" y="308" width="14" height="14" rx="3"/><rect x="340" y="308" width="14" height="14" rx="3"/><rect x="358" y="308" width="14" height="14" rx="3"/><rect x="376" y="308" width="14" height="14" rx="3"/><rect x="394" y="308" width="14" height="14" rx="3"/><rect x="412" y="308" width="14" height="14" rx="3"/><rect x="430" y="308" width="14" height="14" rx="3"/><rect x="448" y="308" width="14" height="14" rx="3"/>
+    <rect x="178" y="326" width="14" height="14" rx="3"/><rect x="196" y="326" width="14" height="14" rx="3"/><rect x="214" y="326" width="14" height="14" rx="3"/><rect x="232" y="326" width="14" height="14" rx="3"/><rect x="250" y="326" width="14" height="14" rx="3"/><rect x="268" y="326" width="14" height="14" rx="3"/><rect x="286" y="326" width="14" height="14" rx="3"/><rect x="304" y="326" width="14" height="14" rx="3"/><rect x="340" y="326" width="14" height="14" rx="3"/><rect x="358" y="326" width="14" height="14" rx="3"/><rect x="376" y="326" width="14" height="14" rx="3"/><rect x="394" y="326" width="14" height="14" rx="3"/><rect x="412" y="326" width="14" height="14" rx="3"/><rect x="430" y="326" width="14" height="14" rx="3"/><rect x="448" y="326" width="14" height="14" rx="3"/>
   </g>
   <g fill="#9ece6a">
-    <rect x="112" y="212" width="16" height="16" rx="3"/><rect x="72" y="232" width="16" height="16" rx="3"/><rect x="332" y="232" width="16" height="16" rx="3"/><rect x="332" y="252" width="16" height="16" rx="3"/><rect x="272" y="272" width="16" height="16" rx="3"/><rect x="312" y="292" width="16" height="16" rx="3"/><rect x="92" y="332" width="16" height="16" rx="3"/><rect x="212" y="352" width="16" height="16" rx="3"/>
+    <rect x="232" y="200" width="14" height="14" rx="3"/><rect x="196" y="218" width="14" height="14" rx="3"/><rect x="430" y="218" width="14" height="14" rx="3"/><rect x="430" y="236" width="14" height="14" rx="3"/><rect x="376" y="254" width="14" height="14" rx="3"/><rect x="412" y="272" width="14" height="14" rx="3"/><rect x="214" y="308" width="14" height="14" rx="3"/><rect x="322" y="326" width="14" height="14" rx="3"/>
   </g>
-  <text class="dg-m dg-amb" x="210" y="390" text-anchor="middle">top-8 de 128 (empate → índice menor)</text>
-  <line class="dg-line" x1="210" y1="398" x2="210" y2="416" marker-end="url(#moe-arrow)"/>
-  <rect class="dg-amb-box" x="50" y="420" width="320" height="52" rx="10"/>
-  <text class="dg-t" x="210" y="444" text-anchor="middle">wᵢ = pᵢ / Σ p_top8</text>
-  <text class="dg-m dg-amb" x="210" y="463" text-anchor="middle">norm_topk_prob</text>
-  <path class="dg-line" d="M370 290 H420 V83"/>
-  <line class="dg-line" x1="420" y1="83" x2="436" y2="83" marker-end="url(#moe-arrow)"/>
-  <line class="dg-line" x1="420" y1="147" x2="436" y2="147" marker-end="url(#moe-arrow)"/>
-  <line class="dg-line" x1="420" y1="259" x2="436" y2="259" marker-end="url(#moe-arrow)"/>
-  <text class="dg-n" x="374" y="308">idx[i]</text>
-  <text class="dg-m" x="444" y="30">por cada experto elegido eᵢ, con xq = Q8_K(xb)</text>
-  <text class="dg-m dg-ok" x="444" y="88">e₁</text>
-  <rect class="dg-acc-box" x="470" y="60" width="92" height="46" rx="10"/>
-  <text class="dg-m" x="516" y="80" text-anchor="middle">gate + up</text>
-  <text class="dg-n dg-acc" x="516" y="97" text-anchor="middle">768 + 768</text>
-  <rect class="dg-box" x="582" y="60" width="96" height="46" rx="10"/>
-  <text class="dg-m" x="630" y="80" text-anchor="middle">SiLU(g)</text>
-  <text class="dg-m" x="630" y="97" text-anchor="middle">⊙ u</text>
-  <rect class="dg-box" x="698" y="60" width="50" height="46" rx="10"/>
-  <text class="dg-m" x="723" y="88" text-anchor="middle">Q8_K</text>
-  <rect class="dg-acc-box" x="768" y="60" width="66" height="46" rx="10"/>
-  <text class="dg-m" x="801" y="80" text-anchor="middle">down</text>
-  <text class="dg-n dg-acc" x="801" y="97" text-anchor="middle">2,048</text>
-  <rect class="dg-box" x="854" y="60" width="48" height="46" rx="10"/>
-  <text class="dg-m" x="878" y="88" text-anchor="middle">× w₁</text>
-  <line class="dg-line" x1="564" y1="83" x2="578" y2="83" marker-end="url(#moe-arrow)"/>
-  <line class="dg-line" x1="680" y1="83" x2="694" y2="83" marker-end="url(#moe-arrow)"/>
-  <line class="dg-line" x1="750" y1="83" x2="764" y2="83" marker-end="url(#moe-arrow)"/>
-  <line class="dg-line" x1="836" y1="83" x2="850" y2="83" marker-end="url(#moe-arrow)"/>
-  <text class="dg-m dg-ok" x="444" y="152">e₂</text>
-  <rect class="dg-acc-box" x="470" y="124" width="92" height="46" rx="10"/>
-  <text class="dg-m" x="516" y="144" text-anchor="middle">gate + up</text>
-  <text class="dg-n dg-acc" x="516" y="161" text-anchor="middle">768 + 768</text>
-  <rect class="dg-box" x="582" y="124" width="96" height="46" rx="10"/>
-  <text class="dg-m" x="630" y="144" text-anchor="middle">SiLU(g)</text>
-  <text class="dg-m" x="630" y="161" text-anchor="middle">⊙ u</text>
-  <rect class="dg-box" x="698" y="124" width="50" height="46" rx="10"/>
-  <text class="dg-m" x="723" y="152" text-anchor="middle">Q8_K</text>
-  <rect class="dg-acc-box" x="768" y="124" width="66" height="46" rx="10"/>
-  <text class="dg-m" x="801" y="144" text-anchor="middle">down</text>
-  <text class="dg-n dg-acc" x="801" y="161" text-anchor="middle">2,048</text>
-  <rect class="dg-box" x="854" y="124" width="48" height="46" rx="10"/>
-  <text class="dg-m" x="878" y="152" text-anchor="middle">× w₂</text>
-  <line class="dg-line" x1="564" y1="147" x2="578" y2="147" marker-end="url(#moe-arrow)"/>
-  <line class="dg-line" x1="680" y1="147" x2="694" y2="147" marker-end="url(#moe-arrow)"/>
-  <line class="dg-line" x1="750" y1="147" x2="764" y2="147" marker-end="url(#moe-arrow)"/>
-  <line class="dg-line" x1="836" y1="147" x2="850" y2="147" marker-end="url(#moe-arrow)"/>
-  <text class="dg-m dg-ok" x="444" y="208">…</text>
-  <text class="dg-n" x="686" y="208" text-anchor="middle">e₃ … e₇: lo mismo</text>
-  <text class="dg-m dg-ok" x="444" y="264">e₈</text>
-  <rect class="dg-acc-box" x="470" y="236" width="92" height="46" rx="10"/>
-  <text class="dg-m" x="516" y="256" text-anchor="middle">gate + up</text>
-  <text class="dg-n dg-acc" x="516" y="273" text-anchor="middle">768 + 768</text>
-  <rect class="dg-box" x="582" y="236" width="96" height="46" rx="10"/>
-  <text class="dg-m" x="630" y="256" text-anchor="middle">SiLU(g)</text>
-  <text class="dg-m" x="630" y="273" text-anchor="middle">⊙ u</text>
-  <rect class="dg-box" x="698" y="236" width="50" height="46" rx="10"/>
-  <text class="dg-m" x="723" y="264" text-anchor="middle">Q8_K</text>
-  <rect class="dg-acc-box" x="768" y="236" width="66" height="46" rx="10"/>
-  <text class="dg-m" x="801" y="256" text-anchor="middle">down</text>
-  <text class="dg-n dg-acc" x="801" y="273" text-anchor="middle">2,048</text>
-  <rect class="dg-box" x="854" y="236" width="48" height="46" rx="10"/>
-  <text class="dg-m" x="878" y="264" text-anchor="middle">× w₈</text>
-  <line class="dg-line" x1="564" y1="259" x2="578" y2="259" marker-end="url(#moe-arrow)"/>
-  <line class="dg-line" x1="680" y1="259" x2="694" y2="259" marker-end="url(#moe-arrow)"/>
-  <line class="dg-line" x1="750" y1="259" x2="764" y2="259" marker-end="url(#moe-arrow)"/>
-  <line class="dg-line" x1="836" y1="259" x2="850" y2="259" marker-end="url(#moe-arrow)"/>
-  <path class="dg-line" d="M904 83 H920 V416" marker-end="url(#moe-arrow)"/>
-  <path class="dg-line" d="M904 147 H920"/>
-  <path class="dg-line" d="M904 259 H920"/>
-  <text class="dg-m dg-acc" x="444" y="324">gate + up de los 8: un trabajo de 12,288 filas</text>
-  <text class="dg-m dg-acc" x="444" y="346">down de los 8: un trabajo de 16,384 filas</text>
-  <text class="dg-m" x="444" y="368">SiLU(g) ⊙ u y Q8_K de h: hilo principal</text>
-  <rect class="dg-ok-box" x="600" y="420" width="340" height="52" rx="10"/>
-  <text class="dg-t" x="770" y="444" text-anchor="middle">x += Σ wᵢ·yᵢ</text>
-  <text class="dg-m dg-ok" x="770" y="463" text-anchor="middle">en orden de slot · saxpy_f32_avx2</text>
-  <line class="dg-line" x1="372" y1="446" x2="596" y2="446" marker-end="url(#moe-arrow)"/>
-  <text class="dg-m" x="484" y="438" text-anchor="middle">w₁ … w₈</text>
+  <text class="dg-m dg-amb" x="320" y="362" text-anchor="middle">top-8 de 128 (empate → índice menor)</text>
+  <line class="dg-line" x1="320" y1="370" x2="320" y2="387" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-amb-box" x="160" y="390" width="320" height="52" rx="10"/>
+  <text class="dg-t" x="320" y="414" text-anchor="middle">wᵢ = pᵢ / Σ p_top8</text>
+  <text class="dg-m dg-amb" x="320" y="433" text-anchor="middle">norm_topk_prob</text>
+  <line class="dg-line" x1="320" y1="444" x2="320" y2="471" marker-end="url(#moe-arrow)"/>
+  <text class="dg-n" x="330" y="462">idx[i] · wᵢ</text>
+  <text class="dg-m" x="20" y="492">por cada experto elegido eᵢ, con xq = Q8_K(xb)</text>
+  <text class="dg-m dg-ok" x="20" y="534">e₁</text>
+  <rect class="dg-acc-box" x="48" y="506" width="120" height="46" rx="10"/>
+  <text class="dg-m" x="108" y="526" text-anchor="middle">gate + up</text>
+  <text class="dg-n dg-acc" x="108" y="543" text-anchor="middle">768 + 768</text>
+  <line class="dg-line" x1="170" y1="529" x2="187" y2="529" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-box" x="190" y="506" width="126" height="46" rx="10"/>
+  <text class="dg-m" x="253" y="534" text-anchor="middle">SiLU(g) ⊙ u</text>
+  <line class="dg-line" x1="318" y1="529" x2="335" y2="529" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-box" x="338" y="506" width="64" height="46" rx="10"/>
+  <text class="dg-m" x="370" y="534" text-anchor="middle">Q8_K</text>
+  <line class="dg-line" x1="404" y1="529" x2="421" y2="529" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-acc-box" x="424" y="506" width="92" height="46" rx="10"/>
+  <text class="dg-m" x="470" y="526" text-anchor="middle">down</text>
+  <text class="dg-n dg-acc" x="470" y="543" text-anchor="middle">2,048</text>
+  <line class="dg-line" x1="518" y1="529" x2="535" y2="529" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-box" x="538" y="506" width="64" height="46" rx="10"/>
+  <text class="dg-m" x="570" y="534" text-anchor="middle">× w₁</text>
+  <text class="dg-m dg-ok" x="20" y="594">e₂</text>
+  <rect class="dg-acc-box" x="48" y="566" width="120" height="46" rx="10"/>
+  <text class="dg-m" x="108" y="586" text-anchor="middle">gate + up</text>
+  <text class="dg-n dg-acc" x="108" y="603" text-anchor="middle">768 + 768</text>
+  <line class="dg-line" x1="170" y1="589" x2="187" y2="589" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-box" x="190" y="566" width="126" height="46" rx="10"/>
+  <text class="dg-m" x="253" y="594" text-anchor="middle">SiLU(g) ⊙ u</text>
+  <line class="dg-line" x1="318" y1="589" x2="335" y2="589" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-box" x="338" y="566" width="64" height="46" rx="10"/>
+  <text class="dg-m" x="370" y="594" text-anchor="middle">Q8_K</text>
+  <line class="dg-line" x1="404" y1="589" x2="421" y2="589" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-acc-box" x="424" y="566" width="92" height="46" rx="10"/>
+  <text class="dg-m" x="470" y="586" text-anchor="middle">down</text>
+  <text class="dg-n dg-acc" x="470" y="603" text-anchor="middle">2,048</text>
+  <line class="dg-line" x1="518" y1="589" x2="535" y2="589" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-box" x="538" y="566" width="64" height="46" rx="10"/>
+  <text class="dg-m" x="570" y="594" text-anchor="middle">× w₂</text>
+  <text class="dg-m dg-ok" x="20" y="680">e₈</text>
+  <rect class="dg-acc-box" x="48" y="652" width="120" height="46" rx="10"/>
+  <text class="dg-m" x="108" y="672" text-anchor="middle">gate + up</text>
+  <text class="dg-n dg-acc" x="108" y="689" text-anchor="middle">768 + 768</text>
+  <line class="dg-line" x1="170" y1="675" x2="187" y2="675" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-box" x="190" y="652" width="126" height="46" rx="10"/>
+  <text class="dg-m" x="253" y="680" text-anchor="middle">SiLU(g) ⊙ u</text>
+  <line class="dg-line" x1="318" y1="675" x2="335" y2="675" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-box" x="338" y="652" width="64" height="46" rx="10"/>
+  <text class="dg-m" x="370" y="680" text-anchor="middle">Q8_K</text>
+  <line class="dg-line" x1="404" y1="675" x2="421" y2="675" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-acc-box" x="424" y="652" width="92" height="46" rx="10"/>
+  <text class="dg-m" x="470" y="672" text-anchor="middle">down</text>
+  <text class="dg-n dg-acc" x="470" y="689" text-anchor="middle">2,048</text>
+  <line class="dg-line" x1="518" y1="675" x2="535" y2="675" marker-end="url(#moe-arrow)"/>
+  <rect class="dg-box" x="538" y="652" width="64" height="46" rx="10"/>
+  <text class="dg-m" x="570" y="680" text-anchor="middle">× w₈</text>
+  <text class="dg-m dg-ok" x="20" y="634">…</text>
+  <text class="dg-n" x="325" y="634" text-anchor="middle">e₃ … e₇: lo mismo</text>
+  <path class="dg-line" d="M604 529 H622 V814 H603" marker-end="url(#moe-arrow)"/>
+  <path class="dg-line" d="M604 589 H622"/>
+  <path class="dg-line" d="M604 675 H622"/>
+  <text class="dg-m dg-acc" x="20" y="728">gate + up de los 8: un trabajo de 12,288 filas</text>
+  <text class="dg-m dg-acc" x="20" y="748">down de los 8: un trabajo de 16,384 filas</text>
+  <text class="dg-m" x="20" y="768">SiLU(g) ⊙ u y Q8_K de h: hilo principal</text>
+  <rect class="dg-ok-box" x="240" y="788" width="360" height="52" rx="10"/>
+  <text class="dg-t" x="420" y="812" text-anchor="middle">x += Σ wᵢ·yᵢ</text>
+  <text class="dg-m dg-ok" x="420" y="831" text-anchor="middle">en el orden de los slots · saxpy_f32_avx2</text>
 </svg>
