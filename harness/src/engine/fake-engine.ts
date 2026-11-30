@@ -11,8 +11,10 @@
 // en modo marcado. MFEED/MTOKENIZE como el motor real (especiales solo tras un byte 0x00). Comandos extra
 // solo de prueba: DUMP (el texto de la caché) y DUMPIDS (sus ids, "id id …", en una carga DUMP).
 // `--bad-line-on-gen` (solo prueba): el primer GEN termina con una línea END mal formada.
+// `--without-specials T1,T2,…` (solo prueba): esos textos no son especiales en este "modelo" (como el modelo
+// sintético, que no tiene <tool_call>, <tool_response>…): FEED, MFEED, TOKENIZE y MTOKENIZE los leen como texto.
 import { appendFileSync, readFileSync } from "node:fs"
-import { fakeDetokenize, fakeTokenBytes, fakeTokenize, fakeTokenizeMarked } from "./fake-tokenizer"
+import { QWEN3_SPECIALS, fakeDetokenize, fakeTokenBytes, fakeTokenize as fakeTokenizeAll, fakeTokenizeMarked as fakeTokenizeMarkedAll } from "./fake-tokenizer"
 
 /** `marked`: el texto de la respuesta se tokeniza en modo marcado (solo "\0<especial>" da el id especial;
  * así una respuesta puede traer, p. ej., un "<tool_call>" escrito como texto común). */
@@ -31,6 +33,10 @@ const crashOnGen = Number(arg("--crash-on-gen") ?? 0)
 const badLineOnGen = process.argv.includes("--bad-line-on-gen")
 const logFile = arg("--log")
 const scriptPath = arg("--script")
+const without = new Set((arg("--without-specials") ?? "").split(",").filter((s) => s !== ""))
+const SPECIALS = QWEN3_SPECIALS.filter(([t]) => !without.has(t))
+const fakeTokenize = (text: string) => fakeTokenizeAll(text, SPECIALS)
+const fakeTokenizeMarked = (text: string) => fakeTokenizeMarkedAll(text, SPECIALS)
 const responses: Scripted[] = scriptPath
   ? (JSON.parse(readFileSync(scriptPath, "utf8")).responses as (string | Scripted)[]).map((r) =>
       typeof r === "string" ? { text: r } : r,

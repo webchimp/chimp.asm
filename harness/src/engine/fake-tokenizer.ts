@@ -34,7 +34,7 @@ const enc = new TextEncoder()
 const dec = new TextDecoder()
 const byId = new Map(QWEN3_SPECIALS.map(([t, id]) => [id, t]))
 
-export function fakeTokenize(text: string): number[] {
+export function fakeTokenize(text: string, specials: readonly (readonly [string, number])[] = QWEN3_SPECIALS): number[] {
   const ids: number[] = []
   let plain = ""
   const flush = () => {
@@ -44,7 +44,7 @@ export function fakeTokenize(text: string): number[] {
   let i = 0
   outer: while (i < text.length) {
     if (text[i] === "<") {
-      for (const [t, id] of QWEN3_SPECIALS) {
+      for (const [t, id] of specials) {
         if (text.startsWith(t, i)) {
           flush()
           ids.push(id)
@@ -65,7 +65,7 @@ export function fakeTokenize(text: string): number[] {
  * consume; gana el especial más largo). Sin marcador, el texto de un especial es texto común (un token por
  * byte), y un "\0" que no va seguido de un especial es un byte común.
  */
-export function fakeTokenizeMarked(text: string): number[] {
+export function fakeTokenizeMarked(text: string, specials: readonly (readonly [string, number])[] = QWEN3_SPECIALS): number[] {
   const ids: number[] = []
   let plain = ""
   const flush = () => {
@@ -76,7 +76,7 @@ export function fakeTokenizeMarked(text: string): number[] {
   while (i < text.length) {
     if (text[i] === "\0") {
       let best: readonly [string, number] | undefined
-      for (const s of QWEN3_SPECIALS) if (text.startsWith(s[0], i + 1) && (!best || s[0].length > best[0].length)) best = s
+      for (const s of specials) if (text.startsWith(s[0], i + 1) && (!best || s[0].length > best[0].length)) best = s
       if (best) {
         flush()
         ids.push(best[1])

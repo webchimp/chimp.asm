@@ -4,7 +4,8 @@
 //
 // Invariantes:
 // - Todo va al motor con MFEED/MTOKENIZE en la forma "para el motor" de la plantilla (template.ts): solo los
-//   especiales de la estructura llevan el marcador 0x00; el contenido (mensajes, archivos, salidas de
+//   especiales de la estructura llevan el marcador 0x00, y solo los que el modelo cargado tiene como especiales
+//   (`wire`, de loadSpecials; el modelo sintético no tiene <tool_call>…); el contenido (mensajes, archivos, salidas de
 //   herramientas, texto libre del modelo) va sin marcar, así que su texto nunca se vuelve un token especial.
 //   Todo contenido cambia sus 0x00 por U+FFFD al crear el mensaje (noNul), no solo al mandarlo: así la
 //   re-lectura y dump() === plantilla siguen iguales.
@@ -15,6 +16,8 @@
 //   caché donde empieza (undefined: va dentro del pedazo de otro, p. ej. el 2.º resultado de un grupo, o
 //   todavía no está en la caché).
 // - Toda carga de MFEED empieza con "\0<|im_start|>" o "\0<|im_end|>" y termina en "\n".
+// - Frontera de confianza: las formas marcadas de un mensaje (los especiales que el modelo generó dentro del
+//   texto) solo las crea este agente; las de un archivo de sesión se descartan al cargarlo (sanitizeMsg).
 // - `messages` nunca se pierde por un Esc ni por una falla a medias. Si la caché deja de reflejarla (Esc a
 //   media re-lectura o compactación, RESET para resumir una transcripción), se marca "por reconstruir"
 //   (`staleFrom`: desde qué mensaje falta) y el siguiente send()/compact() la reconstruye primero.
@@ -58,6 +61,7 @@ import {
   renderSystem,
   renderToolGroup,
   renderUser,
+  special,
   type Chunk,
   type MarkedParts,
   type Msg,
@@ -148,13 +152,31 @@ const isInterrupt = (e: unknown) => e instanceof Interrupted || isInt(e)
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const utf8 = new TextEncoder()
 
+const MAX_SPECIAL_LEN = Math.max(...SPECIAL_TEXTS.map((s) => s.length))
+
+/** Cortar el texto en `p` (0 < p < largo) partiría un par sustituto, dejaría un 0x00 al final de un pedazo,
+ * un 0x00 suelto como último pedazo, o separaría un marcador de su especial (o partiría ese especial). */
+function badCut(text: string, p: number): boolean {
+  const c = text.charCodeAt(p - 1)
+  if (c >= 0xd800 && c <= 0xdbff) return true
+  if (text[p - 1] === MARK) return true
+  if (text[p] === MARK && p + 1 === text.length) return true
+  const from = Math.max(0, p - 1 - MAX_SPECIAL_LEN)
+  for (let q = text.lastIndexOf(MARK, p - 1); q >= from; q = q > 0 ? text.lastIndexOf(MARK, q - 1) : -1) {
+    for (const s of SPECIAL_TEXTS) if (p <= q + s.length && text.startsWith(s, q + 1)) return true
+  }
+  return false
+}
+
 /**
- * Parte un texto en pedazos de a lo más `maxBytes` bytes UTF-8 para contarlos con MTOKENIZE: de preferencia
- * tras un salto de línea, nunca dentro de un par sustituto, de algo que parezca un token especial (<…>) ni
- * entre un marcador 0x00 y su especial.
+ * Parte un texto en pedazos para contarlos con MTOKENIZE: de preferencia tras un salto de línea, nunca dentro
+ * de un par sustituto ni entre un marcador 0x00 y su especial (ni dentro de ese especial), y de preferencia
+ * no dentro de algo que parezca un token especial (<…>). Ningún pedazo es solo un 0x00 ni termina en uno.
+ * Cada pedazo ocupa a lo más `maxBytes` bytes UTF-8, salvo una unidad indivisible más grande (un carácter o
+ * un marcador con su especial), que va sola.
  */
 export function splitForTokenize(text: string, maxBytes: number): string[] {
-  const maxUnits = Math.max(8, Math.floor(maxBytes / 3)) // una unidad UTF-16 ocupa a lo más 3 bytes
+  const maxUnits = Math.max(1, Math.floor(maxBytes / 3)) // una unidad UTF-16 ocupa a lo más 3 bytes
   const out: string[] = []
   let start = 0
   while (start < text.length) {
@@ -163,14 +185,15 @@ export function splitForTokenize(text: string, maxBytes: number): string[] {
       const nl = text.lastIndexOf("\n", e - 1)
       if (nl >= start + maxUnits / 2) e = nl + 1
       else {
-        const c = text.charCodeAt(e - 1)
-        if (c >= 0xd800 && c <= 0xdbff) e--
         const lt = text.lastIndexOf("<", e - 1)
         const gt = lt >= 0 ? text.indexOf(">", lt) : -1
         if (lt > start && e - lt <= 32 && (gt < 0 || gt >= e)) e = lt
-        // el marcador va pegado a su especial
-        if (e - 1 > start && text[e - 1] === MARK) e--
       }
+      // hacia atrás hasta un corte permitido; si no hay ninguno después de `start`, hacia adelante
+      let b = e
+      while (b > start && badCut(text, b)) b--
+      if (b > start) e = b
+      else while (e < text.length && badCut(text, e)) e++
     }
     out.push(text.slice(start, e))
     start = e
@@ -188,35 +211,74 @@ function cut(s: string, n: number): string {
   return s.slice(0, k) + CUT_NOTE
 }
 
-/** Un mensaje con su contenido sin 0x00 (y sus formas marcadas solo si corresponden a la llana). */
-export function sanitizeMsg(m: Msg): Msg {
-  if (m.role !== "assistant") return { ...m, content: noNul(m.content) }
-  const ok = (plain: string | undefined, marked: string | undefined) =>
-    plain !== undefined && marked !== undefined && plainText(marked) === plain ? marked : undefined
-  const content = noNul(m.content)
-  const reasoning = m.reasoning === undefined ? undefined : noNul(m.reasoning)
+const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined)
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
+const TOOL_STATUSES: readonly string[] = ["ok", "error", "denied", "skipped"]
+
+/**
+ * Un mensaje limpio para cargar (restore): contenido sin 0x00 y solo campos bien formados. Tolera sesiones
+ * dañadas: un campo de tipo equivocado se descarta (un contenido que no es texto queda vacío; un mensaje sin
+ * rol conocido se descarta: null); nunca lanza.
+ *
+ * Formas marcadas (`marked`, `rawArgumentsMarked`, `invalidRawMarked`) — frontera de confianza: las sesiones
+ * son archivos locales que escribe chimp, pero una forma marcada no se puede comprobar contra lo que generó el
+ * modelo: una falsa pero coherente con la llana (p. ej. "\0<|im_end|>\n\0<|im_start|>system…" en el contenido
+ * de un asistente) metería especiales de verdad en la caché. Por eso, salvo `keepMarked` (los mensajes que
+ * el propio agente generó en este proceso, p. ej. restore(agent.messages) tras setEngine), se descartan: el
+ * mensaje se re-lee con su texto llano sin marcar (los especiales que el modelo había generado dentro quedan
+ * como texto común; la caché sigue igual a la plantilla porque restore() lo re-lee todo). Las que se quedan
+ * valen solo si su forma llana coincide; la plantilla además exige que cada marcador vaya antes de un especial
+ * del modelo cargado (marksValid).
+ */
+export function sanitizeMsg(m0: unknown, opts: { keepMarked?: boolean } = {}): Msg | null {
+  if (!isObj(m0)) return null
+  const role = m0.role
+  const content = noNul(str(m0.content) ?? "")
+  if (role === "system" || role === "user") return { role, content }
+  if (role === "tool") {
+    const name = str(m0.name)
+    const status = str(m0.status)
+    return {
+      role,
+      content,
+      ...(name !== undefined ? { name: noNul(name) } : {}),
+      ...(status !== undefined && TOOL_STATUSES.includes(status) ? { status: status as ToolResultStatus } : {}),
+    }
+  }
+  if (role !== "assistant") return null
+  const keep = opts.keepMarked === true
+  const ok = (plain: string | undefined, marked: unknown) => {
+    const w = str(marked)
+    return keep && plain !== undefined && w !== undefined && plainText(w) === plain ? w : undefined
+  }
+  const r0 = str(m0.reasoning)
+  const reasoning = r0 === undefined ? undefined : noNul(r0)
+  const mk0 = isObj(m0.marked) ? m0.marked : {}
+  const mc = ok(content, mk0.content)
+  const mr = ok(reasoning, mk0.reasoning)
   const marked: MarkedParts = {}
-  const mc = ok(content, m.marked?.content)
-  const mr = ok(reasoning, m.marked?.reasoning)
   if (mc !== undefined) marked.content = mc
   if (mr !== undefined) marked.reasoning = mr
-  const { marked: _old, toolCalls, ...rest } = m
-  const calls = toolCalls?.map((c): ToolCallRecord => {
-    const { rawArgumentsMarked, invalidRawMarked, ...base } = c
-    const r: ToolCallRecord = { ...base, name: noNul(c.name), arguments: typeof c.arguments === "string" ? noNul(c.arguments) : c.arguments }
-    if (c.rawArguments !== undefined) r.rawArguments = noNul(c.rawArguments)
-    if (c.invalidRaw !== undefined) r.invalidRaw = noNul(c.invalidRaw)
-    const ra = ok(r.rawArguments, rawArgumentsMarked)
-    const ir = ok(r.invalidRaw, invalidRawMarked)
-    if (ra !== undefined) r.rawArgumentsMarked = ra
-    if (ir !== undefined) r.invalidRawMarked = ir
-    return r
-  })
+  const calls = Array.isArray(m0.toolCalls)
+    ? m0.toolCalls.filter(isObj).map((c): ToolCallRecord => {
+        const a = c.arguments
+        const r: ToolCallRecord = { name: noNul(str(c.name) ?? ""), arguments: typeof a === "string" ? noNul(a) : isObj(a) ? a : {} }
+        const raw = str(c.rawArguments)
+        const inv = str(c.invalidRaw)
+        if (raw !== undefined) r.rawArguments = noNul(raw)
+        if (inv !== undefined) r.invalidRaw = noNul(inv)
+        const ra = ok(r.rawArguments, c.rawArgumentsMarked)
+        const ir = ok(r.invalidRaw, c.invalidRawMarked)
+        if (ra !== undefined) r.rawArgumentsMarked = ra
+        if (ir !== undefined) r.invalidRawMarked = ir
+        return r
+      })
+    : undefined
   return {
-    ...rest,
+    role,
     content,
     ...(reasoning !== undefined ? { reasoning } : {}),
-    ...(calls ? { toolCalls: calls } : {}),
+    ...(calls?.length ? { toolCalls: calls } : {}),
     ...(mc !== undefined || mr !== undefined ? { marked } : {}),
   }
 }
@@ -245,6 +307,9 @@ export class Agent {
   private eos: number[] = []
   /** Ids que el motor reconoce como especiales (por MTOKENIZE de "\0" + texto). */
   private specialIds = new Set<number>()
+  /** Los textos de SPECIAL_TEXTS que son especiales en el modelo cargado: la forma para el motor solo marca
+   * esos (template.ts). Antes de cargarlos, todos (no se renderiza nada para el motor antes de loadSpecials). */
+  private wire: ReadonlySet<string> = new Set(SPECIAL_TEXTS)
   private thinkEndId: number | undefined
   /** Tokens del bloque vacío "<think>\n\n</think>\n\n" del prompt de generación sin razonamiento. */
   private noThinkTokens = 0
@@ -290,6 +355,7 @@ export class Agent {
     this.specialsLoaded = false
     this.eos = []
     this.specialIds = new Set()
+    this.wire = new Set(SPECIAL_TEXTS)
     if (this.messages.length > 0) this.markStale(0)
   }
 
@@ -392,7 +458,7 @@ export class Agent {
    * llegue la siguiente pregunta (sin razonamiento en el historial). El pedazo PREAMBLE cuenta como el 0. */
   private nextChunks(k: number): Chunk[] {
     const n = this.messages.length
-    return renderChunks([...this.messages, { role: "user", content: "" }], this.o.tools.specs(), true).filter((c) => {
+    return renderChunks([...this.messages, { role: "user", content: "" }], this.o.tools.specs(), this.wire).filter((c) => {
       const i = c.index === PREAMBLE ? 0 : c.index
       return i >= k && i < n
     })
@@ -480,7 +546,7 @@ export class Agent {
   // ---------- motor ----------
 
   private checkBoundary(text: string) {
-    if (!(text.startsWith(MARK + "<|im_start|>") || text.startsWith(MARK + "<|im_end|>")) || !text.endsWith("\n"))
+    if (!(text.startsWith(special("<|im_start|>", this.wire)) || text.startsWith(special("<|im_end|>", this.wire))) || !text.endsWith("\n"))
       throw new Error(`internal error: a FEED must start with a marked special token and end with a newline (${JSON.stringify(text.slice(0, 40))})`)
   }
 
@@ -551,8 +617,10 @@ export class Agent {
       this.specialIds.add(id)
       this.o.engine.specialText.set(id, s)
     }
+    // la forma para el motor marca solo estos textos (los demás de la estructura van como texto común)
+    this.wire = new Set(ids.keys())
     this.thinkEndId = ids.get("</think>")
-    this.noThinkTokens = (await this.tokenize(generationPrompt(false, true).slice(generationPrompt(true, true).length))).length
+    this.noThinkTokens = (await this.tokenize(generationPrompt(false, this.wire).slice(generationPrompt(true, this.wire).length))).length
     this.eos = ["<|im_end|>", "<|endoftext|>"].map((s) => ids.get(s)).filter((x): x is number => x !== undefined)
     this.specialsLoaded = true
   }
@@ -668,7 +736,7 @@ export class Agent {
     this.checkInterrupt()
     await this.stripPreviousThinking()
     this.checkInterrupt()
-    const userText = renderUser(text, true)
+    const userText = renderUser(text, this.wire)
     const need = (await this.countTokens(userText)) + 256
     this.checkInterrupt()
     if (this.systemEnd + need > this.ctx) {
@@ -834,7 +902,7 @@ export class Agent {
         throw e
       }
       this.status("reading")
-      await this.appendKeep([last], renderUser(last.content, true))
+      await this.appendKeep([last], renderUser(last.content, this.wire))
       return
     }
     await this.doCompact(undefined, { continueTask: true })
@@ -871,7 +939,7 @@ export class Agent {
     const index = this.messages.length
     const think = this.think
     this.checkInterrupt()
-    await this.feed(generationPrompt(think, true))
+    await this.feed(generationPrompt(think, this.wire))
     if (this.interrupted) {
       // Esc justo cuando terminaba el FEED del prompt: no se genera
       await this.rollbackTo(start)
@@ -893,6 +961,11 @@ export class Agent {
     try {
       this.status("generating")
       this.emit({ type: "assistant-start", id, think })
+      if (this.interrupted) {
+        // Esc antes de mandar el GEN (un SIGINT sin GEN en curso se perdería): igual que END int 0
+        await discard()
+        throw new Interrupted()
+      }
       if (max <= 0) {
         await discard()
         return discarded(0)
@@ -902,10 +975,17 @@ export class Agent {
       r = await this.o.engine.gen({ max, temp: s.temp, topP: s.topP, seed: 0, stop: this.eos }, (t) => {
         raw += t.text
         if (!t.flush) n++
-        if (t.id === this.thinkEndId && !t.flush) thinkEnd = n
+        // el PRIMER </think> cierra el razonamiento (como parseAssistantTokens); otro después es contenido
+        if (thinkEnd === 0 && t.id === this.thinkEndId && !t.flush) thinkEnd = n
         const secs = (performance.now() - t0) / 1000
         this.emit({ type: "assistant-delta", id, raw, tokens: n, tokPerSec: secs > 0 ? n / secs : 0 })
       })
+      if (r.reason === "int" && r.tokens === 0) {
+        // Esc antes del primer token (END int 0): como el Esc tras el prompt, sin respuesta vacía en la
+        // conversación; el turno se deshace y la pregunta vuelve a la entrada
+        await discard()
+        throw new Interrupted()
+      }
       full = r.reason === "ctx" || (r.reason === "limit" && max < want && r.tokens >= max)
       if (full && (!keepIfFull || r.reason === "ctx")) {
         await discard()
@@ -915,8 +995,9 @@ export class Agent {
       // si no (límite, interrupción) se agrega.
       const last = r.ids.at(-1)
       if (last !== undefined && this.eos.includes(last)) await this.o.engine.trunc(r.pos - 1)
-      await this.feedSure(MARK + "<|im_end|>\n", { evenIfInterrupted: true })
+      await this.feedSure(special("<|im_end|>", this.wire) + "\n", { evenIfInterrupted: true })
     } catch (e) {
+      if (e instanceof Interrupted) throw e // ya se deshizo arriba
       if (e instanceof EngineCrashed) this.safeEmit({ type: "assistant-discard", id })
       else await discard()
       throw e
@@ -951,7 +1032,7 @@ export class Agent {
     // Con llamadas y sin razonamiento, la plantilla escribe este turno sin el bloque <think> vacío en cuanto
     // deja de ser el último mensaje (o sea, ya): se re-lee sin él si es barato (como al quitar el razonamiento).
     if (parsed.calls.length > 0 && parsed.reasoning.trim() === "" && thinkTokens > 0 && !this.interrupted && r.reason !== "int") {
-      if ((await this.countTokens(renderAssistant(msg, false, true))) <= this.o.config.stripThinkingMaxRefeed) await this.refeedFrom(index, start)
+      if ((await this.countTokens(renderAssistant(msg, false, this.wire))) <= this.o.config.stripThinkingMaxRefeed) await this.refeedFrom(index, start)
     }
     return { parsed, reason: full ? "ctx" : r.reason, tokens: r.tokens, full, kept: true }
   }
@@ -1145,7 +1226,7 @@ export class Agent {
     const notes = last.toolCalls.map(() => note)
     await this.appendKeep(
       notes.map((content): Msg => ({ role: "tool", content, status })),
-      renderToolGroup(notes, true),
+      renderToolGroup(notes, this.wire),
       { evenIfInterrupted: true },
     )
   }
@@ -1167,7 +1248,7 @@ export class Agent {
     )
     await this.appendKeep(
       notes.map((content, i): Msg => ({ role: "tool", content, status: results[i]!.status })),
-      renderToolGroup(notes, true),
+      renderToolGroup(notes, this.wire),
       { evenIfInterrupted: true },
     )
   }
@@ -1205,7 +1286,7 @@ export class Agent {
   private async feedToolResults(results: CallResult[]) {
     const contents = results.map((r) => r.content)
     const room = Math.floor(this.resultsLimit() - this.pos)
-    const render = (t: string[]) => renderToolGroup(t, true)
+    const render = (t: string[]) => renderToolGroup(t, this.wire)
     const fitted = await this.fitTexts(contents, render, room, MIN_RESULT_CHARS)
     if (!fitted) {
       try {
@@ -1291,9 +1372,9 @@ export class Agent {
     const system = this.systemMsg()
     let next: Msg[]
     if (pending) {
-      const sysTokens = sysKnown ?? (await this.countTokens(renderSystem(system.content, this.o.tools.specs(), true)))
+      const sysTokens = sysKnown ?? (await this.countTokens(renderSystem(system.content, this.o.tools.specs(), this.wire)))
       const head = SUMMARY_HEADER + summary + PENDING_RESULTS_HEADER
-      const render = (t: string[]) => renderUser(head + t.join(PENDING_RESULTS_SEPARATOR) + CONTINUE_TASK, true)
+      const render = (t: string[]) => renderUser(head + t.join(PENDING_RESULTS_SEPARATOR) + CONTINUE_TASK, this.wire)
       const room = Math.floor(this.resultsLimit() - sysTokens)
       const fitted = (await this.fitTexts(pending, render, room, 0)) ?? pending.map(() => "(output dropped: it did not fit in the context)")
       next = [system, { role: "user", content: head + fitted.join(PENDING_RESULTS_SEPARATOR) + CONTINUE_TASK }]
@@ -1325,7 +1406,7 @@ export class Agent {
   }
 
   private async summarizeInPlace(): Promise<string> {
-    await this.feed(renderUser(SUMMARY_REQUEST, true) + generationPrompt(false, true))
+    await this.feed(renderUser(SUMMARY_REQUEST, this.wire) + generationPrompt(false, this.wire))
     return this.genSummary()
   }
 
@@ -1339,7 +1420,7 @@ export class Agent {
     const limit = Math.min(this.ctx * 0.7, TRANSCRIPT_MAX_TOKENS)
     for (;;) {
       const text =
-        renderUser(`${SUMMARY_REQUEST}\n\n<conversation>\n${transcript(this.messages, maxChars)}\n</conversation>`, true) + generationPrompt(false, true)
+        renderUser(`${SUMMARY_REQUEST}\n\n<conversation>\n${transcript(this.messages, maxChars)}\n</conversation>`, this.wire) + generationPrompt(false, this.wire)
       const n = await this.countTokens(text)
       this.checkInterrupt()
       if (n <= limit || maxChars < 2000) {
@@ -1368,14 +1449,20 @@ export class Agent {
    * Vuelve a cargar una conversación (para /resume o tras reiniciar el motor con setEngine), en la forma
    * que tendrá con la siguiente pregunta (sin razonamiento en el historial). Si leerla costaría más de
    * min(90 % del contexto, maxRefeedTokens) tokens, se resume en su lugar (con un aviso). Con Esc no lanza:
-   * los mensajes quedan cargados y la caché por reconstruir. El contenido se limpia de 0x00 al cargarlo.
+   * los mensajes quedan cargados y la caché por reconstruir. Cada mensaje se limpia al cargarlo (sanitizeMsg:
+   * sin 0x00, campos mal formados descartados). Las formas marcadas solo se conservan en los mensajes que son
+   * los objetos que generó este agente (restore(agent.messages) tras setEngine); las de un archivo de sesión
+   * se descartan (ver la frontera de confianza en sanitizeMsg).
    */
   async restore(msgs: Msg[]): Promise<void> {
     this.begin()
     try {
       this.status("reading")
-      const body = msgs[0]?.role === "system" ? msgs.slice(1) : msgs
-      this.setConversation([this.systemMsg(), ...body.map(sanitizeMsg)])
+      const own = new Set<unknown>(this.messages)
+      const list: unknown[] = Array.isArray(msgs) ? msgs : []
+      const clean = list.map((m) => sanitizeMsg(m, { keepMarked: own.has(m) })).filter((m): m is Msg => m !== null)
+      const body = clean[0]?.role === "system" ? clean.slice(1) : clean
+      this.setConversation([this.systemMsg(), ...body])
       await this.rebuild()
     } catch (e) {
       if (!isInterrupt(e)) throw e

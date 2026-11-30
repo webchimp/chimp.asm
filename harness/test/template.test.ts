@@ -15,6 +15,8 @@ import {
   renderChunks,
   renderConversation,
   renderUser,
+  marksValid,
+  special,
   type Msg,
   type ToolSpec,
 } from "../src/agent/template"
@@ -182,6 +184,81 @@ describe("parseAssistantTokens (structure by special ids)", () => {
     const toolCalls = p.calls.map((c) => (c.ok ? { name: c.name, arguments: c.arguments, rawArguments: c.rawArguments, rawArgumentsMarked: c.rawArgumentsMarked } : { name: "", arguments: "" }))
     const wire = renderAssistant({ content: p.content, reasoning: p.reasoning, toolCalls, marked: p.marked }, true, true)
     expect(fakeTokenizeMarked(wire)).toEqual([...fakeTokenizeMarked("\0<|im_start|>assistant\n"), ...ids, ...fakeTokenizeMarked("\0<|im_end|>\n")])
+  })
+
+  test("a special id inside the tool name (or the call frame): invalid call with its marked body", () => {
+    const { ids, pieces } = gen('\0<tool_call>\n{"name": "rd\0<|fim_prefix|>", "arguments": {"a": 1}}\n\0</tool_call>')
+    const p = parseAssistantTokens(ids, pieces, false, SPECIAL_IDS)
+    expect(p.calls).toEqual([
+      {
+        ok: false,
+        raw: '{"name": "rd<|fim_prefix|>", "arguments": {"a": 1}}',
+        rawMarked: '{"name": "rd\0<|fim_prefix|>", "arguments": {"a": 1}}',
+        error: 'the tool call has special tokens outside "arguments" (for example in the tool name)',
+      },
+    ])
+    // re-renderizada, da los mismos ids que generó el modelo
+    const wire = renderToolCalls([{ name: "", arguments: "", invalidRaw: p.calls[0]!.raw, invalidRawMarked: (p.calls[0] as { rawMarked: string }).rawMarked }], "", true)
+    expect(fakeTokenizeMarked(wire)).toEqual(ids)
+    // en una clave también
+    const k = gen('\0<tool_call>\n{"name": "a", "arg\0<think>": 1, "arguments": {}}\n\0</tool_call>')
+    expect(parseAssistantTokens(k.ids, k.pieces, false, SPECIAL_IDS).calls[0]).toMatchObject({ ok: false })
+  })
+
+  test("JSON repaired (raw newline) with a special id: rawArgumentsMarked in the repaired form; name specials still invalid", () => {
+    const a = gen('\0<tool_call>\n{"name": "w", "arguments": {"c": "l1\nl2 \0<|fim_prefix|>"}}\n\0</tool_call>')
+    const c = parseAssistantTokens(a.ids, a.pieces, false, SPECIAL_IDS).calls[0]!
+    expect(c).toMatchObject({ ok: true, name: "w", rawArguments: '{"c": "l1\\nl2 <|fim_prefix|>"}', rawArgumentsMarked: '{"c": "l1\\nl2 \0<|fim_prefix|>"}' })
+    const b = gen('\0<tool_call>\n{"name": "x\0<|im_start|>", "arguments": {"c": "l1\nl2 \0<|fim_prefix|>"}}\n\0</tool_call>')
+    expect(parseAssistantTokens(b.ids, b.pieces, false, SPECIAL_IDS).calls[0]).toMatchObject({ ok: false, rawMarked: '{"name": "x\0<|im_start|>", "arguments": {"c": "l1\nl2 \0<|fim_prefix|>"}}' })
+  })
+})
+
+describe("wire form with the loaded model's specials (fix round 3)", () => {
+  const SYN = new Set(["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"])
+
+  test("special(): a marker only for texts the model has; marksValid checks every marker", () => {
+    expect(special("<|im_start|>", SYN)).toBe("\0<|im_start|>")
+    expect(special("<tool_call>", SYN)).toBe("<tool_call>")
+    expect(special("<tool_call>", true)).toBe("\0<tool_call>")
+    expect(special("<tool_call>", false)).toBe("<tool_call>")
+    expect(marksValid("a \0<think> b", SYN)).toBe(true)
+    expect(marksValid("a \0<|fim_pad|> b", SYN)).toBe(false)
+    expect(marksValid("a \0<|fim_pad|> b", true)).toBe(true)
+    expect(marksValid("a \0x", true)).toBe(false)
+    expect(marksValid("a\0", true)).toBe(false)
+  })
+
+  test("structure texts the model lacks go unmarked (system tools text, calls, tool responses)", () => {
+    const tools: ToolSpec[] = [{ name: "t", description: "d", parameters: { type: "object", properties: {} } }]
+    const msgs: Msg[] = [
+      { role: "system", content: "S" },
+      { role: "user", content: "q" },
+      { role: "assistant", content: "", reasoning: "r", toolCalls: [{ name: "t", arguments: {} }, { name: "", arguments: "", invalidRaw: "bad" }] },
+      { role: "tool", content: "x" },
+      { role: "tool", content: "y" },
+    ]
+    for (const think of [true, false]) {
+      const plain = renderConversation(msgs, tools, { addGenerationPrompt: true, think })
+      const wire = renderConversation(msgs, tools, { addGenerationPrompt: true, think, wire: SYN })
+      expect(plainText(wire)).toBe(plain)
+      for (const part of wire.split("\0").slice(1)) expect([...SYN].some((s) => part.startsWith(s))).toBe(true)
+      expect(wire).toContain("<tool_call>\n{\"name\": \"t\"")
+      expect(wire).not.toContain("\0<tool_call>")
+      expect(wire).not.toContain("\0<tool_response>")
+      // con un motor sin esos especiales, MFEED de esta forma == FEED de la llana
+      const sp = QWEN3_SPECIALS.filter(([s]) => SYN.has(s))
+      expect(fakeTokenizeMarked(wire, sp)).toEqual(fakeTokenize(plain, sp))
+      expect(fakeTokenizeMarked(wire, sp)).not.toContain(0)
+    }
+  })
+
+  test("a marked form whose special the model lacks is not used", () => {
+    const m = { content: "See <|fim_pad|> and <think>", reasoning: "", marked: { content: "See \0<|fim_pad|> and \0<think>" } }
+    expect(renderAssistant(m, false, SYN)).toBe("\0<|im_start|>assistant\nSee <|fim_pad|> and <think>\0<|im_end|>\n")
+    expect(renderAssistant(m, false, true)).toBe("\0<|im_start|>assistant\nSee \0<|fim_pad|> and \0<think>\0<|im_end|>\n")
+    expect(generationPrompt(false, SYN)).toBe("\0<|im_start|>assistant\n\0<think>\n\n\0</think>\n\n")
+    expect(renderToolGroup(["r"], SYN)).toBe("\0<|im_start|>user\n<tool_response>\nr\n</tool_response>\0<|im_end|>\n")
   })
 })
 

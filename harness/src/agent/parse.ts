@@ -175,8 +175,13 @@ function markedSlice(w: string, a: number, b: number): string {
   return w.slice(start, end)
 }
 
+const countMarks = (s: string) => s.split(MARK).length - 1
+
 /** Una llamada en forma marcada: se parsea su forma llana; si traía especiales generados, se guarda también
- * la forma marcada de rawArguments (o del cuerpo, si no parseó). */
+ * la forma marcada de rawArguments (o del cuerpo, si no parseó). Si el modelo generó ids especiales FUERA
+ * del valor de "arguments" (en el nombre de la herramienta, en una clave…), la llamada se guarda como
+ * inválida con su cuerpo marcado: la plantilla escribe el nombre y el marco como texto común, así que solo así
+ * la caché (que tiene esos ids) y la plantilla coinciden. Ninguna herramienta tiene un especial en el nombre. */
 function parseCallMarked(bodyW: string): ParsedCall {
   const c = parseCall(plainText(bodyW))
   if (!bodyW.includes(MARK)) return c
@@ -184,16 +189,27 @@ function parseCallMarked(bodyW: string): ParsedCall {
   if (plainText(rawW) !== c.raw) return c
   if (!c.ok) return { ...c, rawMarked: rawW }
   if (c.rawArguments === undefined) return c
-  // solo si se parseó el texto tal cual (reparado, las posiciones ya no corresponden)
+  // Si el JSON se reparó (saltos crudos en cadenas), se repara igual la forma marcada: repairJson solo cambia
+  // \n, \r y \t dentro de cadenas y su estado depende solo de '"' y '\\', que no aparecen en un marcador ni
+  // en el texto de un especial; así plainText(repairJson(w)) === repairJson(plainText(w)).
   let parsedAsIs = true
   try {
     JSON.parse(c.raw)
   } catch {
     parsedAsIs = false
   }
-  const range = parsedAsIs ? topLevelValueRange(c.raw, "arguments") : undefined
-  if (!range || c.raw.slice(range[0], range[1]) !== c.rawArguments) return c
-  const m = markedSlice(rawW, range[0], range[1])
+  const text = parsedAsIs ? c.raw : repairJson(c.raw)
+  const textW = parsedAsIs ? rawW : repairJson(rawW)
+  const range = topLevelValueRange(text, "arguments")
+  if (!range || text.slice(range[0], range[1]) !== c.rawArguments) return c
+  const m = markedSlice(textW, range[0], range[1])
+  if (countMarks(m) < countMarks(textW))
+    return {
+      ok: false,
+      raw: c.raw,
+      rawMarked: rawW,
+      error: 'the tool call has special tokens outside "arguments" (for example in the tool name)',
+    }
   return m.includes(MARK) && plainText(m) === c.rawArguments ? { ...c, rawArgumentsMarked: m } : c
 }
 

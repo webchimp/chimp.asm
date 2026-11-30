@@ -4,13 +4,13 @@ import { join } from "node:path"
 import { Agent, splitForTokenize } from "../src/agent/agent"
 import { pyJson } from "../src/agent/pyjson"
 import type { AgentEvent, PermissionRequest } from "../src/agent/events"
-import { renderConversation } from "../src/agent/template"
+import { SPECIAL_TEXTS, renderConversation, type Wire } from "../src/agent/template"
 import { defaultConfig, type ChimpConfig } from "../src/config"
-import { EngineError, type EngineClient } from "../src/engine/client"
+import { EngineClient, EngineError } from "../src/engine/client"
 import { PermissionPolicy, type PermissionAnswer } from "../src/permissions"
 import { ToolRegistry } from "../src/tools/registry"
 import type { Tool } from "../src/tools/types"
-import { startFake, tempDir, type ScriptItem } from "./helpers"
+import { fakeCommand, startFake, tempDir, type ScriptItem } from "./helpers"
 
 export interface AgentRig {
   agent: Agent
@@ -34,6 +34,8 @@ export interface AgentRig {
   template: () => string
   /** La misma plantilla en la forma para el motor (especiales de la estructura marcados). */
   wireTemplate: () => string
+  /** Qué especiales marca la forma para el motor con este motor falso. */
+  wire: Wire
   /** La plantilla tal como quedará cuando llegue la siguiente pregunta (sin ese último mensaje). */
   templateForNext: () => string
   genLines: () => string[]
@@ -68,19 +70,26 @@ export async function makeAgent(o: {
   answer?: (r: PermissionRequest, signal: AbortSignal) => PermissionAnswer | Promise<PermissionAnswer>
   /** Política propia (por omisión, PermissionPolicy con la configuración y el directorio temporal). */
   policy?: (config: ChimpConfig, dir: string) => PermissionPolicy
+  /** Textos que NO son especiales en el motor falso (como el modelo sintético: sin <tool_call>…). */
+  withoutSpecials?: string[]
 }): Promise<AgentRig> {
   const dir = tempDir()
   writeFileSync(join(dir, "README.md"), "# demo\nhello\n")
   const log = join(tempDir(), "engine.log")
   writeFileSync(log, "")
-  const engine = await startFake({
+  const fo = {
     responses: o.responses,
     ctx: o.ctx ?? 32768,
     tokDelayMs: o.tokDelayMs,
     feedDelayMs: o.feedDelayMs,
     crashOnGen: o.crashOnGen,
     log,
-  })
+  }
+  const without = o.withoutSpecials ?? []
+  const engine = without.length
+    ? await EngineClient.start({ command: [...fakeCommand(fo), "--without-specials", without.join(",")] })
+    : await startFake(fo)
+  const wire: Wire = without.length ? new Set(SPECIAL_TEXTS.filter((s) => !without.includes(s))) : true
   const feeds: string[] = []
   const wireFeeds: string[] = []
   recordFeeds(engine, feeds, wireFeeds)
@@ -118,7 +127,8 @@ export async function makeAgent(o: {
     dump: () => agent.engine.dump(),
     dumpIds: () => agent.engine.dumpIds(),
     template: () => renderConversation(agent.messages, tools.specs(), { addGenerationPrompt: false, think: agent.think }),
-    wireTemplate: () => renderConversation(agent.messages, tools.specs(), { addGenerationPrompt: false, think: agent.think, wire: true }),
+    wireTemplate: () => renderConversation(agent.messages, tools.specs(), { addGenerationPrompt: false, think: agent.think, wire }),
+    wire,
     templateForNext: () =>
       renderConversation([...agent.messages, { role: "user", content: "" }], tools.specs(), { addGenerationPrompt: false, think: agent.think }).slice(
         0,
