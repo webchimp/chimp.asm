@@ -22,6 +22,9 @@ export interface ToolSpec {
 export interface ToolCallRecord {
   name: string
   arguments: Record<string, unknown> | string
+  /** El texto exacto de "arguments" tal como lo emitió el modelo (ParsedCall.rawArguments). Si está,
+   * se re-renderiza tal cual (así el historial coincide byte por byte con lo generado); si no, pyJson. */
+  rawArguments?: string
   /** Una llamada que no se pudo leer: se vuelve a escribir tal cual la escribió el modelo. */
   invalidRaw?: string
 }
@@ -60,7 +63,7 @@ export function renderToolCalls(calls: ToolCallRecord[], content: string): strin
       s += `<tool_call>\n${c.invalidRaw}\n</tool_call>`
       return
     }
-    const args = typeof c.arguments === "string" ? c.arguments : pyJson(c.arguments)
+    const args = c.rawArguments ?? (typeof c.arguments === "string" ? c.arguments : pyJson(c.arguments))
     s += `<tool_call>\n{"name": "${c.name}", "arguments": ${args}}\n</tool_call>`
   })
   return s
@@ -109,20 +112,25 @@ export function lastQueryIndex(msgs: Msg[]): number {
   return msgs.length - 1
 }
 
+/** `index === PREAMBLE` (-1): el bloque de system y/o herramientas (cubre el mensaje system de msgs[0],
+ * si hay). Cualquier otro valor es el índice en `msgs` del primer mensaje del pedazo (único por pedazo). */
+export const PREAMBLE = -1
+
 export interface Chunk {
   index: number
   text: string
 }
 
 /** El texto de la plantilla partido por mensaje (un grupo de mensajes "tool" va en el pedazo del
- * primero). Concatenar los pedazos da exactamente la plantilla sin `add_generation_prompt`. */
+ * primero). Concatenar los pedazos da exactamente la plantilla sin `add_generation_prompt`.
+ * Para el kvStart de la Tarea 6: el pedazo PREAMBLE es el prefijo fijo; luego un pedazo por mensaje. */
 export function renderChunks(msgs: Msg[], tools: ToolSpec[]): Chunk[] {
   const out: Chunk[] = []
   const first = msgs[0]
   const sys = renderSystem(first?.role === "system" ? first.content : null, tools)
   const lq = lastQueryIndex(msgs)
   let i = 0
-  if (sys) out.push({ index: 0, text: sys })
+  if (sys) out.push({ index: PREAMBLE, text: sys })
   if (first?.role === "system") i = 1
   for (; i < msgs.length; i++) {
     const m = msgs[i]!
