@@ -92,6 +92,62 @@ export function visualRows(text: string, cols: number): number {
   return text.split("\n").reduce((n, l) => n + wordWrapRows(l, cols), 0)
 }
 
+/** Un tramo de texto con su color (las filas del diálogo de permiso se arman con estos). */
+export interface Seg {
+  text: string
+  fg: string
+}
+
+/**
+ * Parte una fila de tramos de color en filas de `cols` celdas (corte por carácter, exacto: lo que se mide es lo que
+ * se dibuja con wrapMode "none"). Las filas de continuación empiezan con `cont` (p. ej. el hueco del número de línea
+ * de un diff). Sin `cols` finito no parte nada.
+ */
+export function wrapSegments(segs: Seg[], cols: number, cont: Seg[] = []): Seg[][] {
+  const contW = cont.reduce((n, s) => n + cellWidth(s.text), 0)
+  const rows: Seg[][] = []
+  let row: Seg[] = []
+  let w = 0
+  // lo que ya ocupa la fila antes de su primer carácter propio (el hueco de continuación)
+  let base = 0
+  const put = (text: string, fg: string) => {
+    const last = row.at(-1)
+    if (last && last.fg === fg) last.text += text
+    else row.push({ text, fg })
+  }
+  for (const s of segs) {
+    for (const { segment } of graphemes.segment(expandTabs(s.text))) {
+      const cw = cellWidth(segment)
+      if (w + cw > cols && w > base) {
+        rows.push(row)
+        row = cont.map((c) => ({ ...c }))
+        w = base = contW
+      }
+      put(segment, s.fg)
+      w += cw
+    }
+  }
+  rows.push(row)
+  return rows
+}
+
+/** Bidi y otros invisibles que reordenan u ocultan texto en algunas terminales. */
+const INVISIBLE = new RegExp("[" + [[0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x2064], [0x2066, 0x2069], [0xfeff, 0xfeff]].map(([a, b]) => `${String.fromCharCode(a!)}-${String.fromCharCode(b!)}`).join("") + "]", "g")
+
+/**
+ * Los caracteres de control a la vista: C0 (menos el tabulador y el salto de línea), DEL y C1 pasan a sus símbolos
+ * de U+2400 ("␛", "␍", "␡") o a "�"; los invisibles de dirección/ancho cero, a "�". Un Esc o un "\r" dentro de un
+ * comando no puede borrar ni tapar lo que se está aprobando.
+ */
+export function showControls(s: string): string {
+  return s
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, (c) => {
+      const n = c.charCodeAt(0)
+      return n < 0x20 ? String.fromCharCode(0x2400 + n) : n === 0x7f ? "␡" : "�"
+    })
+    .replace(INVISIBLE, "�")
+}
+
 /** Las últimas `rows` filas visuales de `text` (sin líneas en blanco): la cola de un texto que crece, con alto fijo. */
 export function tailRows(text: string, cols: number, rows: number): string {
   const lines = text.split("\n").filter((l) => l.trim() !== "")

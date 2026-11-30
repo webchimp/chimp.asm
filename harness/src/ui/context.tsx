@@ -78,6 +78,10 @@ export interface UiCtx {
   animate: boolean
   ticker: Ticker
   input: InputShared
+  /** Tamaño de la terminal. Lo lee App una sola vez (useTerminalDimensions) y lo reparte aquí: cada componente que
+   * se suscribiera por su cuenta agregaría un listener "resize" al renderer (con 150 turnos, cientos). */
+  width: number
+  height: number
 }
 
 export const UiContext = createContext<UiCtx | null>(null)

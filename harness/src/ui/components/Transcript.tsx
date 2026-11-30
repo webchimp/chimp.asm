@@ -1,8 +1,8 @@
 // La transcripción con scroll (pegada abajo mientras llega texto; PgUp/PgDn la mueven).
-// Solo dibuja los últimos `limit` items (un /resume de una sesión enorme sigue siendo rápido); arriba, una fila
-// "N earlier messages (PgUp)" y App agranda la ventana con PgUp cuando ya se está hasta arriba.
+// Solo dibuja una ventana de items (un /resume de una sesión enorme sigue siendo rápido; ver useTranscriptWindow);
+// arriba, una fila "N earlier messages (PgUp)" y App agranda la ventana con PgUp cuando ya se está hasta arriba.
 import type { ScrollBoxRenderable } from "@opentui/core"
-import { useEffect, type RefObject } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react"
 import { useUi } from "../context"
 import type { Item, UiState } from "../state"
 import { AssistantMessage, assistantVisible, Compacted, Notice, UserMessage } from "./Messages"
@@ -41,9 +41,63 @@ export function atBottom(sb: ScrollBoxRenderable): boolean {
   return sb.scrollTop + sb.viewport.height >= sb.scrollHeight - 0.5
 }
 
-export function Transcript({ s, scrollRef, limit = WINDOW_ITEMS }: { s: UiState; scrollRef: RefObject<ScrollBoxRenderable | null>; limit?: number }) {
+/** La ventana de items que se dibuja: desde `start`; `loadEarlier()` (PgUp con el scroll arriba) la agranda. */
+export interface TranscriptWindow {
+  start: number
+  /** Agrega `windowItems` items de arriba si el scroll está arriba y quedan; la vista sigue en el mismo item. */
+  loadEarlier(): boolean
+}
+
+/**
+ * La ventana de la transcripción. Pegada al final, sigue a los últimos `limit` items; mientras se lee más arriba,
+ * `start` se queda quieto (los items nuevos se agregan abajo sin mover lo que se está leyendo). Al cargar items de
+ * arriba la vista se ancla: después del layout, el scroll baja lo que creció el contenido. Un /clear o un /resume
+ * (la lista se vacía o se reemplaza) vuelve a la ventana inicial.
+ */
+export function useTranscriptWindow(items: Item[], scrollRef: RefObject<ScrollBoxRenderable | null>, windowItems = WINDOW_ITEMS): TranscriptWindow {
+  const w = useRef({ start: -1, limit: windowItems, len: 0, first: undefined as string | undefined, last: undefined as string | undefined })
+  const anchor = useRef<{ height: number; top: number } | null>(null)
+  const [, bump] = useState(0)
+  const st = w.current
+  const len = items.length
+  // reemplazada si se achicó o si cambió el primero o el que era el último (agregar o actualizar no los cambia)
+  const replaced = len < st.len || (st.len > 0 && (items[0]?.id !== st.first || items[st.len - 1]?.id !== st.last))
+  if (replaced) st.limit = windowItems
+  const sb = scrollRef.current
+  const following = !sb || atBottom(sb)
+  if (st.start < 0 || replaced || following) st.start = Math.max(0, len - st.limit)
+  else st.start = Math.min(st.start, len)
+  st.len = len
+  st.first = items[0]?.id
+  st.last = items[len - 1]?.id
+
+  // después del commit que agregó items arriba: en el siguiente layout, el scroll baja lo que creció el contenido
+  useLayoutEffect(() => {
+    const a = anchor.current
+    const box = scrollRef.current
+    if (!a || !box) return
+    anchor.current = null
+    box.afterLayout(() => {
+      box.scrollTop = a.top + Math.max(0, box.scrollHeight - a.height)
+    })
+  })
+
+  return {
+    start: st.start,
+    loadEarlier: () => {
+      const box = scrollRef.current
+      if (!box || box.scrollTop > 0 || st.start <= 0) return false
+      anchor.current = { height: box.scrollHeight, top: box.scrollTop }
+      st.start = Math.max(0, st.start - windowItems)
+      st.limit = Math.max(st.limit, st.len - st.start)
+      bump((x) => x + 1)
+      return true
+    },
+  }
+}
+
+export function Transcript({ s, scrollRef, start }: { s: UiState; scrollRef: RefObject<ScrollBoxRenderable | null>; start: number }) {
   const { theme: t } = useUi()
-  const start = Math.max(0, s.items.length - limit)
   const shown = start > 0 ? s.items.slice(start) : s.items
 
   // el "pulgar" de la barra solo se ve cuando no se está al final (al final, mientras llega texto, sería ruido)

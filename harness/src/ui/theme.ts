@@ -31,6 +31,9 @@ export interface Theme {
   faint: string
   /** Fondo de los mensajes del usuario: el fondo con un toque del acento. */
   userBg: string
+  /** Texto de error de tamaño normal (cuerpo de una tarjeta fallida, avisos, diálogo): `err` llevado hacia `fg` lo
+   * justo para ≥ 4.5:1 sobre bg y panel. Los íconos y bordes siguen en `err` puro. */
+  errText: string
 }
 
 function rgb(c: string): [number, number, number] {
@@ -62,10 +65,27 @@ export function contrast(a: string, b: string): number {
   return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
 }
 
-type BaseTheme = Omit<Theme, "faint" | "userBg">
+type BaseTheme = Omit<Theme, "faint" | "userBg" | "errText">
+
+/** Contraste mínimo del texto de tamaño normal (WCAG AA). */
+export const BODY_CONTRAST = 4.5
+
+/** `c` mezclado hacia `toward` en pasos de 5 % hasta leerse ≥ `min` sobre todos los fondos (sin cambio si ya se lee). */
+export function readable(c: string, toward: string, backgrounds: string[], min = BODY_CONTRAST): string {
+  for (let k = 0; k <= 1; k = Math.round((k + 0.05) * 100) / 100) {
+    const x = mix(c, toward, k)
+    if (backgrounds.every((b) => contrast(x, b) >= min)) return x
+  }
+  return toward
+}
 
 function derive(t: BaseTheme): Theme {
-  return { ...t, faint: mix(t.muted, t.bg, 0.25), userBg: mix(t.bg, t.accent, 0.07) }
+  return {
+    ...t,
+    faint: mix(t.muted, t.bg, 0.25),
+    userBg: mix(t.bg, t.accent, 0.07),
+    errText: readable(t.err, t.fg, [t.bg, t.panel]),
+  }
 }
 
 const BASE: Record<ThemeName, BaseTheme> = {
@@ -184,7 +204,8 @@ export function syntaxStyles(t: Theme): Record<string, StyleDefinition> {
     "markup.strong": { bold: true },
     "markup.bold": { bold: true },
     "markup.italic": { italic: true },
-    "markup.strikethrough": { strikethrough: true, dim: true },
+    // tachado en el color tenue (nunca el atributo DIM, que cada terminal pinta distinto)
+    "markup.strikethrough": { fg: c(t.faint), strikethrough: true },
     "markup.raw": { fg: c(t.warn) },
     "markup.raw.block": { fg: c(t.fg) },
     "markup.link": { fg: c(t.accent), underline: true },

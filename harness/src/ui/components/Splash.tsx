@@ -1,7 +1,6 @@
 // Arranque: logo de chimp.asm en arte de bloques (degradado con los colores del tema), barra de la
 // precarga del modelo (18.6 GB, rellena con el mismo degradado) y datos del motor.
 import { measureText, type ASCIIFontName } from "@opentui/core"
-import { useTerminalDimensions } from "@opentui/react"
 import { useFrame, useUi } from "../context"
 import type { UiState } from "../state"
 import { mix, type Theme } from "../theme"
@@ -85,8 +84,7 @@ function barSpans(t: Theme, bar: string) {
 }
 
 export function Splash({ s, now }: { s: UiState; now?: number }) {
-  const { theme: t } = useUi()
-  const { width } = useTerminalDimensions()
+  const { theme: t, width } = useUi()
   const frame = useFrame(s.phase === "loading", 15)
   const elapsed = Math.max(0, (now ?? Date.now()) - s.loading.startedAt)
   const pb = progressBar(elapsed, s.loading.expectedMs, frame, s.loading.modelBytes)
@@ -108,7 +106,7 @@ export function Splash({ s, now }: { s: UiState; now?: number }) {
           borderStyle="rounded"
           borderColor={t.err}
           title=" the engine did not start "
-          titleColor={t.err}
+          titleColor={t.errText}
           paddingLeft={1}
           paddingRight={1}
           flexDirection="column"

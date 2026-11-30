@@ -1,7 +1,6 @@
 // Tarjeta de herramienta: ícono, argumentos, estado animado, duración y resultado plegable
 // (las ediciones se ven como diff con colores). Compacta por omisión; Ctrl+O la expande.
 // Las lecturas (read_file, list_dir, glob, grep) que van bien son UNA línea sin caja: "✓ ⌕ grep  patrón · 12 lines · 41ms".
-import { useTerminalDimensions } from "@opentui/react"
 import { memo, useEffect, useRef, useState } from "react"
 import { diffStats } from "../../tools/util"
 import { fmtMs, useFrame, useSpinner, useUi } from "../context"
@@ -108,8 +107,7 @@ function useBorderColor(item: ToolItem, t: Theme): string {
 }
 
 function OneLine({ item, marginTop }: { item: ToolItem; marginTop: number }) {
-  const { theme: t } = useUi()
-  const { width } = useTerminalDimensions()
+  const { theme: t, width } = useUi()
   const active = item.status === "pending" || item.status === "running"
   const spin = useSpinner(active)
   const st = statusText(item, spin)
@@ -134,8 +132,7 @@ function OneLine({ item, marginTop }: { item: ToolItem; marginTop: number }) {
 }
 
 function Card({ item, expanded, marginTop }: { item: ToolItem; expanded: boolean; marginTop: number }) {
-  const { theme: t, syntax } = useUi()
-  const { width } = useTerminalDimensions()
+  const { theme: t, syntax, width } = useUi()
   const active = item.status === "pending" || item.status === "running"
   const spin = useSpinner(active)
   const color = statusColor(t, item.status)
@@ -202,7 +199,7 @@ function Card({ item, expanded, marginTop }: { item: ToolItem; expanded: boolean
         <box flexDirection="column">
           {/* plegado: una fila por línea (ya cortadas al ancho) y nunca más de 4 */}
           <box flexDirection="column" maxHeight={expanded ? undefined : COLLAPSED_LINES} overflow="hidden">
-            <text fg={item.status === "error" ? t.err : t.muted} wrapMode={expanded ? "word" : "none"}>
+            <text fg={item.status === "error" ? t.errText : t.muted} wrapMode={expanded ? "word" : "none"}>
               {body.text}
             </text>
           </box>

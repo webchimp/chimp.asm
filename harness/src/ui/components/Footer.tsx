@@ -1,6 +1,5 @@
 // Pie: atajos de teclado a la izquierda; a la derecha la confirmación de salida, el aviso de la caché por
 // reconstruir o "ready". Lo que hace el agente va en la fila de estado sobre la entrada (StatusRow), no aquí.
-import { useTerminalDimensions } from "@opentui/react"
 import { useUi } from "../context"
 import type { UiState } from "../state"
 import { NARROW } from "./Header"
@@ -10,8 +9,7 @@ const HINTS_SHORT = "esc stop · ^c×2 quit · ^o expand · /help"
 const HINTS_TINY = "esc stop · ^o expand · /help"
 
 export function Footer({ s }: { s: UiState }) {
-  const { theme: t } = useUi()
-  const { width } = useTerminalDimensions()
+  const { theme: t, width } = useUi()
   const busy = s.status !== "idle"
   let right: { text: string; fg: string } | null = null
   if (s.exitArmed) right = { text: "press Ctrl+C again to quit", fg: t.warn }

@@ -2,15 +2,20 @@
 // opciones. Si la pregunta se cancela (Esc del agente), el controlador pone la petición en null y App lo quita.
 // Las teclas de respuesta no cuentan los primeros ARM_MS: lo que se venía escribiendo cuando apareció (una "y" o
 // un Enter de la entrada) no contesta por accidente. Mientras tanto las opciones se ven tenues.
-import type { ScrollBoxRenderable } from "@opentui/core"
-import { useKeyboard, useTerminalDimensions } from "@opentui/react"
+//
+// La vista previa muestra TODO lo que se aprueba: se arma aquí, fila por fila, partida por carácter al ancho interior
+// del diálogo (text.ts), y se dibuja con wrapMode "none". Así el total de filas, el alto y el aviso "↓ N more lines"
+// son exactos desde el primer cuadro, sin esperar a un layout ni leer el scrollHeight de nadie. Las líneas largas
+// del diff se parten (con el hueco del número de línea), no se cortan. Los caracteres de control se ven ("␛", "␍").
+import { useKeyboard } from "@opentui/react"
 import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react"
 import type { PermissionRequest } from "../../agent/events"
 import type { PermissionAnswer } from "../../permissions"
 import { diffStats } from "../../tools/util"
 import type { Preview } from "../../tools/types"
 import { useUi } from "../context"
-import { diffRows } from "./ToolCard"
+import { cellWidth, showControls, wrapSegments, type Seg } from "../text"
+import { THEMES, type Theme } from "../theme"
 
 export const CHOICES: { key: string; answer: PermissionAnswer; label: (rule: string) => string }[] = [
   { key: "y", answer: "once", label: () => "Allow once" },
@@ -30,17 +35,101 @@ export const CHOICES: { key: string; answer: PermissionAnswer; label: (rule: str
 /** Milisegundos desde que aparece el diálogo durante los que y/a/n/Enter no contestan. */
 export const ARM_MS = 400
 
-/** Filas que ocupa la vista previa (el diálogo crece hasta 16, o lo que quepa en la terminal, y luego hace scroll). */
-export function previewRows(p: Preview): number {
-  if (p.kind === "diff") return 1 + diffRows(p.diff) + (p.note ? 1 : 0)
-  if (p.kind === "command") return 1 + p.command.split("\n").length
-  if (p.kind === "error") return 2
-  return 1
+/** Una fila de la vista previa: tramos de color y el fondo de toda la fila (líneas agregadas/quitadas del diff). */
+export interface PreviewRow {
+  segs: Seg[]
+  bg?: string
 }
 
-/** Filas fijas alrededor de la vista previa: encabezado, pie, fila de estado, entrada oculta, bordes, aviso de
- * scroll, opciones y separadores. */
+/** Columnas interiores del diálogo: relleno de App 1+1, borde 1+1 y relleno 1+1. */
+export function dialogCols(termWidth: number): number {
+  return Math.max(10, termWidth - 6)
+}
+
+/** Las líneas del diff en sus hunks, con el número (viejo para "-", nuevo para "+" y el contexto). */
+function diffLines(diff: string): { sign: "+" | "-" | " "; num: number; text: string }[] {
+  const out: { sign: "+" | "-" | " "; num: number; text: string }[] = []
+  let inHunk = false
+  let oldN = 0
+  let newN = 0
+  for (const l of diff.split("\n")) {
+    const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(l)
+    if (h) {
+      inHunk = true
+      oldN = Number(h[1])
+      newN = Number(h[2])
+      continue
+    }
+    if (!inHunk || l === "" || l.startsWith("\\")) continue
+    const sign = l[0]
+    // el "\r" final de una línea CRLF no se dibuja (la nota del diff ya avisa del cambio de finales)
+    const text = l.slice(1).replace(/\r$/, "")
+    if (sign === "-") out.push({ sign, num: oldN++, text })
+    else if (sign === "+") out.push({ sign, num: newN++, text })
+    else if (sign === " ") {
+      out.push({ sign, num: newN++, text })
+      oldN++
+    }
+  }
+  return out
+}
+
+/**
+ * Todas las filas de la vista previa a `cols` columnas (Infinity: sin partir). Lo que se ve es exactamente esto:
+ * el alto del diálogo y el aviso de lo oculto salen de `.length`.
+ */
+export function previewLines(req: { summary: string; preview: Preview; note?: string }, cols: number, t: Theme): PreviewRow[] {
+  const p = req.preview
+  const rows: PreviewRow[] = []
+  const add = (segs: Seg[], bg?: string, cont: Seg[] = []) => {
+    for (const r of wrapSegments(segs, cols, cont)) rows.push(bg ? { segs: r, bg } : { segs: r })
+  }
+  const lines = (s: string) => s.split("\n").map(showControls)
+  if (p.kind === "diff") {
+    const stats = diffStats(p.diff)
+    add([
+      { text: showControls(p.path), fg: t.fg },
+      { text: `  +${stats.added}`, fg: t.ok },
+      { text: ` -${stats.removed}`, fg: t.errText },
+    ])
+    const ls = diffLines(p.diff)
+    const nw = Math.max(1, ...ls.map((l) => String(l.num).length))
+    for (const l of ls) {
+      const bg = l.sign === "+" ? t.addBg : l.sign === "-" ? t.removeBg : undefined
+      const signFg = l.sign === "+" ? t.ok : l.sign === "-" ? t.err : t.muted
+      add(
+        [
+          { text: String(l.num).padStart(nw) + " ", fg: t.muted },
+          { text: l.sign + " ", fg: signFg },
+          { text: showControls(l.text), fg: t.fg },
+        ],
+        bg,
+        [{ text: " ".repeat(nw + 3), fg: t.muted }],
+      )
+    }
+    const note = req.note ?? p.note
+    if (note) add([{ text: note, fg: t.warn }])
+  } else if (p.kind === "command") {
+    lines(p.command).forEach((l, i) => add(i === 0 ? [{ text: "$ ", fg: t.muted }, { text: l, fg: t.fg }] : [{ text: l, fg: t.fg }]))
+    add([{ text: `in ${showControls(p.cwd)}`, fg: t.muted }])
+  } else if (p.kind === "path") {
+    add([{ text: showControls(`${req.summary}  (outside the working directory: ${p.path})`), fg: t.fg }])
+  } else {
+    for (const l of lines(`${req.summary}\n${p.message}`)) add([{ text: l, fg: t.errText }])
+  }
+  return rows
+}
+
+/** Filas que ocupa la vista previa a `cols` columnas (sin `cols`, sin partir). */
+export function previewRows(p: Preview, cols = Infinity, summary = ""): number {
+  return previewLines({ summary, preview: p }, cols, THEMES["tokyo-night"]).length
+}
+
+/** Filas fijas alrededor de la vista previa: encabezado, pie, fila de estado, bordes, aviso de scroll, opciones y
+ * separadores, y unas filas de la transcripción. */
 const CHROME_ROWS = 14
+/** Alto máximo de la vista previa (luego, scroll con ↑/↓ y PgUp/PgDn). */
+const MAX_PREVIEW = 16
 
 /** Lo que App le pide al diálogo: PgUp/PgDn mueven la vista previa (App reparte esas teclas mientras hay permiso). */
 export interface PermissionDialogApi {
@@ -58,39 +147,33 @@ export function PermissionDialog({
   apiRef?: Ref<PermissionDialogApi>
   armMs?: number
 }) {
-  const { theme: t, syntax } = useUi()
-  const { height: termHeight } = useTerminalDimensions()
+  const { theme: t, width, height: termHeight } = useUi()
   const [sel, setSel] = useState(0)
   const [top, setTop] = useState(0)
   const mountedAt = useRef(Date.now())
   const [armed, setArmed] = useState(armMs <= 0)
-  const sb = useRef<ScrollBoxRenderable>(null)
   useEffect(() => {
     if (armed) return
     const id = setTimeout(() => setArmed(true), Math.max(0, armMs - (Date.now() - mountedAt.current)))
     return () => clearTimeout(id)
   }, [armed, armMs])
 
-  const p = req.preview
-  const rows = previewRows(p)
-  const height = Math.max(1, Math.min(16, termHeight - CHROME_ROWS, rows))
-  // lo que de verdad mide el contenido (una línea larga del diff se parte) o, antes del primer layout, la estimación
-  const total = Math.max(rows, sb.current?.scrollHeight ?? 0)
-  const maxTop = Math.max(0, total - height)
-  const below = Math.max(0, maxTop - top)
+  const cols = dialogCols(width)
+  const rows = previewLines(req, cols, t)
+  const height = Math.max(1, Math.min(MAX_PREVIEW, termHeight - CHROME_ROWS, rows.length))
+  const maxTop = Math.max(0, rows.length - height)
+  // al achicar la terminal la posición se ajusta al nuevo máximo
+  const at = Math.min(top, maxTop)
+  const below = maxTop - at
 
-  const scrollTo = (v: number) => {
-    const next = Math.min(maxTop, Math.max(0, v))
-    setTop(next)
-    sb.current?.scrollTo(next)
-  }
-  useImperativeHandle(apiRef, () => ({ page: (dir) => scrollTo(top + dir * Math.max(1, height - 1)) }), [top, height, maxTop])
+  const scrollTo = (v: number) => setTop(Math.min(maxTop, Math.max(0, v)))
+  useImperativeHandle(apiRef, () => ({ page: (dir) => scrollTo(at + dir * Math.max(1, height - 1)) }), [at, height, maxTop])
 
   useKeyboard((k) => {
     if (k.ctrl || k.meta) return
     if (k.name === "escape") return onAnswer("deny")
     // ↑/↓ mueven la vista previa si no cabe; si cabe, eligen opción (como ←/→/Tab)
-    if ((k.name === "up" || k.name === "down") && maxTop > 0) return scrollTo(top + (k.name === "up" ? -1 : 1))
+    if ((k.name === "up" || k.name === "down") && maxTop > 0) return scrollTo(at + (k.name === "up" ? -1 : 1))
     if (k.name === "left" || k.name === "up" || (k.name === "tab" && k.shift)) return setSel((x) => (x + CHOICES.length - 1) % CHOICES.length)
     if (k.name === "right" || k.name === "down" || k.name === "tab") return setSel((x) => (x + 1) % CHOICES.length)
     const byKey = CHOICES.find((c) => c.key === k.name)
@@ -100,8 +183,6 @@ export function PermissionDialog({
     onAnswer(byKey ? byKey.answer : CHOICES[sel]!.answer)
   })
 
-  const note = req.note ?? (p.kind === "diff" ? p.note : undefined)
-  const stats = p.kind === "diff" ? diffStats(p.diff) : null
   return (
     <box
       border
@@ -115,43 +196,22 @@ export function PermissionDialog({
       backgroundColor={t.panel}
       flexShrink={0}
     >
-      <scrollbox ref={sb} height={height} flexShrink={0} scrollbarOptions={{ trackOptions: { foregroundColor: t.border, backgroundColor: t.panel } }}>
-        {p.kind === "diff" ? (
-          <box flexDirection="column">
-            <text>
-              <span fg={t.fg}>{p.path}</span>
-              <span fg={t.ok}>{`  +${stats!.added}`}</span>
-              <span fg={t.err}>{` -${stats!.removed}`}</span>
+      <box flexDirection="column" height={height} flexShrink={0}>
+        {rows.slice(at, at + height).map((r, i) => (
+          <box key={at + i} height={1} flexShrink={0} backgroundColor={r.bg ?? t.panel}>
+            <text wrapMode="none">
+              {r.segs.map((s, j) => (
+                <span key={j} fg={s.fg} bg={r.bg ?? t.panel}>
+                  {s.text}
+                </span>
+              ))}
+              {/* el fondo de la fila llega hasta el borde */}
+              {r.bg ? <span bg={r.bg}>{" ".repeat(Math.max(0, cols - r.segs.reduce((n, s) => n + cellWidth(s.text), 0)))}</span> : null}
             </text>
-            <diff
-              diff={p.diff}
-              view="unified"
-              filetype={p.filetype}
-              syntaxStyle={syntax}
-              showLineNumbers
-              fg={t.fg}
-              addedBg={t.addBg}
-              removedBg={t.removeBg}
-              contextBg={t.panel}
-              addedSignColor={t.ok}
-              removedSignColor={t.err}
-              lineNumberFg={t.muted}
-              lineNumberBg={t.panel}
-            />
-            {note ? <text fg={t.warn}>{note}</text> : null}
           </box>
-        ) : p.kind === "command" ? (
-          <box flexDirection="column">
-            <code content={"$ " + p.command} filetype="bash" syntaxStyle={syntax} fg={t.fg} />
-            <text fg={t.muted}>{`in ${p.cwd}`}</text>
-          </box>
-        ) : p.kind === "path" ? (
-          <text fg={t.fg}>{`${req.summary}  (outside the working directory: ${p.path})`}</text>
-        ) : (
-          <text fg={t.err}>{`${req.summary}\n${p.message}`}</text>
-        )}
-      </scrollbox>
-      {below > 0 || top > 0 ? (
+        ))}
+      </box>
+      {below > 0 || at > 0 ? (
         <text fg={t.faint} wrapMode="none" truncate>
           {below > 0 ? `↓ ${below} more line${below === 1 ? "" : "s"} · PgDn` : "↑ PgUp to the top"}
         </text>

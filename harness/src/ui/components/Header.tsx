@@ -1,6 +1,5 @@
 // Encabezado: directorio, modelo, medidor de contexto (color según ocupación), tok/s en vivo y modo.
 // Tres anchos: ≥ 100 columnas todo; 61–99 sin "ctx" ni cifras; ≤ 60 sin modelo ni tok/s (el modo "● think" siempre).
-import { useTerminalDimensions } from "@opentui/react"
 import { homedir } from "node:os"
 import { basename } from "node:path"
 import { fmtK, useUi } from "../context"
@@ -25,8 +24,7 @@ export const WIDE = 100
 export const NARROW = 60
 
 export function Header({ s }: { s: UiState }) {
-  const { theme: t } = useUi()
-  const { width } = useTerminalDimensions()
+  const { theme: t, width } = useUi()
   const wide = width >= WIDE
   const narrow = width <= NARROW
   const cb = contextBar(s.pos, s.ctx, narrow ? 5 : 10)
@@ -52,7 +50,7 @@ export function Header({ s }: { s: UiState }) {
       <text flexShrink={0} wrapMode="none">
         {wide ? <span fg={t.muted}>{`${fmtK(s.pos)}/${fmtK(s.ctx)} `}</span> : null}
         <span fg={color}>{cb.bar}</span>
-        <span fg={cb.level === "ok" ? t.muted : color}>{` ${Math.round(cb.pct * 100)}%`}</span>
+        <span fg={cb.level === "ok" ? t.muted : cb.level === "err" ? t.errText : color}>{` ${Math.round(cb.pct * 100)}%`}</span>
         {/* desde el nivel ámbar, la salida a la mano */}
         {cb.level === "ok" ? null : <span fg={t.hl}>{" /compact"}</span>}
         <span fg={t.muted}>{" · "}</span>

@@ -2,7 +2,6 @@
 // Cada uno va en memo: un item terminado conserva su objeto en el estado y no se vuelve a dibujar.
 // Sin el atributo DIM en ningún lado: el texto tenue usa theme.faint (contraste ≥ 3:1 en los cuatro temas).
 import { TextAttributes } from "@opentui/core"
-import { useTerminalDimensions } from "@opentui/react"
 import { memo } from "react"
 import { fmtK, fmtMs, useSpinner, useUi } from "../context"
 import type { Item } from "../state"
@@ -40,8 +39,7 @@ function thoughtLabel(item: Of<"assistant">): string {
 }
 
 function Thinking({ item, expanded }: { item: Of<"assistant">; expanded: boolean }) {
-  const { theme: t } = useUi()
-  const { width } = useTerminalDimensions()
+  const { theme: t, width } = useUi()
   const live = item.thinkingOpen && item.streaming
   const spin = useSpinner(live)
   if (live) {
@@ -138,9 +136,14 @@ export const Notice = memo(function Notice({ item }: { item: Of<"notice"> }) {
   const { theme: t } = useUi()
   const color = item.level === "error" ? t.err : item.level === "warn" ? t.warn : t.muted
   const icon = item.level === "error" ? "✗" : item.level === "warn" ? "!" : "·"
+  // el ícono y el borde en el color puro; el texto de un error en errText (≥ 4.5:1)
+  const body = item.level === "info" ? t.fg : item.level === "error" ? t.errText : color
   return (
     <box marginTop={1} border={["left"]} borderColor={color} paddingLeft={1}>
-      <text fg={item.level === "info" ? t.fg : color}>{`${icon} ${item.text}`}</text>
+      <text>
+        <span fg={color}>{`${icon} `}</span>
+        <span fg={body}>{item.text}</span>
+      </text>
     </box>
   )
 })
