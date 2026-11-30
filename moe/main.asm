@@ -41,6 +41,7 @@ extern chat_build
 extern chat_run
 extern mode_sampling
 extern special_init
+extern serve_block_sigint
 extern serve_run
 
 %define DEFAULT_N_BENCH  256            ; -n of --bench (-p and --chat: no limit)
@@ -552,8 +553,9 @@ run_generation:
 
 ; ----------------------------------------------------------------------------
 ; void run_serve(void) — --serve after model3_init: special tokens, arena (--ctx,
-; SERVE_DEFAULT_CTX by default), pre-fault of the weights, the pool, then the
-; protocol (moe/serve.asm) until QUIT or the end of stdin.
+; SERVE_DEFAULT_CTX by default), pre-fault of the weights, the pool with SIGINT
+; blocked in its workers, then the protocol (moe/serve.asm) until QUIT or the end of
+; stdin.
 ; ----------------------------------------------------------------------------
 run_serve:
     sub     rsp, 8
@@ -574,6 +576,7 @@ run_serve:
     mov     rdi, rax
     call    report_load_error
 .populated:
+    call    serve_block_sigint          ; the workers inherit the blocked SIGINT
     mov     rdi, [rel n_threads]
     call    pool_init
     call    serve_run

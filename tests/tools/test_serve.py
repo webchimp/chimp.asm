@@ -1,6 +1,8 @@
 """--serve of build/asm-moe on the synthetic forward model (special tokens 260 <|endoftext|>,
 261 <|im_start|>, 262 <|im_end|>, 263 <think>, 264 </think>; EOS 262 and 260): exact event
-grammar, FEED / GEN / TRUNC / RESET / TOKENIZE / INFO / QUIT and errors."""
+grammar, FEED / GEN / TRUNC / RESET / TOKENIZE / INFO / QUIT, errors, SIGINT."""
+import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -24,6 +26,17 @@ def servem(tmp_path_factory):
     path = str(d / "serve.asmbin")
     export(s["gguf"], s["tokenizer"], path, expect="none")
     return s, path, token_byte_table(s["tokenizer"], synth.VOCAB_SIZE)
+
+
+def answer_within(e, secs):
+    """e.answer(), but the engine is killed if nothing comes within secs: a hang fails the test
+    instead of blocking the suite."""
+    t = threading.Timer(secs, e.p.kill)
+    t.start()
+    try:
+        return e.answer()
+    finally:
+        t.cancel()
 
 
 def prompt_run(path, text, n, *extra):
@@ -66,6 +79,9 @@ def test_feed_then_gen_is_the_prompt_mode(servem):
         assert e.reset() == ("OK", 0)
         assert e.feed(b"hello hell") == ("FED", 3, 3)
         toks, end = e.gen(12, "0.9", "0.95", 7)
+        assert end[2:4] == (len(toks), 3 + len(toks))
+        assert end[1] == ("eos" if toks[-1][0] in EOS else "limit") and (end[1] == "eos" or len(toks) == 12)
+        assert e.info()["pos"] == 3 + len(toks)
         text = b"".join(b for t, b in toks if t not in EOS)
         assert text + b"\n" == prompt_run(path, "hello hell", len(toks), "--temp", "0.9", "--top-p", "0.95",
                                           "--seed", "7")
@@ -162,12 +178,12 @@ def test_gen_stops(servem):
         toks, end = e.gen(8)
         assert end[1] in ("limit", "eos")
         ids = [t for t, _ in toks]
-        e.trunc(3)
-        e.feed(b" ")
-        e.trunc(3)                                       # back to the same state, logits invalid
+        assert e.trunc(3) == ("OK", 3)
+        assert e.feed(b" ") == ("FED", 1, 4)
+        assert e.trunc(3) == ("OK", 3)                   # back to the same state, logits invalid
         assert e.gen(2)[1] == ("ERR", "STATE")
-        e.reset()
-        e.feed(b"hello hell")
+        assert e.reset() == ("OK", 0)
+        assert e.feed(b"hello hell") == ("FED", 3, 3)
         k = max(i for i, t in enumerate(ids) if t not in ids[:i] and t not in EOS)
         assert 265 not in ids[:k]
         got, end = e.gen(0, stops=(265, ids[k]))
@@ -194,12 +210,17 @@ def test_gen_fills_the_context(servem):
     (b"TRUNC", "CMD"), (b"TRUNC 1 2", "CMD"), (b"TRUNC 5", "ARG"), (b"RESET 0", "CMD"),
     (b"INFO x", "CMD"), (b"QUIT now", "CMD"), (b"TOKENIZE", "CMD"), (b"X" * 5000, "CMD"),
     (b"INFO\x00", "CMD"), (b"GEN 5 0 1 0 0", "STATE"),
+    # one space between words and none at the end; temp / top_p are digits[.digits]
+    (b"FEED 3 ", "CMD"), (b"TOKENIZE 0 ", "CMD"), (b"INFO ", "CMD"), (b"RESET ", "CMD"), (b"QUIT ", "CMD"),
+    (b"TRUNC 0 ", "CMD"), (b"GEN 5 0 1 0 0 ", "CMD"), (b"GEN 5 0 1 0 1 7 ", "CMD"), (b"INFO \r", "CMD"),
+    (b" INFO", "CMD"), (b"GEN 5 1. 1 0 0", "CMD"), (b"GEN 5 0 1. 0 0", "CMD"), (b"GEN 5 .5 1 0 0", "CMD"),
+    (b"GEN 5 0.5.1 1 0 0", "CMD"),
 ])
 def test_malformed_lines_answer_err_and_go_on(servem, line, err):
     s, path, table = servem
     with Serve(path, "--ctx", "64", "-t", "1") as e:
         e.send(line + b"\n")
-        assert e.answer() == ("ERR", err)
+        assert answer_within(e, 30) == ("ERR", err)      # "FEED 3 " taken as FEED 3 would wait
         assert e.info()["pos"] == 0                      # still alive and in sync
         assert e.feed(b"hello")[0] == "FED"
 
@@ -261,3 +282,152 @@ def test_serve_accepts_ctx_and_threads_before_opening_the_model():
     p = subprocess.run([BIN, "-m", "/no/existe.asmbin", "--serve", "-t", "2", "--ctx", "1024"],
                        capture_output=True, timeout=60)
     assert p.returncode == 3 and "no se pudo abrir" in p.stderr.decode() and p.stdout == b""
+
+
+# --- SIGINT ---
+
+@pytest.fixture(scope="module")
+def noeos(servem, tmp_path_factory):
+    """The synthetic model with both EOS ids set to the padding id 265, which greedy decoding
+    from "hello hell" never picks (20000 tokens checked): GEN 0 runs until the context is full."""
+    s, path, table = servem
+    dst = tmp_path_factory.mktemp("noeos") / "noeos.asmbin"
+    shutil.copy(path, dst)
+    with open(dst, "r+b") as f:
+        for off in (56, 60):                             # H3_EOS_1, H3_EOS_2
+            f.seek(off)
+            f.write(struct.pack("<I", 265))
+    return str(dst)
+
+
+def test_sigint_during_gen_ends_with_int(noeos):
+    """A long GEN stops after the token in progress; everything emitted is in the cache and the
+    process keeps answering."""
+    with Serve(noeos, "--ctx", "65536", "-t", "2") as e:
+        e.feed(b"hello hell")
+        toks, end = e.gen(0, on_tok=lambda i, t: e.sigint() if i == 2 else None)
+        assert end[1] == "int", end
+        assert len(toks) >= 3 and end[3] == 3 + len(toks)
+        assert e.info()["pos"] == end[3]
+        more, end2 = e.gen(2)
+        assert end2[:2] == ("END", "limit")              # the flag was cleared
+
+
+def test_sigint_during_feed_restores_the_position(servem):
+    s, path, table = servem
+    with Serve(path, "--ctx", "65536", "-t", "2") as e:
+        e.feed(b"hello hell")
+        a, _ = e.gen(2)
+        data = b"x" * 60000                              # 60000 tokens: minutes on one core
+        e.send(b"FEED %d\n" % len(data) + data)
+        time.sleep(1.0)
+        e.sigint()
+        assert e.answer() == ("ERR", "INT")
+        assert e.info() == dict(pos=5, ctx=65536, vocab=synth.VOCAB_SIZE, threads=2, gen=1)
+        b, end = e.gen(2)                                 # the logits are those of position 4
+    with Serve(path, "--ctx", "64", "-t", "1") as f:
+        f.feed(b"hello hell")
+        c, _ = f.gen(4)
+    assert a + b == c
+
+
+def test_sigint_while_idle_is_ignored(servem):
+    s, path, table = servem
+    with Serve(path, "--ctx", "64", "-t", "1") as e:
+        e.feed(b"hello hell")
+        e.sigint()
+        time.sleep(0.3)
+        assert e.p.poll() is None
+        toks, end = e.gen(3)
+        assert end[:4] == ("END", "limit", 3, 6)        # not interrupted
+
+
+def test_late_sigint_after_end_does_not_reach_the_next_gen(noeos):
+    """The agent's client sends one more SIGINT after the first TOK; when it lands after END it
+    must not cut the next command short."""
+    with Serve(noeos, "--ctx", "4096", "-t", "1") as e:
+        e.feed(b"hello hell")
+        toks, end = e.gen(0, on_tok=lambda i, t: e.sigint() if i == 1 else None)
+        assert end[1] == "int"
+        e.sigint()                                       # late: lands between commands
+        time.sleep(0.3)
+        more, end2 = e.gen(3)
+        assert end2[:4] == ("END", "limit", 3, end[3] + 3)
+        assert e.feed(b"hello") == ("FED", 1, end[3] + 4)
+
+
+def test_sigint_during_tokenization_answers_err_int(servem):
+    """b"hello" * 209715 is one pre-token fragment of 1 MiB: the BPE merge loop is quadratic on it
+    (hours). SIGINT stops it: FEED answers ERR INT with the cache untouched, TOKENIZE too."""
+    s, path, table = servem
+    data = b"hello" * 209715
+    with Serve(path, "--ctx", "64", "-t", "1") as e:
+        assert e.feed(b"hello hell") == ("FED", 3, 3)
+        for cmd in (b"FEED", b"TOKENIZE"):
+            e.send(b"%s %d\n" % (cmd, len(data)) + data)
+            time.sleep(1.0)
+            e.sigint()
+            assert answer_within(e, 30) == ("ERR", "INT"), cmd
+            assert e.info() == dict(pos=3, ctx=64, vocab=synth.VOCAB_SIZE, threads=1, gen=1)
+        assert e.tokenize(b"hello hell") == ("TOKS", encode_special(s["tokenizer"], b"hello hell"))
+        a, end = e.gen(3)                                # the logits are still those of position 2
+        assert end[:4] == ("END", "limit", 3, 6)
+    with Serve(path, "--ctx", "64", "-t", "1") as f:
+        f.feed(b"hello hell")
+        b, _ = f.gen(3)
+    assert a == b
+
+
+def test_vanished_reader_exits_with_exit_open(servem):
+    """SIGPIPE is ignored in --serve: a write to a closed stdout takes the EXIT_OPEN (3) path."""
+    s, path, table = servem
+    with Serve(path, "--ctx", "64", "-t", "1") as e:
+        e.p.stdout.close()
+        try:
+            e.send(b"FEED 5\nhelloGEN 4 0 1 0 0\n")
+        except BrokenPipeError:
+            pass
+        assert e.p.wait(timeout=60) == 3
+        assert "no se pudo escribir en la salida estándar" in e.err()
+
+
+def test_eof_in_the_middle_of_a_payload(servem):
+    """stdin ends before the n bytes of FEED arrive: exit 0 without writing anything."""
+    s, path, table = servem
+    with Serve(path, "--ctx", "64", "-t", "1") as e:
+        e.send(b"FEED 10\nhel")
+        e.p.stdin.close()
+        assert e.p.wait(timeout=60) == 0
+        assert e.p.stdout.read() == b""
+        assert e.err() == ""
+
+
+def test_crlf_on_a_gen_line(servem):
+    """A final \\r is dropped from every command line, GEN included."""
+    s, path, table = servem
+    with Serve(path, "--ctx", "64", "-t", "1") as e:
+        e.feed(b"hello hell")
+        e.send(b"GEN 4 0 1 0 0\r\n")
+        a, end = e.read_gen()
+        assert end[:4] == ("END", "limit", 4, 7)
+        assert e.info()["pos"] == 7
+    with Serve(path, "--ctx", "64", "-t", "1") as f:
+        f.feed(b"hello hell")
+        b, _ = f.gen(4)
+    assert a == b
+
+
+def test_trunc_to_the_same_position_after_gen_keeps_the_logits(servem):
+    """GEN 2, TRUNC to the current position, GEN 2 = GEN 4: the logits of the last emitted token
+    survive a no-op TRUNC."""
+    s, path, table = servem
+    with Serve(path, "--ctx", "64", "-t", "1") as e:
+        e.feed(b"hello hell")
+        a, end_a = e.gen(2)
+        assert e.trunc(5) == ("OK", 5) and e.info()["gen"] == 1
+        b, end_b = e.gen(2)
+        assert end_b[:4] == ("END", "limit", 2, 7)
+    with Serve(path, "--ctx", "64", "-t", "1") as f:
+        f.feed(b"hello hell")
+        c, _ = f.gen(4)
+    assert a + b == c

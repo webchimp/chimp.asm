@@ -2,14 +2,14 @@
 ; serve.asm — machine mode (--serve): a line protocol on stdin / stdout over the KV
 ; cache, for programs such as the chimp agent (agent spec, section 3).
 ; Commands: one ASCII line each, ending in "\n" (a final "\r" is dropped); words are
-; separated by one space. FEED and TOKENIZE are followed by exactly n payload bytes
-; (any bytes, no extra "\n").
+; separated by one space, with none at the start or the end. FEED and TOKENIZE are
+; followed by exactly n payload bytes (any bytes, no extra "\n").
 ;   FEED <n>              -> FED <tokens> <pos> | ERR CTX <need> <free> | ERR INT
 ;   GEN <max> <temp> <top_p> <seed> <nstop> <id1> ... <idk>
 ;                         -> TOK <id> <n> + n bytes, one per token, then
 ;                            END <eos|stop|limit|ctx|int> <tokens> <pos> <ms>
 ;   TRUNC <pos> -> OK <pos>          RESET -> OK 0
-;   TOKENIZE <n> -> TOKS <k> <id1> ... <idk>
+;   TOKENIZE <n> -> TOKS <k> <id1> ... <idk> | ERR INT
 ;   INFO -> INFO pos=<p> ctx=<c> vocab=<v> threads=<t> gen=<0|1>
 ;   QUIT -> exit 0 (also at the end of stdin)
 ; Errors, one line: ERR CMD (unknown or malformed line, or longer than LINE_MAX),
@@ -18,9 +18,15 @@
 ; RESET or a TRUNC below the current position).
 ; Every token GEN emits is in the cache when END is sent (it is forwarded right after
 ; its TOK event); GEN stops before sampling when the cache is full (END ctx).
-; Only events go to stdout. serve_int is the interrupt flag: GEN checks it before
-; every token (END int) and FEED before every forward pass (ERR INT, position
-; restored); it is cleared when a FEED / GEN starts.
+; Only events go to stdout. SIGINT sets serve_int (the handler does nothing else):
+; GEN checks it before every token (END int) and FEED before every forward pass (ERR
+; INT, position restored); it is cleared when a FEED / GEN starts (FEED and TOKENIZE:
+; once their payload is read; GEN: once its line is valid), so a SIGINT outside them
+; is ignored. The pool workers keep SIGINT blocked (serve_block_sigint before
+; pool_init), so the handler always runs on the main thread.
+; The BPE merge loop checks serve_int too (tok_int_flag): a SIGINT while FEED or
+; TOKENIZE tokenizes its payload answers ERR INT (nothing fed, position unchanged).
+; SIGPIPE is ignored: a write to a vanished reader fails and exits with EXIT_OPEN.
 ; ============================================================================
 
 bits 64
@@ -34,12 +40,23 @@ extern sample_logits
 extern rng_seed
 extern session_feed
 extern tok_encode_special
+extern tok_int_flag
 extern pool_size
 extern sys_write_all
 extern sys_clock_ns
 extern parse_f32
 extern fail
 
+%define SYS_rt_sigaction    13
+%define SYS_rt_sigprocmask  14
+%define SYS_rt_sigreturn    15
+%define SIGINT              2
+%define SIGPIPE             13
+%define SIG_BLOCK           0
+%define SIG_UNBLOCK         1
+%define SIG_IGN             1
+%define SA_RESTORER         0x04000000
+%define SA_RESTART          0x10000000
 %define LINE_MAX            4096        ; bytes of a command line
 %define IN_BUF              65536
 %define OUT_BUF             65536
@@ -47,7 +64,29 @@ extern fail
 
 section .text
 
+global serve_block_sigint
 global serve_run
+
+; ----------------------------------------------------------------------------
+; void serve_block_sigint(void) — blocks SIGINT on the calling thread. Call before
+; pool_init: the workers inherit the mask; serve_run unblocks it on the main thread.
+; ----------------------------------------------------------------------------
+serve_block_sigint:
+    mov     edi, SIG_BLOCK
+    lea     rsi, [rel sig_set]
+    xor     edx, edx
+    mov     r10d, 8
+    mov     eax, SYS_rt_sigprocmask
+    syscall
+    ret
+
+; the SIGINT handler (async-signal-safe: one store) and its sa_restorer
+sigint_handler:
+    mov     byte [rel serve_int], 1
+    ret
+sigint_restorer:
+    mov     eax, SYS_rt_sigreturn
+    syscall
 
 ; ----------------------------------------------------------------------------
 ; Output: events are built in out_buf and written to fd 1 by out_flush. A failed
@@ -158,7 +197,8 @@ reply:
     ret
 
 ; ----------------------------------------------------------------------------
-; Input: stdin through in_buf (a read() that returns EINTR is retried).
+; Input: stdin through in_buf. SA_RESTART restarts a read() that SIGINT interrupts;
+; EINTR is retried anyway.
 ; ----------------------------------------------------------------------------
 
 ; int64 in_byte(void) -> eax = next byte, or -1 at the end of stdin
@@ -365,6 +405,8 @@ next_f32:
     cmp     ecx, 9
     ja      .bad
     lea     rbx, [rax + rdx]            ; end of the word
+    cmp     byte [rbx - 1], '.'
+    je      .bad                        ; "1." : a dot needs digits after it
     mov     rdi, rax
     call    parse_f32                   ; rdi -> first byte it did not take
     cmp     rdi, rbx
@@ -400,9 +442,10 @@ same:
     ret
 
 ; ----------------------------------------------------------------------------
-; void serve_run(void) — prints "READY ctx=<N> vocab=<V> threads=<T>" and answers
-; commands until QUIT or the end of stdin. Needs session_init, special_init, the
-; arena, the pre-faulted weights and the pool (run_serve in main.asm).
+; void serve_run(void) — installs the SIGINT handler (and ignores SIGPIPE), prints
+; "READY ctx=<N> vocab=<V> threads=<T>" and answers commands until QUIT or the end
+; of stdin. Needs session_init, special_init, the arena, the pre-faulted weights
+; and the pool (run_serve in main.asm).
 ; ----------------------------------------------------------------------------
 serve_run:
     push    rbx
@@ -411,6 +454,26 @@ serve_run:
     push    r14
     push    r15                         ; 5 pushes + ret = 48: aligned
     lea     rbx, [rel g_ctx]
+    mov     edi, SIGPIPE
+    lea     rsi, [rel sig_ign]
+    xor     edx, edx
+    mov     r10d, 8
+    mov     eax, SYS_rt_sigaction
+    syscall
+    lea     rax, [rel serve_int]
+    mov     [rel tok_int_flag], rax     ; the BPE merge loop stops on SIGINT too
+    mov     edi, SIGINT
+    lea     rsi, [rel sig_act]
+    xor     edx, edx
+    mov     r10d, 8
+    mov     eax, SYS_rt_sigaction
+    syscall
+    mov     edi, SIG_UNBLOCK
+    lea     rsi, [rel sig_set]
+    xor     edx, edx
+    mov     r10d, 8
+    mov     eax, SYS_rt_sigprocmask
+    syscall
     lea     rdi, [rel s_ready]
     call    out_str
     mov     rdi, [rbx + CTX_MAX_SEQ]
@@ -432,8 +495,13 @@ serve_run:
     je      .quit                       ; end of stdin: the client is gone
     cmp     rax, -2
     je      .bad
-    lea     rax, [rel line_buf]
-    mov     [rel arg_ptr], rax
+    lea     rcx, [rel line_buf]
+    test    rax, rax
+    jz      .no_tail
+    cmp     byte [rcx + rax - 1], ' '
+    je      .bad                        ; a space at the end: no word after it
+.no_tail:
+    mov     [rel arg_ptr], rcx
     call    next_word
     mov     r12, rax
     mov     r13, rdx
@@ -608,6 +676,8 @@ cmd_text:
     mov     ecx, MAX_SERVE_IDS
     call    tok_encode_special
     mov     r13, rax                    ; tokens
+    cmp     byte [rel serve_int], 0
+    jne     .int                        ; SIGINT while tokenizing: the ids are partial
     test    r15, r15
     jz      .toks
     test    r13, r13
@@ -880,6 +950,9 @@ cmd_gen:
 
 section .data
 align 8
+; struct kernel_sigaction: handler, flags, restorer, mask
+sig_act:      dq sigint_handler, SA_RESTORER | SA_RESTART, sigint_restorer, 0
+sig_ign:      dq SIG_IGN, 0, 0, 0
 ; {keyword, handler, rdi for the handler}
 cmd_tab:
     dq k_feed,     cmd_text,  1
@@ -895,7 +968,8 @@ in_len:       dq 0
 out_len:      dq 0
 
 section .rodata
-align 4
+align 8
+sig_set:      dq 1 << (SIGINT - 1)
 f_ten:        dd 10.0
 f_one:        dd 1.0
 k_feed:       db "FEED", 0
@@ -934,7 +1008,7 @@ msg_err_stdout: db "error: no se pudo escribir en la salida estándar", 0
 
 section .bss
 alignb 8
-serve_int:    resq 1                    ; byte 0: interrupt flag of FEED / GEN
+serve_int:    resq 1                    ; byte 0: set by the SIGINT handler
 logits_ok:    resq 1                    ; 1 = CTX_BUF_LOGITS belongs to position CTX3_POS - 1
 arg_ptr:      resq 1
 alignb 64

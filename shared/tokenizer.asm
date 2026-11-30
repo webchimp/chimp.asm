@@ -19,10 +19,15 @@ section .text
 
 global tok_encode_bpe
 global tok_write_stdout
+global tok_int_flag
 
 ; ----------------------------------------------------------------------------
 ; uint64 tok_encode_bpe(const uint8 *text, uint64 len, uint32 *out_toks, uint64 max_toks)
 ; rdi = text, rsi = len, rdx = out_toks, rcx = max_toks -> rax = n_tokens
+; If tok_int_flag points to a byte (--serve sets it to its SIGINT flag), the merge
+; loop checks that byte before every merge and stops when it is not 0: the tokens
+; are then only partly merged (the caller sees the flag and drops them). With
+; tok_int_flag = 0 (-p, --chat, --tokenize) the result is unchanged.
 ; ----------------------------------------------------------------------------
 tok_encode_bpe:
     push    rbx
@@ -61,6 +66,12 @@ tok_encode_bpe:
 .bpe_loop:
     cmp     rbx, 2
     jb      .done
+    mov     rax, [rel tok_int_flag]     ; interrupt flag or 0
+    test    rax, rax
+    jz      .no_int
+    cmp     byte [rax], 0
+    jne     .done                       ; interrupted: stop merging
+.no_int:
 
     mov     ebp, HT_EMPTY_RANK          ; best_rank = 0xFFFFFFFF
     mov     r9, -1                      ; best_idx = -1
@@ -163,3 +174,7 @@ tok_write_stdout:
     jmp     sys_write_all               ; tail call!
 .ret:
     ret
+
+section .bss
+alignb 8
+tok_int_flag:   resq 1                  ; const uint8 * checked by the merge loop, 0 = none
