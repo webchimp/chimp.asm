@@ -17,8 +17,17 @@ function describeCall(name: string, args: Record<string, unknown> | string): { i
   return { icon: tool?.icon ?? "·", summary }
 }
 
-/** Estado de una herramienta a partir del texto que recibió el modelo (los mensajes de error los fija el agente). */
-function statusOf(content: string): ToolStatus {
+const STATUSES = new Set(["ok", "error", "denied", "skipped"])
+
+/**
+ * Estado de una herramienta: el campo estructurado `status` del mensaje (sesiones nuevas) y, solo para sesiones viejas
+ * sin él, el texto que recibió el modelo. Las dos frases de interrupción ("interrupted by the user before this call ran",
+ * "...; this call did not run", "...before this result was read") cuentan como "skipped".
+ */
+function statusOf(m: Msg & { role: "tool" }): ToolStatus {
+  const s = (m as { status?: unknown }).status
+  if (typeof s === "string" && STATUSES.has(s)) return s as ToolStatus
+  const content = m.content
   if (!content.startsWith("Error:")) return "ok"
   if (/^Error: interrupted by the user/.test(content)) return "skipped"
   if (/^Error: (the user denied|permission denied)/.test(content)) return "denied"
@@ -54,7 +63,7 @@ export function itemsFromMessages(msgs: Msg[]): Item[] {
       })
     } else {
       const call = pending.shift() ?? { name: m.name ?? "tool", icon: "·", summary: "" }
-      items.push({ kind: "tool", id: `h${++n}`, name: call.name, icon: call.icon, summary: call.summary, status: statusOf(m.content), startedAt: 0, durationMs: 0, output: m.content })
+      items.push({ kind: "tool", id: `h${++n}`, name: call.name, icon: call.icon, summary: call.summary, status: statusOf(m), startedAt: 0, durationMs: 0, output: m.content })
     }
   }
   return items

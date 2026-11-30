@@ -37,10 +37,18 @@ export function matchCommands(prefix: string): CommandDef[] {
   return COMMANDS.filter((c) => c.name.startsWith(p))
 }
 
-export function parseCommand(text: string): { name: string; arg: string } | null {
+/**
+ * Interpreta una línea que empieza con "/". Devuelve null si no empieza con "/" (es un mensaje normal).
+ * CONTRATO (Task 10): el llamador ejecuta el comando SOLO si `known` es true. Si `known` es false (nombre que no está
+ * en COMMANDS: "/foo", o una ruta como "/etc/passwd explícame") NO debe enviarse al modelo ni ejecutarse: se muestra
+ * un aviso "unknown command" (con matchCommands(name) como sugerencia). Para mandar un texto que empieza con "/" al
+ * modelo, el usuario lo escribe con un espacio o un carácter antes.
+ */
+export function parseCommand(text: string): { name: string; arg: string; known: boolean } | null {
   const m = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim())
   if (!m) return null
-  return { name: m[1]!.toLowerCase(), arg: (m[2] ?? "").trim() }
+  const name = m[1]!.toLowerCase()
+  return { name, arg: (m[2] ?? "").trim(), known: COMMANDS.some((c) => c.name === name) }
 }
 
 export function helpText(): string {

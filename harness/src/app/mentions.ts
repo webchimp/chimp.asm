@@ -1,31 +1,109 @@
 // "@ruta" en la entrada: índice de archivos para autocompletar y adjuntar su contenido al mensaje.
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs"
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs"
+import { readdir } from "node:fs/promises"
+import { join, relative, sep } from "node:path"
 import { SKIP_DIRS } from "../tools/fs"
 import { isBinary, isInside, resolvePath } from "../tools/util"
 
-const MAX_FILES = 5000
+/** Cuántos archivos junta el recorrido antes de parar, y cuántos se quedan en el índice tras ordenar por profundidad. */
+const MAX_SCAN = 50_000
+const INDEX_SIZE = 10_000
 const MAX_ATTACH = 40_000
 const MAX_MENTIONS = 20
+/** Carpetas de compilación/dependencias que no vale la pena sugerir (además de SKIP_DIRS). */
+const BUILD_DIRS = new Set(["dist", "build", ".next", ".nuxt", ".turbo", ".cache", "target", "__pycache__", ".venv", "venv", "coverage", ".gradle"])
+const PUNCT = ".,;:)!?]}'\"`"
+
+/**
+ * .gitignore SIMPLE de la raíz (opcional): líneas con nombre/glob; "/x" ancla a la raíz, "x/" solo carpetas.
+ * No soporta negaciones ("!"), ni .gitignore anidados, ni "**" avanzado: es solo para no sugerir basura obvia.
+ */
+function loadIgnore(cwd: string): (rel: string, name: string, isDir: boolean) => boolean {
+  const rules: { glob: Bun.Glob; anchored: boolean; dirOnly: boolean }[] = []
+  try {
+    const text = readFileSync(join(cwd, ".gitignore"), "utf8").slice(0, 100_000)
+    for (let line of text.split(/\r?\n/)) {
+      line = line.trim()
+      if (!line || line.startsWith("#") || line.startsWith("!")) continue
+      const dirOnly = line.endsWith("/")
+      if (dirOnly) line = line.slice(0, -1)
+      const anchored = line.includes("/")
+      line = line.replace(/^\//, "")
+      if (!line) continue
+      try {
+        rules.push({ glob: new Bun.Glob(line), anchored, dirOnly })
+      } catch {
+        // patrón que Bun.Glob no entiende: se ignora
+      }
+    }
+  } catch {
+    // sin .gitignore
+  }
+  return (rel, name, isDir) => rules.some((r) => (!r.dirOnly || isDir) && r.glob.match(r.anchored ? rel : name))
+}
 
 export class FileIndex {
   private files: string[] | null = null
+  private cut = false
   constructor(private cwd: string) {}
 
-  async all(): Promise<string[]> {
-    if (this.files) return this.files
-    const out: string[] = []
-    for await (const f of new Bun.Glob("**/*").scan({ cwd: this.cwd, dot: true, onlyFiles: true })) {
-      if (f.split("/").some((p) => SKIP_DIRS.has(p))) continue
-      out.push(f)
-      if (out.length >= MAX_FILES) break
-    }
-    out.sort()
-    this.files = out
-    return out
+  /** true si la lista es parcial (demasiados archivos): la interfaz debe decirlo. Solo es válido después de all(). */
+  get truncated(): boolean {
+    return this.cut
   }
 
+  /** Recorre por niveles (primero lo superficial), sin entrar a SKIP_DIRS, carpetas de compilación ni lo ignorado en el .gitignore raíz. */
+  async all(): Promise<string[]> {
+    if (this.files) return this.files
+    const ignored = loadIgnore(this.cwd)
+    const out: { path: string; depth: number }[] = []
+    let cut = false
+    let level = [""]
+    for (let depth = 0; level.length && !cut; depth++) {
+      const next: string[] = []
+      for (const dir of level) {
+        let entries
+        try {
+          entries = await readdir(join(this.cwd, dir), { withFileTypes: true })
+        } catch {
+          continue // carpeta ilegible
+        }
+        entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+        for (const e of entries) {
+          const rel = dir ? `${dir}/${e.name}` : e.name
+          if (e.isDirectory()) {
+            if (SKIP_DIRS.has(e.name) || BUILD_DIRS.has(e.name) || ignored(rel, e.name, true)) continue
+            next.push(rel)
+          } else if (e.isFile() || e.isSymbolicLink()) {
+            if (ignored(rel, e.name, false)) continue
+            if (out.length >= MAX_SCAN) {
+              cut = true
+              break
+            }
+            out.push({ path: rel, depth })
+          }
+        }
+        if (cut) break
+      }
+      level = next
+    }
+    out.sort((a, b) => a.depth - b.depth || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    if (out.length > INDEX_SIZE) cut = true
+    this.cut = cut
+    this.files = out.slice(0, INDEX_SIZE).map((x) => x.path)
+    return this.files
+  }
+
+  /** Mejores coincidencias para la consulta; con el índice parcial, una ruta exacta que exista también se sugiere. */
+  async rank(query: string, limit = 8): Promise<string[]> {
+    const files = await this.all()
+    return rankPaths(files, query, limit, this.cut ? { cwd: this.cwd } : undefined)
+  }
+
+  /** Tras cada turno del agente (puede haber creado o borrado archivos) hay que invalidar para que el índice se vuelva a armar. */
   invalidate() {
     this.files = null
+    this.cut = false
   }
 }
 
@@ -36,8 +114,27 @@ function subsequence(q: string, s: string): boolean {
   return i === q.length
 }
 
-/** Mejores coincidencias: primero las que empiezan en el nombre del archivo, luego subcadena en el nombre o la ruta, al final subsecuencia. */
-export function rankPaths(files: string[], query: string, limit = 8): string[] {
+/** Ruta relativa (con "/") de un archivo que existe de verdad dentro de cwd, o null. Para el índice parcial. */
+function existingFile(query: string, cwd: string): string | null {
+  if (!/[/.]/.test(query) || query.startsWith("~") || query.startsWith("..")) return null
+  try {
+    const abs = resolvePath(query, cwd)
+    if (!isInside(abs, cwd)) return null
+    const l = lstatSync(abs)
+    if (!l.isFile() && !l.isSymbolicLink()) return null
+    const rel = relative(realpathSync(cwd), abs).split(sep).join("/")
+    if (!rel || rel.startsWith("..") || rel.split("/").some((p) => SKIP_DIRS.has(p))) return null
+    return rel
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Mejores coincidencias: primero las que empiezan en el nombre del archivo, luego subcadena en el nombre o la ruta, al final subsecuencia.
+ * `fallback` (pásalo cuando el índice está truncado): si la consulta parece una ruta y existe, se agrega aunque el índice no la tenga.
+ */
+export function rankPaths(files: string[], query: string, limit = 8, fallback?: { cwd: string }): string[] {
   const q = query.toLowerCase()
   const scored: [number, string][] = []
   for (const f of files) {
@@ -53,37 +150,54 @@ export function rankPaths(files: string[], query: string, limit = 8): string[] {
     scored.push([tier * 1000 + f.length, f])
   }
   scored.sort((a, b) => a[0] - b[0] || a[1].localeCompare(b[1]))
-  return scored.slice(0, limit).map((x) => x[1])
+  const out = scored.slice(0, limit).map((x) => x[1])
+  if (fallback && query) {
+    const direct = existingFile(query.replace(/^\.\//, ""), fallback.cwd)
+    if (direct && !out.includes(direct)) return [direct, ...out].slice(0, limit)
+  }
+  return out
 }
 
-/** La consulta "@algo" al final del texto, si la hay. */
+/** La consulta "@algo" (o `@"algo con espacios` sin cerrar) al final del texto, si la hay. */
 export function mentionQuery(text: string): string | null {
+  const q = /(?:^|\s)@"([^"\n]*)$/.exec(text)
+  if (q) return q[1]!
   const m = /(?:^|\s)@([^\s@]*)$/.exec(text)
   return m ? m[1]! : null
 }
 
+/** Reemplaza la mención del final; si la ruta tiene espacios la entrecomilla: @"dir con espacio/a.txt". */
 export function replaceMention(text: string, path: string): string {
-  return text.replace(/@([^\s@]*)$/, `@${path} `)
+  const ref = /\s/.test(path) && !path.includes('"') ? `@"${path}"` : `@${path}`
+  return text.replace(/@(?:"[^"\n]*|[^\s@]*)$/, () => `${ref} `)
 }
 
+type Attach = { ok: true; abs: string; text: string; cut: boolean } | { ok: false; abs?: string; reason: string }
+
 /**
- * Lee a lo más MAX_ATTACH+1 bytes de un archivo REGULAR dentro de cwd, o null si no se puede adjuntar.
+ * Lee a lo más MAX_ATTACH+1 bytes de un archivo REGULAR dentro de cwd; si no se puede adjuntar, dice por qué.
  * Igual de prudente que read_file: sin `~`, solo dentro de cwd (resolviendo enlaces), lstat/fstat de archivo regular
  * (un FIFO no se abre bloqueante: O_NONBLOCK, y se descarta tras fstat), y los binarios se rechazan.
+ * El corte cae en un límite de carácter UTF-8 (no parte una secuencia multibyte).
  */
-function readAttachable(p: string, cwd: string): { text: string; cut: boolean } | null {
-  if (p.startsWith("~")) return null
+function readAttachable(p: string, cwd: string): Attach {
+  if (p.startsWith("~")) return { ok: false, reason: "paths starting with ~ are not attached" }
   const abs = resolvePath(p, cwd)
   let fd: number | undefined
   try {
-    if (!isInside(abs, cwd)) return null
-    const l = lstatSync(abs)
+    if (!isInside(abs, cwd)) return { ok: false, abs, reason: "outside the working directory" }
+    let l
+    try {
+      l = lstatSync(abs)
+    } catch {
+      return { ok: false, reason: "file not found" }
+    }
     // Se acepta un archivo regular o un enlace; el destino real también debe estar dentro de cwd y ser regular.
-    if (!l.isFile() && !l.isSymbolicLink()) return null
-    if (l.isSymbolicLink() && !isInside(realpathSync(abs), realpathSync(cwd))) return null
+    if (!l.isFile() && !l.isSymbolicLink()) return { ok: false, abs, reason: "not a regular file" }
+    if (l.isSymbolicLink() && !isInside(realpathSync(abs), realpathSync(cwd))) return { ok: false, abs, reason: "outside the working directory" }
     fd = openSync(abs, constants.O_RDONLY | constants.O_NONBLOCK)
     const st = fstatSync(fd)
-    if (!st.isFile()) return null
+    if (!st.isFile()) return { ok: false, abs, reason: "not a regular file" }
     const buf = Buffer.alloc(Math.min(st.size, MAX_ATTACH + 1))
     let n = 0
     while (n < buf.length) {
@@ -92,25 +206,78 @@ function readAttachable(p: string, cwd: string): { text: string; cut: boolean } 
       n += r
     }
     const data = buf.subarray(0, n)
-    if (isBinary(data)) return null
+    if (isBinary(data)) return { ok: false, abs, reason: "binary file" }
     const cut = n > MAX_ATTACH || st.size > n
-    return { text: data.subarray(0, Math.min(n, MAX_ATTACH)).toString("utf8"), cut }
+    let end = Math.min(n, MAX_ATTACH)
+    // buf[end] es el primer byte que se descarta: si es de continuación UTF-8, retrocede hasta el inicio del carácter
+    while (cut && end > 0 && end < n && (buf[end]! & 0xc0) === 0x80) end--
+    return { ok: true, abs, text: data.subarray(0, end).toString("utf8"), cut }
   } catch {
-    return null
+    return { ok: false, abs, reason: "unreadable" }
   } finally {
     if (fd !== undefined) closeSync(fd)
   }
 }
 
-/** Agrega al mensaje el contenido de cada @ruta que exista (el texto del usuario queda igual). */
+/** Las menciones del texto en orden: @ruta o @"ruta con espacios", precedidas de inicio, espacio o ( [ { " ' ` (no un correo a@b.com). */
+function mentionTokens(text: string): string[] {
+  const out: string[] = []
+  for (const m of text.matchAll(/(?:^|[\s(\[{"'`])@(?:"([^"\n]+)"|([^\s@]+))/g)) out.push(m[1] ?? m[2]!)
+  return [...new Set(out)]
+}
+
+/** Una cerca de backticks más larga que cualquier racha de backticks del contenido: el contenido no puede cerrarla. */
+function fenceFor(content: string): string {
+  let longest = 0
+  for (const m of content.matchAll(/`+/g)) longest = Math.max(longest, m[0].length)
+  return "`".repeat(Math.max(3, longest + 1))
+}
+
+/**
+ * Agrega al mensaje el contenido de cada @ruta (el texto del usuario queda igual). Formato para el modelo:
+ *
+ *   Attached files:
+ *   File: "ruta/a.txt"            <- ruta como cadena JSON, en su propia línea
+ *   ```                           <- cerca de backticks más larga que cualquier racha dentro del contenido
+ *   contenido…
+ *   ```
+ *   [file cut; use read_file with offset to see the rest]     (solo si se cortó)
+ *   Not attached: "x.ts" (file not found)                     (una línea por mención que no se pudo adjuntar)
+ *
+ * Nada del contenido puede cerrar la cerca ni imitar otro bloque. Una mención se resuelve a ruta absoluta y se adjunta una vez
+ * (@a.txt y @./a.txt); la puntuación final (@a.txt, / (@x.ts).) se quita solo si la ruta tal cual no existe.
+ */
 export function expandMentions(text: string, cwd: string): string {
-  const paths = [...new Set([...text.matchAll(/(?:^|\s)@([^\s@]+)/g)].map((m) => m[1]!))].slice(0, MAX_MENTIONS)
-  const blocks: string[] = []
-  for (const p of paths) {
-    const r = readAttachable(p, cwd)
-    if (!r) continue
-    const body = r.cut ? r.text + "\n… [file cut; use read_file with offset to see the rest]" : r.text
-    blocks.push(`<file path="${p.replace(/"/g, "&quot;")}">\n${body}\n</file>`)
+  const tokens = mentionTokens(text)
+  const lines: string[] = []
+  const seen = new Set<string>()
+  const note = (p: string, reason: string) => lines.push(`Not attached: ${JSON.stringify(p)} (${reason})`)
+  for (const p of tokens.slice(0, MAX_MENTIONS)) {
+    // candidatos: la ruta tal cual y, si no existe, quitándole la puntuación final de a un carácter
+    const cands = [p]
+    for (let c = p; c.length > 1 && PUNCT.includes(c[c.length - 1]!); ) cands.push((c = c.slice(0, -1)))
+    let res: Attach = { ok: false, reason: "file not found" }
+    let used = p
+    for (const c of cands) {
+      const r = readAttachable(c, cwd)
+      if (r.ok || r.reason !== "file not found") {
+        res = r
+        used = c
+        break
+      }
+    }
+    if (res.abs) {
+      if (seen.has(res.abs)) continue
+      seen.add(res.abs)
+    }
+    if (!res.ok) {
+      note(used, res.reason)
+      continue
+    }
+    const fence = fenceFor(res.text)
+    lines.push(`File: ${JSON.stringify(used)}`, fence, res.text.endsWith("\n") ? res.text.slice(0, -1) : res.text, fence)
+    if (res.cut) lines.push("[file cut; use read_file with offset to see the rest]")
   }
-  return blocks.length ? `${text}\n\nAttached files:\n${blocks.join("\n")}` : text
+  if (tokens.length > MAX_MENTIONS) lines.push(`Not attached: ${tokens.length - MAX_MENTIONS} more mentions (limit ${MAX_MENTIONS} per message)`)
+  return lines.length ? `${text}\n\nAttached files:\n${lines.join("\n")}` : text
 }
