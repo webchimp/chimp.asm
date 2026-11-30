@@ -1,0 +1,1262 @@
+// La sesión del motor local (spec SP5 §5.2): lo que hacía el Agent de agent/agent.ts con la caché KV del motor, movido
+// aquí sin cambios en SP5 M0 (el turno neutral quedó en core/loop.ts). El comentario de abajo es el de agent/agent.ts.
+//
+// El ciclo del agente (spec §4.3, §4.6). Arma el texto de la plantilla de Qwen3, lo alimenta al motor
+// mensaje por mensaje (guardando la posición de la caché donde empieza cada uno), genera, ejecuta las
+// herramientas pedidas y sigue hasta una respuesta sin llamadas.
+//
+// Invariantes:
+// - Todo va al motor con MFEED/MTOKENIZE en la forma "para el motor" de la plantilla (template.ts): solo los
+//   especiales de la estructura llevan el marcador 0x00, y solo los que el modelo cargado tiene como especiales
+//   (`wire`, de loadSpecials; el modelo sintético no tiene <tool_call>…); el contenido (mensajes, archivos, salidas de
+//   herramientas, texto libre del modelo) va sin marcar, así que su texto nunca se vuelve un token especial.
+//   Todo contenido cambia sus 0x00 por U+FFFD al crear el mensaje (noNul), no solo al mandarlo: así la
+//   re-lectura y dump() === plantilla siguen iguales.
+// - La estructura de cada respuesta se lee por los ids especiales que generó el modelo (parseAssistantTokens),
+//   y al re-renderizar el turno se marcan justo esos (los textos que generó como texto común siguen siendo
+//   texto).
+// - Un mensaje entra a `messages` solo después de que su FEED entró; `kvStart[i]` es la posición de la
+//   caché donde empieza (undefined: va dentro del pedazo de otro, p. ej. el 2.º resultado de un grupo, o
+//   todavía no está en la caché).
+// - Todo texto que se alimenta empieza con "\0<|im_start|>" o "\0<|im_end|>" y termina en "\n". Si es largo
+//   (más de `feedPieceBytes`) va en varios MFEED partidos solo donde el pre-tokenizador de Qwen2 ya corta
+//   (feedCutOk), así los ids son los mismos que de una vez; se emite `prefill-progress` tras cada pedazo, y
+//   si uno falla (Esc, error) se deshace lo alimentado desde el primero (TRUNC): igual que un solo MFEED.
+// - Frontera de confianza: las formas marcadas de un mensaje (los especiales que el modelo generó dentro del
+//   texto) solo las crea este agente; las de un archivo de sesión se descartan al cargarlo (sanitizeMsg).
+// - `messages` nunca se pierde por un Esc ni por una falla a medias. Si la caché deja de reflejarla (Esc a
+//   media re-lectura o compactación, RESET para resumir una transcripción), se marca "por reconstruir"
+//   (`staleFrom`: desde qué mensaje falta) y el siguiente send()/compact() la reconstruye primero.
+// - Una pregunta nunca queda sin respuesta en `messages`: si el turno termina sin que el modelo haya empezado
+//   a responder (Esc, error, sin espacio), la pregunta se quita (también de la caché) y se devuelve con el
+//   evento `user-returned` para que la UI la regrese a la entrada.
+// - Las llamadas que sí corrieron nunca se reportan como "no corrió": si sus resultados se pierden (Esc,
+//   error o caída al alimentarlos), cada una se contesta con su estado real ("ran … output lost").
+// - Esc: `interrupt()` interrumpe el GEN/FEED en curso (SIGINT); entre pasos (TOKENIZE, re-lecturas,
+//   antes de cada GEN o compactación) se revisa `interrupted` y se lanza `Interrupted` dejando la caché
+//   consistente. Solo el cierre corto de un turno ("<|im_end|>\n", las notas de llamadas omitidas) se
+//   reintenta aunque haya un Esc: el Esc ya detuvo el GEN y el turno debe quedar bien formado.
+// - Un GEN que falla (error del motor o del callback de la UI) se deshace: TRUNC al inicio del turno.
+// - El prompt de sistema es estático (el preámbulo es el mismo prefijo de la caché en todo proyecto y día); la
+//   nota de entorno (`envNote`) va al inicio del primer mensaje del usuario de cada conversación: la primera
+//   pregunta, el resumen tras compactar y el primer mensaje del usuario de una sesión restaurada que no la
+//   tenga. Es parte del contenido guardado; los eventos (`user`, `user-returned`) llevan el texto sin ella.
+import type { AgentEvent, AgentStatus } from "../agent/events"
+import { parseAssistant, parseAssistantTokens, type ParsedAssistant } from "../agent/parse"
+import { CONTINUE_TASK, PENDING_RESULTS_HEADER, PENDING_RESULTS_SEPARATOR, SUMMARY_ACK, SUMMARY_HEADER, SUMMARY_REQUEST } from "../agent/prompt"
+import {
+  MARK,
+  PREAMBLE,
+  SPECIAL_TEXTS,
+  generationPrompt,
+  lastQueryIndex,
+  noNul,
+  renderAssistant,
+  renderChunks,
+  renderSystem,
+  renderToolGroup,
+  renderUser,
+  special,
+  type Chunk,
+  type ToolCallRecord,
+} from "../agent/template"
+import { transcript, type Msg } from "../core/conversation"
+import { ContextFull, Interrupted, errMsg, isInt } from "../core/errors"
+import { EngineCrashed, EngineError, type EngineClient, type GenResult } from "../engine/client"
+import type { EndReason } from "../engine/protocol"
+import type { AgentHost, CallResult, ProviderSession, StepOutcome } from "./types"
+
+/** Avisos de PrefixStore.load para la UI. */
+export interface PrefixLoadHooks {
+  /** Justo antes del LOAD: hay una entrada para este preámbulo y se va a cargar. */
+  loading?: (tokens: number) => void
+  /** La entrada existía pero no sirvió (el motor la rechazó o no coincide); la caché del motor quedó vacía. */
+  rejected?: (reason: string) => void
+}
+
+/** La caché de prefijo (engine/prefix-cache.ts): LOAD del preámbulo si está guardado, SAVE después de leerlo. */
+export interface PrefixStore {
+  load(engine: EngineClient, text: string, hooks?: PrefixLoadHooks): Promise<{ tokens: number; ms: number; loadMs: number } | null>
+  save(engine: EngineClient, text: string): Promise<boolean>
+  /** Por qué la caché no sirve (carpeta de otro usuario, no es carpeta…); null si va bien. Se avisa una vez. */
+  problem?(): string | null
+}
+
+export const SAMPLING = {
+  think: { temp: 0.6, topP: 0.95 },
+  noThink: { temp: 0.7, topP: 0.8 },
+} as const
+
+/** Tokens máximos del resumen de /compact. */
+export const SUMMARY_MAX_TOKENS = 1024
+/** Espacio libre que necesita el resumen dentro de la caché (pedido + resumen). También es lo mínimo que
+ * debe ocupar lo compactable para que compactar por falta de espacio sirva de algo. */
+export const SUMMARY_ROOM = 1280
+/** Tamaño máximo de la transcripción que se vuelve a leer cuando no hay espacio en la caché. */
+export const TRANSCRIPT_MAX_TOKENS = 4096
+/** Tokens que se dejan libres tras los resultados de herramientas (además de la reserva de generación). */
+export const RESULT_RESERVE = 512
+/** Reserva para generar: antes de cada GEN deben quedar libres
+ * min(maxTokensPerTurn, GEN_RESERVE_MAX, max(GEN_RESERVE_MIN, GEN_RESERVE_FRACTION del contexto)); si no, se
+ * compacta primero cuando sirve (4915 a 32k: los ciclos de herramientas compactan hacia el 85 %). */
+export const GEN_RESERVE_MAX = 8192
+export const GEN_RESERVE_MIN = 2048
+export const GEN_RESERVE_FRACTION = 0.15
+/** Tokens del cierre "<|im_end|>\n": un GEN nunca usa este último espacio, así el turno siempre se cierra. */
+export const CLOSE_TOKENS = 2
+/** Más de esto no se manda a TOKENIZE (el tokenizador del motor es cuadrático en fragmentos enormes): se
+ * cuenta como un token por byte, una cota superior. */
+export const TOKENIZE_MAX_BYTES = 256 * 1024
+/** Cada TOKENIZE lleva a lo más esto: la respuesta "TOKS n id id …" (hasta 7 bytes por id) debe caber en
+ * una línea del protocolo (MAX_LINE_BYTES, 64 KiB) y un token tiene al menos un byte. */
+export const TOKENIZE_PIECE_BYTES = 8192
+/** Antes de tokenizar resultados se recortan a `room * esto` caracteres (cota generosa de caracteres por token). */
+const MAX_CHARS_PER_TOKEN = 6
+/** Mínimo de caracteres por resultado al recortar; con menos se compacta. */
+const MIN_RESULT_CHARS = 400
+export const CUT_NOTE = "\n… [output cut to fit the context]"
+/** Motivo de la pérdida de resultados cuando el Esc llega mientras se leían. */
+export const LOST_BY_ESC = "interrupted by the user before this result was read"
+/** Tamaño de cada MFEED de un texto largo: ~60-80 tokens, unos 10 s a ~7 tok/s (prefill token por token);
+ * cada pedazo es un evento prefill-progress. */
+export const FEED_PIECE_BYTES = 256
+
+const utf8 = new TextEncoder()
+
+const MAX_SPECIAL_LEN = Math.max(...SPECIAL_TEXTS.map((s) => s.length))
+
+/** Cortar el texto en `p` (0 < p < largo) partiría un par sustituto, dejaría un 0x00 al final de un pedazo,
+ * un 0x00 suelto como último pedazo, o separaría un marcador de su especial (o partiría ese especial). */
+function badCut(text: string, p: number): boolean {
+  const c = text.charCodeAt(p - 1)
+  if (c >= 0xd800 && c <= 0xdbff) return true
+  if (text[p - 1] === MARK) return true
+  if (text[p] === MARK && p + 1 === text.length) return true
+  const from = Math.max(0, p - 1 - MAX_SPECIAL_LEN)
+  for (let q = text.lastIndexOf(MARK, p - 1); q >= from; q = q > 0 ? text.lastIndexOf(MARK, q - 1) : -1) {
+    for (const s of SPECIAL_TEXTS) if (p <= q + s.length && text.startsWith(s, q + 1)) return true
+  }
+  return false
+}
+
+/**
+ * Parte un texto en pedazos para contarlos con MTOKENIZE: de preferencia tras un salto de línea, nunca dentro
+ * de un par sustituto ni entre un marcador 0x00 y su especial (ni dentro de ese especial), y de preferencia
+ * no dentro de algo que parezca un token especial (<…>). Ningún pedazo es solo un 0x00 ni termina en uno.
+ * Cada pedazo ocupa a lo más `maxBytes` bytes UTF-8, salvo una unidad indivisible más grande (un carácter o
+ * un marcador con su especial), que va sola.
+ */
+export function splitForTokenize(text: string, maxBytes: number): string[] {
+  const maxUnits = Math.max(1, Math.floor(maxBytes / 3)) // una unidad UTF-16 ocupa a lo más 3 bytes
+  const out: string[] = []
+  let start = 0
+  while (start < text.length) {
+    let e = Math.min(text.length, start + maxUnits)
+    if (e < text.length) {
+      const nl = text.lastIndexOf("\n", e - 1)
+      if (nl >= start + maxUnits / 2) e = nl + 1
+      else {
+        const lt = text.lastIndexOf("<", e - 1)
+        const gt = lt >= 0 ? text.indexOf(">", lt) : -1
+        if (lt > start && e - lt <= 32 && (gt < 0 || gt >= e)) e = lt
+      }
+      // hacia atrás hasta un corte permitido; si no hay ninguno después de `start`, hacia adelante
+      let b = e
+      while (b > start && badCut(text, b)) b--
+      if (b > start) e = b
+      else while (e < text.length && badCut(text, e)) e++
+    }
+    out.push(text.slice(start, e))
+    start = e
+  }
+  return out
+}
+
+/** Espacio para el pre-tokenizador: `\s` de JS más U+0085 (contar de más solo quita cortes posibles). */
+const isWs = (ch: string | undefined) => ch !== undefined && (ch === "\u0085" || /\s/u.test(ch))
+
+/**
+ * ¿Se puede partir un MFEED en `p` sin cambiar los ids? Sí si `p` es frontera de los pedazos del
+ * pre-tokenizador de Qwen2 (moe/pretok.asm:
+ * `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`)
+ * en el texto entero y en cada lado; el BPE nunca cruza esas fronteras. Dos casos seguros:
+ * - tras un "\n" seguido de algo que no es espacio: el pedazo que tiene ese "\n" (`\s*[\r\n]+` o
+ *   ` ?[^\s\p{L}\p{N}]+[\r\n]*`) termina ahí y ninguna alternativa empieza con "\n" para seguir;
+ * - antes de un " " entre dos caracteres que no son espacio: lo anterior (letras, un dígito, puntuación)
+ *   termina antes del espacio, y lo que sigue empieza en él (" palabra", " )") o es el espacio solo (" 5").
+ * Nunca corta tras un marcador 0x00 (los especiales no tienen "\n" ni " ", así que tampoco quedan partidos).
+ */
+export function feedCutOk(text: string, p: number): boolean {
+  if (p <= 0 || p >= text.length) return false
+  const prev = text[p - 1]!
+  if (prev === MARK) return false
+  if (prev === "\n") return !isWs(text[p])
+  const c = prev.charCodeAt(0)
+  if (c >= 0xd800 && c <= 0xdbff) return false
+  const after = text[p + 1]
+  return text[p] === " " && !isWs(prev) && after !== undefined && !isWs(after) && after !== MARK
+}
+
+/**
+ * Parte un texto para alimentarlo en varios MFEED con los mismos ids que de una vez: solo en cortes de
+ * feedCutOk, de preferencia tras un salto de línea. Cada pedazo ocupa a lo más `maxBytes` bytes UTF-8, salvo
+ * cuando no hay ningún corte antes (va hasta el siguiente). `maxBytes` <= 0: un solo pedazo.
+ */
+export function splitForFeed(text: string, maxBytes: number): string[] {
+  if (maxBytes <= 0) return [text]
+  // bytes UTF-8 antes de cada índice (un par sustituto: 2 + 2)
+  const off = new Array<number>(text.length + 1)
+  off[0] = 0
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    off[i + 1] = off[i]! + (c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c <= 0xdfff ? 2 : 3)
+  }
+  const out: string[] = []
+  let start = 0
+  while (start < text.length) {
+    if (off[text.length]! - off[start]! <= maxBytes) {
+      out.push(text.slice(start))
+      break
+    }
+    let best = -1
+    let bestNl = -1
+    for (let p = start + 1; p < text.length && off[p]! - off[start]! <= maxBytes; p++) {
+      if (!feedCutOk(text, p)) continue
+      best = p
+      if (text[p - 1] === "\n") bestNl = p
+    }
+    let e = bestNl >= 0 && off[bestNl]! - off[start]! >= maxBytes / 2 ? bestNl : best
+    if (e < 0) {
+      e = start + 1
+      while (e < text.length && !feedCutOk(text, e)) e++
+    }
+    out.push(text.slice(start, e))
+    start = e
+  }
+  return out
+}
+
+/** Recorta a n caracteres (sin partir un par sustituto) y agrega el aviso. */
+function cut(s: string, n: number): string {
+  let k = Math.max(0, n)
+  if (k > 0 && k < s.length) {
+    const c = s.charCodeAt(k - 1)
+    if (c >= 0xd800 && c <= 0xdbff) k--
+  }
+  return s.slice(0, k) + CUT_NOTE
+}
+
+/** Resultado de un GEN. `full`: se llenó el contexto; `kept`: aun así la respuesta quedó (cerrada) en la
+ * conversación; si no, se deshizo (y `parsed` está vacío). */
+interface GenOutcome {
+  parsed: ParsedAssistant
+  reason: EndReason
+  tokens: number
+  full: boolean
+  kept: boolean
+}
+
+export interface LocalOptions {
+  engine: EngineClient
+  /** El prompt de sistema local (estático). */
+  system: string
+  /** Bytes máximos de cada MFEED de un texto largo (por omisión FEED_PIECE_BYTES; 0 = nunca partir). */
+  feedPieceBytes?: number
+  /** Caché de prefijo en disco: con la caché del motor vacía, el preámbulo se carga con LOAD si está guardado; si
+   * no, se lee con MFEED y se guarda con SAVE. Sin ella, siempre MFEED. */
+  prefixCache?: PrefixStore
+}
+
+/** La sesión del motor local: lo que hacía el Agent con la caché KV (spec SP5 §5.2). */
+export class LocalSession implements ProviderSession {
+  readonly id = "local"
+  engine: EngineClient
+  /** Posición de la caché donde empieza cada mensaje (undefined: va dentro del pedazo de otro). */
+  kvStart: (number | undefined)[] = []
+  /** Tokens de razonamiento de cada mensaje de asistente en la caché (para decidir si conviene quitarlos). */
+  thinkTokens: number[] = []
+  private specialsLoaded = false
+  /** Ids de fin de turno (<|im_end|>, <|endoftext|>) del modelo cargado. Público solo para inspección (pruebas). */
+  eos: number[] = []
+  /** Ids que el motor reconoce como especiales (por MTOKENIZE de "\0" + texto). Público solo para inspección. */
+  specialIds = new Set<number>()
+  /** Los textos de SPECIAL_TEXTS que son especiales en el modelo cargado: la forma para el motor solo marca
+   * esos (template.ts). Antes de cargarlos, todos (no se renderiza nada para el motor antes de loadSpecials).
+   * Público solo para inspección. */
+  wire: ReadonlySet<string> = new Set(SPECIAL_TEXTS)
+  private thinkEndId: number | undefined
+  /** Tokens del bloque vacío "<think>\n\n</think>\n\n" del prompt de generación sin razonamiento. */
+  private noThinkTokens = 0
+  private warned80 = false
+  /** null: la caché refleja `messages`. Si no, el índice del primer mensaje que falta en la caché. */
+  private staleFrom: number | null = null
+  /** Si se conoce: la posición de la caché donde termina lo válido (el mensaje `staleFrom` empezaría ahí). */
+  private staleAt: number | undefined
+  /** Ya se avisó (evento cache valid:false) que la caché está por reconstruir. */
+  private staleAnnounced = false
+  /** La lectura larga en curso (prefill-progress): desde qué posición de la caché y cuántos tokens en total.
+   * La abre refeedFrom (con el total ya contado) o feed() con un texto de varios pedazos. */
+  private reading: { start: number; total: number; cached?: boolean; cachedTokens?: number } | null = null
+  /** Ya se avisó "prefix cache disabled: …" en esta sesión. */
+  private prefixWarned = false
+
+  constructor(
+    private h: AgentHost,
+    private o: LocalOptions,
+  ) {
+    this.engine = o.engine
+  }
+
+  // Puentes al estado del núcleo: así el código movido queda igual (this.messages, this.interrupted…).
+  private get messages(): Msg[] {
+    return this.h.conv.messages
+  }
+  private set messages(v: Msg[]) {
+    this.h.conv.messages = v
+  }
+  private get interrupted(): boolean {
+    return this.h.turn.interrupted
+  }
+  private set interrupted(v: boolean) {
+    this.h.turn.interrupted = v
+  }
+  private get pendingResults(): CallResult[] | undefined {
+    return this.h.turn.pendingResults
+  }
+  private set pendingResults(v: CallResult[] | undefined) {
+    this.h.turn.pendingResults = v
+  }
+  private get compactReplaced(): boolean {
+    return this.h.turn.compactReplaced
+  }
+  private set compactReplaced(v: boolean) {
+    this.h.turn.compactReplaced = v
+  }
+  /** La pregunta del send() en curso. */
+  private get turnQ() {
+    return this.h.turn.question
+  }
+  private get think(): boolean {
+    return this.h.think
+  }
+  private get env(): string {
+    return this.h.env
+  }
+  private withEnvIfFirst(text: string): string {
+    return this.h.withEnvIfFirst(text)
+  }
+  private emit(e: AgentEvent) {
+    this.h.emit(e)
+  }
+  /** Para limpiar tras un error: un callback roto de la UI no debe tapar el error original. */
+  private safeEmit(e: AgentEvent) {
+    this.h.safeEmit(e)
+  }
+  private status(s: AgentStatus) {
+    this.emit({ type: "status", status: s })
+  }
+  /** Un id de evento del núcleo (`id` ya es el nombre de la sesión). */
+  private newId(prefix: string) {
+    return this.h.id(prefix)
+  }
+  private notice(level: "info" | "warn" | "error", text: string) {
+    this.emit({ type: "notice", level, text })
+  }
+  private checkInterrupt() {
+    if (this.interrupted) throw new Interrupted()
+  }
+
+  get ctx(): number {
+    return this.engine.ready.ctx
+  }
+  get pos(): number {
+    return this.engine.pos
+  }
+  /** false: la caché del motor está a medias (tras un Esc); el siguiente send()/compact() la reconstruye. */
+  get cacheValid(): boolean {
+    return this.staleFrom === null
+  }
+
+  /** Cambia de motor (tras reiniciarlo) conservando la conversación. Llamar luego a restore(messages); si
+   * no, el siguiente send() la vuelve a cargar solo. */
+  setEngine(engine: EngineClient): void {
+    this.engine = engine
+    // los ids especiales se vuelven a pedir al motor nuevo
+    this.specialsLoaded = false
+    this.eos = []
+    this.specialIds = new Set()
+    this.wire = new Set(SPECIAL_TEXTS)
+    if (this.messages.length > 0) this.markStale(0)
+  }
+
+  private emitContext() {
+    this.emit({ type: "context", pos: this.pos, ctx: this.ctx })
+  }
+  private systemMsg(): Msg {
+    return { role: "system", content: noNul(this.o.system) }
+  }
+
+  // ---------- caché por reconstruir ----------
+
+  /** Los mensajes desde `from` ya no están (o no se sabe si están) en la caché. */
+  private markStale(from: number) {
+    const f = Math.max(0, Math.min(from, this.messages.length))
+    if (this.staleFrom !== null && this.staleFrom <= f) return
+    this.staleFrom = f
+    this.staleAt = undefined
+    for (let i = f; i < this.kvStart.length; i++) this.kvStart[i] = undefined
+  }
+
+  private announceStale() {
+    if (this.staleFrom === null || this.staleAnnounced || !this.engine.alive) return
+    this.staleAnnounced = true
+    this.safeEmit({ type: "cache", valid: false })
+    this.safeEmit({
+      type: "notice",
+      level: "warn",
+      text: this.interrupted
+        ? "The context was left incomplete by the interruption. The conversation is kept and will be read again before the next message."
+        : "The context could not be brought up to date. The conversation is kept and will be read again before the next message.",
+    })
+  }
+
+  /** Reemplaza la conversación (aún no está en la caché). */
+  private setConversation(msgs: Msg[]) {
+    this.messages = msgs
+    this.kvStart = msgs.map(() => undefined)
+    this.thinkTokens = msgs.map(() => 0)
+    this.warned80 = false
+    this.staleFrom = 0
+    this.staleAt = undefined
+  }
+
+  /** Los pedazos (forma para el motor) de la plantilla desde el mensaje k, en la forma que tendrán cuando
+   * llegue la siguiente pregunta (sin razonamiento en el historial). El pedazo PREAMBLE cuenta como el 0. */
+  private nextChunks(k: number): Chunk[] {
+    const n = this.messages.length
+    return renderChunks([...this.messages, { role: "user", content: "" }], this.h.tools.specs(), this.wire).filter((c) => {
+      const i = c.index === PREAMBLE ? 0 : c.index
+      return i >= k && i < n
+    })
+  }
+
+  /** El inicio de pedazo con posición conocida más cercano antes de `s` (0 si no hay). */
+  private chunkStart(s: number): number {
+    let k = Math.min(s, this.messages.length)
+    while (k > 0 && (k >= this.messages.length || this.kvStart[k] === undefined)) k--
+    return k
+  }
+
+  /**
+   * TRUNC a `base` (RESET si k = 0) y alimenta los mensajes desde k en su forma "siguiente pregunta". Con
+   * Esc a la mitad lanza Interrupted y la caché queda válida hasta el último pedazo que entró.
+   */
+  private async refeedFrom(k: number, base: number, chunks = this.nextChunks(k), total?: number): Promise<void> {
+    this.staleFrom = k
+    this.staleAt = undefined
+    for (let i = k; i < this.messages.length; i++) {
+      this.kvStart[i] = undefined
+      this.thinkTokens[i] = 0
+    }
+    if (k === 0) await this.engine.reset()
+    else await this.engine.trunc(base)
+    this.staleAt = this.pos
+    // con el total ya contado (rebuild), un solo avance para toda la lectura (el prompt de sistema al arrancar)
+    const own = total !== undefined && total > 0 && this.reading === null
+    if (own) {
+      this.reading = { start: this.pos, total }
+      this.emitProgress(0)
+    }
+    try {
+      for (let j = 0; j < chunks.length; j++) {
+        const c = chunks[j]!
+        this.checkInterrupt()
+        const at = this.pos
+        if (c.index === PREAMBLE && at === 0 && this.o.prefixCache) await this.feedPreamble(c.text)
+        else await this.feedSure(c.text)
+        this.kvStart[c.index === PREAMBLE ? 0 : c.index] = at
+        const nx = chunks[j + 1]
+        this.staleFrom = nx ? (nx.index === PREAMBLE ? 0 : nx.index) : this.messages.length
+        this.staleAt = this.pos
+        this.emitProgress()
+        // solo el preámbulo pudo venir de la caché de prefijo: lo que sigue se lee
+        if (this.reading?.cached) {
+          this.reading.cached = false
+          this.reading.cachedTokens = undefined
+        }
+      }
+      if (own && this.pos - this.reading!.start < total) this.emitProgress(total)
+    } finally {
+      if (own) this.reading = null
+    }
+    this.staleFrom = null
+    this.staleAt = undefined
+  }
+
+  /**
+   * Si la caché está por reconstruir: re-lee lo que falta o, si es demasiado, resume la transcripción (con
+   * un aviso). true si resumió.
+   */
+  private async rebuild(): Promise<boolean> {
+    if (!this.specialsLoaded) await this.loadSpecials()
+    if (this.messages.length === 0) this.setConversation([this.systemMsg()])
+    if (this.staleFrom === null) return false
+    this.status("reading")
+    let k: number
+    let base: number
+    if (this.staleAt !== undefined && this.staleFrom > 0) {
+      k = this.staleFrom
+      base = this.staleAt
+    } else {
+      k = this.chunkStart(this.staleFrom)
+      base = k === 0 ? 0 : this.kvStart[k]!
+    }
+    const chunks = this.nextChunks(k)
+    const limit = Math.min(this.ctx * 0.9, this.h.config.maxRefeedTokens)
+    let total = 0
+    let tooBig = false
+    for (const c of chunks) {
+      total += await this.countTokens(c.text)
+      this.checkInterrupt()
+      if (total > limit || base + total > this.ctx * 0.95) {
+        tooBig = true
+        break
+      }
+    }
+    let summarized = false
+    if (tooBig && this.messages.length > 1) {
+      this.notice("info", "The conversation is too long to read again, so it is being summarized instead.")
+      await this.doCompact(undefined, { fromTranscript: true })
+      this.status("reading")
+      summarized = true
+    } else await this.refeedFrom(k, base, chunks, total)
+    if (this.staleAnnounced && this.staleFrom === null) {
+      this.staleAnnounced = false
+      this.emit({ type: "cache", valid: true })
+    }
+    return summarized
+  }
+
+  // ---------- motor ----------
+
+  private checkBoundary(text: string) {
+    if (!(text.startsWith(special("<|im_start|>", this.wire)) || text.startsWith(special("<|im_end|>", this.wire))) || !text.endsWith("\n"))
+      throw new Error(`internal error: a FEED must start with a marked special token and end with a newline (${JSON.stringify(text.slice(0, 40))})`)
+  }
+
+  private get pieceBytes(): number {
+    return this.o.feedPieceBytes ?? FEED_PIECE_BYTES
+  }
+
+  /** prefill-progress de la lectura en curso (si hay una). */
+  private emitProgress(done?: number) {
+    const r = this.reading
+    if (!r) return
+    this.safeEmit({
+      type: "prefill-progress",
+      done: done ?? Math.max(0, Math.min(r.total, this.pos - r.start)),
+      total: r.total,
+      ...(r.cached ? { cached: true, ...(r.cachedTokens !== undefined ? { cachedTokens: r.cachedTokens } : {}) } : {}),
+    })
+  }
+
+  /**
+   * MFEED de un texto en la forma para el motor. Si es largo va en pedazos (splitForFeed: los mismos ids
+   * que de una vez) con un prefill-progress tras cada uno. Todo o nada, como un solo MFEED: si un pedazo
+   * falla, o llega un Esc entre pedazos (ERR INT, salvo `evenIfInterrupted`), se deshace lo alimentado.
+   */
+  private async feed(text: string, opts: { evenIfInterrupted?: boolean } = {}) {
+    this.checkBoundary(text)
+    const pieces = splitForFeed(text, this.pieceBytes)
+    // los cierres cortos que deben entrar aunque haya un Esc no muestran avance (contar podría dar Interrupted)
+    const own = pieces.length > 1 && this.reading === null && !opts.evenIfInterrupted
+    const start = this.pos
+    try {
+      if (own) {
+        let total = 0
+        for (const p of pieces) total += await this.countTokens(p)
+        this.reading = { start, total }
+        this.emitProgress(0)
+      }
+      for (let i = 0; i < pieces.length; i++) {
+        // un Esc entre pedazos no tiene MFEED en curso que lo reciba: se trata como el ERR INT de un solo MFEED
+        if (i > 0 && this.interrupted && !opts.evenIfInterrupted) throw new EngineError("INT", [])
+        await this.engine.mfeed(pieces[i]!)
+        this.emitProgress()
+      }
+      // el conteo puede ser una cota (un pedazo enorme cuenta un token por byte): el final siempre llega
+      if (own && this.pos - start < this.reading!.total) this.emitProgress(this.reading!.total)
+    } catch (e) {
+      if (this.pos !== start) await this.rollbackTo(start)
+      if (e instanceof EngineError && e.code === "CTX") throw new ContextFull(`the context is full (${e.args.join(" / ")} tokens)`)
+      throw e
+    } finally {
+      if (own) this.reading = null
+    }
+  }
+
+  /**
+   * FEED que reintenta un ERR INT perdido (un SIGINT tardío; la caché no cambió). Si el usuario sí pidió
+   * interrumpir, lanza Interrupted en vez de reintentar, salvo `evenIfInterrupted` (cierres cortos de turno).
+   */
+  private async feedSure(text: string, opts: { evenIfInterrupted?: boolean } = {}) {
+    for (let i = 0; ; i++) {
+      try {
+        return await this.feed(text, opts)
+      } catch (e) {
+        if (!isInt(e)) throw e
+        if (this.interrupted && !opts.evenIfInterrupted) throw new Interrupted()
+        if (i >= 5) throw e
+      }
+    }
+  }
+
+  /**
+   * El preámbulo en una caché vacía: LOAD de la caché de prefijo si está; si no, MFEED como siempre y luego SAVE.
+   * Una falla de la caché nunca impide leerlo: se avisa y se sigue con MFEED desde una caché vacía (solo una caída
+   * del motor se propaga). El aviso del tiempo sale solo cuando la conversación es solo el sistema (arranque,
+   * /clear), no en compactaciones.
+   */
+  private async feedPreamble(text: string) {
+    const pc = this.o.prefixCache!
+    const engine = this.engine
+    const announce = this.messages.length <= 1
+    const t0 = performance.now()
+    let hit: { tokens: number; ms: number } | null = null
+    let failed = false
+    try {
+      hit = await pc.load(engine, text, {
+        loading: (tokens) => {
+          // la UI (splash, fila de estado) muestra "cargando de la caché" en vez del avance del MFEED
+          if (this.reading) {
+            this.reading.cached = true
+            this.reading.cachedTokens = tokens
+            this.emitProgress(0)
+          }
+        },
+        rejected: (reason) =>
+          this.safeEmit({ type: "notice", level: "warn", text: `The prefix cache entry could not be used (${reason}); reading the system prompt instead.` }),
+      })
+    } catch (e) {
+      if (e instanceof EngineCrashed) throw e
+      failed = true
+      this.safeEmit({ type: "notice", level: "warn", text: `The prefix cache failed (${errMsg(e)}); reading the system prompt instead.` })
+    }
+    if (this.reading?.cached && !hit) {
+      this.reading.cached = false
+      this.reading.cachedTokens = undefined
+      this.emitProgress(0)
+    }
+    if (hit) {
+      if (announce) this.notice("info", `System prompt loaded from the prefix cache (${hit.tokens} tokens in ${(hit.ms / 1000).toFixed(1)} s).`)
+      return
+    }
+    // tras una falla la caché del motor puede no ser la que cree el cliente (un LOAD a medias vacía la del motor):
+    // RESET la deja vacía y pone `pos` al día
+    if (failed || engine.pos !== 0) await engine.reset()
+    await this.feedSure(text)
+    let saved = false
+    try {
+      saved = await pc.save(engine, text)
+    } catch (e) {
+      if (e instanceof EngineCrashed) throw e
+    }
+    this.warnDisabled(pc)
+    if (announce) this.notice("info", `System prompt read in ${((performance.now() - t0) / 1000).toFixed(1)} s (${this.pos} tokens)${saved ? "; saved to the prefix cache" : ""}.`)
+  }
+
+  /** Un aviso, una sola vez, de por qué la caché de prefijo no sirve (carpeta de otro usuario, no es carpeta…). */
+  private warnDisabled(pc: PrefixStore) {
+    let why: string | null = null
+    try {
+      why = pc.problem?.() ?? null
+    } catch {
+      // el aviso no importa aquí
+    }
+    if (!why || this.prefixWarned) return
+    this.prefixWarned = true
+    this.safeEmit({ type: "notice", level: "warn", text: `prefix cache disabled: ${why}` })
+  }
+
+  /** MTOKENIZE; el motor real contesta ERR INT si le llega un SIGINT perdido: se reintenta, salvo Esc. */
+  private async tokenize(text: string): Promise<number[]> {
+    for (let i = 0; ; i++) {
+      try {
+        return await this.engine.mtokenize(text)
+      } catch (e) {
+        if (!isInt(e)) throw e
+        if (this.interrupted) throw new Interrupted()
+        if (i >= 5) throw e
+      }
+    }
+  }
+
+  /** Tokens de un texto en la forma para el motor, para presupuestar (no es exacto si se parte: cada corte
+   * suma a lo más unos tokens). */
+  private async countTokens(text: string): Promise<number> {
+    const bytes = utf8.encode(text).length
+    if (bytes > TOKENIZE_MAX_BYTES) return bytes
+    if (bytes <= TOKENIZE_PIECE_BYTES) return (await this.tokenize(text)).length
+    let n = 0
+    for (const p of splitForTokenize(text, TOKENIZE_PIECE_BYTES)) n += (await this.tokenize(p)).length
+    return n
+  }
+
+  /** Tokens especiales del modelo: los textos de SPECIAL_TEXTS que con el marcador dan un solo id (así
+   * funciona igual con el modelo sintético). Primero todos juntos; si no salen uno por uno, de a uno. */
+  private async loadSpecials() {
+    const ids = new Map<string, number>()
+    const all = await this.tokenize(SPECIAL_TEXTS.map((s) => MARK + s).join(""))
+    if (all.length === SPECIAL_TEXTS.length) SPECIAL_TEXTS.forEach((s, i) => ids.set(s, all[i]!))
+    else
+      for (const s of SPECIAL_TEXTS) {
+        const t = await this.tokenize(MARK + s)
+        if (t.length === 1) ids.set(s, t[0]!)
+      }
+    this.specialIds = new Set()
+    for (const [s, id] of ids) {
+      this.specialIds.add(id)
+      this.engine.specialText.set(id, s)
+    }
+    // la forma para el motor marca solo estos textos (los demás de la estructura van como texto común)
+    this.wire = new Set(ids.keys())
+    this.thinkEndId = ids.get("</think>")
+    this.noThinkTokens = (await this.tokenize(generationPrompt(false, this.wire).slice(generationPrompt(true, this.wire).length))).length
+    this.eos = ["<|im_end|>", "<|endoftext|>"].map((s) => ids.get(s)).filter((x): x is number => x !== undefined)
+    this.specialsLoaded = true
+  }
+
+  /** Alimenta el texto de un mensaje y, si entra, lo agrega a la conversación. */
+  private async append(m: Msg, text: string) {
+    const start = this.pos
+    await this.feed(text)
+    this.messages.push(m)
+    this.kvStart.push(start)
+    this.thinkTokens.push(0)
+  }
+
+  /**
+   * Agrega mensajes que deben quedar en la conversación pase lo que pase (resultados, la pregunta tras
+   * compactar): se alimentan si la caché está al día; si el FEED falla, quedan marcados por reconstruir.
+   */
+  private async appendKeep(msgs: Msg[], text: string, opts: { evenIfInterrupted?: boolean } = {}) {
+    const idx = this.messages.length
+    const start = this.pos
+    let fed = false
+    let err: unknown
+    if (this.staleFrom === null && this.engine.alive) {
+      try {
+        await this.feedSure(text, opts)
+        fed = true
+      } catch (e) {
+        err = e
+      }
+    }
+    msgs.forEach((m, i) => {
+      this.messages.push(m)
+      this.kvStart.push(fed && i === 0 ? start : undefined)
+      this.thinkTokens.push(0)
+    })
+    if (!fed && this.engine.alive) this.markStale(idx)
+    if (err !== undefined) throw err
+  }
+
+  /** Deshace en la caché lo alimentado desde `start` (un turno a medias). */
+  private async rollbackTo(start: number) {
+    if (!this.engine.alive) return
+    try {
+      await this.engine.trunc(start)
+    } catch {
+      this.markStale(this.messages.length)
+    }
+  }
+
+  /** Quita el último mensaje de la conversación y, si estaba en la caché, también de ahí. */
+  async dropLast(): Promise<void> {
+    const i = this.messages.length - 1
+    if (i < 0) return
+    const start = this.kvStart[i]
+    this.messages.pop()
+    this.kvStart.pop()
+    this.thinkTokens.pop()
+    if (this.staleFrom !== null && this.staleFrom <= i) return // ya faltaba desde antes: se reconstruye
+    if (!this.engine.alive) return
+    this.staleFrom = null
+    this.staleAt = undefined
+    if (start === undefined) this.markStale(i)
+    else await this.rollbackTo(start)
+  }
+
+  private warnIfFull() {
+    if (!this.warned80 && this.pos > this.ctx * 0.8) {
+      this.warned80 = true
+      const pct = Math.round((100 * this.pos) / this.ctx)
+      this.notice(
+        "warn",
+        `Context ${pct}% full. Run /compact to summarize it now; otherwise it is summarized automatically when a new message would pass 95% or when fewer than ${this.genReserve()} tokens are left for an answer.`,
+      )
+    }
+  }
+
+  /** Dónde termina el prompt de sistema en la caché. */
+  private get systemEnd(): number {
+    return this.messages.length > 1 ? (this.kvStart[1] ?? this.pos) : this.pos
+  }
+
+  /** Lo que se deja libre para que el modelo responda: min(maxTokensPerTurn, 8192, max(2048, 15 % del contexto)). */
+  genReserve(): number {
+    return Math.min(this.h.config.maxTokensPerTurn, GEN_RESERVE_MAX, Math.max(GEN_RESERVE_MIN, Math.floor(this.ctx * GEN_RESERVE_FRACTION)))
+  }
+
+  private needsRoomForGen(): boolean {
+    return this.pos > this.ctx * 0.95 || this.ctx - this.pos < this.genReserve()
+  }
+
+  /** Hasta dónde pueden llenar la caché los resultados de herramientas. */
+  resultsLimit(): number {
+    return Math.min(this.ctx * 0.95 - RESULT_RESERVE, this.ctx - this.genReserve())
+  }
+
+  /**
+   * Compactar para hacer espacio solo sirve si lo compactable ocupa más que un resumen (SUMMARY_ROOM): si la
+   * conversación ya es casi solo un resumen, compactar otra vez no libera nada (evita ciclos sin progreso).
+   */
+  private canCompactForRoom(): boolean {
+    const q = this.messages.length - 1
+    const last = this.messages[q]
+    const from = this.kvStart[1]
+    if (last?.role === "user" && lastQueryIndex(this.messages) === q) {
+      if (q <= 1) return false
+      const to = this.kvStart[q]
+      return from === undefined || to === undefined || to - from > SUMMARY_ROOM
+    }
+    if (this.messages.length <= 1) return false
+    return from === undefined || this.pos - from > SUMMARY_ROOM
+  }
+
+  /**
+   * Hace espacio para generar. Si lo último es la pregunta del usuario, se compacta lo anterior y la pregunta
+   * se vuelve a poner tal cual (si la compactación falla, la pregunta sale de la conversación y vuelve a la
+   * entrada); si es un ciclo de herramientas, se resume todo y se pide seguir la tarea.
+   */
+  private async compactForRoom(): Promise<void> {
+    const q = this.messages.length - 1
+    const last = this.messages[q]!
+    if (last.role === "user" && lastQueryIndex(this.messages) === q) {
+      await this.engine.trunc(this.kvStart[q]!)
+      this.messages.pop()
+      this.kvStart.pop()
+      this.thinkTokens.pop()
+      try {
+        await this.doCompact()
+      } catch (e) {
+        // no se vuelve a poner: así no quedan dos preguntas seguidas; send() la devuelve a la entrada
+        if (this.turnQ?.msg === last) this.turnQ.added = false
+        throw e
+      }
+      this.status("reading")
+      await this.appendKeep([last], renderUser(last.content, this.wire))
+      return
+    }
+    await this.doCompact(undefined, { continueTask: true })
+    this.status("reading")
+  }
+
+  /** Quita el razonamiento del ciclo anterior (como la plantilla) si re-leer lo que sigue cuesta a lo más
+   * stripThinkingMaxRefeed tokens; si no, se queda (la caché difiere de la plantilla en eso). */
+  private async stripPreviousThinking() {
+    const q = lastQueryIndex(this.messages)
+    if (q <= 0 || this.messages[q]!.role !== "user") return
+    let k = -1
+    let saved = 0
+    for (let i = q + 1; i < this.messages.length; i++) {
+      if (this.messages[i]!.role !== "assistant") continue
+      if (k < 0) k = i
+      saved += this.thinkTokens[i] ?? 0
+    }
+    if (k < 0 || saved === 0) return
+    const start = this.kvStart[k]
+    if (start === undefined) return
+    const refeed = this.pos - start - saved
+    if (refeed > this.h.config.stripThinkingMaxRefeed) return
+    await this.refeedFrom(k, start)
+  }
+
+  /**
+   * Un turno del asistente. El GEN nunca usa los últimos CLOSE_TOKENS de la caché (el cierre siempre
+   * cabe). Si se llena el contexto: con `keepIfFull` la respuesta cortada se cierra y se guarda; si no, se
+   * deshace (para compactar y reintentar). Cualquier otra falla deshace el turno y se relanza.
+   */
+  private async generate(keepIfFull: boolean): Promise<GenOutcome> {
+    const start = this.pos
+    const index = this.messages.length
+    const think = this.think
+    this.checkInterrupt()
+    await this.feed(generationPrompt(think, this.wire))
+    if (this.interrupted) {
+      // Esc justo cuando terminaba el FEED del prompt: no se genera
+      await this.rollbackTo(start)
+      throw new Interrupted()
+    }
+    const id = this.newId("a")
+    const discarded = (tokens: number): GenOutcome => ({ parsed: parseAssistant("", think), reason: "ctx", tokens, full: true, kept: false })
+    const discard = async () => {
+      await this.rollbackTo(start)
+      this.safeEmit({ type: "assistant-discard", id })
+    }
+    const want = this.h.config.maxTokensPerTurn
+    const max = Math.min(want, this.ctx - this.pos - CLOSE_TOKENS)
+    let raw = ""
+    let n = 0
+    let thinkEnd = 0
+    let r: GenResult
+    let full: boolean
+    try {
+      this.status("generating")
+      this.emit({ type: "assistant-start", id, think })
+      if (this.interrupted) {
+        // Esc antes de mandar el GEN (un SIGINT sin GEN en curso se perdería): igual que END int 0
+        await discard()
+        throw new Interrupted()
+      }
+      if (max <= 0) {
+        await discard()
+        return discarded(0)
+      }
+      const s = think ? SAMPLING.think : SAMPLING.noThink
+      const t0 = performance.now()
+      r = await this.engine.gen({ max, temp: s.temp, topP: s.topP, seed: 0, stop: this.eos }, (t) => {
+        raw += t.text
+        if (!t.flush) n++
+        // el PRIMER </think> cierra el razonamiento (como parseAssistantTokens); otro después es contenido
+        if (thinkEnd === 0 && t.id === this.thinkEndId && !t.flush) thinkEnd = n
+        const secs = (performance.now() - t0) / 1000
+        this.emit({ type: "assistant-delta", id, raw, tokens: n, tokPerSec: secs > 0 ? n / secs : 0 })
+      })
+      if (r.reason === "int" && r.tokens === 0) {
+        // Esc antes del primer token (END int 0): como el Esc tras el prompt, sin respuesta vacía en la
+        // conversación; el turno se deshace y la pregunta vuelve a la entrada
+        await discard()
+        throw new Interrupted()
+      }
+      full = r.reason === "ctx" || (r.reason === "limit" && max < want && r.tokens >= max)
+      if (full && (!keepIfFull || r.reason === "ctx")) {
+        await discard()
+        return discarded(r.tokens)
+      }
+      // Cierre del turno: si el último token es un EOS se cambia por "<|im_end|>\n" (como la plantilla);
+      // si no (límite, interrupción) se agrega.
+      const last = r.ids.at(-1)
+      if (last !== undefined && this.eos.includes(last)) await this.engine.trunc(r.pos - 1)
+      await this.feedSure(special("<|im_end|>", this.wire) + "\n", { evenIfInterrupted: true })
+    } catch (e) {
+      if (e instanceof Interrupted) throw e // ya se deshizo arriba
+      if (e instanceof EngineCrashed) this.safeEmit({ type: "assistant-discard", id })
+      else await discard()
+      throw e
+    }
+    // la estructura por ids: un "<tool_call>" que el modelo escribió como texto sigue siendo texto
+    const parsed = parseAssistantTokens(r.ids, r.pieces, think, this.specialIds)
+    const toolCalls: ToolCallRecord[] = parsed.calls.map((c) =>
+      c.ok
+        ? {
+            name: c.name,
+            arguments: c.arguments,
+            ...(c.rawArguments !== undefined ? { rawArguments: c.rawArguments } : {}),
+            ...(c.rawArgumentsMarked !== undefined ? { rawArgumentsMarked: c.rawArgumentsMarked } : {}),
+          }
+        : { name: "", arguments: "", invalidRaw: c.raw, ...(c.rawMarked !== undefined ? { invalidRawMarked: c.rawMarked } : {}) },
+    )
+    const msg: Msg = {
+      role: "assistant",
+      content: parsed.content,
+      reasoning: parsed.reasoning,
+      ...(toolCalls.length ? { toolCalls } : {}),
+      ...(parsed.marked ? { marked: parsed.marked } : {}),
+    }
+    this.messages.push(msg)
+    this.kvStart.push(start)
+    // razonamiento en la caché: hasta </think>; todo si quedó abierto (interrumpido); sin razonamiento,
+    // el bloque vacío del prompt (la plantilla lo quita del historial).
+    const thinkTokens = think ? (parsed.thinkingOpen ? n : thinkEnd) : this.noThinkTokens
+    this.thinkTokens.push(thinkTokens)
+    this.emit({ type: "assistant-end", id, parsed, reason: full ? "ctx" : r.reason, tokens: r.tokens, ms: r.ms })
+    this.emitContext()
+    // Con llamadas y sin razonamiento, la plantilla escribe este turno sin el bloque <think> vacío en cuanto
+    // deja de ser el último mensaje (o sea, ya): se re-lee sin él si es barato (como al quitar el razonamiento).
+    if (parsed.calls.length > 0 && parsed.reasoning.trim() === "" && thinkTokens > 0 && !this.interrupted && r.reason !== "int") {
+      if ((await this.countTokens(renderAssistant(msg, false, this.wire))) <= this.h.config.stripThinkingMaxRefeed) await this.refeedFrom(index, start)
+    }
+    return { parsed, reason: full ? "ctx" : r.reason, tokens: r.tokens, full, kept: true }
+  }
+
+  /**
+   * Recorta textos para que `render(textos)` quepa en `room` tokens. Primero un tope por caracteres (así
+   * nunca se tokenizan megabytes), luego se ajusta con TOKENIZE. null si cada texto quedaría con menos de
+   * `minPer` caracteres o no se logra.
+   */
+  private async fitTexts(texts: string[], render: (t: string[]) => string, room: number, minPer: number): Promise<string[] | null> {
+    if (texts.length === 0) return texts
+    let res = texts
+    const total = () => res.reduce((a, r) => a + r.length, 0)
+    const maxChars = Math.max(0, Math.floor(room * MAX_CHARS_PER_TOKEN))
+    if (total() > maxChars) {
+      const per = Math.floor(maxChars / res.length)
+      if (per < minPer) return null
+      res = res.map((r) => (r.length > per ? cut(r, per) : r))
+    }
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const n = await this.countTokens(render(res))
+      if (n <= room) return res
+      const per = Math.floor(((Math.max(0, room) * Math.max(1, total())) / n / res.length) * 0.95)
+      if (per < minPer) return null
+      const next = res.map((r) => (r.length > per ? cut(r, per) : r))
+      if (next.every((r, i) => r === res[i])) return null
+      res = next
+    }
+    return null
+  }
+
+  /** Resultados de herramientas: caben (recortados si hace falta) dejando la reserva para generar; si no,
+   * se compacta con ellos pendientes. Al terminar (o al quedar dentro de un resumen) ya no están pendientes;
+   * si lanza antes, siguen en `pendingResults` y send() los contesta como perdidos. */
+  private async feedToolResults(results: CallResult[]) {
+    const contents = results.map((r) => r.content)
+    const room = Math.floor(this.resultsLimit() - this.pos)
+    const render = (t: string[]) => renderToolGroup(t, this.wire)
+    const fitted = await this.fitTexts(contents, render, room, MIN_RESULT_CHARS)
+    if (!fitted) {
+      try {
+        await this.doCompact(contents)
+      } catch (e) {
+        // si el resumen ya reemplazó la conversación, los resultados van dentro de él
+        if (this.compactReplaced) this.pendingResults = undefined
+        throw e
+      }
+      this.pendingResults = undefined
+      return
+    }
+    const start = this.pos
+    try {
+      await this.feed(render(fitted))
+    } catch (e) {
+      if (!isInt(e)) throw e
+      // Esc mientras se leían los resultados: el modelo recibe un aviso corto en su lugar.
+      this.interrupted = true
+      await this.h.answerLost(results, LOST_BY_ESC)
+      this.emitContext()
+      return
+    }
+    fitted.forEach((content, i) => {
+      this.messages.push({ role: "tool", content, status: results[i]!.status })
+      this.kvStart.push(i === 0 ? start : undefined)
+      this.thinkTokens.push(0)
+    })
+    this.pendingResults = undefined
+    this.emitContext()
+  }
+
+  // ---------- compactar ----------
+
+  private async doCompact(pending?: string[], opts: { fromTranscript?: boolean; continueTask?: boolean } = {}): Promise<void> {
+    if (this.messages.length <= 1 && !pending) return // solo el sistema: nada que resumir
+    this.checkInterrupt()
+    this.compactReplaced = false
+    this.status("compacting")
+    const before = this.pos
+    const sysKnown = this.staleFrom === null && this.messages.length > 1 ? this.kvStart[1] : undefined
+    // en la caché: pedir el resumen (~120 tokens) y generarlo (hasta 1024) caben en el 5 % libre de 32k
+    const inPlace = !opts.fromTranscript && this.staleFrom === null && this.ctx - this.pos >= SUMMARY_ROOM
+    let summary: string
+    if (inPlace) {
+      try {
+        summary = await this.summarizeInPlace()
+      } catch (e) {
+        // la conversación sigue igual: se quita de la caché el pedido y el resumen a medias
+        await this.rollbackTo(before)
+        throw e
+      }
+    } else {
+      // vacía la caché; si falla o se interrumpe, `messages` queda intacta y por reconstruir
+      summary = await this.summarizeFromTranscript()
+    }
+    const system = this.systemMsg()
+    let next: Msg[]
+    if (pending) {
+      const sysTokens = sysKnown ?? (await this.countTokens(renderSystem(system.content, this.h.tools.specs(), this.wire)))
+      const head = SUMMARY_HEADER + summary + PENDING_RESULTS_HEADER
+      const render = (t: string[]) => renderUser(this.env + head + t.join(PENDING_RESULTS_SEPARATOR) + CONTINUE_TASK, this.wire)
+      const room = Math.floor(this.resultsLimit() - sysTokens)
+      const fitted = (await this.fitTexts(pending, render, room, 0)) ?? pending.map(() => "(output dropped: it did not fit in the context)")
+      next = [system, { role: "user", content: this.env + head + fitted.join(PENDING_RESULTS_SEPARATOR) + CONTINUE_TASK }]
+    } else if (opts.continueTask) {
+      next = [system, { role: "user", content: this.env + SUMMARY_HEADER + summary + CONTINUE_TASK }]
+    } else {
+      // el resumen es el primer mensaje del usuario de la conversación nueva: lleva la nota de entorno
+      next = [system, { role: "user", content: this.env + SUMMARY_HEADER + summary }, { role: "assistant", content: SUMMARY_ACK, reasoning: "" }]
+    }
+    this.setConversation(next)
+    this.compactReplaced = true
+    try {
+      await this.refeedFrom(0, 0)
+    } finally {
+      this.safeEmit({ type: "compacted", before, after: this.pos, summary })
+      this.safeEmit({ type: "context", pos: this.pos, ctx: this.ctx })
+    }
+  }
+
+  private async genSummary(): Promise<string> {
+    this.checkInterrupt()
+    const max = Math.min(SUMMARY_MAX_TOKENS, this.ctx - this.pos)
+    if (max <= 0) throw new ContextFull("the context is full: there is no room to write the summary")
+    const r = await this.engine.gen({ max, temp: SAMPLING.noThink.temp, topP: SAMPLING.noThink.topP, seed: 0, stop: this.eos })
+    if (r.reason === "int" || this.interrupted) throw new Interrupted()
+    // el resumen va como contenido (sin marcar): los ids especiales que haya generado quedan como texto
+    const s = parseAssistantTokens(r.ids, r.pieces, false, this.specialIds).content.trim()
+    if (!s) throw new Error("the model returned an empty summary")
+    return s
+  }
+
+  private async summarizeInPlace(): Promise<string> {
+    await this.feed(renderUser(SUMMARY_REQUEST, this.wire) + generationPrompt(false, this.wire))
+    return this.genSummary()
+  }
+
+  /** Sin espacio para resumir en la caché: RESET y se resume una transcripción recortada (a lo más
+   * TRANSCRIPT_MAX_TOKENS: sin prefill por lotes, leer cada token cuesta lo mismo que generarlo). La
+   * transcripción es contenido: va sin marcar, así que no trae especiales de verdad. */
+  private async summarizeFromTranscript(): Promise<string> {
+    this.markStale(0)
+    await this.engine.reset()
+    let maxChars = TRANSCRIPT_MAX_TOKENS * 4
+    const limit = Math.min(this.ctx * 0.7, TRANSCRIPT_MAX_TOKENS)
+    for (;;) {
+      const text =
+        renderUser(`${SUMMARY_REQUEST}\n\n<conversation>\n${transcript(this.messages, maxChars)}\n</conversation>`, this.wire) + generationPrompt(false, this.wire)
+      const n = await this.countTokens(text)
+      this.checkInterrupt()
+      if (n <= limit || maxChars < 2000) {
+        await this.feed(text)
+        return this.genSummary()
+      }
+      maxChars = Math.floor(maxChars / 2)
+    }
+  }
+
+  // ---------- ganchos de ProviderSession (envoltura del código movido) ----------
+
+  async init(): Promise<void> {
+    await this.loadSpecials()
+    this.setConversation([this.systemMsg()])
+    await this.rebuild()
+  }
+
+  prepare(): Promise<boolean> {
+    return this.rebuild()
+  }
+
+  async clear(): Promise<void> {
+    this.setConversation([this.systemMsg()])
+    await this.rebuild()
+  }
+
+  async restore(body: Msg[]): Promise<void> {
+    this.setConversation([this.systemMsg(), ...body])
+    await this.rebuild()
+  }
+
+  /** El principio del turno de antes, hasta antes de crear el mensaje (mismos avisos, mismo orden). */
+  async admitUser(text: string): Promise<string | null> {
+    this.status("reading")
+    await this.rebuild()
+    this.checkInterrupt()
+    await this.stripPreviousThinking()
+    this.checkInterrupt()
+    // la nota de entorno va solo en el primer mensaje del usuario; se decide de nuevo después de una compactación
+    const need = (await this.countTokens(renderUser(this.withEnvIfFirst(text), this.wire))) + 256
+    this.checkInterrupt()
+    if (this.systemEnd + need > this.ctx) {
+      this.notice("error", `The message is too long for the context (${need} tokens, ${this.ctx - this.systemEnd} available).`)
+      return null
+    }
+    // con solo el prompt de sistema no hay nada que compactar: si el mensaje cabe, se acepta
+    if (this.pos + need > this.ctx * 0.95 && this.messages.length > 1) {
+      await this.doCompact()
+      this.checkInterrupt()
+      this.status("reading")
+    }
+    if (this.pos + need > this.ctx) {
+      this.notice("error", `The message is too long for the context (${need} tokens).`)
+      return null
+    }
+    return this.withEnvIfFirst(text)
+  }
+
+  async appendUser(msg: Msg): Promise<void> {
+    await this.append(msg, renderUser(msg.content, this.wire))
+    // la pregunta ya está en la conversación (como antes, antes del evento context: si ese evento lanza, send() la
+    // quita de la conversación y la devuelve a la entrada)
+    const q = this.turnQ
+    if (q?.msg === msg) q.added = true
+    this.emitContext()
+  }
+
+  /** El cuerpo del ciclo del turno de antes, hasta la decisión sobre las llamadas. */
+  async generateStep(): Promise<StepOutcome> {
+    // antes de cada GEN (también el primero): sin la reserva libre se compacta primero, si sirve
+    if (this.needsRoomForGen() && this.canCompactForRoom()) {
+      await this.compactForRoom()
+      this.checkInterrupt()
+    }
+    let g = await this.generate(!this.canCompactForRoom())
+    if (g.full && !g.kept && this.canCompactForRoom()) {
+      // se llenó el contexto: el turno ya se deshizo; se compacta y se genera otra vez (una vez por paso)
+      this.checkInterrupt()
+      this.notice("info", "The context filled up during the answer: compacting the conversation and answering again.")
+      await this.compactForRoom()
+      this.checkInterrupt()
+      g = await this.generate(true)
+    }
+    if (g.full) {
+      this.notice(
+        "error",
+        g.kept
+          ? `The context filled up during the answer (it was cut after ${g.tokens} tokens). Use /compact or /clear and ask again.`
+          : "The context is full: there is no room for an answer. Use /compact or /clear and ask again.",
+      )
+      return { kind: "error" }
+    }
+    return { kind: "answer", calls: g.parsed.calls, interrupted: g.reason === "int", atLimit: g.reason === "limit" }
+  }
+
+  appendResults(results: CallResult[]): Promise<void> {
+    return this.feedToolResults(results)
+  }
+
+  appendToolNotes(msgs: Msg[], opts: { evenIfInterrupted?: boolean } = {}): Promise<void> {
+    return this.appendKeep(msgs, renderToolGroup(msgs.map((m) => m.content), this.wire), opts)
+  }
+
+  compact(pending?: string[], opts: { fromTranscript?: boolean; continueTask?: boolean } = {}): Promise<void> {
+    return this.doCompact(pending, opts)
+  }
+
+  interrupt(): void {
+    this.engine.interrupt()
+  }
+
+  /** La parte del motor del cierre de cada operación ocupada (después de busy = false y antes del status idle). */
+  settle(): void {
+    if (this.staleFrom === null && this.staleAnnounced) {
+      // se había avisado que estaba a medias y ya volvió a estar al día (p. ej. una compactación)
+      this.staleAnnounced = false
+      this.safeEmit({ type: "cache", valid: true })
+    }
+    this.announceStale()
+    this.safeEmit({ type: "context", pos: this.pos, ctx: this.ctx })
+  }
+
+  afterAnswer(): void {
+    this.warnIfFull()
+  }
+}

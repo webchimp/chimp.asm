@@ -143,6 +143,8 @@ export interface AgentHost {
   emit(e: AgentEvent): void
   safeEmit(e: AgentEvent): void
   id(prefix: string): string
+  /** Contesta como perdidas las llamadas que ya pasaron por el ToolRunner (las que corrieron dicen que corrieron). */
+  answerLost(results: CallResult[], reason: string): Promise<void>
 }
 
 /** La sesión activa (Decisión 1). Cada método corre dentro de una operación ocupada del núcleo. */

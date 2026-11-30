@@ -1,0 +1,459 @@
+// El ciclo del agente, neutral respecto del proveedor (spec SP5 §3). Lo que antes era Agent (agent/agent.ts) queda
+// partido en tres:
+// - este archivo: el turno (pregunta, pasos, llamadas, resultados), Esc, la pregunta devuelta a la entrada y las
+//   operaciones ocupadas (send, compact, clear, restore, init);
+// - core/tool-runner.ts: ejecutar las llamadas con permisos y guardias;
+// - la sesión activa (providers/local.ts hoy; providers/cloud.ts desde M2): la conversación en el modelo.
+// Invariantes que se conservan del agente de antes (ver el comentario de providers/local.ts): una pregunta nunca queda
+// sin respuesta en `messages`; las llamadas que sí corrieron nunca se reportan como "no corrió"; las herramientas solo
+// corren cuando la respuesta terminó completa.
+import type { AgentEvent, AgentStatus, PermissionReply, PermissionRequest, TurnEndReason } from "../agent/events"
+import { stripEnvNote } from "../agent/prompt"
+import { noNul } from "../agent/template"
+import type { ChimpConfig } from "../config"
+import { EngineCrashed, type EngineClient } from "../engine/client"
+import type { PermissionPolicy } from "../permissions"
+import { CUT_NOTE, LocalSession, LOST_BY_ESC, type PrefixStore } from "../providers/local"
+import type { AgentHost, CallResult, ProviderSession, TurnQuestion, TurnState } from "../providers/types"
+import type { ToolRegistry } from "../tools/registry"
+import { sanitizeMsg, type Conversation, type Msg, type ToolResultStatus } from "./conversation"
+import { errMsg, Interrupted, isInterrupt } from "./errors"
+import { SKIPPED_NOTE, ToolRunner } from "./tool-runner"
+
+export interface AgentOptions {
+  engine: EngineClient
+  tools: ToolRegistry
+  policy: PermissionPolicy
+  config: ChimpConfig
+  cwd: string
+  system: string
+  /** Nota de entorno (prompt.ts envNote): va al inicio del primer mensaje del usuario de cada conversación. */
+  envNote?: string
+  /** `signal` se aborta con interrupt() (Esc): la UI debe cerrar el diálogo; la respuesta tardía se ignora.
+   * "cancelled": el diálogo se cerró sin respuesta del usuario (motor caído, chimp saliendo). */
+  ask: (req: PermissionRequest, signal: AbortSignal) => Promise<PermissionReply>
+  emit: (e: AgentEvent) => void
+  /** Bytes máximos de cada MFEED de un texto largo (por omisión FEED_PIECE_BYTES; 0 = nunca partir). */
+  feedPieceBytes?: number
+  /** Caché de prefijo en disco: con la caché del motor vacía, el preámbulo se carga con LOAD si está guardado; si
+   * no, se lee con MFEED y se guarda con SAVE. Sin ella, siempre MFEED. */
+  prefixCache?: PrefixStore
+}
+
+/** Recorta a n caracteres (sin partir un par sustituto) y agrega el aviso (para answerLost). */
+function cutTo(s: string, n: number): string {
+  let k = Math.max(0, n)
+  if (k > 0 && k < s.length) {
+    const c = s.charCodeAt(k - 1)
+    if (c >= 0xd800 && c <= 0xdbff) k--
+  }
+  return s.slice(0, k) + CUT_NOTE
+}
+
+export class Agent {
+  readonly conv: Conversation = { messages: [] }
+  think: boolean
+  busy = false
+  /** La sesión del motor local (la única hasta M2). */
+  readonly local: LocalSession
+  /** Ejecuta las llamadas de cada respuesta (permisos, diálogos, omitidas, guardias). */
+  readonly runner: ToolRunner
+  private active: ProviderSession
+  private seq = 0
+  private abort = new AbortController()
+  /** El estado de la operación ocupada en curso, compartido con la sesión activa. */
+  private readonly turn: TurnState = { interrupted: false, pendingResults: undefined, compactReplaced: false, question: undefined }
+
+  constructor(private o: AgentOptions) {
+    this.think = o.config.think
+    this.local = new LocalSession(this.host(), { engine: o.engine, system: o.system, feedPieceBytes: o.feedPieceBytes, prefixCache: o.prefixCache })
+    this.active = this.local
+    const self = this
+    this.runner = new ToolRunner({
+      cwd: o.cwd,
+      config: o.config,
+      tools: o.tools,
+      policy: o.policy,
+      ask: (r, s) => o.ask(r, s),
+      emit: (e) => self.emit(e),
+      safeEmit: (e) => self.safeEmit(e),
+      id: (p) => self.id(p),
+      // `interrupted` y `abort` cambian en cada operación (begin): se leen en cada llamada
+      get interrupted() {
+        return self.turn.interrupted
+      },
+      get signal() {
+        return self.abort.signal
+      },
+      maxOutputChars: () => o.config.toolOutputMaxChars,
+    })
+  }
+
+  /** El anfitrión que ven las sesiones (lee el estado del agente en cada acceso). */
+  private host(): AgentHost {
+    const self = this
+    return {
+      conv: this.conv,
+      get config() {
+        return self.o.config
+      },
+      get tools() {
+        return self.o.tools
+      },
+      turn: this.turn,
+      get think() {
+        return self.think
+      },
+      get env() {
+        return self.env
+      },
+      withEnvIfFirst: (t) => self.withEnvIfFirst(t),
+      emit: (e) => self.emit(e),
+      safeEmit: (e) => self.safeEmit(e),
+      id: (p) => self.id(p),
+      answerLost: (r, why) => self.answerLost(r, why),
+    }
+  }
+
+  /** La sesión activa. */
+  get session(): ProviderSession {
+    return this.active
+  }
+  /** Cambia la sesión activa entre operaciones (pruebas; /model desde la Task 21). */
+  useSession(make: (h: AgentHost) => ProviderSession): ProviderSession {
+    if (this.busy) throw new Error("the agent is busy")
+    this.active = make(this.host())
+    return this.active
+  }
+
+  get messages(): Msg[] {
+    return this.conv.messages
+  }
+  set messages(v: Msg[]) {
+    this.conv.messages = v
+  }
+  /** Posición de la caché donde empieza cada mensaje (undefined: va dentro del pedazo de otro). */
+  get kvStart(): (number | undefined)[] {
+    return this.local.kvStart
+  }
+  /** Tokens de razonamiento de cada mensaje de asistente en la caché (para decidir si conviene quitarlos). */
+  get thinkTokens(): number[] {
+    return this.local.thinkTokens
+  }
+  get engine(): EngineClient {
+    return this.local.engine
+  }
+  get ctx(): number {
+    return this.local.ctx
+  }
+  get pos(): number {
+    return this.local.pos
+  }
+  /** false: la caché del motor está a medias (tras un Esc); el siguiente send()/compact() la reconstruye. */
+  get cacheValid(): boolean {
+    return this.local.cacheValid
+  }
+
+  /** Cambia de motor (tras reiniciarlo) conservando la conversación. Llamar luego a restore(messages); si
+   * no, el siguiente send() la vuelve a cargar solo. */
+  setEngine(engine: EngineClient): void {
+    if (this.busy) throw new Error("the agent is busy")
+    this.local.setEngine(engine)
+  }
+
+  // Lo que las pruebas de antes del corte leen del agente (privado: no es API).
+  private get wire(): ReadonlySet<string> {
+    return this.local.wire
+  }
+  private get specialIds(): Set<number> {
+    return this.local.specialIds
+  }
+  private get eos(): number[] {
+    return this.local.eos
+  }
+  private genReserve(): number {
+    return this.local.genReserve()
+  }
+  private resultsLimit(): number {
+    return this.local.resultsLimit()
+  }
+
+  private emit(e: AgentEvent) {
+    this.o.emit(e)
+  }
+  /** Para limpiar tras un error: un callback roto de la UI no debe tapar el error original. */
+  private safeEmit(e: AgentEvent) {
+    try {
+      this.o.emit(e)
+    } catch {
+      // ignorado a propósito
+    }
+  }
+  private status(s: AgentStatus) {
+    this.emit({ type: "status", status: s })
+  }
+  private notice(level: "info" | "warn" | "error", text: string) {
+    this.emit({ type: "notice", level, text })
+  }
+  private id(prefix: string) {
+    return `${prefix}${++this.seq}`
+  }
+  private get env(): string {
+    return noNul(this.o.envNote ?? "")
+  }
+  /** El contenido de una pregunta: con la nota de entorno si la conversación todavía no tiene mensajes del usuario. */
+  private withEnvIfFirst(text: string): string {
+    return this.messages.some((m) => m.role === "user") ? text : this.env + text
+  }
+
+  /** Empieza una operación ocupada (send, compact, restore, init, clear): Esc la interrumpe. */
+  private begin() {
+    if (this.busy) throw new Error("the agent is busy")
+    this.busy = true
+    this.turn.interrupted = false
+    this.abort = new AbortController()
+    this.turn.pendingResults = undefined
+    this.turn.compactReplaced = false
+  }
+
+  /** Cierre común de una operación ocupada. */
+  private finish() {
+    this.busy = false
+    this.active.settle()
+    this.safeEmit({ type: "status", status: "idle" })
+  }
+
+  private checkInterrupt() {
+    if (this.turn.interrupted) throw new Interrupted()
+  }
+
+  interrupt(): void {
+    if (!this.busy) return
+    this.turn.interrupted = true
+    this.abort.abort()
+    this.active.interrupt()
+  }
+
+  async init(): Promise<void> {
+    this.begin()
+    try {
+      await this.active.init()
+    } catch (e) {
+      if (!isInterrupt(e)) throw e
+    } finally {
+      this.finish()
+    }
+  }
+
+  // ---------- un turno ----------
+
+  /**
+   * Un turno: la pregunta y el ciclo de herramientas. Nunca lanza por errores del motor o de herramientas
+   * (los avisa con `notice` + `turn-end`); solo si ya estaba ocupado. Si la pregunta no quedó contestada en
+   * la conversación, emite `user-returned` con el texto (la UI lo regresa a la entrada).
+   */
+  async send(text: string): Promise<TurnEndReason> {
+    this.begin()
+    const t: TurnQuestion = { text, added: false }
+    this.turn.question = t
+    try {
+      let reason: TurnEndReason
+      try {
+        reason = await this.runTurn(noNul(text), t)
+      } catch (e) {
+        reason = await this.turnFailed(e)
+      }
+      try {
+        await this.settleQuestion(t)
+      } catch {
+        // el resultado del turno es lo que importa
+      }
+      this.safeEmit({ type: "turn-end", reason })
+      return reason
+    } finally {
+      this.turn.question = undefined
+      this.finish()
+    }
+  }
+
+  private async runTurn(text: string, t: TurnQuestion): Promise<TurnEndReason> {
+    const s = this.active
+    const content = await s.admitUser(text)
+    if (content === null) return "error"
+    const msg: Msg = { role: "user", content }
+    t.uid = this.id("u")
+    t.msg = msg
+    this.emit({ type: "user", id: t.uid, text })
+    await s.appendUser(msg)
+    t.added = true
+    for (let step = 0; step < this.o.config.maxToolSteps; step++) {
+      this.checkInterrupt()
+      const g = await s.generateStep()
+      if (g.kind === "error") return "error"
+      if (g.interrupted || this.turn.interrupted) {
+        // llamadas ya escritas pero no ejecutadas: se contestan como omitidas (caché y mensajes iguales)
+        await this.closeUnansweredCalls(SKIPPED_NOTE, true)
+        return "interrupted"
+      }
+      if (g.calls.length === 0) {
+        if (g.atLimit) this.notice("warn", `The answer stopped at the limit of ${this.o.config.maxTokensPerTurn} tokens.`)
+        s.afterAnswer()
+        return "done"
+      }
+      const results = await this.runner.run(g.calls)
+      this.turn.pendingResults = results
+      await s.appendResults(results)
+      if (this.turn.interrupted) return "interrupted"
+    }
+    this.notice("warn", `Stopped after ${this.o.config.maxToolSteps} tool steps.`)
+    return "limit"
+  }
+
+  /** Un turno que lanzó: las llamadas sin respuesta se contestan (con su estado real si ya corrieron). */
+  private async turnFailed(e: unknown): Promise<TurnEndReason> {
+    const interrupted = isInterrupt(e)
+    try {
+      if (this.turn.pendingResults) await this.answerLost(this.turn.pendingResults, interrupted ? LOST_BY_ESC : errMsg(e))
+      else
+        await this.closeUnansweredCalls(
+          interrupted ? SKIPPED_NOTE : `Error: this call did not run (${errMsg(e)}).`,
+          true,
+          interrupted ? "skipped" : "error",
+        )
+    } catch {
+      // el error original es el que importa
+    }
+    this.turn.pendingResults = undefined
+    if (interrupted) return "interrupted"
+    this.safeEmit(
+      e instanceof EngineCrashed
+        ? { type: "notice", level: "error", text: `The engine stopped: ${e.message}`, engineStopped: true }
+        : { type: "notice", level: "error", text: errMsg(e) },
+    )
+    return "error"
+  }
+
+  /** Si la pregunta quedó sin respuesta al final de la conversación se quita; si no está en la conversación,
+   * vuelve a la entrada (`user-returned`). */
+  private async settleQuestion(t: TurnQuestion) {
+    if (t.added && t.msg !== undefined && this.messages.at(-1) === t.msg) {
+      await this.active.dropLast()
+      t.added = false
+    }
+    if (!t.added) this.safeEmit({ type: "user-returned", ...(t.uid !== undefined ? { id: t.uid } : {}), text: t.text })
+  }
+
+  /** Si el último mensaje es un asistente con llamadas sin respuesta, las contesta con `note` (por omisión
+   * como omitidas; con `emitEvents` la UI recibe una tarjeta "omitida" por llamada). Solo para llamadas que
+   * nunca pasaron por el ToolRunner (las que sí pasaron van por answerLost). */
+  private async closeUnansweredCalls(note: string, emitEvents: boolean, status: ToolResultStatus = "skipped") {
+    const last = this.messages.at(-1)
+    if (last?.role !== "assistant" || !last.toolCalls?.length) return
+    if (emitEvents)
+      for (const c of last.toolCalls) {
+        const id = this.id("t")
+        const args = c.invalidRaw === undefined && typeof c.arguments === "object" ? c.arguments : {}
+        this.safeEmit({ type: "tool-start", id, name: c.invalidRaw !== undefined ? "invalid" : c.name, icon: "!", summary: "", args })
+        this.safeEmit({ type: "tool-end", id, ok: false, denied: false, ...(status === "skipped" ? { skipped: true } : {}), output: note, durationMs: 0 })
+      }
+    const notes = last.toolCalls.map(() => note)
+    await this.active.appendToolNotes(
+      notes.map((content): Msg => ({ role: "tool", content, status })),
+      { evenIfInterrupted: true },
+    )
+  }
+
+  /**
+   * Los resultados de llamadas que ya pasaron por el ToolRunner no llegaron a la conversación (Esc, error o caída
+   * al alimentarlos o al hacerles espacio): cada una se contesta con su estado real. Las que corrieron dicen
+   * que corrieron y que su salida se perdió; las que no corrieron (negadas, omitidas, inválidas) llevan su
+   * propio resultado, que es corto. Sin tarjetas nuevas: la UI ya recibió su tool-end.
+   */
+  async answerLost(results: CallResult[], reason: string): Promise<void> {
+    this.turn.pendingResults = undefined // appendToolNotes agrega los mensajes aunque su FEED falle: nunca dos veces
+    const notes = results.map((r) =>
+      r.ran
+        ? `Error: this call ran and ${r.status === "ok" ? "succeeded" : "failed"}, but its output was lost (${reason}). Do not assume it did nothing.`
+        : r.content.length > 1000
+          ? cutTo(r.content, 1000)
+          : r.content,
+    )
+    await this.active.appendToolNotes(
+      notes.map((content, i): Msg => ({ role: "tool", content, status: results[i]!.status })),
+      { evenIfInterrupted: true },
+    )
+  }
+
+  // ---------- compactar ----------
+
+  /** /compact: el modelo resume, RESET y se alimenta sistema + resumen (spec §4.6). Con `pending`
+   * (resultados de herramientas que ya no caben) el resumen los incluye y el ciclo sigue.
+   * Si la caché estaba a medias, primero se reconstruye (y si eso ya resumió, no se resume otra vez).
+   * Lanza si el agente está ocupado o si falla; la conversación nunca se pierde (si la caché ya se había
+   * vaciado queda por reconstruir). Esc la cancela sin lanzar. Sin nada que compactar no hace nada. */
+  async compact(pending?: string[], opts: { fromTranscript?: boolean } = {}): Promise<void> {
+    this.begin()
+    try {
+      if (await this.active.prepare()) return
+      if (this.messages.length <= 1 && !pending?.length) {
+        this.notice("info", "Nothing to compact yet.")
+        return
+      }
+      await this.active.compact(pending?.map(noNul), opts)
+    } catch (e) {
+      if (isInterrupt(e)) {
+        // si el resumen ya reemplazó la conversación, la compactación sí ocurrió (falta re-leerla: otro aviso)
+        if (!this.turn.compactReplaced) this.safeEmit({ type: "notice", level: "warn", text: "Compaction interrupted." })
+        return
+      }
+      throw e
+    } finally {
+      this.finish()
+    }
+  }
+
+  // ---------- limpiar y recargar ----------
+
+  async clear(): Promise<void> {
+    this.begin()
+    try {
+      await this.active.clear()
+    } catch (e) {
+      if (!isInterrupt(e)) throw e
+    } finally {
+      this.finish()
+    }
+  }
+
+  /**
+   * Vuelve a cargar una conversación (para /resume o tras reiniciar el motor con setEngine), en la forma
+   * que tendrá con la siguiente pregunta (sin razonamiento en el historial). Si leerla costaría más de
+   * min(90 % del contexto, maxRefeedTokens) tokens, se resume en su lugar (con un aviso). Con Esc no lanza:
+   * los mensajes quedan cargados y la caché por reconstruir. Cada mensaje se limpia al cargarlo (sanitizeMsg:
+   * sin 0x00, campos mal formados descartados). Las formas marcadas solo se conservan en los mensajes que son
+   * los objetos que generó este agente (restore(agent.messages) tras setEngine); las de un archivo de sesión
+   * se descartan (ver la frontera de confianza en sanitizeMsg).
+   */
+  async restore(msgs: Msg[]): Promise<void> {
+    this.begin()
+    try {
+      this.status("reading")
+      const own = new Set<unknown>(this.messages)
+      const list: unknown[] = Array.isArray(msgs) ? msgs : []
+      const clean = list.map((m) => sanitizeMsg(m, { keepMarked: own.has(m) })).filter((m): m is Msg => m !== null)
+      // el mensaje de sistema guardado se descarta: va el de este proceso (estático desde la nota de entorno),
+      // así una sesión vieja también empieza con el preámbulo de siempre
+      const body = clean[0]?.role === "system" ? clean.slice(1) : clean
+      // el primer mensaje del usuario lleva siempre la nota de ESTE proceso (fecha de hoy): la guardada, si hay, se
+      // reemplaza. Se relee desde 0 de todos modos y la nota queda fuera del preámbulo cacheado; con la misma nota
+      // (reinicio tras una caída) el contenido no cambia
+      const first = body.findIndex((m) => m.role === "user")
+      if (this.env && first >= 0) body[first] = { ...body[first]!, content: this.env + stripEnvNote(body[first]!.content) } as Msg
+      await this.active.restore(body)
+    } catch (e) {
+      if (!isInterrupt(e)) throw e
+    } finally {
+      this.finish()
+    }
+  }
+}
