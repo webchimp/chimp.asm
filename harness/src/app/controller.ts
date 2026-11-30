@@ -425,7 +425,7 @@ export class Controller implements AppActions {
     if (!agent || !agent.messages.some((m) => m.role === "user")) return
     try {
       this.o.sessions.save({
-        version: 1,
+        version: 2,
         id: this.sessionId,
         title: titleOf(agent.messages),
         cwd: this.o.cwd,
@@ -433,6 +433,11 @@ export class Controller implements AppActions {
         updatedAt: new Date().toISOString(),
         think: agent.think,
         messages: agent.messages,
+        privacy: "local",
+        pin: null,
+        mode: "build",
+        activeSkills: [],
+        checkpoints: [],
       })
     } catch (e) {
       this.info(`Could not save the session: ${errMsg(e)}`, "warn")

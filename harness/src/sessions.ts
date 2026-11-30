@@ -1,11 +1,17 @@
 // Sesiones guardadas en ~/.local/share/chimp/sessions/<id>.json (spec §4.6) para /sessions y /resume.
-import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs"
+import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs"
 import { join } from "node:path"
 import { stripEnvNote } from "./agent/prompt"
 import type { Msg } from "./agent/template"
+import { parseCheckpoints, type Checkpoint } from "./control/types"
+import { migrateV1Messages } from "./core/conversation"
+import type { PrivacyLevel } from "./providers/types"
+
+export type SessionMode = "build" | "plan"
 
 export interface Session {
-  version: 1
+  /** 1 solo al leer un archivo viejo; save() siempre escribe 2. */
+  version: 1 | 2
   id: string
   title: string
   cwd: string
@@ -13,7 +19,18 @@ export interface Session {
   updatedAt: string
   think: boolean
   messages: Msg[]
+  /** Nivel de privacidad con el que se grabó (v2). */
+  privacy?: PrivacyLevel
+  /** Modelo fijado con /model ("proveedor:modelo"), o null. */
+  pin?: string | null
+  mode?: SessionMode
+  activeSkills?: string[]
+  checkpoints?: Checkpoint[]
 }
+
+/** Respaldo único del archivo v1 original, junto a la sesión ya migrada (list() lo salta). */
+export const V1_BACKUP_SUFFIX = ".v1.json"
+const LEVELS: readonly string[] = ["local", "no-train", "any"]
 
 export interface SessionInfo {
   id: string
@@ -73,14 +90,27 @@ function cleanMessages(raw: unknown[]): Msg[] {
   return out
 }
 
-/** Valida la forma de un archivo de sesión leído del disco; devuelve la sesión o lanza con el motivo. */
+/**
+ * Valida la forma de un archivo de sesión leído del disco; devuelve la sesión (siempre como v2: un archivo v1 se migra
+ * en memoria, el del disco no se toca) o lanza con el motivo. Los campos v2 con tipos inválidos vuelven a su omisión.
+ */
 function parseSession(text: string, expectedId: string): Session {
-  const s = JSON.parse(text) as Partial<Session> | null
-  if (!s || typeof s !== "object" || s.version !== 1) throw new Error("unknown session format")
+  const s = JSON.parse(text) as Record<string, unknown> | null
+  if (!s || typeof s !== "object" || (s.version !== 1 && s.version !== 2)) throw new Error("unknown session format")
   if (s.id !== expectedId) throw new Error("the id inside does not match the file name")
   if (!Array.isArray(s.messages)) throw new Error("no messages")
   if (typeof s.title !== "string" || typeof s.cwd !== "string" || typeof s.updatedAt !== "string") throw new Error("missing fields")
-  return { ...(s as Session), messages: cleanMessages(s.messages) }
+  const msgs = cleanMessages(s.messages)
+  return {
+    ...(s as unknown as Session),
+    version: 2,
+    messages: s.version === 1 ? migrateV1Messages(msgs) : msgs,
+    privacy: typeof s.privacy === "string" && LEVELS.includes(s.privacy) ? (s.privacy as PrivacyLevel) : "local",
+    pin: typeof s.pin === "string" && s.pin.length <= 200 ? s.pin : null,
+    mode: s.mode === "plan" ? "plan" : "build",
+    activeSkills: Array.isArray(s.activeSkills) ? s.activeSkills.filter((x): x is string => typeof x === "string") : [],
+    checkpoints: parseCheckpoints(s.checkpoints),
+  }
 }
 
 /**
@@ -117,7 +147,7 @@ function readHeader(path: string, expectedId: string): SessionInfo | null {
   const cwd = val("cwd")
   const updatedAt = val("updatedAt")
   const turns = val("turns")
-  if (version !== 1 || id !== expectedId || typeof title !== "string" || typeof cwd !== "string" || typeof updatedAt !== "string" || typeof turns !== "number") return null
+  if ((version !== 1 && version !== 2) || id !== expectedId || typeof title !== "string" || typeof cwd !== "string" || typeof updatedAt !== "string" || typeof turns !== "number") return null
   return { id, title, cwd, updatedAt, turns }
 }
 
@@ -149,7 +179,7 @@ export class SessionStore {
     const tmp = join(this.dir, `.${s.id}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`)
     // Orden de llaves FIJO: metadatos ligeros primero y "messages" al final (ver readHeader).
     const file = {
-      version: 1,
+      version: 2,
       id: s.id,
       title: s.title,
       cwd: s.cwd,
@@ -157,7 +187,13 @@ export class SessionStore {
       updatedAt: s.updatedAt,
       think: s.think,
       turns: s.messages.filter((m) => m?.role === "user").length,
+      privacy: s.privacy ?? "local",
+      pin: s.pin ?? null,
+      mode: s.mode ?? "build",
+      activeSkills: s.activeSkills ?? [],
       messages: s.messages,
+      // después de "messages": list() lee solo el encabezado y los puntos de control pueden ser largos
+      checkpoints: s.checkpoints ?? [],
     }
     const data = Buffer.from(JSON.stringify(file, null, 1) + "\n", "utf8")
     const fd = openSync(tmp, "wx", 0o600)
@@ -169,6 +205,8 @@ export class SessionStore {
       } finally {
         closeSync(fd)
       }
+      // si el respaldo del v1 falla, save() lanza y el original queda intacto
+      this.backupV1(path, join(this.dir, `${s.id}${V1_BACKUP_SUFFIX}`))
       renameSync(tmp, path)
     } catch (e) {
       try {
@@ -177,6 +215,67 @@ export class SessionStore {
         // ya no existe
       }
       throw e
+    }
+  }
+
+  /**
+   * Si el archivo en disco es v1 y todavía no hay respaldo, lo copia byte por byte a `backup` de forma atómica: temporal
+   * 0600 en la misma carpeta + fsync + link (nunca pisa un respaldo existente). Un respaldo a medias nunca queda con el
+   * nombre final, así que un corte a mitad de la copia no deja que el siguiente save() pise el v1 sin respaldo.
+   */
+  private backupV1(path: string, backup: string) {
+    if (!existsSync(path) || existsSync(backup)) return
+    let head = ""
+    try {
+      const fd = openSync(path, "r")
+      try {
+        const buf = Buffer.alloc(4096)
+        head = buf.subarray(0, readSync(fd, buf, 0, buf.length, 0)).toString("utf8")
+      } finally {
+        closeSync(fd)
+      }
+    } catch {
+      return
+    }
+    // save() escribe "version" primero; si no aparece al inicio (archivo editado a mano), se parsea entero
+    const m = /"version"\s*:\s*(\d+)\s*[,}]/.exec(head)
+    if (m) {
+      if (m[1] !== "1") return
+    } else {
+      try {
+        if (statSync(path).size > MAX_SESSION_BYTES) return
+        if ((JSON.parse(readFileSync(path, "utf8")) as { version?: unknown } | null)?.version !== 1) return
+      } catch {
+        return
+      }
+    }
+    const data = readFileSync(path)
+    const tmp = join(this.dir, `.${backup.slice(this.dir.length + 1)}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`)
+    const fd = openSync(tmp, "wx", 0o600)
+    try {
+      try {
+        let off = 0
+        while (off < data.length) off += writeSync(fd, data, off, data.length - off)
+        fsyncSync(fd)
+      } finally {
+        closeSync(fd)
+      }
+      if (process.platform !== "win32") chmodSync(tmp, 0o600)
+      try {
+        linkSync(tmp, backup)
+      } catch (e) {
+        const code = (e as { code?: unknown }).code
+        if (code === "EEXIST") return
+        // sistema de archivos sin enlaces duros: rename (ya se comprobó que no hay respaldo)
+        if (existsSync(backup)) return
+        renameSync(tmp, backup)
+      }
+    } finally {
+      try {
+        unlinkSync(tmp)
+      } catch {
+        // ya se renombró
+      }
     }
   }
 
@@ -206,6 +305,7 @@ export class SessionStore {
     const out: SessionInfo[] = []
     for (const f of readdirSync(this.dir)) {
       if (!f.endsWith(".json") || f.startsWith(".")) continue
+      if (f.endsWith(V1_BACKUP_SUFFIX)) continue
       const id = f.slice(0, -5)
       const path = join(this.dir, f)
       try {
