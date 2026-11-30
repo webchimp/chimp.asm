@@ -21,6 +21,8 @@ máquina de desarrollo (AMD Ryzen 7 5700G, 8 núcleos / 16 hilos, AVX2+FMA+F16C,
   bloques `<think>` de los turnos anteriores se quedan en la caché (la plantilla oficial los quita
   al volver a renderizar, pero eso obligaría a procesar de nuevo toda la conversación).
 - Modo de pensamiento de Qwen3 (`<think>…</think>`), activable/desactivable.
+- Modo para programas (`--serve`, agregado con el agente; spec
+  `2026-11-30-chimp-agent-design.md` §3): protocolo de líneas sobre la caché KV.
 - Muestreo greedy, temperatura y top-p exacto con semilla (`moe/sample.asm`; `argmax_f32` y
   `softmax_avx2` del repo). `-p` y `--chat` muestrean por omisión con los valores que recomienda
   Qwen3 para cada modo (con pensamiento: temperatura 0.6 y top-p 0.95; sin él: 0.7 y 0.8) y una
@@ -88,7 +90,7 @@ llm-asm-moe/
 │   ├── moe_constants.inc   # encabezado v3, descriptores, g_ctx extra, trabajos, dump
 │   ├── kquants.asm         # Q8_K, Q4_K, Q6_K (AVX2)
 │   ├── router.asm          # enrutador MoE
-│   ├── attn.asm            # atención GQA (copiada de transformer.asm), QK-Norm + RoPE, caché KV
+│   ├── attn.asm            # atención GQA (de transformer.asm), QK-Norm + RoPE, caché KV f16
 │   ├── jobs.asm            # trabajos por segmentos
 │   ├── pool.asm            # pool clone + futex para trabajos (adaptado de threads.asm)
 │   ├── forward.asm         # forward de un token
@@ -99,7 +101,9 @@ llm-asm-moe/
 │   ├── sample.asm          # greedy, temperatura + top-p, xorshift64*
 │   ├── session.asm         # sesión sobre la caché KV: alimentar tokens y generar
 │   ├── chat.asm            # plantilla de chat de Qwen3 y el ciclo de --chat
-│   └── main.asm            # CLI: validación, -p, --chat, --info, --tokenize
+│   ├── special.asm         # tokens especiales del vocabulario en texto (--serve)
+│   ├── serve.asm           # protocolo de --serve y SIGINT
+│   └── main.asm            # CLI: validación, -p, --chat, --serve, --info, --tokenize
 ├── tests/
 │   ├── test_kernels.asm    # binario de prueba de kernels, enrutador y trabajos
 │   └── tools/              # pruebas pytest (niveles 1 y 2, CLI, determinismo)
@@ -225,7 +229,8 @@ Las filas son contiguas en el mismo orden que en GGUF. En los tensores de expert
 
 ## 5. Forward pass (por token)
 
-Estado: `x` (f32[2048]), caché KV f32 con layout `[capa][kv_head][pos][head_dim]`.
+Estado: `x` (f32[2048]), caché KV f16 con layout `[capa][kv_head][pos][head_dim]` (`k` y `v` se
+calculan en f32 y se guardan redondeados a f16; la atención los lee con F16C y suma en f32).
 
 1. `x = dequant_row(token_embd, token)` (Q4_K → f32).
 2. Por cada capa `l`:
@@ -295,8 +300,8 @@ físicos del 5700G. Se puede cambiar con `-t`.
 
 - El modelo se mapea con `mmap(PROT_READ, MAP_PRIVATE)` y, ya validados los argumentos y el
   prompt, se pre-carga con `madvise(MADV_POPULATE_READ)` (lo mismo que `MAP_POPULATE`).
-- Caché KV: 48 · 2 · 512 · 4 B = 196,608 B por token. Con 8,192 por defecto son 1.5 GiB;
-  se cambia con `--ctx N`.
+- Caché KV en f16: 48 · 2 · 512 · 2 B = 98,304 B (96 KiB) por token. Con 8,192 por defecto son
+  768 MiB y con los 32,768 de `--serve`, 3 GiB; se cambia con `--ctx N`.
 - Buffers de trabajo en una arena con `mmap` anónimo, como en el repo.
 - **`.wslconfig`:** `C:\Users\<usuario>\.wslconfig` con `[wsl2]` / `memory=40GB` /
   `processors=12` (así se midieron M3 y M4). Cambiarlo requiere `wsl --shutdown`, que también
@@ -357,7 +362,8 @@ dequantización Q4_K con error < 1e-6 del máximo de la fila; Q8_K idéntico byt
   divergencia se tolera como empate numérico, con aviso, solo si el token de cada motor es el
   top-2 del otro y margen_asm + margen_llama < 1.0 (margen = logit top-1 − top-2; el de
   llama.cpp sale de sus log-probabilidades). Medido al escribir el plan 3: 4 de 5 prompts
-  idénticos y uno empatado en el primer token (margen 0.0074 en asm-moe, 0.78 en llama.cpp);
+  idénticos y uno empatado en el primer token (margen 0.0074 en asm-moe, 0.78 en llama.cpp; con la
+  caché KV en f16, desde el 30 de noviembre, 0.2072 y 0.78, suma 0.9856);
   aun con llama.cpp en caché KV f32, sin flash attention ni repack y prefill token a token, los
   logits de los dos motores difieren ~0.1–0.4, porque el redondeo Q8_K se amplifica en 48 capas
   (lo mismo que el modo free del nivel 2).
@@ -380,6 +386,6 @@ Con la misma semilla y cualquier número de hilos, la salida es idéntica byte a
 
 ## 12. Para después (fuera de este alcance)
 
-Prefill por lotes agrupando tokens por experto, pesos en huge pages anónimas, caché KV en
-f16 y otros tipos de cuantización (Q5_K, IQ4). También un BPE sin costo cuadrático por fragmento,
+Prefill por lotes agrupando tokens por experto, pesos en huge pages anónimas y otros tipos de
+cuantización (Q5_K, IQ4). También un BPE sin costo cuadrático por fragmento,
 mensaje de sistema (`--system`), top-k y mensajes de varias líneas en `--chat`.

@@ -58,10 +58,46 @@ Diagnóstico humano solo en stderr.
 - `FEED` que no cabe en el contexto: `ERR CTX <necesarios> <libres>` y no procesa nada.
 - Bytes de un `TOK` pueden ser un pedazo de un carácter UTF-8; el agente los concatena.
 - **Interrupción:** `SIGINT` durante `GEN` termina tras el token en curso con `END int …`; durante
-  `FEED` deshace hasta la posición previa y responde `ERR INT`. Fuera de esos comandos se ignora.
+  `FEED` deshace hasta la posición previa y responde `ERR INT`. Fuera de esos comandos se ignora,
+  con una excepción fijada al implementar: durante la tokenización de `FEED` y `TOKENIZE` también
+  responde `ERR INT` (ver 3.3.1).
 - **Tokens especiales:** al tokenizar, el texto de cada token de control o definido por el usuario
   del modelo (`<|im_start|>`, `<|im_end|>`, `<think>`, `<tool_call>`, `<tool_response>`…, ids
   151643–151668) se convierte en su id, igual que llama.cpp con `parse_special`.
+
+### 3.3.1 Detalles fijados al implementar
+- Las palabras de un comando van separadas por un espacio, sin espacios al principio ni al final;
+  `temp` y `top_p` son `dígitos[.dígitos]` (sin `1.`, `.5` ni exponente). Una línea de más de 4,096
+  bytes o con un byte NUL se consume entera y responde `ERR CMD`; se acepta un `\r` final (pero no
+  un espacio antes de él).
+- Los bytes de un `TOK` van justo después de su línea, sin `\n` final (igual que las cargas de
+  entrada).
+- Errores: `ERR CMD` (sintaxis), `ERR ARG` (rango: `temp` fuera de [0, 10], `top_p` fuera de
+  (0, 1], más de 16 ids de paro o uno ≥ vocab, `TRUNC` más allá de la posición), `ERR STATE` (`GEN`
+  sin logits: antes del primer `FEED`, tras `RESET` o un `TRUNC` hacia atrás), `ERR BIG 1048576`
+  (carga de más de 1 MiB: se lee y se descarta), `ERR CTX`, `ERR INT`.
+- `INFO pos=<p> ctx=<c> vocab=<v> threads=<t> gen=<0|1>`.
+- `GEN` revisa antes de cada token `max` → `limit`, caché llena → `ctx` (sin muestrear), SIGINT →
+  `int`; el token que la detiene por `eos` o `stop` se emite y queda en la caché. La semilla se
+  aplica en cada `GEN`.
+- **SIGINT, desviaciones de 3.3:** también se atiende durante la tokenización de `TOKENIZE` (responde
+  `ERR INT`) y durante la fase de tokenización de `FEED` (`ERR INT`, caché intacta); fuera de eso
+  se ignora. Una SIGINT entre comandos se ignora y nunca aborta el siguiente, así que el cliente
+  la reenvía hasta ver el primer `TOK` / `END` (`GEN`) o `FED` / `ERR` (`FEED`); `END int 0` sin
+  ningún `TOK` es posible.
+- `SIGPIPE` se ignora: si el lector desaparece, el motor sale con código 3 (`EXIT_OPEN`).
+- Los largos de carga son en **bytes**; uno equivocado hace que el resto de la carga se lea como
+  comandos (inyección de comandos desde el contenido de archivos). El cliente los calcula siempre
+  del búfer exacto que manda.
+- Los tokens especiales solo se reconocen dentro de una misma carga: no se parte el texto de uno
+  entre dos `FEED` ni hay uniones del BPE entre cargas.
+- Los tokens especiales se deducen del vocabulario (ids `[min(eos_1, eos_2), vocab)` con bytes;
+  151643–151668 en Qwen3): heurística específica de Qwen3; el formato del `.asmbin` no cambió.
+- Limitación conocida: el BPE es cuadrático en fragmentos enormes de una sola pieza del
+  pre-tokenizador (megabytes de la misma palabra o de espacios); se puede cortar con SIGINT. Un BPE
+  más rápido queda para el sub-proyecto 3.
+- Cliente de referencia y pruebas: `tests/tools/serve_client.py`, `tests/tools/test_serve.py`,
+  `tests/tools/test_real_serve.py`.
 
 ### 3.4 Caché KV en f16
 La caché pasa a f16 (conversión con F16C al guardar y al leer en la atención): 96 KiB por token,
@@ -82,7 +118,7 @@ Protocolo con el modelo sintético (eventos exactos, `TRUNC` + `FEED` reproduce 
 
 ### 4.2 Interfaz (que se vea espectacular)
 - **Arranque:** splash con el logo de chimp.asm en arte de bloques, barra de progreso de la precarga
-  del modelo (18.6 GB) y datos del motor (34 KB, hilos, contexto).
+  del modelo (18.6 GB) y datos del motor (38 KB, hilos, contexto).
 - **Encabezado:** directorio de trabajo, modelo, medidor de contexto usado (barra con color según
   ocupación), tok/s en vivo y modo (pensamiento sí/no).
 - **Transcripción con scroll:** mensajes con Markdown renderizado; bloques de código con resaltado;

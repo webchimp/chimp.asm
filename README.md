@@ -2,12 +2,15 @@
 
 Motor de inferencia de **Qwen3-30B-A3B** (mezcla de expertos, cuantizado **Q4_K_M**) escrito
 100 % en ensamblador NASM x86-64: sin libc, sin libm y sin dependencias en tiempo de ejecución.
-Un binario ELF estático de ~34 KB (`build/asm-moe`) que mapea el modelo, corre las 48 capas con
+Un binario ELF estático de ~38 KB (`build/asm-moe`) que mapea el modelo, corre las 48 capas con
 sus 128 expertos (8 activos por token) en todos los núcleos y conversa por la terminal.
 
 **Sitio y documentación** (español e inglés): https://webchimp.github.io/chimp.asm/
 
-- Respuesta única (`-p`) y chat de varios turnos (`--chat`) sobre una caché KV persistente.
+- Respuesta única (`-p`) y chat de varios turnos (`--chat`) sobre una caché KV persistente (f16).
+- Modo para programas (`--serve`): un protocolo de líneas por la entrada y la salida estándar
+  (alimentar texto, generar, recortar la caché, tokenizar) con los tokens especiales de Qwen3 y
+  SIGINT para cortar a la mitad; es el motor del agente `chimp`.
 - Modo de pensamiento de Qwen3 (`<think>…</think>`), activado por omisión; se apaga con
   `--no-think` o, en el chat, con `/no_think`.
 - Muestreo con temperatura + top-p (por omisión, los valores que recomienda Qwen3 para cada
@@ -26,7 +29,8 @@ NumPy, comparación con llama.cpp, pruebas) son Python con `numpy` y `gguf`.
 - Linux x86-64 (se desarrolla en WSL2, Ubuntu 24.04) con un CPU con AVX2, FMA, F16C y POPCNT; si
   falta alguna, el motor avisa y sale con código 2.
 - Unos 20 GB de RAM libres: 18.6 GB del modelo (mapeado con `mmap`, vive en la page cache) más la
-  caché KV, de 1.5 GiB con el contexto de 8,192 tokens. En WSL, `memory=40GB` en `.wslconfig`.
+  caché KV (f16, 96 KiB por token): 768 MiB con el contexto de 8,192 tokens y 3 GiB con los 32,768
+  de `--serve`. En WSL, `memory=40GB` en `.wslconfig`.
 - `nasm` 2.16 y `ld` (binutils) para compilar.
 - Para convertir el modelo y correr las pruebas: Python 3.11 (o más nuevo) con `numpy`,
   `gguf==0.19.0` y `pytest` (`requirements.txt`).
@@ -113,7 +117,7 @@ tokens y merges contra el GGUF y aborta sin dejar un archivo a medias. `--max-se
 contexto por omisión que se guarda (8,192). Para usar otro `nasm`: `make NASM=/ruta/a/nasm`.
 
 **6. Pruebas.** `MOE_SKIP_REAL=1` omite todo lo que usa el modelo real (sirve sin descargarlo) y
-`MOE_SKIP_HEAVY=1` solo las 3 pruebas pesadas. Sin `MOE_SKIP_REAL=1`, si falta una variable (por
+`MOE_SKIP_HEAVY=1` solo las 4 pruebas pesadas. Sin `MOE_SKIP_REAL=1`, si falta una variable (por
 ejemplo `$LLAMA_BIN` cuando no está llama.cpp) las pruebas que la usan fallan, a propósito, para
 que no pasen en verde sin haber corrido; si la variable apunta a un archivo que no existe, se
 saltan. Para correr las del modelo real sin tener llama.cpp, exporta la variable *después* de
@@ -122,7 +126,7 @@ cargar `tools/env.sh` (que la quita si no encuentra llama.cpp): `export LLAMA_BI
 ```bash
 MOE_SKIP_REAL=1 python -m pytest -q tests/tools    # solo modelos sintéticos
 MOE_SKIP_HEAVY=1 python -m pytest -q tests/tools   # más los chequeos ligeros del modelo real
-python -m pytest -q tests/tools                    # todo, con las 3 pesadas (~5 min)
+python -m pytest -q tests/tools                    # todo, con las 4 pesadas (~6 min)
 ```
 
 ## Uso
@@ -136,6 +140,7 @@ build/asm-moe -m $M -p "Explica la caché de un CPU." --seed 42         # repite
 build/asm-moe -m $M -p "¿Cuánto es 17 * 23?" --temp 0                  # greedy
 build/asm-moe -m $M --raw -p "The capital of France is"                # texto crudo, greedy
 build/asm-moe -m $M --chat                                             # chat en la terminal
+build/asm-moe -m $M --serve                                            # protocolo para programas
 build/asm-moe -m $M --info                                             # dimensiones y tipos
 build/asm-moe -m $M --tokenize "Hola, mundo"                           # tokens=68012,11,28352
 ```
@@ -199,6 +204,91 @@ asm-moe --chat: escribe un mensaje y presiona Enter. /clear reinicia la conversa
 - Si un mensaje no cabe ni con la caché vacía, el aviso dice que es demasiado largo para el
   contexto y sugiere un `--ctx` mayor (`/clear` no ayudaría).
 
+### Modo para programas (`--serve`)
+
+`--serve` es para programas, como el agente `chimp`: el motor valida las opciones, carga el modelo,
+escribe una línea `READY` y responde comandos por la entrada estándar sobre su caché KV. El cliente
+arma todo el texto de la conversación (plantilla, herramientas, resultados); el motor solo
+tokeniza, procesa y genera. Solo se combina con `-t` y `--ctx` (por omisión 32,768 tokens, el
+contexto nativo de Qwen3-30B-A3B, con 3 GiB de caché); cualquier otra opción es un error de uso.
+
+Cada comando es una línea ASCII terminada en `\n`, con las palabras separadas por un espacio;
+`FEED` y `TOKENIZE` van seguidos de exactamente `n` bytes cualesquiera (sin `\n` extra). En la
+salida estándar solo hay eventos; lo que es para personas va a la salida de errores.
+
+| Comando | Respuesta |
+|---|---|
+| `FEED n` + n bytes | `FED tokens pos`: tokeniza el texto y lo procesa desde la posición actual. `ERR CTX necesarios libres` si no cabe (no procesa nada) |
+| `GEN max temp top_p seed nstop id…` | Por token, `TOK id n` seguido de sus n bytes; al final `END razón tokens pos ms`, con razón `eos`, `stop`, `limit`, `ctx` o `int`. `max` 0 = sin límite, `temp` 0 = greedy, `seed` 0 = reloj, hasta 16 ids de paro |
+| `TRUNC pos` | `OK pos`: descarta la caché desde `pos` |
+| `RESET` | `OK 0` |
+| `TOKENIZE n` + n bytes | `TOKS k id…`, sin tocar la caché |
+| `INFO` | `INFO pos=p ctx=c vocab=v threads=t gen=g` (`gen=1`: hay logits para `GEN`) |
+| `QUIT` | Sale con 0, igual que cuando se acaba la entrada |
+
+Una sesión real, greedy (`→` lo manda el cliente, `←` lo escribe el motor; `\n` es un salto de
+línea y los bytes de cada token van justo después de su línea `TOK`):
+
+```text
+← READY ctx=32768 vocab=151936 threads=8
+→ FEED 112\n<|im_start|>user\nHola, ¿quién eres? Responde en una frase.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n
+← FED 26 26
+→ GEN 0 0 1 0 0
+← TOK 50 1\nS
+← TOK 2253 2\noy
+   … 18 tokens más: " Qwen, un modelo de lenguaje de gran tamaño desarrollado por Alibaba Cloud."
+← TOK 151645 10\n<|im_end|>
+← END eos 21 47 2143
+→ TRUNC 26
+← OK 26
+→ QUIT
+```
+
+**Gramática estricta.** Un solo espacio entre palabras, sin espacios al principio ni al final de
+la línea. Los números son de 1 a 18 dígitos decimales, sin signo; `temp` y `top_p` son
+`dígitos[.dígitos]` (no se acepta `1.`, `.5` ni exponente), con `temp` en [0, 10] y `top_p` en
+(0, 1]. Se acepta un `\r` justo antes del `\n` (se descarta), pero no un espacio antes del `\r`.
+Una línea de más de 4,096 bytes o con un byte NUL se consume entera y responde `ERR CMD`.
+
+**Los largos van en bytes.** El cliente debe calcular `n` en **bytes** del texto ya codificado en
+UTF-8, no en caracteres. Si `n` no coincide, el motor lee de más o de menos y el resto de la carga
+se interpreta como comandos: el contenido de un archivo podría inyectar comandos. Siempre se
+calcula `n` del búfer exacto que se manda.
+
+- Errores, de una línea: `ERR CMD` (comando desconocido o mal escrito), `ERR ARG` (un valor fuera
+  de rango), `ERR STATE` (`GEN` sin logits: antes del primer `FEED`, después de `RESET` o de un
+  `TRUNC` hacia atrás), `ERR BIG 1048576` (una carga de más de 1 MiB: se lee y se descarta) y
+  `ERR INT`. El motor siempre responde y sigue.
+- Todo token que emite `GEN`, incluido el que la detiene (EOS o uno de paro), ya está en la caché
+  cuando llega `END`; con la caché llena termina antes de muestrear (`END ctx`). El mismo estado y
+  la misma semilla dan los mismos tokens con cualquier número de hilos.
+- En `FEED` y `TOKENIZE` el texto de los tokens especiales (`<|im_start|>`, `<|im_end|>`, `<think>`,
+  `<tool_call>`, `<tool_response>`…, ids 151643–151668) se convierte en su id, como llama.cpp con
+  `parse_special`. Los bytes de un `TOK` pueden ser un pedazo de un carácter UTF-8: el cliente los
+  concatena.
+- Los tokens especiales solo se reconocen dentro de una misma carga de `FEED` o `TOKENIZE`: nunca
+  hay que partir el texto de uno entre dos `FEED`, y tampoco hay uniones del BPE entre una carga y
+  la siguiente. El conjunto de especiales se deduce del vocabulario al cargar (ids 151643–151668
+  en Qwen3); es una heurística propia de Qwen3, y el formato del `.asmbin` no cambió.
+- `SIGINT` durante `GEN` la termina después del token en curso con `END int`; durante `FEED`
+  vuelve a la posición anterior y responde `ERR INT`, con la caché intacta. Fuera de esos
+  comandos se ignora, con una excepción: `TOKENIZE` también responde `ERR INT` si la señal llega
+  mientras tokeniza, y lo mismo vale para la fase de tokenización de `FEED` (aún no tocó la caché).
+- Una `SIGINT` que llega entre comandos se ignora y nunca aborta el comando siguiente. Como el
+  cliente no puede saber si la señal llegó antes o después de que el motor empezara, debe
+  reenviarla hasta ver el primer `TOK` o `END` (en `GEN`), o `FED` o `ERR` (en `FEED`). Es posible
+  recibir `END int 0` sin ningún `TOK`.
+- `SIGPIPE` se ignora en `--serve`: si quien lee la salida desaparece, el motor termina con
+  código 3 (no puede abrir/escribir su salida).
+- El BPE es cuadrático en el largo de cada fragmento del pre-tokenizador: un `FEED` de megabytes de
+  una sola palabra repetida o de espacios tarda muchísimo. Es una limitación conocida; se puede
+  cortar con `SIGINT` (`ERR INT`) y un BPE más rápido está planeado en el sub-proyecto 3 del
+  agente. Textos de tamaño razonable no tienen el problema.
+- El protocolo completo está en `moe/serve.asm` y en el spec del agente
+  (`docs/superpowers/specs/2026-11-30-chimp-agent-design.md` §3); `tests/tools/serve_client.py` es
+  un cliente de ejemplo en Python.
+
+
 ## Validación
 
 | Nivel | Qué compara | Dónde |
@@ -211,21 +301,23 @@ asm-moe --chat: escribe un mensaje y presiona Enter. /clear reinicia la conversa
 source tools/env.sh
 make
 MOE_SKIP_HEAVY=1 python -m pytest -q tests/tools   # rápida: modelos sintéticos + chequeos ligeros del real
-python -m pytest -q tests/tools                    # además las 3 pesadas del modelo real (~5 min)
+python -m pytest -q tests/tools                    # además las 4 pesadas del modelo real (~6 min)
 python tools/compare.py --model $ASMBIN --gguf $GGUF -t 8 --bench   # nivel 3 y benchmark
 ```
 
-La suite completa da 444 pruebas (441 rápidas y 3 pesadas); 17 de ellas revisan el sitio
-(`tests/tools/test_site.py`). Nivel 2 en el modelo real, modo
-*forced* (cada capa parte de la entrada que escribió el motor): coseno mínimo 0.99999969 y los
+La suite completa da 546 pruebas (542 rápidas y 4 pesadas); 17 de ellas revisan el sitio
+(`tests/tools/test_site.py`) y 82 el protocolo de `--serve` (`tests/tools/test_serve.py`). Nivel 2
+en el modelo real, modo *forced* (cada capa parte de la entrada que escribió el motor, con la caché
+KV en f16 también en la referencia): coseno mínimo 0.99999932 y los
 mismos 8 expertos en cada una de las 48 capas (con índices hasta el 127). En modo *free* (la
 referencia corre sola) el redondeo Q8_K se amplifica a lo largo de las capas y se exige coseno de
 logits > 0.9 y el mismo primer token.
 
 Nivel 3 (`docs/benchmarks/llama-cpp-baseline.md`): la tokenización cruda y con plantilla es
 idéntica en los 5 prompts; 4 de los 5 dan los mismos 32 tokens (uno de ellos termina en el mismo
-EOS en el token 30) y el quinto diverge en el primer token por un empate numérico (margen de
-0.0074 logits en asm-moe): 0 fallas. Las sumas en punto flotante no son bit a bit iguales a las de
+EOS en el token 30) y el quinto diverge en el primer token por un empate numérico (márgenes de
+0.2072 logits en asm-moe y 0.7784 en llama.cpp, suma 0.9856; con la caché f32 eran 0.0074 y
+0.7784): 0 fallas. Las sumas en punto flotante no son bit a bit iguales a las de
 llama.cpp y el redondeo a Q8_K se amplifica en 48 capas, así que `compare.py` acepta una
 divergencia solo cuando el token de cada motor es el segundo del otro y los dos márgenes suman
 menos de 1.0.
@@ -257,9 +349,11 @@ máquina. La medición varía de un día a otro, así que lo comparable es cada 
 ninguna de las dos permite decir que un motor sea más rápido que el otro en general.
 
 Las configuraciones no son iguales: llama.cpp corre con sus valores por omisión (caché KV en f16,
-flash attention `auto` y repack de los pesos Q4_K), y asm-moe con la caché KV en f32 y sin
-prefill por lotes. Las tablas miden solo la generación (tg64); en el prefill llama.cpp procesa el
-prompt por lotes y asm-moe token por token.
+flash attention `auto` y repack de los pesos Q4_K), y asm-moe sin flash attention ni prefill por
+lotes. Las tablas de arriba son de cuando asm-moe guardaba la caché KV en f32; desde el 30 de
+noviembre también es f16, sin cambio en tg64 (A/B en `docs/benchmarks/llama-cpp-baseline.md`).
+Las tablas miden solo la generación (tg64); en el prefill llama.cpp procesa el prompt por lotes y
+asm-moe token por token.
 
 Kernels en un hilo (`tools/bench_kernels.py`): Q4_K×Q8_K 21.10 Gpesos/s y Q6_K×Q8_K 23.75 Gpesos/s.
 
@@ -276,7 +370,8 @@ Valores de cada corrida y el entorno de cada medición en `docs/benchmarks/llama
   el usuario (`<think>`, `<tool_call>`…) como un solo token, así que en esos textos la
   tokenización difiere de la suya. Además, `llama-tokenize` por omisión también junta los de
   control (`<|im_start|>` → 151644); solo coincide con asm-moe usando `--no-parse-special`, que es
-  lo que usa `tools/compare.py`.
+  lo que usa `tools/compare.py`. En `--serve` (`FEED`, `TOKENIZE`) sí se convierten todos, como
+  `llama-tokenize` sin esa opción: ahí el texto lo arma un programa, no una persona.
 - `--raw` no interpreta plantillas escritas a mano: un `<|im_start|>user …` en el texto son bytes,
   no la plantilla de chat.
 - Las clases Unicode del pre-tokenizador son las de Unicode 14.0 (las de Python 3.11): un code
@@ -286,10 +381,14 @@ Valores de cada corrida y el entorno de cada medición en `docs/benchmarks/llama
   token vuelve a leer pesos del disco y la generación se vuelve muy lenta.
 - `--chat` no se combina con `-p`, `--raw` ni `--bench`; con `--raw`, `--seed` y `--top-p` piden
   `--temp` mayor que 0 (`--raw` es greedy por omisión).
-- Ctrl-C termina el programa completo (no hay manejador de SIGINT): en el chat no corta solo la
-  respuesta en curso, se pierde la conversación.
+- En `-p` y `--chat`, Ctrl-C termina el programa completo (no corta solo la respuesta en curso y
+  se pierde la conversación); solo `--serve` atiende SIGINT.
 - Sin mensaje de sistema (`--system`) ni top-k; en el chat, un mensaje por línea.
-- Caché KV en f32.
+- En `--serve`, el BPE es cuadrático en fragmentos enormes de una sola pieza del pre-tokenizador
+  (megabytes de la misma palabra o de espacios): tarda mucho, aunque se puede cortar con SIGINT;
+  un BPE más rápido está planeado en el sub-proyecto 3 del agente. Los tokens especiales se
+  deducen del vocabulario (ids 151643–151668 en Qwen3): es una heurística propia de Qwen3.
+- `tools/export_gguf.py` acepta mezclas de tipos de tensor que el cargador rechaza (pendiente).
 - Solo los tipos Q4_K, Q6_K y F32 (el Q4_K_M de Qwen3-30B-A3B) y solo Linux x86-64 (o WSL2) con
   AVX2 + FMA + F16C + POPCNT.
 
@@ -306,6 +405,8 @@ Valores de cada corrida y el entorno de cada medición en `docs/benchmarks/llama
 - `moe/chat.asm`, `moe/session.asm`, `moe/sample.asm`: plantilla y ciclo del chat, sesión sobre la
   caché KV y muestreo (top-p exacto, xorshift64*). `moe/model.asm`: cargador del `.asmbin` y arena.
   `moe/main.asm`: la línea de comandos.
+- `moe/serve.asm` + `moe/special.asm`: el protocolo de `--serve` y los tokens especiales que se
+  deducen del vocabulario.
 - Documentación por dentro (forward, MoE, atención, hilos, kernels, formato): https://webchimp.github.io/chimp.asm/es/docs/index.html
 - Diseño completo: `docs/superpowers/specs/2026-11-27-qwen3-moe-asm-design.md`.
 
