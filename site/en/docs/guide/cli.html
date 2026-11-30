@@ -57,6 +57,7 @@
         <li><a href="../guide/install.html">Installation</a></li>
         <li><a href="../guide/cli.html" aria-current="page">Command line</a></li>
         <li><a href="../guide/chat.html">Chat and thinking</a></li>
+        <li><a href="../guide/agent.html">The chimp agent</a></li>
         <li><a href="../guide/sampling.html">Sampling</a></li>
         <li><a href="../guide/troubleshooting.html">Troubleshooting</a></li>
       </ul>
@@ -289,7 +290,7 @@ aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
       <p><code>--dump FILE</code> writes, for every forward pass (one token), the residual after attention, the indices and weights of the 8 chosen experts and the residual after the MoE block in every layer, plus the logits for the tokens that compute them. It is the input of <a href="../validation/levels.html#level-2">level 2</a>; the format (a 32-byte header with the magic <code>MOED</code>, version 1) is in <code>tools/moe_dump.py</code>. In the chat, <code>/clear</code> starts the file over. If it cannot be created or written, the engine exits with code 3.</p>
 
       <h2 id="serve">Machine mode (--serve)<a class="anchor" href="#serve" aria-label="Link to this section">#</a></h2>
-      <p><code>--serve</code> is for programs, such as the <code>chimp</code> agent. The engine checks its options, loads the model, writes one <code>READY</code> line and then answers commands on standard input over its KV cache. The client builds the whole conversation text (chat template, tools, tool results); the engine only tokenizes, processes and generates. It only combines with <code>-t</code> and <code>--ctx</code> (any other option is a usage error), and the context is 32,768 tokens unless <code>--ctx</code> says otherwise: the native context of Qwen3-30B-A3B, with 3&nbsp;GiB of f16 cache.</p>
+      <p><code>--serve</code> is for programs, such as the <a href="agent.html"><code>chimp</code> agent</a>. The engine checks its options, loads the model, writes one <code>READY</code> line and then answers commands on standard input over its KV cache. The client builds the whole conversation text (chat template, tools, tool results); the engine only tokenizes, processes and generates. It only combines with <code>-t</code> and <code>--ctx</code> (any other option is a usage error), and the context is 32,768 tokens unless <code>--ctx</code> says otherwise: the native context of Qwen3-30B-A3B, with 3&nbsp;GiB of f16 cache.</p>
       <p>Each command is an ASCII line ending in <code>\n</code>, with its words separated by one space. <code>FEED</code>, <code>TOKENIZE</code>, <code>MFEED</code> and <code>MTOKENIZE</code> are followed by exactly <code>n</code> bytes of any content, with no extra <code>\n</code>. Standard output only carries events; anything meant for people goes to standard error.</p>
       <div class="table-wrap">
         <table>

@@ -57,6 +57,7 @@
         <li><a href="../guide/install.html">Instalación</a></li>
         <li><a href="../guide/cli.html" aria-current="page">Línea de comandos</a></li>
         <li><a href="../guide/chat.html">Chat y pensamiento</a></li>
+        <li><a href="../guide/agent.html">El agente chimp</a></li>
         <li><a href="../guide/sampling.html">Muestreo</a></li>
         <li><a href="../guide/troubleshooting.html">Problemas comunes</a></li>
       </ul>
@@ -272,7 +273,7 @@ aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
       <p><code>--dump ARCHIVO</code> escribe, por cada forward (un token), el residual después de la atención, los índices y pesos de los 8 expertos elegidos y el residual después del MoE en cada capa, más los logits de los tokens que los calculan. Es la entrada del <a href="../validation/levels.html#level-2">nivel 2</a>; el formato (encabezado de 32 bytes con el magic <code>MOED</code>, versión 1) está en <code>tools/moe_dump.py</code>. En el chat, <code>/clear</code> vuelve a empezar el archivo. Si no se puede crear o escribir, el motor sale con código 3.</p>
 
       <h2 id="serve">Modo para programas (--serve)<a class="anchor" href="#serve" aria-label="Enlace a esta sección">#</a></h2>
-      <p><code>--serve</code> es para programas, como el agente <code>chimp</code>. El motor revisa sus opciones, carga el modelo, escribe una línea <code>READY</code> y responde comandos por la entrada estándar sobre su caché KV. El cliente arma todo el texto de la conversación (plantilla de chat, herramientas, resultados); el motor solo tokeniza, procesa y genera. Solo se combina con <code>-t</code> y <code>--ctx</code> (cualquier otra opción es un error de uso), y el contexto es de 32,768 tokens salvo que <code>--ctx</code> diga otra cosa: el contexto nativo de Qwen3-30B-A3B, con 3&nbsp;GiB de caché f16.</p>
+      <p><code>--serve</code> es para programas, como el <a href="agent.html">agente <code>chimp</code></a>. El motor revisa sus opciones, carga el modelo, escribe una línea <code>READY</code> y responde comandos por la entrada estándar sobre su caché KV. El cliente arma todo el texto de la conversación (plantilla de chat, herramientas, resultados); el motor solo tokeniza, procesa y genera. Solo se combina con <code>-t</code> y <code>--ctx</code> (cualquier otra opción es un error de uso), y el contexto es de 32,768 tokens salvo que <code>--ctx</code> diga otra cosa: el contexto nativo de Qwen3-30B-A3B, con 3&nbsp;GiB de caché f16.</p>
       <p>Cada comando es una línea ASCII terminada en <code>\n</code>, con sus palabras separadas por un espacio. <code>FEED</code>, <code>TOKENIZE</code>, <code>MFEED</code> y <code>MTOKENIZE</code> van seguidos de exactamente <code>n</code> bytes cualesquiera, sin <code>\n</code> extra. En la salida estándar solo hay eventos; lo que es para personas va a la salida de errores.</p>
       <div class="table-wrap">
         <table>

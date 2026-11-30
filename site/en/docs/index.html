@@ -57,6 +57,7 @@
         <li><a href="guide/install.html">Installation</a></li>
         <li><a href="guide/cli.html">Command line</a></li>
         <li><a href="guide/chat.html">Chat and thinking</a></li>
+        <li><a href="guide/agent.html">The chimp agent</a></li>
         <li><a href="guide/sampling.html">Sampling</a></li>
         <li><a href="guide/troubleshooting.html">Troubleshooting</a></li>
       </ul>
@@ -101,7 +102,7 @@
       <h2 id="what-it-is">What chimp.asm is<a class="anchor" href="#what-it-is" aria-label="Link to this section">#</a></h2>
       <p>An inference engine for <strong>Qwen3-30B-A3B</strong> (a mixture-of-experts model, quantized to <strong>Q4_K_M</strong>) written entirely in x86-64 NASM assembly: no libc, no libm and no runtime dependencies. It is a static ELF binary, <code>build/asm-moe</code>, of 38,488 bytes (~38&nbsp;KB) that maps the model, runs its 48 layers and 128 experts (8 active per token) on every core and chats in the terminal.</p>
       <ul>
-        <li>Single answers (<code>-p</code>) and <a href="guide/chat.html">multi-turn chat</a> (<code>--chat</code>) on a persistent KV cache, plus a <a href="guide/cli.html#serve">machine mode</a> (<code>--serve</code>) for programs such as the <code>chimp</code> agent.</li>
+        <li>Single answers (<code>-p</code>) and <a href="guide/chat.html">multi-turn chat</a> (<code>--chat</code>) on a persistent KV cache, plus a <a href="guide/cli.html#serve">machine mode</a> (<code>--serve</code>) for programs such as the <a href="guide/agent.html"><code>chimp</code> agent</a>.</li>
         <li>Qwen3's thinking mode (<code>&lt;think&gt;…&lt;/think&gt;</code>), on by default; <code>--no-think</code> turns it off, and so does <code>/no_think</code> in the chat.</li>
         <li><a href="guide/sampling.html">Sampling</a> with temperature and top-p (by default, the values Qwen3 recommends for each mode) or greedy with <code>--temp 0</code>. The same seed gives byte-identical output with any number of threads.</li>
         <li><a href="format/tokenizer.html">Tokenization</a> that matches llama.cpp on the texts tested (the <code>qwen2</code> pre-tokenizer + BPE, invalid UTF-8 → U+FFFD) and the Qwen3 chat template from the GGUF.</li>
@@ -132,6 +133,7 @@
         <li><a href="guide/install.html">Installation</a>: what you need, how to build, where to download the model, how to convert it and how to run the tests.</li>
         <li><a href="guide/cli.html">Command line</a>: every <code>asm-moe</code> option, where each default comes from, which combinations are rejected and which exit code you get.</li>
         <li><a href="guide/chat.html">Chat and thinking</a>: the chat commands, the Qwen3 template, what happens to <code>&lt;think&gt;</code> blocks and what to do when a message no longer fits.</li>
+        <li><a href="guide/agent.html">The chimp agent</a>: a coding agent in the terminal on top of <code>--serve</code>, with its tools, permissions, sessions and current limits.</li>
         <li><a href="guide/sampling.html">Sampling</a>: greedy, temperature, how exact top-p is computed, what the seed is for and why the thread count does not change the output.</li>
         <li><a href="guide/troubleshooting.html">Troubleshooting</a>: every engine error message with its cause and fix.</li>
       </ul>

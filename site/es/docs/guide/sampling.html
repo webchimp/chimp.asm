@@ -57,6 +57,7 @@
         <li><a href="../guide/install.html">Instalación</a></li>
         <li><a href="../guide/cli.html">Línea de comandos</a></li>
         <li><a href="../guide/chat.html">Chat y pensamiento</a></li>
+        <li><a href="../guide/agent.html">El agente chimp</a></li>
         <li><a href="../guide/sampling.html" aria-current="page">Muestreo</a></li>
         <li><a href="../guide/troubleshooting.html">Problemas comunes</a></li>
       </ul>
@@ -147,7 +148,7 @@
       <p>El muestreo corre en el hilo principal, después del forward. Dentro del forward, cada fila de cada matriz (o cada cabeza de atención) la calcula un solo hilo con el mismo kernel y el mismo orden de suma: al hilo <code>tid</code> de <code>N</code> le toca el tramo <code class="msg">[ceil(tid·R/N), ceil((tid+1)·R/N))</code> de las <code>R</code> filas de cada trabajo. Como el resultado de cada fila no depende de qué hilo la calcula, la misma semilla da la misma salida byte a byte con cualquier <code>-t</code>; el número de hilos solo cambia la velocidad. El reparto completo está en <a href="../architecture/threads.html#determinism">Hilos deterministas</a>.</p>
     </article>
     <nav class="pager" aria-label="Anterior y siguiente">
-      <a class="prev" rel="prev" href="../guide/chat.html"><span>Anterior</span>Chat y pensamiento</a>
+      <a class="prev" rel="prev" href="../guide/agent.html"><span>Anterior</span>El agente chimp</a>
       <a class="next" rel="next" href="../guide/troubleshooting.html"><span>Siguiente</span>Problemas comunes</a>
     </nav>
     <p class="edit-link"><a data-edit href="https://github.com/webchimp/chimp.asm/blob/main/site/es/docs/guide/sampling.html">Editar esta página en GitHub</a></p>

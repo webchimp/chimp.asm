@@ -12,6 +12,7 @@
     "docs/guide/install.html",
     "docs/guide/cli.html",
     "docs/guide/chat.html",
+    "docs/guide/agent.html",
     "docs/guide/sampling.html",
     "docs/guide/troubleshooting.html",
     "docs/architecture/forward.html",

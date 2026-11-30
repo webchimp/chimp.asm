@@ -57,6 +57,7 @@
         <li><a href="../guide/install.html">Installation</a></li>
         <li><a href="../guide/cli.html">Command line</a></li>
         <li><a href="../guide/chat.html">Chat and thinking</a></li>
+        <li><a href="../guide/agent.html">The chimp agent</a></li>
         <li><a href="../guide/sampling.html" aria-current="page">Sampling</a></li>
         <li><a href="../guide/troubleshooting.html">Troubleshooting</a></li>
       </ul>
@@ -147,7 +148,7 @@
       <p>Sampling runs on the main thread, after the forward pass. Inside the forward pass, every row of every matrix (or every attention head) is computed by a single thread with the same kernel and the same summation order: thread <code>tid</code> of <code>N</code> gets the slice <code class="msg">[ceil(tid·R/N), ceil((tid+1)·R/N))</code> of the <code>R</code> rows of each job. Since no row's result depends on which thread computed it, the same seed gives byte-identical output with any <code>-t</code>; the thread count only changes the speed. The full split is in <a href="../architecture/threads.html#determinism">Deterministic threads</a>.</p>
     </article>
     <nav class="pager" aria-label="Previous and next">
-      <a class="prev" rel="prev" href="../guide/chat.html"><span>Previous</span>Chat and thinking</a>
+      <a class="prev" rel="prev" href="../guide/agent.html"><span>Previous</span>The chimp agent</a>
       <a class="next" rel="next" href="../guide/troubleshooting.html"><span>Next</span>Troubleshooting</a>
     </nav>
     <p class="edit-link"><a data-edit href="https://github.com/webchimp/chimp.asm/blob/main/site/en/docs/guide/sampling.html">Edit this page on GitHub</a></p>

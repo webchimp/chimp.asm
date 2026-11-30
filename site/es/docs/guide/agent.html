@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="es" data-root="../../" data-term="tokyo-night">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>El agente chimp · chimp.asm</title>
+<meta name="description" content="chimp, un agente de programación con interfaz de terminal que corre todo en local sobre asm-moe: herramientas, permisos, contexto, sesiones y comandos.">
+<link rel="canonical" href="https://webchimp.github.io/chimp.asm/es/docs/guide/agent.html">
+<link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/agent.html">
+<link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/agent.html">
+<link rel="alternate" hreflang="x-default" href="https://webchimp.github.io/chimp.asm/en/docs/guide/agent.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="chimp.asm">
+<meta property="og:title" content="El agente chimp · chimp.asm">
+<meta property="og:description" content="chimp, un agente de programación con interfaz de terminal que corre todo en local sobre asm-moe: herramientas, permisos, contexto, sesiones y comandos.">
+<meta property="og:url" content="https://webchimp.github.io/chimp.asm/es/docs/guide/agent.html">
+<meta property="og:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
+<meta property="og:locale" content="es_MX">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
+<meta name="theme-color" content="#0a0a0a">
+<link rel="icon" href="../../../assets/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="../../../assets/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../../../assets/site.css">
+<script>try{var t=localStorage.getItem("chimp.term");if(["tokyo-night","dracula","catppuccin-mocha","gruvbox-dark"].indexOf(t)>-1){document.documentElement.setAttribute("data-term",t)}}catch(e){}</script>
+<script src="../../../assets/site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Saltar al contenido</a>
+<header class="site-header">
+  <div class="header-inner">
+    <a class="brand" href="../../index.html"><span class="brand-mark" aria-hidden="true">&gt;_</span>chimp.asm</a>
+    <nav class="top-nav" aria-label="Principal">
+      <a href="../../docs/index.html">Docs</a>
+      <a href="../../docs/architecture/forward.html">Arquitectura</a>
+      <a href="../../docs/validation/benchmarks.html">Benchmarks</a>
+    </nav>
+    <div class="header-actions">
+      <button class="search-btn" type="button" data-search-open hidden><svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="search-label">Buscar en la documentación</span><kbd data-kbd>Ctrl K</kbd></button>
+      <a class="lang-switch" href="../../../en/docs/guide/agent.html" hreflang="en" lang="en" data-lang-switch><span class="sr-only">Read in English: </span>EN</a>
+      <a class="icon-btn" href="https://github.com/webchimp/chimp.asm" aria-label="chimp.asm en GitHub"><svg aria-hidden="true" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg></a>
+      <a class="icon-btn menu-btn" href="#docs-nav" aria-controls="docs-nav" aria-expanded="false" data-menu-toggle><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg><span class="sr-only">Menú de la documentación</span></a>
+    </div>
+  </div>
+</header>
+<div class="docs-layout">
+  <nav class="docs-nav" id="docs-nav" aria-label="Documentación">
+    <div class="nav-group">
+      <p class="nav-title">Empezar</p>
+      <ul>
+        <li><a href="../index.html">Introducción</a></li>
+      </ul>
+    </div>
+    <div class="nav-group">
+      <p class="nav-title">Guía de uso</p>
+      <ul>
+        <li><a href="../guide/install.html">Instalación</a></li>
+        <li><a href="../guide/cli.html">Línea de comandos</a></li>
+        <li><a href="../guide/chat.html">Chat y pensamiento</a></li>
+        <li><a href="../guide/agent.html" aria-current="page">El agente chimp</a></li>
+        <li><a href="../guide/sampling.html">Muestreo</a></li>
+        <li><a href="../guide/troubleshooting.html">Problemas comunes</a></li>
+      </ul>
+    </div>
+    <div class="nav-group">
+      <p class="nav-title">Arquitectura</p>
+      <ul>
+        <li><a href="../architecture/forward.html">El forward</a></li>
+        <li><a href="../architecture/moe.html">MoE y enrutador</a></li>
+        <li><a href="../architecture/attention.html">Atención GQA</a></li>
+        <li><a href="../architecture/threads.html">Hilos deterministas</a></li>
+        <li><a href="../architecture/kernels.html">Kernels AVX2</a></li>
+      </ul>
+    </div>
+    <div class="nav-group">
+      <p class="nav-title">Formato y herramientas</p>
+      <ul>
+        <li><a href="../format/asmbin.html">.asmbin v3</a></li>
+        <li><a href="../format/converter.html">Conversor</a></li>
+        <li><a href="../format/tokenizer.html">Tokenizador</a></li>
+      </ul>
+    </div>
+    <div class="nav-group">
+      <p class="nav-title">Validación</p>
+      <ul>
+        <li><a href="../validation/levels.html">Niveles 1–3</a></li>
+        <li><a href="../validation/benchmarks.html">Benchmarks</a></li>
+      </ul>
+    </div>
+  </nav>
+  <main id="content" class="docs-main">
+    <nav class="breadcrumbs" aria-label="Migas de pan">
+      <ol>
+        <li><a href="../index.html">Docs</a></li>
+        <li>Guía de uso</li>
+        <li aria-current="page">El agente chimp</li>
+      </ol>
+    </nav>
+    <article class="prose">
+      <h1>El agente chimp</h1>
+      <p class="lead"><code>chimp</code> es un agente de programación con interfaz de terminal, al estilo de Claude Code, que corre completo en tu computadora: lanza <code>asm-moe --serve</code> y le habla por la entrada y la salida estándar. Lee y edita archivos, busca en el repositorio y corre comandos, siempre con tu permiso.</p>
+
+      <h2 id="what-it-is">Qué es<a class="anchor" href="#what-it-is" aria-label="Enlace a esta sección">#</a></h2>
+      <p>El motor sigue siendo ensamblador puro. El agente es un programa aparte en TypeScript, en <code>harness/</code> dentro del repositorio, hecho con <a href="https://bun.sh/">Bun</a> y <a href="https://opentui.com/">OpenTUI</a>. Arma todo el texto de la conversación con la plantilla de chat de Qwen3, declara sus siete herramientas en el mensaje de sistema y lee los bloques <code>&lt;tool_call&gt;</code> del modelo; el motor solo ofrece primitivas sobre su caché KV: alimentar texto, generar, truncar y tokenizar (<a href="cli.html#serve">Modo para programas</a>).</p>
+      <p>Nada sale de la máquina: no hay cuenta, ni API, ni telemetría, ni acceso a la red. El modelo es local, y las gramáticas extra de resaltado (Python, Bash, JSON, Rust y C) vienen con el agente en <code>harness/assets/grammars/</code>.</p>
+      <p>Funciona de punta a punta con el modelo real. En la primera sesión con Qwen3-30B-A3B, sobre un proyecto chico de Python con un bug, <code>chimp</code> listó la carpeta, leyó los archivos, corrigió el bug con <code>edit_file</code>, corrió las pruebas con <code>bash</code> después de dos preguntas de permiso y explicó el cambio: cinco llamadas a herramientas, ninguna mal formada, y las pruebas pasaron. Lo que todavía duele es la velocidad: leer texto es tan lento como escribirlo (<a href="#first-session">Primera sesión</a>).</p>
+
+      <h2 id="requirements">Requisitos<a class="anchor" href="#requirements" aria-label="Enlace a esta sección">#</a></h2>
+      <ul>
+        <li>Todo lo que pide el motor (<a href="install.html#requirements">Instalación</a>): Linux x86-64 o WSL2 con AVX2, el modelo convertido a <code>.asmbin</code> y unos 20&nbsp;GB de memoria libre (18.6&nbsp;GB del modelo más la caché KV, hasta 3&nbsp;GiB para 32,768 tokens).</li>
+        <li><code>build/asm-moe</code> compilado en el repositorio con <code>make</code>; el agente lo corre con <code>--serve</code>.</li>
+        <li>Bun instalado dentro de Linux o de WSL (la versión probada es la 1.4.5). En WSL no sirve un Bun instalado en Windows (el motor es un binario de Linux), y el lanzador ignora todo lo que esté bajo <code>/mnt</code>.</li>
+        <li>Una terminal con color verdadero. <code>rg</code> (ripgrep) es opcional: la herramienta <code>grep</code> lo usa si está instalado.</li>
+      </ul>
+
+      <h2 id="install">Instalación<a class="anchor" href="#install" aria-label="Enlace a esta sección">#</a></h2>
+      <figure class="code-block">
+        <figcaption>bash · WSL o Linux, sin sudo</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">curl</span> -fsSL -o /tmp/bun.zip https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip
+<span class="p">$ </span><span class="k">python3</span> -m zipfile -e /tmp/bun.zip /tmp/bun
+<span class="p">$ </span><span class="k">install</span> -D -m 755 /tmp/bun/bun-linux-x64/bun ~/.bun/bin/bun
+<span class="p">$ </span><span class="k">cd</span> chimp.asm/harness &amp;&amp; ~/.bun/bin/bun install
+<span class="p">$ </span>~/.bun/bin/bun link   <span class="c"># crea ~/.bun/bin/chimp (~/.bun/bin debe estar en el PATH)</span>
+<span class="p">$ </span><span class="k">chimp</span> --doctor</code></pre>
+      </figure>
+      <p>En lugar de <code>bun link</code> también sirve un enlace: <code>ln -sf "$PWD/bin/chimp" ~/.local/bin/chimp</code>. <code>chimp --doctor</code> muestra las rutas resueltas (configuración, datos, motor, modelo, Bun) y revisa, sin cargar nada, que el motor sea un archivo ejecutable y que el modelo tenga una cabecera <code>.asmbin</code> v3 válida, con el tamaño declarado igual al del archivo; si algo está mal, dice qué y sale con 1. <code>chimp --fake</code> abre la interfaz con un motor falso con guion, sin ningún modelo: la forma más rápida de conocerla.</p>
+      <p>Por omisión <code>chimp</code> usa <code>build/asm-moe</code> del repositorio y el modelo de <code>$ASMBIN</code> (una ruta absoluta) o <code>~/models/qwen3-30b-a3b/qwen3-30b-a3b-q4km.asmbin</code>; <code>--engine</code> y <code>--model</code> los cambian. El lanzador, <code>bin/chimp</code>, corre Bun desde <code>harness/</code> con <code>--no-env-file --config=/dev/null</code> y nunca ejecuta un <code>bun</code> que esté dentro del proyecto, así que el <code>.env</code> o el <code>bunfig.toml</code> de un repositorio no pueden meterle variables ni código al agente.</p>
+
+      <h2 id="first-session">Primera sesión<a class="anchor" href="#first-session" aria-label="Enlace a esta sección">#</a></h2>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">cd</span> ~/mi-proyecto
+<span class="p">$ </span><span class="k">chimp</span></code></pre>
+      </figure>
+      <p>La pantalla de arranque muestra el logo y la precarga del modelo. El motor no reporta su avance (lee los 18.6&nbsp;GB de una vez), así que la barra se estima con lo que tardó la precarga anterior; la primera vez solo va de un lado a otro. <code>chimp</code> espera el <code>READY</code> lo que sea mayor entre 120&nbsp;s, el modelo leído a 40&nbsp;MB/s (465&nbsp;s) y tres veces la precarga anterior; <code>--ready-timeout S</code> sube ese mínimo y <code>0</code> quita el límite.</p>
+      <p>Después el agente lee su prompt de sistema, 1,361 tokens con las siete herramientas, y ya puedes escribir: pregunta por la carpeta, pide un cambio o un comando. Enter envía; Shift+Enter o Ctrl+J agregan una línea.</p>
+      <div class="callout warn">
+        <p>Hoy el prompt se procesa token por token: todavía no hay prefill por lotes, así que leer texto cuesta lo mismo que generarlo. En la primera sesión real, el prompt de sistema tardó 3.4 minutos (6.6&nbsp;tok/s, con otro trabajo pesado en el mismo CPU) antes de la primera pregunta, y luego cada pregunta tardó entre 36&nbsp;s y 2.5 minutos, porque cada resultado de herramienta también se lee a esa velocidad. El prefill más rápido es el siguiente sub-proyecto. Mientras tanto, los resultados de las herramientas se recortan (12,000 caracteres, 400 líneas por lectura).</p>
+      </div>
+
+      <h2 id="interface">La interfaz<a class="anchor" href="#interface" aria-label="Enlace a esta sección">#</a></h2>
+      <figure class="tui-shot">
+        <div class="term" role="img" aria-label="chimp después de corregir un bug: la pregunta, una tarjeta de read_file, una de edit_file con el diff en colores, una de bash con la salida de las pruebas y la respuesta, sobre el cuadro de entrada y el pie">
+          <div class="term-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="term-title">chimp --fake · ~/my-project</span></div>
+<pre class="term-body tui"><code> <span class="t-cmd">◆ chimp</span>  <span class="t-com">my-project</span>  <span class="t-hl">fake-engine</span>                         <span class="t-p">▰▰▱▱▱▱▱▱▱▱</span><span class="t-com"> 20% · 13.3 tok/s · </span><span class="t-hl">● think</span>
+
+ <span class="t-cmd">┃</span> fix the bug in calc.py and run the tests
+
+ <span class="t-com">▸ thought for 1.7s · 23 tokens  (ctrl+o)</span>
+
+ <span class="t-p">✓ </span><span class="t-cmd">◇ </span>read_file  calc.py<span class="t-com"> · 11 lines · 2ms</span>
+
+ <span class="t-com">▸ thought for 1.6s · 22 tokens  (ctrl+o)</span>
+
+ <span class="t-bd">╭─</span><span class="t-p"> ✎ edit_file </span><span class="t-bd">──────────────────────────────────────────────────────────────────────────────╮</span>
+ <span class="t-bd">│</span> calc.py                                                                              <span class="t-p">✓ 9ms</span> <span class="t-bd">│</span>
+ <span class="t-bd">│</span> <span class="t-p">+1</span> <span class="t-err">-1</span><span class="t-com">  calc.py</span>                                                                             <span class="t-bd">│</span>
+ <span class="t-bd">│</span>  <span class="t-com">3</span>                                                                                         <span class="t-bd">│</span>
+ <span class="t-bd">│</span>  <span class="t-com">4</span>   def add(a, b):                                                                        <span class="t-bd">│</span>
+ <span class="t-bd">│</span>  <span class="t-com">5</span>       """Return the sum of a and b."""                                                  <span class="t-bd">│</span>
+ <span class="t-bd">│</span>  <span class="t-com">6</span><span class="t-err"> -</span>     return a - b                                                                      <span class="t-bd">│</span>
+ <span class="t-bd">│</span>  <span class="t-com">6</span><span class="t-p"> +</span>     return a + b                                                                      <span class="t-bd">│</span>
+ <span class="t-bd">│</span>  <span class="t-com">7</span>                                                                                         <span class="t-bd">│</span>
+ <span class="t-bd">│</span>  <span class="t-com">8</span>                                                                                         <span class="t-bd">│</span>
+ <span class="t-bd">│</span>  <span class="t-com">9</span>   def mul(a, b):                                                                        <span class="t-bd">│</span>
+ <span class="t-bd">╰────────────────────────────────────────────────────────────────────────────────────────────╯</span>
+
+ <span class="t-com">▸ thought for 1.3s · 18 tokens  (ctrl+o)</span>
+
+ <span class="t-bd">╭─</span><span class="t-p"> ❯ bash </span><span class="t-bd">───────────────────────────────────────────────────────────────────────────────────╮</span>
+ <span class="t-bd">│</span> python3 -m unittest -v                                                              <span class="t-p">✓ 68ms</span> <span class="t-bd">│</span>
+ <span class="t-bd">│</span> <span class="t-com">[stderr]</span>                                                                                   <span class="t-bd">│</span>
+ <span class="t-bd">│</span> <span class="t-com">test_add (test_calc.CalcTest.test_add) ... ok</span>                                              <span class="t-bd">│</span>
+ <span class="t-bd">│</span> <span class="t-com">test_mul (test_calc.CalcTest.test_mul) ... ok</span>                                              <span class="t-bd">│</span>
+ <span class="t-bd">│</span>                                                                                            <span class="t-bd">│</span>
+ <span class="t-bd">│</span> <span class="t-com">… 4 more lines (ctrl+o)</span>                                                                    <span class="t-bd">│</span>
+ <span class="t-bd">╰────────────────────────────────────────────────────────────────────────────────────────────╯</span>
+
+ <span class="t-com">▸ thought for 988ms · 14 tokens  (ctrl+o)</span>
+ <span class="t-cmd">◆ </span>Fixed <span class="t-acc">add</span> in <span class="t-acc">calc.py</span>: it returned <span class="t-acc">a - b</span>. Both tests pass now.
+
+ <span class="t-cmd">╭────────────────────────────────────────────────────────────────────────────────────────────╮</span>
+ <span class="t-cmd">│</span> <span class="t-p">› </span><span class="t-com">Ask chimp anything · / for commands · @ to attach a file</span>                                 <span class="t-cmd">│</span>
+ <span class="t-cmd">╰────────────────────────────────────────────────────────────────────────────────────────────╯</span>
+ <span class="t-com">esc stop · ^c×2 quit · ^o expand · /help</span>                                                 <span class="t-com">ready</span></code></pre>
+        </div>
+        <figcaption>Un cuadro capturado de <code>chimp --fake</code> a 96 columnas: el turno tiene guion, pero las herramientas corrieron de verdad. El motor falso cuenta un token por byte, así que su medidor de contexto marca más que con el modelo. La interfaz está en inglés.</figcaption>
+      </figure>
+      <ul>
+        <li><strong>Encabezado:</strong> carpeta, modelo, un medidor del contexto (ámbar desde 60&nbsp;%, rojo desde 85&nbsp;%, con la sugerencia <code>/compact</code>), tok/s en vivo y el modo de pensamiento.</li>
+        <li><strong>Transcripción:</strong> Markdown con código resaltado, el pensamiento del modelo plegado en una línea y una tarjeta por cada llamada a herramienta con sus argumentos, estado, duración y resultado. Las ediciones se ven como diff con colores. Ctrl+O expande el pensamiento y la salida completa de las herramientas.</li>
+        <li><strong>Entrada:</strong> varias líneas, historial con ↑ y ↓ (se guarda entre sesiones), paleta de comandos con <code>/</code> y autocompletado de <code>@ruta</code>; el archivo mencionado se adjunta al mensaje.</li>
+        <li><strong>Pie:</strong> las teclas y lo que está haciendo el agente (leyendo, generando, corriendo una herramienta, esperándote).</li>
+      </ul>
+      <p>Están los cuatro temas de terminal de este sitio: Tokyo Night (por omisión), Dracula, Catppuccin Mocha y Gruvbox Dark. <code>/theme</code> los cambia y guarda la elección.</p>
+
+      <h2 id="tools">Herramientas<a class="anchor" href="#tools" aria-label="Enlace a esta sección">#</a></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Herramienta</th><th scope="col">Qué hace</th></tr></thead>
+          <tbody>
+            <tr><td><code>read_file</code></td><td>Lee un archivo de texto con las líneas numeradas, 400 líneas a la vez; <code>offset</code> y <code>limit</code> leen otra parte.</td></tr>
+            <tr><td><code>write_file</code></td><td>Crea un archivo o lo reescribe completo.</td></tr>
+            <tr><td><code>edit_file</code></td><td>Reemplaza un fragmento exacto que aparece una sola vez, o todas sus apariciones con <code>replace_all</code>.</td></tr>
+            <tr><td><code>list_dir</code></td><td>Lista una carpeta; los directorios terminan en <code>/</code>.</td></tr>
+            <tr><td><code>glob</code></td><td>Busca archivos por patrón, como <code>src/**/*.ts</code>.</td></tr>
+            <tr><td><code>grep</code></td><td>Busca contenido con una expresión regular: con ripgrep si está instalado; si no, con su propia búsqueda, que respeta <code>.gitignore</code>.</td></tr>
+            <tr><td><code>bash</code></td><td>Corre un comando con <code>bash -c</code> en su propio grupo de procesos, con límite de tiempo (120&nbsp;s por omisión, 600&nbsp;s como máximo); Esc detiene al grupo completo.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Las búsquedas se saltan <code>.git</code> y <code>node_modules</code>. Los resultados de más de 12,000 caracteres se recortan. Una llamada con JSON inválido, una herramienta desconocida o argumentos equivocados regresa al modelo como error, y el modelo la corrige.</p>
+      <p>Un archivo o la salida de un comando pueden traer texto como <code>&lt;|im_end|&gt;</code> seguido de <code>&lt;|im_start|&gt;system</code>. Para que ese texto no abra un turno propio, el agente manda la conversación con <code>MFEED</code>: solo van marcados los tokens especiales de la plantilla (con un byte <code>0x00</code> antes de cada uno), así que el mismo texto dentro de un archivo, de un resultado o de tu mensaje sigue siendo texto común, y los bytes <code>0x00</code> del contenido se reemplazan antes de enviarlo (<a href="cli.html#serve">especiales marcados</a>).</p>
+
+      <h2 id="permissions">Permisos<a class="anchor" href="#permissions" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Leer dentro de la carpeta de trabajo es libre. Leer fuera de ella, escribir, editar y <code>bash</code> preguntan antes, con una vista previa (el diff, o el comando y su carpeta): <strong>y</strong> permite una vez, <strong>a</strong> permite el resto de la sesión y <strong>n</strong> o Esc niegan. El diálogo acepta teclas 0.4&nbsp;s después de aparecer, para que una tecla que ya venías escribiendo no lo conteste.</p>
+      <figure class="tui-shot">
+        <div class="term" role="img" aria-label="El diálogo de permiso de edit_file: el diff de calc.py y las opciones Allow once, Always allow edit_file this session y Deny">
+          <div class="term-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="term-title">chimp --fake · ~/my-project</span></div>
+<pre class="term-body tui"><code> <span class="t-cmd">◆ chimp</span>  <span class="t-com">my-project</span>  <span class="t-hl">fake-engine</span>                         <span class="t-p">▰▰▱▱▱▱▱▱▱▱</span><span class="t-com"> 18% · 13.3 tok/s · </span><span class="t-hl">● think</span>
+
+ <span class="t-cmd">┃</span> fix add in calc.py
+
+ <span class="t-com">▸ thought for 1.6s · 22 tokens  (ctrl+o)</span>
+
+ <span class="t-acc">╭─ ✎ edit_file ──────────────────────────────────────────────────────────────────────────────╮</span>
+ <span class="t-acc">│</span> calc.py                                                                 <span class="t-acc">? needs permission</span> <span class="t-acc">│</span>
+ <span class="t-acc">╰────────────────────────────────────────────────────────────────────────────────────────────╯</span>
+
+ <span class="t-acc">? waiting for your permission</span>
+ <span class="t-acc">╭─ ✎ Allow edit_file? ───────────────────────────────────────────────────────────────────────╮</span>
+ <span class="t-acc">│</span> calc.py<span class="t-p">  +1</span><span class="t-err"> -1</span>                                                                             <span class="t-acc">│</span>
+ <span class="t-acc">│</span> <span class="t-com">3   </span>                                                                                       <span class="t-acc">│</span>
+ <span class="t-acc">│</span> <span class="t-com">4   </span>def add(a, b):                                                                         <span class="t-acc">│</span>
+ <span class="t-acc">│</span> <span class="t-com">5   </span>    """Return the sum of a and b."""                                                   <span class="t-acc">│</span>
+ <span class="t-acc">│</span> <span class="t-com">6 </span><span class="t-err">- </span>    return a - b                                                                       <span class="t-acc">│</span>
+ <span class="t-acc">│</span> <span class="t-com">6 </span><span class="t-p">+ </span>    return a + b                                                                       <span class="t-acc">│</span>
+ <span class="t-acc">│</span> <span class="t-com">7   </span>                                                                                       <span class="t-acc">│</span>
+ <span class="t-acc">│</span> <span class="t-com">8   </span>                                                                                       <span class="t-acc">│</span>
+ <span class="t-acc">│</span> <span class="t-com">9   </span>def mul(a, b):                                                                         <span class="t-acc">│</span>
+ <span class="t-acc">│</span>                                                                                            <span class="t-acc">│</span>
+ <span class="t-acc">│</span> <span class="t-acc">❯ [y] </span>Allow once                                                                           <span class="t-acc">│</span>
+ <span class="t-acc">│</span> <span class="t-com">  [a] Always allow edit_file this session</span>                                                  <span class="t-acc">│</span>
+ <span class="t-acc">│</span> <span class="t-com">  [n] Deny (esc)</span>                                                                           <span class="t-acc">│</span>
+ <span class="t-acc">╰────────────────────────────────────────────────────────────────────────────────────────────╯</span>
+ <span class="t-com">esc stop · ^c×2 quit · ^o expand · /help</span></code></pre>
+        </div>
+        <figcaption>El diálogo de permiso de una edición, con el mismo diff que se va a escribir.</figcaption>
+      </figure>
+      <p>“Siempre en esta sesión” recuerda la herramienta (<code>edit_file</code>) o, en <code>bash</code>, el inicio del comando: una palabra (<code>bash:pytest</code>), dos en programas con subcomandos (<code>bash:git commit</code>, <code>bash:npm test</code>, <code>bash:make test</code>) o el comando exacto en intérpretes y herramientas de copia (<code>bash=python3 -m unittest -v</code>). Una escritura recordada así solo vale dentro de la carpeta de trabajo.</p>
+      <p>Una lista corta de comandos de solo lectura corre sin preguntar: <code>ls</code>, <code>cat</code>, <code>head</code>, <code>tail</code>, <code>wc</code>, <code>grep</code>, <code>rg</code>, <code>find</code>, <code>diff</code>, <code>stat</code>, <code>file</code>, <code>sort</code>, <code>uniq</code>, <code>pwd</code>, <code>echo</code>, <code>which</code>, <code>date</code> y <code>git status</code>, <code>diff</code>, <code>log</code>, <code>show</code>, <code>branch</code>, <code>blame</code>, <code>ls-files</code>, <code>rev-parse</code>. Solo con las opciones que el agente conoce, sin tuberías, redirecciones ni sustituciones y con todas las rutas dentro de la carpeta; el <code>git</code> de solo lectura además pide que el repositorio empiece en la carpeta de trabajo, con un <code>.git</code> normal y una configuración local confiable. Estos comandos corren con un entorno saneado (un <code>PATH</code> sin carpetas del proyecto, <code>HOME</code>, <code>USER</code> y el idioma; sin <code>LD_*</code>, <code>BASH_ENV</code>, <code>GIT_*</code> ni <code>XDG_*</code>) y se detienen a los 30&nbsp;s. Los comandos que apruebas o que permite una regla conservan tu entorno completo.</p>
+      <p>Escribir dentro de una carpeta <code>.git</code>, en archivos con enlaces duros o en la configuración de <code>chimp</code> siempre pregunta, aunque una regla permita la herramienta. Las reglas permanentes van en <code>permissions</code> de <code>config.json</code>: una herramienta (<code>edit_file</code>), <code>bash:&lt;prefijo&gt;</code> (palabras completas, sin comodines) o <code>bash=&lt;comando exacto&gt;</code>, como en <code>"allow": ["bash:make test"]</code> y <code>"deny": ["bash:git push"]</code>. Negar siempre gana. <code>/permissions</code> muestra todo esto.</p>
+
+      <h2 id="context">Contexto y compactación<a class="anchor" href="#context" aria-label="Enlace a esta sección">#</a></h2>
+      <p>El contexto es de 32,768 tokens, el nativo de Qwen3-30B-A3B, y se mide con el tokenizador del propio motor. Antes de cada respuesta el agente deja libre el 15&nbsp;% para contestar; si no cabe, primero compacta. Al 80&nbsp;% sugiere <code>/compact</code> y al 95&nbsp;% compacta solo: el modelo escribe un resumen (objetivos, decisiones, archivos, comandos, lo que falta), se vacía la caché y se vuelven a leer el prompt de sistema y el resumen.</p>
+      <p>El pensamiento está activado por omisión con los valores de Qwen (temperatura 0.6, top-p 0.95); <code>/no_think</code> lo apaga (0.7 y 0.8). Como la plantilla de chat, el agente quita el razonamiento del turno anterior cuando llega una pregunta nueva, pero solo si volver a leer lo que le siguió cuesta 256 tokens o menos; si no, se queda en la caché. En la primera sesión real se quitó una vez (190 tokens por releer) y se quedó otra, cuando después venía la salida de las pruebas (más sobre la plantilla en <a href="chat.html#template">Chat y pensamiento</a>).</p>
+
+      <h2 id="sessions">Sesiones<a class="anchor" href="#sessions" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Cada sesión se guarda en <code>~/.local/share/chimp/sessions/</code> como JSON, después de cada turno y al salir. <code>/sessions</code> lista las sesiones de la carpeta actual y <code>/resume</code> (o <code>chimp --resume</code>) retoma la más reciente, o la del id que le pases; una sesión de otra carpeta se rechaza. Retomar implica volver a leer la conversación; si pasa de 8,192 tokens, en su lugar se resume y sigue como una sesión nueva, mientras el archivo original conserva la transcripción completa.</p>
+      <p>Si el motor se detiene de forma inesperada, el agente lo reinicia y recupera la conversación de la misma manera, hasta tres veces en cinco minutos. Cerrar la terminal o un <code>SIGTERM</code> guardan la sesión y detienen el motor, igual que <code>/exit</code>.</p>
+
+      <h2 id="commands">Comandos y teclas<a class="anchor" href="#commands" aria-label="Enlace a esta sección">#</a></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Comando</th><th scope="col">Efecto</th></tr></thead>
+          <tbody>
+            <tr><td><code>/help</code></td><td>Comandos y teclas</td></tr>
+            <tr><td><code>/clear</code></td><td>Conversación nueva (vacía el contexto)</td></tr>
+            <tr><td><code>/compact</code></td><td>Resumir la conversación para liberar contexto</td></tr>
+            <tr><td><code>/think</code>, <code>/no_think</code></td><td>Pensamiento sí o no</td></tr>
+            <tr><td><code>/theme [nombre]</code></td><td>El siguiente tema, o el indicado</td></tr>
+            <tr><td><code>/permissions</code></td><td>Reglas vigentes</td></tr>
+            <tr><td><code>/sessions</code>, <code>/resume [id]</code></td><td>Listar y retomar sesiones de esta carpeta</td></tr>
+            <tr><td><code>/exit</code></td><td>Guardar y salir</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Tecla</th><th scope="col">Efecto</th></tr></thead>
+          <tbody>
+            <tr><td>Enter</td><td>Enviar</td></tr>
+            <tr><td>Shift+Enter, Ctrl+J</td><td>Línea nueva</td></tr>
+            <tr><td>Esc</td><td>Interrumpir al modelo o al comando en curso; una pregunta que el modelo aún no empezaba a contestar regresa a la entrada</td></tr>
+            <tr><td>Ctrl+O</td><td>Expandir el pensamiento y la salida de las herramientas</td></tr>
+            <tr><td>RePág, AvPág</td><td>Desplazar la conversación</td></tr>
+            <tr><td>↑, ↓</td><td>Historial de la entrada</td></tr>
+            <tr><td><code>/</code>, <code>@</code></td><td>Paleta de comandos, adjuntar un archivo</td></tr>
+            <tr><td>Ctrl+C dos veces</td><td>Salir</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Un mensaje escrito mientras el modelo trabaja queda en cola y se envía cuando termina. Un <code>/algo</code> que no es comando nunca se manda al modelo; para mandar un texto que empieza con <code>/</code>, ponle un espacio antes.</p>
+
+      <h2 id="config">Configuración<a class="anchor" href="#config" aria-label="Enlace a esta sección">#</a></h2>
+      <figure class="code-block">
+        <figcaption>~/.config/chimp/config.json</figcaption>
+        <pre data-copy><code>{
+  <span class="s">"modelPath"</span>: <span class="s">"/home/yo/models/qwen3-30b-a3b/qwen3-30b-a3b-q4km.asmbin"</span>,
+  <span class="s">"threads"</span>: <span class="n">8</span>,
+  <span class="s">"theme"</span>: <span class="s">"dracula"</span>,
+  <span class="s">"permissions"</span>: { <span class="s">"allow"</span>: [<span class="s">"bash:make test"</span>], <span class="s">"deny"</span>: [<span class="s">"bash:git push"</span>] }
+}</code></pre>
+      </figure>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Clave</th><th scope="col">Por omisión</th><th scope="col">Qué es</th></tr></thead>
+          <tbody>
+            <tr><td><code>enginePath</code>, <code>modelPath</code></td><td><code>build/asm-moe</code>, <code>$ASMBIN</code></td><td>El motor y el modelo</td></tr>
+            <tr><td><code>threads</code></td><td><code>0</code></td><td>Hilos del motor; con 0 decide el motor (8)</td></tr>
+            <tr><td><code>ctx</code></td><td><code>0</code></td><td>Contexto; 0 es 32,768</td></tr>
+            <tr><td><code>theme</code>, <code>think</code></td><td><code>tokyo-night</code>, <code>true</code></td><td>Tema y pensamiento al arrancar</td></tr>
+            <tr><td><code>maxTokensPerTurn</code></td><td><code>8192</code></td><td>La respuesta más larga</td></tr>
+            <tr><td><code>maxToolSteps</code></td><td><code>50</code></td><td>Pasos con herramientas por pregunta</td></tr>
+            <tr><td><code>toolOutputMaxChars</code></td><td><code>12000</code></td><td>Dónde se recortan los resultados de las herramientas</td></tr>
+            <tr><td><code>bashTimeoutMs</code></td><td><code>120000</code></td><td>Límite de tiempo de <code>bash</code> (600000 como máximo)</td></tr>
+            <tr><td><code>stripThinkingMaxRefeed</code></td><td><code>256</code></td><td>Lo más que se relee para quitar el razonamiento anterior</td></tr>
+            <tr><td><code>maxRefeedTokens</code></td><td><code>8192</code></td><td>La conversación más larga que se relee al retomar; las más largas se resumen</td></tr>
+            <tr><td><code>readyTimeoutMs</code></td><td><code>120000</code></td><td>Espera mínima del <code>READY</code>; con 0 espera sin límite</td></tr>
+            <tr><td><code>permissions</code></td><td>vacío</td><td>Reglas <code>allow</code> y <code>deny</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Todas las claves son opcionales. El archivo también puede estar en <code>$XDG_CONFIG_HOME/chimp/</code>, y sus rutas relativas se resuelven contra su propia carpeta, nunca contra la actual. Una clave desconocida, un tipo equivocado o un valor fuera de rango detienen a <code>chimp</code> con un mensaje, para que un error de dedo no pase desapercibido. La línea de comandos manda sobre el archivo: <code>--model</code>, <code>--engine</code>, <code>-t</code>, <code>--ctx</code>, <code>--theme</code>, <code>--no-think</code>, <code>--ready-timeout</code>, <code>--resume [ID]</code>, <code>--fake [GUION]</code>, <code>--doctor</code> y <code>-h</code>.</p>
+
+      <h2 id="limits">Límites<a class="anchor" href="#limits" aria-label="Enlace a esta sección">#</a></h2>
+      <ul>
+        <li>Leer es lento hasta que llegue el prefill por lotes: el prompt de sistema tarda minutos, igual que cada resultado grande de una herramienta, y las sesiones largas se resumen en vez de releerse (<a href="troubleshooting.html#long-prompts">Prompts muy largos</a>).</li>
+        <li>Solo Linux x86-64 y WSL2, porque el motor es un binario de Linux.</li>
+        <li>Una conversación por ventana: el motor tiene una sola caché KV. Sin búsqueda web, sin imágenes y sin otros modelos.</li>
+        <li>El modelo es de 30B con 3B de parámetros activos: en la primera sesión contestó en inglés dos preguntas hechas en español, y pidió una edición y las pruebas en la misma respuesta, antes de saber si la edición había funcionado.</li>
+        <li>La protección del lanzador cubre la carpeta desde la que lanzas <code>chimp</code> y todo lo que hay debajo, no las carpetas de arriba. Con un repositorio ajeno, lánzalo desde su raíz, ten Bun en <code>~/.bun/bin/bun</code> o fija <code>CHIMP_BUN</code>.</li>
+      </ul>
+    </article>
+    <nav class="pager" aria-label="Anterior y siguiente">
+      <a class="prev" rel="prev" href="../guide/chat.html"><span>Anterior</span>Chat y pensamiento</a>
+      <a class="next" rel="next" href="../guide/sampling.html"><span>Siguiente</span>Muestreo</a>
+    </nav>
+    <p class="edit-link"><a data-edit href="https://github.com/webchimp/chimp.asm/blob/main/site/es/docs/guide/agent.html">Editar esta página en GitHub</a></p>
+  </main>
+  <aside class="toc" aria-label="En esta página">
+    <p class="toc-title">En esta página</p>
+    <ul>
+      <li><a href="#what-it-is">Qué es</a></li>
+      <li><a href="#requirements">Requisitos</a></li>
+      <li><a href="#install">Instalación</a></li>
+      <li><a href="#first-session">Primera sesión</a></li>
+      <li><a href="#interface">La interfaz</a></li>
+      <li><a href="#tools">Herramientas</a></li>
+      <li><a href="#permissions">Permisos</a></li>
+      <li><a href="#context">Contexto y compactación</a></li>
+      <li><a href="#sessions">Sesiones</a></li>
+      <li><a href="#commands">Comandos y teclas</a></li>
+      <li><a href="#config">Configuración</a></li>
+      <li><a href="#limits">Límites</a></li>
+    </ul>
+  </aside>
+</div>
+<footer class="site-footer">
+  <div class="footer-inner">
+    <p>chimp.asm · licencia MIT · fork de <a href="https://github.com/alesha-pro/llm.asm">alesha-pro/llm.asm</a></p>
+    <p><a href="https://github.com/webchimp/chimp.asm">Código en GitHub</a></p>
+  </div>
+</footer>
+<dialog class="search-dialog" data-search-dialog aria-label="Buscar en la documentación">
+  <form class="search-form" method="dialog" role="search">
+    <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input type="search" placeholder="Buscar en la documentación…" aria-label="Buscar" aria-controls="search-results" autocomplete="off" spellcheck="false">
+    <kbd>Esc</kbd>
+  </form>
+  <p class="search-status" role="status"></p>
+  <ul class="search-results" id="search-results" role="listbox" aria-label="Resultados"></ul>
+</dialog>
+</body>
+</html>

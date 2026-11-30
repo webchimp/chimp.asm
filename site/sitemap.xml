@@ -26,6 +26,11 @@
     <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/chat.html"/>
   </url>
   <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/docs/guide/agent.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/agent.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/agent.html"/>
+  </url>
+  <url>
     <loc>https://webchimp.github.io/chimp.asm/en/docs/guide/sampling.html</loc>
     <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/sampling.html"/>
     <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/sampling.html"/>
@@ -109,6 +114,11 @@
     <loc>https://webchimp.github.io/chimp.asm/es/docs/guide/chat.html</loc>
     <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/chat.html"/>
     <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/chat.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/docs/guide/agent.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/agent.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/agent.html"/>
   </url>
   <url>
     <loc>https://webchimp.github.io/chimp.asm/es/docs/guide/sampling.html</loc>
