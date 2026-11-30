@@ -662,3 +662,16 @@ describe("fix round 7: grep never hangs on FIFOs and has a time cap", () => {
     expect(existsSync(join(dir, "pwned"))).toBe(false)
   })
 })
+
+describe("fix round 8: the JS fallback never reads a non-regular .gitignore", () => {
+  test("FIFO .gitignore in cwd and in a subfolder: grepFallback returns at once", () => {
+    mkdirSync(join(dir, "sub"))
+    writeFileSync(join(dir, "sub", "a.txt"), "needle\n")
+    for (const p of [join(dir, ".gitignore"), join(dir, "sub", ".gitignore")])
+      expect(Bun.spawnSync(["mkfifo", p]).exitCode).toBe(0)
+    const t0 = Date.now()
+    const r = grepFallback({ pattern: "needle" }, ctx, 200)
+    expect(Date.now() - t0).toBeLessThan(3000)
+    expect(r.output).toContain("a.txt:1:needle")
+  })
+})

@@ -1,5 +1,5 @@
 // grep: usa ripgrep si está instalado; si no, una búsqueda propia equivalente (más lenta).
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, sep } from "node:path"
 import { isProcPath, rgIgnoreProblem } from "./fsguard"
 import { SKIP_DIRS } from "./fs"
@@ -185,7 +185,9 @@ class Ignorer {
     if (!r) {
       const f = join(dir, ".gitignore")
       try {
-        r = existsSync(f) && statSync(f).size < 1_000_000 ? parseGitignore(readFileSync(f, "utf8")) : []
+        // lstat y archivo regular: un .gitignore FIFO (o enlace a /dev/zero) colgaría esta lectura síncrona.
+        const st = lstatSync(f, { throwIfNoEntry: false })
+        r = st && st.isFile() && st.size < 1_000_000 ? parseGitignore(readFileSync(f, "utf8")) : []
       } catch {
         r = []
       }
