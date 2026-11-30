@@ -1,4 +1,5 @@
-// Argumentos de la línea de comandos de chimp.
+// Argumentos de la línea de comandos de chimp y las comprobaciones de `chimp --doctor`.
+import { accessSync, closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
 import { THEME_NAMES, type ChimpConfig, type ThemeName } from "./config"
 
@@ -108,13 +109,14 @@ function abs(p: string, base: string): string {
   return isAbsolute(p) ? p : resolve(base, p)
 }
 
-/** La configuración con las opciones de la línea de comandos encima. Las rutas relativas (de la línea de
- * comandos o de config.json) se resuelven contra `base`, la carpeta del usuario: el motor no corre ahí. */
+/** La configuración con las opciones de la línea de comandos encima. Solo las rutas relativas de `--model` y
+ * `--engine` se resuelven contra `base`, la carpeta desde la que se lanzó chimp (el usuario las escribió ahí);
+ * las de config.json ya vienen absolutas de loadConfig (relativas a la carpeta del archivo). */
 export function applyArgs(cfg: ChimpConfig, a: CliArgs, base: string = process.cwd()): ChimpConfig {
   return {
     ...cfg,
-    modelPath: abs(a.model ?? cfg.modelPath, base),
-    enginePath: abs(a.engine ?? cfg.enginePath, base),
+    modelPath: a.model !== undefined ? abs(a.model, base) : cfg.modelPath,
+    enginePath: a.engine !== undefined ? abs(a.engine, base) : cfg.enginePath,
     threads: a.threads ?? cfg.threads,
     ctx: a.ctx ?? cfg.ctx,
     theme: a.theme ?? cfg.theme,
@@ -127,6 +129,68 @@ export function engineCommand(cfg: ChimpConfig): string[] {
   if (cfg.threads > 0) cmd.push("-t", String(cfg.threads))
   if (cfg.ctx > 0) cmd.push("--ctx", String(cfg.ctx))
   return cmd
+}
+
+/** Resultado de una comprobación de --doctor: `ok` con un detalle, o el problema. */
+export type Check = { ok: true; detail: string } | { ok: false; problem: string }
+
+const code = (e: unknown) => (e as NodeJS.ErrnoException | undefined)?.code ?? String(e)
+
+/** El motor: un archivo regular que se puede ejecutar. */
+export function checkEngine(path: string): Check {
+  let st
+  try {
+    st = statSync(path)
+  } catch (e) {
+    return { ok: false, problem: code(e) === "ENOENT" ? "MISSING" : `cannot read it (${code(e)})` }
+  }
+  if (!st.isFile()) return { ok: false, problem: "not a regular file" }
+  try {
+    accessSync(path, constants.X_OK)
+  } catch {
+    return { ok: false, problem: "not executable (chmod +x, or run \"make moe\" again)" }
+  }
+  return { ok: true, detail: `ok, ${Math.round(st.size / 1000)} KB` }
+}
+
+/** Cabecera de .asmbin v3 (tools/asmbin.py, moe/model.asm): "ASML", versión u32 en 4, file_size u64 en 128,
+ * flags u32 en 68 (el motor exige QK-Norm | normalizar el top-k = 3). */
+export const ASMBIN_MAGIC = "ASML"
+export const ASMBIN_VERSION = 3
+export const ASMBIN_HEADER_SIZE = 256
+export const ASMBIN_FLAGS = 3
+
+/** El modelo: un archivo regular no vacío con la cabecera de .asmbin v3 que el motor acepta (solo se leen
+ * los primeros 256 bytes; nunca se carga el modelo). */
+export function checkModel(path: string): Check {
+  let fd: number
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+  } catch (e) {
+    return { ok: false, problem: code(e) === "ENOENT" ? "MISSING" : `cannot read it (${code(e)})` }
+  }
+  try {
+    const st = fstatSync(fd)
+    if (!st.isFile()) return { ok: false, problem: "not a regular file" }
+    if (st.size === 0) return { ok: false, problem: "empty file" }
+    const h = Buffer.alloc(ASMBIN_HEADER_SIZE)
+    const n = readSync(fd, h, 0, ASMBIN_HEADER_SIZE, 0)
+    if (n < 8 || h.toString("latin1", 0, 4) !== ASMBIN_MAGIC)
+      return { ok: false, problem: `not an .asmbin model (no "${ASMBIN_MAGIC}" header; convert the GGUF with tools/export_gguf.py)` }
+    const version = h.readUInt32LE(4)
+    if (version !== ASMBIN_VERSION) return { ok: false, problem: `.asmbin version ${version}; the engine reads version ${ASMBIN_VERSION} (convert it again)` }
+    if (n < ASMBIN_HEADER_SIZE) return { ok: false, problem: `truncated: ${st.size} bytes, smaller than the ${ASMBIN_HEADER_SIZE}-byte header` }
+    const declared = h.readBigUInt64LE(128)
+    if (declared !== BigInt(st.size))
+      return { ok: false, problem: `truncated or damaged: the header says ${declared} bytes, the file has ${st.size}` }
+    const flags = h.readUInt32LE(68)
+    if (flags !== ASMBIN_FLAGS) return { ok: false, problem: `unsupported model flags ${flags} (the engine needs ${ASMBIN_FLAGS})` }
+    return { ok: true, detail: `ok, ${(st.size / 1e9).toFixed(1)} GB, asmbin v${version}` }
+  } catch (e) {
+    return { ok: false, problem: `cannot read it (${code(e)})` }
+  } finally {
+    closeSync(fd)
+  }
 }
 
 /** El guion de demostración del motor falso (`chimp --fake`). */

@@ -325,16 +325,21 @@ cd harness && ~/.bun/bin/bun install
 ~/.bun/bin/bun link                              # crea ~/.bun/bin/chimp (~/.bun/bin debe estar en el PATH)
 #   o bien: ln -sf "$PWD/bin/chimp" ~/.local/bin/chimp
 cd ~/mi-proyecto && chimp                        # usa build/asm-moe y $ASMBIN
-chimp --doctor                                   # rutas resueltas: configuración, datos, motor, modelo
+chimp --doctor                                   # rutas resueltas y comprobación del motor y el modelo
 chimp --fake                                     # demostración con el motor falso (sin modelo)
 ```
 
 Opciones: `--model RUTA`, `--engine RUTA`, `-t N`, `--ctx N`, `--theme NOMBRE`, `--no-think`,
-`--resume [ID]`, `--fake [GUION]`, `--doctor`, `-h`. Las rutas relativas se resuelven contra la
-carpeta desde la que se lanza.
+`--resume [ID]`, `--fake [GUION]`, `--doctor`, `-h`. Solo las rutas relativas de estas opciones se
+resuelven contra la carpeta desde la que se lanza (las escribió el usuario ahí). `chimp --doctor`
+muestra las rutas y revisa, sin cargar nada, que el motor sea un archivo ejecutable y que el modelo
+tenga la cabecera `.asmbin` v3 (`ASML`, versión, tamaño declarado igual al del archivo, banderas);
+con algún problema lo dice y sale con 1.
 
 - **Configuración** en `~/.config/chimp/config.json` (o `$XDG_CONFIG_HOME/chimp/`; una variable XDG
-  relativa se ignora). Claves: `enginePath`, `modelPath`, `threads` (0 = las que decida el motor),
+  relativa se ignora). Las rutas relativas de `config.json` (`enginePath`, `modelPath`) se resuelven
+  contra la carpeta de `config.json`, nunca contra la carpeta actual; `$ASMBIN` debe ser absoluta (si
+  no, es un error al arrancar). Claves: `enginePath`, `modelPath`, `threads` (0 = las que decida el motor),
   `ctx` (0 = 32,768), `theme` (`tokyo-night`, `dracula`, `catppuccin-mocha`, `gruvbox-dark`), `think`,
   `maxTokensPerTurn`, `maxToolSteps`, `toolOutputMaxChars`, `bashTimeoutMs`,
   `stripThinkingMaxRefeed`, `maxRefeedTokens` y `permissions`. Una clave desconocida o un valor
@@ -347,7 +352,8 @@ carpeta desde la que se lanza.
 - **Arranque:** el logo y la barra de la precarga del modelo. El motor no reporta su avance (lee los
   18.6 GB de una vez), así que la barra se estima con la duración de la precarga anterior (la
   primera vez solo se mueve de un lado a otro). Al llegar `READY` el agente lee su prompt de
-  sistema y ya se puede escribir.
+  sistema y ya se puede escribir. Si el `READY` no llega en max(120 s, 3 × la precarga anterior),
+  el motor se detiene, la pantalla de arranque lo explica y Ctrl+C sale.
 - **Herramientas:** `read_file`, `write_file`, `edit_file` (reemplazo exacto y único, o
   `replace_all`), `list_dir`, `glob`, `grep` (con `rg` si está) y `bash` (con límite de tiempo).
 - **Permisos:** leer dentro de la carpeta es libre. Leer fuera de ella, escribir, editar y `bash`
@@ -367,21 +373,30 @@ carpeta desde la que se lanza.
   los resultados, PgUp/PgDn desplazan, ↑/↓ recorren el historial (que se guarda entre sesiones),
   Ctrl+C dos veces sale. Lo que se escribe mientras el modelo trabaja queda en cola. `/` abre la
   paleta de comandos (`/help`, `/clear`, `/compact`, `/think`, `/no_think`, `/theme`,
-  `/permissions`, `/sessions`, `/resume`, `/exit`); un `/algo` que no es comando nunca se manda al
-  modelo (con un espacio antes, sí). `@ruta` adjunta un archivo (con autocompletado).
+  `/permissions`, `/sessions`, `/resume`, `/exit`); un `/algo` que no es comando, `/` solo o `/ texto`
+  nunca se mandan al modelo (con un espacio antes, sí). `@ruta` adjunta un archivo (con
+  autocompletado). Un `SIGTERM`, `SIGHUP`, `SIGINT` (`kill -INT`) o `SIGQUIT` cierra igual que
+  `/exit` (guarda la sesión y detiene el motor); un error interno no atrapado restaura la terminal,
+  guarda la sesión, mata el motor, escribe el error y sale con 1.
 - **Contexto:** 32,768 tokens medidos con el tokenizador del motor; aviso al 80 % y compactación
   automática al 95 % (el modelo resume, se vacía la caché y se lee sistema + resumen). Antes de cada
   respuesta se deja libre una reserva para generar; si no cabe, se compacta primero.
 - **Sesiones** en `~/.local/share/chimp/sessions/` (archivos 0600, escritos de forma atómica después
   de cada turno y al salir; `/sessions`, `/resume`, `chimp --resume`). Una sesión demasiado larga
-  para volver a leerla se retoma como resumen y sigue en una sesión nueva (el archivo original no
-  se toca). El historial de la entrada va en `~/.local/share/chimp/history`.
+  para volver a leerla (al retomarla o al reiniciar el motor tras una caída) sigue como resumen en
+  una sesión nueva: el archivo original conserva la transcripción completa. `/resume ID` solo
+  retoma sesiones de la carpeta actual (una de otra carpeta se rechaza con un aviso que dice cuál
+  es). El historial de la entrada va en `~/.local/share/chimp/history`.
 - **Sin red:** el modelo es local y las gramáticas de resaltado extra (Python, Bash, JSON, Rust, C;
   versiones fijas) vienen en `harness/assets/grammars/` (`bun run fetch-grammars` las vuelve a bajar).
 - **Seguridad al arrancar:** Bun leería `.env*` y `bunfig.toml` (que puede precargar código) de la
   carpeta actual; un repositorio ajeno podría así meter variables o código en chimp. `bin/chimp`
   corre Bun desde `harness/` con `--no-env-file --config=/dev/null` y pasa la carpeta del usuario
-  aparte. Arrancar con `bun src/main.tsx` desde otra carpeta no tiene esa protección.
+  aparte. Además nunca ejecuta un programa del proyecto: su intérprete es `/bin/bash` (no
+  `env bash`), y Bun es `CHIMP_BUN` (absoluta y fuera de la carpeta actual), `~/.bun/bin/bun` o el
+  que se encuentre en el `PATH` sin entradas vacías, relativas, dentro de la carpeta actual o bajo
+  `/proc`; si no hay ninguno, lo dice y sale. Arrancar con `bun src/main.tsx` desde otra carpeta
+  no tiene esa protección.
 - **Pruebas:** `cd harness && ~/.bun/bin/bun test` (motor falso, sin modelo) y
   `~/.bun/bin/bun run typecheck`. `bun run snapshot DIR` guarda capturas de la interfaz en texto y
   HTML.
@@ -389,7 +404,8 @@ carpeta desde la que se lanza.
   resultados de las herramientas se recortan (12,000 caracteres, 400 líneas por lectura) y retomar
   una sesión larga (o reiniciar el motor tras una caída) la resume en lugar de volver a leerla. Una
   sola conversación por ventana, sin búsqueda web y solo Linux/WSL. Si el motor se cae, chimp lo
-  reinicia hasta 3 veces en 5 minutos.
+  reinicia hasta 3 veces en 5 minutos. Si chimp se lanza desde `/` (o desde una carpeta que
+  contiene todo el `PATH`), el lanzador solo acepta `~/.bun/bin/bun`.
 
 ## Validación
 

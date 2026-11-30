@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # chimp: abre el agente en la carpeta actual. Instalar en el PATH (WSL/Linux):
 #   ln -sf "$REPO/harness/bin/chimp" ~/.local/bin/chimp      (o: cd harness && bun link)
 #
@@ -6,24 +6,91 @@
 # código) de la carpeta ACTUAL. Un repositorio ajeno podría así inyectar variables (PATH, BASH_ENV,
 # XDG_CONFIG_HOME…) o ejecutar código dentro de chimp. Por eso Bun corre desde la carpeta del harness, con
 # --no-env-file y --config=/dev/null, y la carpeta del usuario va en CHIMP_CWD.
+#
+# Tampoco se ejecuta nunca un programa del proyecto: el intérprete es /bin/bash (no "env bash", que lo
+# buscaría en el PATH), las herramientas de este script se buscan solo en /usr/bin y /bin, y Bun se busca
+# fuera de la carpeta actual: CHIMP_BUN (absoluta y fuera del proyecto), ~/.bun/bin/bun, o el PATH sin
+# entradas vacías, relativas, dentro del proyecto o bajo /proc.
 set -euo pipefail
-here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
-harness=$(cd "$here/.." && pwd)
-bun=${CHIMP_BUN:-}
-if [ -z "$bun" ]; then
-  if [ -x "$HOME/.bun/bin/bun" ]; then bun="$HOME/.bun/bin/bun"; else bun=$(command -v bun || true); fi
+unset CDPATH
+
+# la carpeta del usuario, antes de buscar nada
+if ! project=$(pwd -P 2>/dev/null) || [ -z "$project" ]; then
+  echo "chimp: cannot read the current folder (was it deleted?)" >&2
+  exit 1
+fi
+user_path=${PATH-}
+PATH=/usr/bin:/bin
+hash -r
+
+# ¿$1 (ruta absoluta y canónica) está dentro del proyecto o bajo /proc?
+unsafe_dir() {
+  case "$1" in
+    "$project" | "$project"/* | /proc | /proc/*) return 0 ;;
+  esac
+  [ "$project" = / ]
+}
+
+# Ruta canónica de la carpeta $1 (absoluta), o nada si no existe.
+canon_dir() {
+  case "$1" in /*) ;; *) return 1 ;; esac
+  case "$1" in /proc | /proc/*) return 1 ;; esac
+  (cd "$1" 2>/dev/null && pwd -P)
+}
+
+# ¿$1 es un ejecutable fuera del proyecto? (ruta absoluta; la carpeta se canoniza)
+safe_exe() {
+  local dir name real
+  case "$1" in /*) ;; *) return 1 ;; esac
+  dir=${1%/*}
+  name=${1##*/}
+  [ -n "$name" ] || return 1
+  real=$(canon_dir "${dir:-/}") || return 1
+  unsafe_dir "$real" && return 1
+  [ -f "$real/$name" ] && [ -x "$real/$name" ]
+}
+
+bun=
+if [ -n "${CHIMP_BUN:-}" ]; then
+  if ! safe_exe "$CHIMP_BUN"; then
+    echo "chimp: CHIMP_BUN must be an absolute path to an executable outside the current folder ($CHIMP_BUN)" >&2
+    exit 1
+  fi
+  bun=$CHIMP_BUN
+elif [ -n "${HOME:-}" ] && [ "${HOME#/}" != "$HOME" ] && [ -f "$HOME/.bun/bin/bun" ] && [ -x "$HOME/.bun/bin/bun" ]; then
+  bun=$HOME/.bun/bin/bun
+else
+  # el PATH del usuario sin entradas vacías ("" = la carpeta actual), relativas, del proyecto ni de /proc
+  safe=
+  IFS=: read -r -a entries <<< "$user_path"
+  for d in "${entries[@]}"; do
+    real=$(canon_dir "$d") || continue
+    unsafe_dir "$real" && continue
+    safe=${safe:+$safe:}$real
+  done
+  if [ -n "$safe" ]; then
+    hash -r
+    bun=$(PATH=$safe type -P bun || true)
+    hash -r
+  fi
+  case "$bun" in
+    /*) safe_exe "$bun" || bun= ;;
+    *) bun= ;;
+  esac
 fi
 if [ -z "$bun" ]; then
-  echo "chimp: Bun is not installed (see \"El agente chimp\" in the README)" >&2
+  echo "chimp: Bun not found outside the current folder: install it in ~/.bun (see \"El agente chimp\" in the README) or set CHIMP_BUN to its absolute path" >&2
   exit 1
 fi
 case "$bun" in
   /mnt/*) echo "chimp: $bun is the Windows Bun; install Bun inside WSL (~/.bun)" >&2; exit 1 ;;
 esac
+
+here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+harness=$(cd "$here/.." && pwd -P)
 if [ ! -d "$harness/node_modules/@opentui" ]; then
   echo "chimp: run \"bun install\" in $harness first" >&2
   exit 1
 fi
-project=$(pwd -P)
 cd "$harness"
-CHIMP_CWD="$project" exec "$bun" --no-env-file --config=/dev/null "$harness/src/main.tsx" "$@"
+PATH=$user_path CHIMP_CWD="$project" exec "$bun" --no-env-file --config=/dev/null "$harness/src/main.tsx" "$@"

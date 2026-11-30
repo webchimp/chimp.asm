@@ -18,6 +18,8 @@ export interface UiRig {
   exited: () => boolean
   /** Cuántas veces se llamó onExit. */
   exitCalls: () => number
+  /** Los argumentos de cada llamada a onExit (código y error). */
+  exitArgs: () => { code: number; error?: unknown }[]
   frame: () => string
   type: (s: string) => Promise<void>
   key: (f: (m: UiRig["t"]["mockInput"]) => void | Promise<void>) => Promise<void>
@@ -41,25 +43,30 @@ export async function startUi(o: {
   log?: string
   /** El motor falso sale con código 3 en ese GEN. */
   crashOnGen?: number
+  /** Precarga simulada del motor falso (ms antes del READY). */
+  loadMs?: number
+  /** Espera máxima del READY (ControllerOptions.readyTimeoutMs). */
+  readyTimeoutMs?: number
 }): Promise<UiRig> {
   const dir = o.dir ?? tempDir()
   if (!o.dir) await Bun.write(join(dir, "README.md"), "# demo\nhello\n")
   const config = { ...defaultConfig({ HOME: dir }), ...o.config }
   const store = new UiStore(initialState({ cwd: dir, model: "fake-engine", theme: config.theme, think: config.think, expectedLoadMs: 1000, now: 0 }))
-  let exits = 0
+  const exits: { code: number; error?: unknown }[] = []
   const sessionsDir = o.sessionsDir ?? join(dir, ".sessions")
   const controller = new Controller({
     config,
     cwd: dir,
-    engineCommand: fakeCommand({ responses: o.responses, tokDelayMs: o.tokDelayMs, ctx: 32768, log: o.log, crashOnGen: o.crashOnGen }),
+    engineCommand: fakeCommand({ responses: o.responses, tokDelayMs: o.tokDelayMs, ctx: 32768, log: o.log, crashOnGen: o.crashOnGen, loadMs: o.loadMs }),
+    ...(o.readyTimeoutMs !== undefined ? { readyTimeoutMs: o.readyTimeoutMs } : {}),
     store,
     sessions: new SessionStore(sessionsDir),
     statePath: join(dir, ".state.json"),
     protectedDirs: [join(dir, ".config", "chimp")],
     ...(o.resume !== undefined ? { resume: o.resume } : {}),
     ...(o.saveConfigPatch ? { saveConfigPatch: o.saveConfigPatch } : {}),
-    onExit: () => {
-      exits++
+    onExit: (code, error) => {
+      exits.push(error === undefined ? { code } : { code, error })
     },
   })
   const t = await testRender(<App store={store} actions={controller} animate={false} permissionArmMs={0} />, {
@@ -85,8 +92,9 @@ export async function startUi(o: {
     controller,
     dir,
     sessionsDir,
-    exited: () => exits > 0,
-    exitCalls: () => exits,
+    exited: () => exits.length > 0,
+    exitCalls: () => exits.length,
+    exitArgs: () => [...exits],
     frame: () => capture() ?? "",
     type: async (s) => {
       await act(async () => {

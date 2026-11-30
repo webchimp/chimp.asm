@@ -1,8 +1,8 @@
 // bin/chimp: el lanzador. Un repositorio ajeno no debe poder inyectar variables (.env*) ni código
 // (bunfig.toml con preload) en chimp: Bun lee ambos de la carpeta actual al arrancar.
 import { describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
 import { configPath, dataDir } from "../src/config"
 import { tempDir } from "./helpers"
 
@@ -79,6 +79,197 @@ describe("bin/chimp", () => {
     expect(r.code).toBe(1)
     expect(r.err).toContain("is the Windows Bun")
   })
+})
+
+/** Un "bun" y un "bash" falsos que dejan un marcador si alguien los ejecuta. */
+function plantFake(path: string, marks: string, name: string) {
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, `#!/bin/sh\necho ran > ${JSON.stringify(join(marks, name))}\nexit 0\n`)
+  chmodSync(path, 0o755)
+}
+
+describe("bin/chimp never runs a program from the project", () => {
+  const REAL_BUN_DIR = dirname(process.execPath)
+
+  /** Proyecto con bun en la raíz, en tools/ y en bin/, y un bash falso; HOME sin ~/.bun ni CHIMP_BUN. */
+  function trap() {
+    const dir = realpathSync(tempDir("chimp-trap-"))
+    const marks = tempDir("chimp-marks-")
+    for (const p of ["bun", "tools/bun", "bin/bun"]) plantFake(join(dir, p), marks, "bun_ran")
+    plantFake(join(dir, "bash"), marks, "bash_ran")
+    // un enlace fuera del proyecto que apunta a su bin/
+    const out = tempDir("chimp-link-")
+    symlinkSync(join(dir, "bin"), join(out, "projbin"))
+    return { dir, marks, link: join(out, "projbin") }
+  }
+  /** Lanza bin/chimp directamente (el kernel lee su #!/bin/bash; nada se busca en el PATH). */
+  const chimp = (dir: string, path: string, extra: Record<string, string | undefined> = {}) =>
+    run([BIN, "--doctor"], dir, tempDir("chimp-home-"), { CHIMP_BUN: undefined, PATH: path, ...extra })
+
+  const cases: [string, (t: ReturnType<typeof trap>) => string][] = [
+    ["3a: a leading empty PATH entry (the current folder)", () => `:${REAL_BUN_DIR}:/usr/bin:/bin`],
+    ["3b: '.' first in PATH", () => `.:${REAL_BUN_DIR}:/usr/bin:/bin`],
+    ["3c: a relative PATH entry", () => `tools:${REAL_BUN_DIR}:/usr/bin:/bin`],
+    ["3d: an absolute PATH entry inside the project", (t) => `${t.dir}/bin:${REAL_BUN_DIR}:/usr/bin:/bin`],
+    ["a symlink outside the project to its bin/", (t) => `${t.link}:${REAL_BUN_DIR}:/usr/bin:/bin`],
+    ["an empty entry in the middle and a trailing one", () => `/nonexistent::${REAL_BUN_DIR}:`],
+  ]
+  for (const [name, path] of cases)
+    test(`${name}: the project's bun never runs; the real one is found`, () => {
+      const t = trap()
+      const r = chimp(t.dir, path(t))
+      expect(existsSync(join(t.marks, "bun_ran"))).toBe(false)
+      expect(existsSync(join(t.marks, "bash_ran"))).toBe(false)
+      expect(r.out).toContain("chimp doctor")
+      expect(r.out).toContain(`project   ${t.dir}\n`)
+      expect(r.out).toContain(`(${realpathSync(process.execPath)})`)
+    })
+
+  test("3e: fake bash and bun in the project, an empty PATH entry and no Bun elsewhere: clear error, nothing runs", () => {
+    const t = trap()
+    const r = chimp(t.dir, ":/usr/bin:/bin")
+    expect(existsSync(join(t.marks, "bun_ran"))).toBe(false)
+    expect(existsSync(join(t.marks, "bash_ran"))).toBe(false)
+    expect(r.code).toBe(1)
+    expect(r.err).toContain("chimp: Bun not found outside the current folder")
+  })
+
+  test("CHIMP_BUN must be absolute and outside the project", () => {
+    const t = trap()
+    for (const bad of [join(t.dir, "bun"), join(t.dir, "tools", "..", "bin", "bun"), join(t.link, "bun"), "bun", "./bun", "tools/bun"]) {
+      const r = chimp(t.dir, `${REAL_BUN_DIR}:/usr/bin:/bin`, { CHIMP_BUN: bad })
+      expect([r.code, r.err]).toEqual([1, `chimp: CHIMP_BUN must be an absolute path to an executable outside the current folder (${bad})\n`])
+    }
+    expect(existsSync(join(t.marks, "bun_ran"))).toBe(false)
+    const ok = chimp(t.dir, "/usr/bin:/bin", { CHIMP_BUN: process.execPath })
+    expect(ok.out).toContain("chimp doctor")
+  })
+
+  test("~/.bun/bin/bun is used when it exists, even with a hostile PATH", () => {
+    const t = trap()
+    const home = tempDir("chimp-home-")
+    mkdirSync(join(home, ".bun", "bin"), { recursive: true })
+    symlinkSync(process.execPath, join(home, ".bun", "bin", "bun"))
+    const r = run([BIN, "--doctor"], t.dir, home, { CHIMP_BUN: undefined, PATH: `:.:tools:${t.dir}/bin` })
+    expect(r.out).toContain("chimp doctor")
+    expect(existsSync(join(t.marks, "bun_ran"))).toBe(false)
+  })
+})
+
+describe("paths never resolve against the project", () => {
+  test("relative paths in config.json resolve against the config folder, not the project", () => {
+    const dir = realpathSync(tempDir("chimp-proj-"))
+    // un motor plantado en el proyecto: con la resolución vieja, --doctor lo daba por bueno
+    mkdirSync(join(dir, "build"), { recursive: true })
+    writeFileSync(join(dir, "build", "asm-moe"), "#!/bin/sh\n")
+    chmodSync(join(dir, "build", "asm-moe"), 0o755)
+    writeFileSync(join(dir, "m.asmbin"), "x")
+    const home = tempDir("chimp-home-")
+    const cfgDir = join(home, ".config", "chimp")
+    mkdirSync(cfgDir, { recursive: true })
+    writeFileSync(join(cfgDir, "config.json"), JSON.stringify({ enginePath: "build/asm-moe", modelPath: "m.asmbin" }))
+    const r = run(["bash", BIN, "--doctor"], dir, home)
+    expect(r.out).toContain(`engine    ${cfgDir}/build/asm-moe (MISSING)`)
+    expect(r.out).toContain(`model     ${cfgDir}/m.asmbin (MISSING)`)
+    expect(r.out).not.toContain(`${dir}/build`)
+    expect(r.out).not.toContain(`${dir}/m.asmbin`)
+    expect(r.code).toBe(1)
+  })
+
+  test("a relative ASMBIN is a configuration error", () => {
+    const r = run(["bash", BIN, "--doctor"], tempDir(), tempDir("chimp-home-"), { ASMBIN: "m.asmbin" })
+    expect([r.code, r.err]).toEqual([1, 'chimp: ASMBIN must be an absolute path (got "m.asmbin")\n'])
+  })
+
+  test("CHIMP_CWD relative, missing or not a folder: error, never the current folder", () => {
+    const main = join(import.meta.dir, "..", "src", "main.tsx")
+    const file = join(tempDir(), "f.txt")
+    writeFileSync(file, "x")
+    const cases: [string, string][] = [
+      ["rel", 'chimp: CHIMP_CWD must be an absolute path (got "rel")\n'],
+      ["", 'chimp: CHIMP_CWD must be an absolute path (got "")\n'],
+      ["/nonexistent/chimp-x", "chimp: CHIMP_CWD does not exist: /nonexistent/chimp-x\n"],
+      [file, `chimp: CHIMP_CWD is not a folder: ${file}\n`],
+    ]
+    for (const [v, err] of cases) {
+      const r = run([process.execPath, "--no-env-file", "--config=/dev/null", main, "--doctor"], join(import.meta.dir, ".."), tempDir(), { CHIMP_CWD: v })
+      expect([r.code, r.err, r.out]).toEqual([1, err, ""])
+    }
+  })
+
+  test("--doctor passes with an executable engine and a valid .asmbin header, and lists problems otherwise", () => {
+    const d = tempDir()
+    const model = join(d, "m.asmbin")
+    const h = Buffer.alloc(512)
+    h.write("ASML", 0, "latin1")
+    h.writeUInt32LE(3, 4)
+    h.writeUInt32LE(3, 68)
+    h.writeBigUInt64LE(512n, 128)
+    writeFileSync(model, h)
+    const good = run(["bash", BIN, "--doctor", "--engine", "/bin/true", "--model", model], tempDir(), tempDir("chimp-home-"))
+    expect(good.out).toContain(`model     ${model} (ok, 0.0 GB, asmbin v3)`)
+    expect(good.out).not.toContain("problems:")
+    expect(good.code).toBe(0)
+    writeFileSync(model, h.subarray(0, 300))
+    const bad = run(["bash", BIN, "--doctor", "--engine", model, "--model", model], tempDir(), tempDir("chimp-home-"))
+    expect(bad.code).toBe(1)
+    expect(bad.out).toContain("problems:\n  engine: not executable")
+    expect(bad.out).toContain("  model: truncated or damaged: the header says 512 bytes, the file has 300")
+  })
+})
+
+describe("signals", () => {
+  test("kill -INT from outside the TUI exits cleanly: session saved, engine stopped, exit 0", async () => {
+    const proj = tempDir("chimp-sig-")
+    writeFileSync(join(proj, "README.md"), "# demo\nhello\n")
+    const home = tempDir("chimp-home-")
+    const script = join(tempDir("chimp-sigscript-"), "demo.json")
+    writeFileSync(script, readFileSync(join(import.meta.dir, "..", "scripts", "demo.json")))
+    const env: Record<string, string> = { HOME: home, PATH: "/usr/bin:/bin", SHELL: "/bin/bash", TERM: "xterm-256color", CHIMP_BUN: process.execPath }
+    const p = Bun.spawn(["/usr/bin/script", "-qfec", `${BIN} --fake ${script}`, "/dev/null"], { cwd: proj, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+    let out = ""
+    const reader = (async () => {
+      for await (const chunk of p.stdout) out += new TextDecoder().decode(chunk)
+    })()
+    const pids = (pattern: string) =>
+      Bun.spawnSync(["/usr/bin/pgrep", "-f", pattern]).stdout.toString().split("\n").filter(Boolean).map(Number)
+    const waitFor = async (pred: () => boolean, what: string, ms = 20000) => {
+      const until = Date.now() + ms
+      while (!pred()) {
+        if (Date.now() > until) throw new Error(`timed out waiting for ${what}`)
+        await Bun.sleep(50)
+      }
+    }
+    const plain = () => out.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "")
+    const sessions = join(home, ".local", "share", "chimp", "sessions")
+    try {
+      await waitFor(() => plain().includes("Ask chimp anything"), "the input")
+      p.stdin.write("what is in README?\r")
+      p.stdin.flush()
+      await waitFor(() => existsSync(sessions) && readdirSync(sessions).some((n) => n.endsWith(".json")), "the session file")
+      const main = pids(`main.tsx --fake ${script}`)
+      expect(main.length).toBe(1)
+      expect(pids(`fake-engine.ts --script ${script}`).length).toBe(1)
+      process.kill(main[0]!, "SIGINT")
+      const code = await Promise.race([p.exited, Bun.sleep(10000).then(() => "timeout" as const)])
+      expect(code).toBe(0)
+      expect(pids(`main.tsx --fake ${script}`)).toEqual([])
+      expect(pids(`fake-engine.ts --script ${script}`)).toEqual([])
+      const saved = readdirSync(sessions).filter((n) => n.endsWith(".json"))
+      expect(saved.length).toBe(1)
+      expect(readFileSync(join(sessions, saved[0]!), "utf8")).toContain("what is in README?")
+    } finally {
+      for (const pid of [...pids(`--fake ${script}`), ...pids(`--script ${script}`)]) {
+        try {
+          process.kill(pid, "SIGKILL")
+        } catch {
+          // ya salió
+        }
+      }
+      p.kill("SIGKILL")
+      await reader.catch(() => {})
+    }
+  }, 40000)
 })
 
 describe("XDG directories", () => {

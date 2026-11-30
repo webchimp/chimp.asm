@@ -1,7 +1,9 @@
 // La aplicación completa (controlador + TUI) con el motor falso.
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
+import { EventEmitter } from "node:events"
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { EXIT_SIGNALS, installProcessHandlers, readyTimeoutFor } from "../src/app/controller"
 import { ConfigError } from "../src/config"
 import { EngineError } from "../src/engine/client"
 import { reply } from "./agent-helpers"
@@ -17,6 +19,13 @@ async function ui(o: Parameters<typeof startUi>[0]) {
   const r = await startUi(o)
   rigs.push(r)
   return r
+}
+
+/** Los textos de los avisos de la transcripción. */
+function notices(r: UiRig): string[] {
+  return r.store
+    .getState()
+    .items.flatMap((it) => (it.kind === "notice" ? [it.text] : []))
 }
 
 /** La línea de la entrada ("│ › …"). */
@@ -227,6 +236,121 @@ describe("full app with the fake engine", () => {
     expect(first.alive).toBe(false)
     expect(r.controller.engine!.alive).toBe(true)
     expect(r.controller.agent!.engine).toBe(r.controller.engine!)
+  })
+
+  test('"/" alone and "/ text" show a hint and never reach the model', async () => {
+    const log = join(tempDir(), "engine.log")
+    writeFileSync(log, "")
+    const r = await ui({ responses: ["never"], log })
+    for (const t of ["/", "/ explain this", "/   "]) r.controller.submit(t)
+    await r.until(() => notices(r).filter((t) => t.startsWith('Type a command name right after the "/"')).length === 3, "three hints")
+    expect(notices(r)[0]).toContain("/help")
+    expect(r.controller.agent!.messages.map((m) => m.role)).toEqual(["system"])
+    expect(readFileSync(log, "utf8")).not.toContain("GEN ")
+  })
+
+  test("/resume of a session from another folder is refused with a notice", async () => {
+    const sessionsDir = join(tempDir(), "sessions")
+    const a = await ui({ sessionsDir, responses: [reply({ text: "Answer in folder A." })] })
+    a.controller.submit("question in A")
+    await a.until((f) => f.includes("Answer in folder A.") && f.includes("ready"), "answer in A")
+    const id = readdirSync(sessionsDir).find((n) => n.endsWith(".json"))!.replace(/\.json$/, "")
+    const b = await ui({ sessionsDir, responses: [] })
+    b.controller.submit(`/resume ${id}`)
+    await b.until(() => notices(b).some((t) => t.includes("belongs to")), "refusal")
+    expect(notices(b).find((t) => t.includes("belongs to"))).toBe(`Session ${id} belongs to ${a.dir}; run chimp there to resume it (chimp --resume ${id}).`)
+    expect(b.controller.agent!.messages.map((m) => m.role)).toEqual(["system"])
+    expect(b.frame()).not.toContain("Answer in folder A.")
+    // la sesión de A sigue igual (cwd incluido)
+    expect(JSON.parse(readFileSync(join(sessionsDir, `${id}.json`), "utf8")).cwd).toBe(a.dir)
+  })
+
+  test("answerPermission only answers the open request (a stale id is ignored)", async () => {
+    const r = await ui({ responses: [reply({ calls: [{ name: "bash", arguments: { command: "touch made.txt" } }] }), "Ok."] })
+    r.controller.submit("make a file")
+    await r.until((f) => f.includes("Allow bash?"), "dialog")
+    const req = r.store.getState().permission!
+    r.controller.answerPermission("once", `${req.id}-old`)
+    await Bun.sleep(100)
+    expect(r.store.getState().permission?.id).toBe(req.id)
+    expect(existsSync(join(r.dir, "made.txt"))).toBe(false)
+    r.controller.answerPermission("deny", req.id)
+    await r.until((f) => f.includes("denied") && f.includes("Ok."), "denied")
+    expect(existsSync(join(r.dir, "made.txt"))).toBe(false)
+  })
+
+  test("an engine that never reports READY times out with a clear message, and Ctrl+C quits", async () => {
+    const r = await ui({ responses: [], loadMs: 60000, readyTimeoutMs: 400 })
+    await r.until(() => r.store.getState().phase === "failed", "failed phase")
+    expect(r.store.getState().loading.error).toBe(
+      "The engine did not report READY within 0.4 s, so it was stopped. It may be out of memory or stuck reading the model; run chimp --doctor to check the paths.",
+    )
+    await r.until((f) => f.includes("the engine did not start") && f.includes("did not report READY"), "splash with the error")
+    await r.key((m) => m.pressCtrlC())
+    await r.until(() => r.exited(), "exit")
+    expect(r.exitArgs()).toEqual([{ code: 0 }])
+  })
+
+  test("after an engine crash, a conversation summarized to fit continues in a new session; the saved one keeps the full transcript", async () => {
+    // GEN 1: la respuesta; GEN 2 tumba el motor; el motor nuevo resume (su GEN 1) porque maxRefeedTokens es chico
+    const r = await ui({ responses: [reply({ text: "First answer." }), "never"], crashOnGen: 2, config: { maxRefeedTokens: 64 } })
+    r.controller.submit("remember this")
+    await r.until((f) => f.includes("First answer.") && f.includes("ready"), "first answer")
+    const files = () => readdirSync(r.sessionsDir).filter((n) => n.endsWith(".json")).sort()
+    expect(files().length).toBe(1)
+    const first = files()[0]!
+    r.controller.submit("crash now")
+    await r.until(() => notices(r).some((t) => t.startsWith("Engine restarted")), "restart")
+    expect(notices(r).find((t) => t.startsWith("Engine restarted"))).toContain(`session ${first.replace(/\.json$/, "")} keeps the full transcript`)
+    await r.until((f) => f.includes("ready"), "ready again")
+    await r.controller.exit()
+    expect(files().length).toBe(2)
+    const full = JSON.parse(readFileSync(join(r.sessionsDir, first), "utf8"))
+    expect(full.messages[1]).toMatchObject({ role: "user", content: "remember this" })
+    expect(full.messages.some((m: { content: string }) => m.content === "First answer.")).toBe(true)
+    const next = JSON.parse(readFileSync(join(r.sessionsDir, files().find((n) => n !== first)!), "utf8"))
+    expect(next.messages[1]?.content).not.toBe("remember this")
+  })
+
+  test("fatal(): saves the session, kills the engine and exits once with code 1 and the error", async () => {
+    const r = await ui({ responses: ["Hi."] })
+    r.controller.submit("hello")
+    await r.until((f) => f.includes("Hi.") && f.includes("ready"), "answer")
+    for (const n of readdirSync(r.sessionsDir)) rmSync(join(r.sessionsDir, n))
+    const err = new Error("boom")
+    r.controller.fatal(err)
+    r.controller.fatal(new Error("again"))
+    expect(r.exitArgs()).toEqual([{ code: 1, error: err }])
+    expect(readdirSync(r.sessionsDir).filter((n) => n.endsWith(".json")).length).toBe(1)
+    const engine = r.controller.engine!
+    for (let i = 0; i < 200 && engine.alive; i++) await Bun.sleep(10)
+    expect(engine.alive).toBe(false)
+    await r.controller.exit()
+    expect(r.exitCalls()).toBe(1)
+  })
+
+  test("process handlers: exit signals (SIGINT too) call exit(); uncaught errors call fatal()", () => {
+    const em = new EventEmitter()
+    const calls: string[] = []
+    installProcessHandlers(em, {
+      exit: async () => {
+        calls.push("exit")
+      },
+      fatal: (e) => {
+        calls.push(`fatal:${(e as Error).message}`)
+      },
+    })
+    for (const s of EXIT_SIGNALS) em.emit(s)
+    em.emit("uncaughtException", new Error("x"))
+    em.emit("unhandledRejection", new Error("y"))
+    expect([...EXIT_SIGNALS]).toEqual(["SIGTERM", "SIGHUP", "SIGINT", "SIGQUIT"])
+    expect(calls).toEqual(["exit", "exit", "exit", "exit", "fatal:x", "fatal:y"])
+  })
+
+  test("the READY timeout is max(120 s, 3 x the last preload)", () => {
+    expect(readyTimeoutFor(undefined)).toBe(120_000)
+    expect(readyTimeoutFor(10_000)).toBe(120_000)
+    expect(readyTimeoutFor(90_000)).toBe(270_000)
   })
 
   test("Ctrl+C twice exits once; exit is idempotent and saves the session", async () => {

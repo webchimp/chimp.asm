@@ -8,6 +8,9 @@
 //   veces en 5 minutos y la conversación se vuelve a leer.
 // - Salida idempotente: interrumpe, espera un poco a que el agente cierre el turno, guarda la sesión
 //   (escritura atómica de SessionStore) y manda QUIT (el cliente mata el motor si no sale en 3 s).
+//   SIGTERM/SIGHUP/SIGINT/SIGQUIT hacen lo mismo; un error no atrapado guarda, mata el motor y sale con 1.
+// - Sesiones: si para volver a leer la conversación (/resume, o tras una caída del motor) el agente tuvo que
+//   resumirla, se sigue en una sesión nueva y el archivo original conserva la transcripción completa.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { basename, dirname } from "node:path"
 import { Agent } from "../agent/agent"
@@ -44,7 +47,24 @@ export interface ControllerOptions {
   history?: InputHistory
   /** Carpetas donde escribir siempre pregunta (por omisión, la de config.json). */
   protectedDirs?: string[]
-  onExit: () => void
+  /** Cuánto esperar el READY del motor (por omisión max(120 s, 3 × la última precarga)). */
+  readyTimeoutMs?: number
+  /** Al terminar: código 0 en una salida normal; 1 y el error tras un error fatal (fatal()). */
+  onExit: (code: number, error?: unknown) => void
+}
+
+/** Las señales que cierran chimp limpiamente (guardar la sesión y QUIT al motor). En la TUI Ctrl+C es una
+ * tecla, no una señal: un SIGINT viene de fuera (kill -INT). */
+export const EXIT_SIGNALS = ["SIGTERM", "SIGHUP", "SIGINT", "SIGQUIT"] as const
+
+/** Instala en `proc` las señales de salida y los manejadores de errores no atrapados (que llaman a fatal()). */
+export function installProcessHandlers(
+  proc: { on(event: string, listener: (...args: unknown[]) => void): unknown },
+  c: { exit(): Promise<void>; fatal(error: unknown): void },
+): void {
+  for (const sig of EXIT_SIGNALS) proc.on(sig, () => void c.exit())
+  proc.on("uncaughtException", (e) => c.fatal(e))
+  proc.on("unhandledRejection", (e) => c.fatal(e))
 }
 
 interface PersistedState {
@@ -76,6 +96,13 @@ const EXIT_SETTLE_MS = 2000
 /** Reinicios del motor permitidos en RESTART_WINDOW_MS. */
 const MAX_RESTARTS = 3
 const RESTART_WINDOW_MS = 5 * 60_000
+/** Espera mínima del READY: la primera precarga de 18.6 GB desde un disco lento puede tardar minutos. */
+const MIN_READY_TIMEOUT_MS = 120_000
+
+/** Cuánto esperar el READY: max(120 s, 3 × la duración de la última precarga). */
+export function readyTimeoutFor(lastLoadMs: number | undefined): number {
+  return Math.max(MIN_READY_TIMEOUT_MS, 3 * (lastLoadMs ?? 0))
+}
 
 export class Controller implements AppActions {
   agent: Agent | null = null
@@ -130,15 +157,28 @@ export class Controller implements AppActions {
 
   private async spawnEngine(): Promise<EngineClient> {
     const t0 = Date.now()
-    const engine = await EngineClient.start({
-      command: this.o.engineCommand,
-      cwd: this.o.engineCwd ?? this.o.cwd,
-      // las líneas de diagnóstico solo se muestran en el arranque (el splash)
-      onStderr: (line) => {
-        if (this.store.getState().phase === "loading") this.store.dispatch({ type: "loading-line", line })
-      },
-      signal: this.startAbort.signal,
-    })
+    const timeoutMs = this.o.readyTimeoutMs ?? readyTimeoutFor(readPersisted(this.o.statePath).lastLoadMs)
+    let engine: EngineClient
+    try {
+      engine = await EngineClient.start({
+        command: this.o.engineCommand,
+        cwd: this.o.engineCwd ?? this.o.cwd,
+        // las líneas de diagnóstico solo se muestran en el arranque (el splash)
+        onStderr: (line) => {
+          if (this.store.getState().phase === "loading") this.store.dispatch({ type: "loading-line", line })
+        },
+        signal: this.startAbort.signal,
+        timeoutMs,
+      })
+    } catch (e) {
+      // el cliente ya mató el proceso; un mensaje que diga qué revisar
+      if (!this.exiting && /not ready after/.test(errMsg(e)))
+        throw new Error(
+          `The engine did not report READY within ${(timeoutMs / 1000).toFixed(timeoutMs < 10_000 ? 1 : 0)} s, so it was stopped. ` +
+            `It may be out of memory or stuck reading the model; run chimp --doctor to check the paths.`,
+        )
+      throw e
+    }
     try {
       writePersisted(this.o.statePath, { ...readPersisted(this.o.statePath), lastLoadMs: Date.now() - t0 })
     } catch {
@@ -205,11 +245,19 @@ export class Controller implements AppActions {
         return
       }
       this.engine = engine
+      let summarized = false
       if (this.agent) {
         this.agent.setEngine(engine)
+        this.sawCompacted = false
         await this.agent.restore(this.agent.messages)
+        summarized = this.sawCompacted
       }
-      this.info("Engine restarted; the conversation was read again.")
+      if (summarized) {
+        // igual que /resume: el archivo de la sesión conserva la conversación completa y se sigue en una nueva
+        const old = this.sessionId
+        this.newSession()
+        this.info(`Engine restarted; the conversation was too long to read again, so it continues as a summary in session ${this.sessionId} (session ${old} keeps the full transcript).`)
+      } else this.info("Engine restarted; the conversation was read again.")
     } catch (err) {
       this.info(`Could not restart the engine: ${errMsg(err)}`, "error")
     } finally {
@@ -245,8 +293,14 @@ export class Controller implements AppActions {
     })
   }
 
-  answerPermission(a: PermissionAnswer): void {
-    this.pending?.answer(a)
+  /** La respuesta del diálogo. Solo cuenta para la petición abierta: la que se muestra en la interfaz (y,
+   * si se da, con ese `id`); una respuesta para otra petición (vieja o tardía) se ignora. */
+  answerPermission(a: PermissionAnswer, id?: string): void {
+    const p = this.pending
+    if (!p) return
+    if (this.store.getState().permission?.id !== p.id) return
+    if (id !== undefined && id !== p.id) return
+    p.answer(a)
   }
 
   // ---------- turnos ----------
@@ -261,20 +315,20 @@ export class Controller implements AppActions {
     return (this.agent?.busy ?? false) || this.draining || this.commandBusy || this.restarting
   }
 
-  /** Enter en la entrada: un comando "/" conocido, o un mensaje (en cola si el agente está ocupado). Un
-   * "/algo" desconocido se avisa y nunca va al modelo (con un espacio antes, sí es un mensaje). */
+  /** Enter en la entrada: un comando "/" conocido, o un mensaje (en cola si el agente está ocupado). Todo lo
+   * que empieza con "/" es un comando: "/algo" desconocido, "/" solo o "/ texto" se avisan y nunca van al
+   * modelo (con un espacio antes, sí es un mensaje). */
   submit(text: string): void {
     if (this.exiting) return
     if (text.startsWith("/")) {
       const cmd = parseCommand(text)
-      if (cmd) {
-        if (cmd.known) void this.command(cmd.name, cmd.arg)
-        else {
-          const near = matchCommands(cmd.name.slice(0, 2)).map((c) => "/" + c.name)
-          this.info(`Unknown command /${cmd.name}.${near.length ? ` Did you mean ${near.join(", ")}?` : ""} /help lists the commands; start with a space to send it as a message.`, "warn")
-        }
-        return
-      }
+      if (cmd?.known) void this.command(cmd.name, cmd.arg)
+      else if (cmd) {
+        const near = matchCommands(cmd.name.slice(0, 2)).map((c) => "/" + c.name)
+        this.info(`Unknown command /${cmd.name}.${near.length ? ` Did you mean ${near.join(", ")}?` : ""} /help lists the commands; start with a space to send it as a message.`, "warn")
+      } else
+        this.info(`Type a command name right after the "/" (for example /help). To send a message that starts with "/", begin it with a space.\n\n${helpText()}`, "warn")
+      return
     }
     const t = text.trim()
     if (!t || !this.agent || this.store.getState().phase !== "ready") return
@@ -377,7 +431,6 @@ export class Controller implements AppActions {
         this.info(helpText())
         return
       case "exit":
-      case "quit":
         await this.exit()
         return
       case "think":
@@ -482,6 +535,12 @@ export class Controller implements AppActions {
       this.info(`Could not resume: ${errMsg(e)}`, "error")
       return
     }
+    // una sesión de otra carpeta no se retoma aquí: sus rutas y comandos son de allá, y al guardarla se
+    // cambiaría su carpeta
+    if (s.cwd !== this.o.cwd) {
+      this.info(`Session ${s.id} belongs to ${s.cwd}; run chimp there to resume it (chimp --resume ${s.id}).`, "warn")
+      return
+    }
     // lo que había se guarda antes de reemplazarlo
     this.save()
     // la transcripción muestra la sesión tal como se guardó; los avisos del agente (p. ej. que la resumió) van después
@@ -529,10 +588,45 @@ export class Controller implements AppActions {
       } catch {
         // salir siempre
       } finally {
-        this.o.onExit()
+        if (!this.fatalDone) this.o.onExit(0)
       }
     })()
     return this.exitPromise
+  }
+
+  private fatalDone = false
+
+  /**
+   * Un error no atrapado (uncaughtException / unhandledRejection): sin esperar nada, guarda la sesión si se
+   * puede, mata el motor (y un arranque en curso) y llama a onExit(1, error), que restaura la terminal,
+   * escribe el error y sale. Cada paso va en su try: un fallo en uno no impide los demás. Una sola vez.
+   */
+  fatal(error: unknown): void {
+    if (this.fatalDone) return
+    this.fatalDone = true
+    this.exiting = true
+    this.queue = []
+    try {
+      this.pending?.answer("deny")
+    } catch {
+      // seguir
+    }
+    try {
+      this.startAbort.abort()
+    } catch {
+      // seguir
+    }
+    try {
+      this.save()
+    } catch {
+      // seguir
+    }
+    try {
+      this.engine?.kill()
+    } catch {
+      // seguir
+    }
+    this.o.onExit(1, error)
   }
 
   // ---------- para la interfaz ----------

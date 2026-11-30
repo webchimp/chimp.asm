@@ -32,8 +32,17 @@ export interface ChimpConfig {
 
 export const REPO_ROOT = resolve(import.meta.dir, "..", "..")
 
+/** Claves de config.json que son rutas: una relativa se resuelve contra la carpeta de config.json. */
+export const PATH_KEYS = ["enginePath", "modelPath"] as const
+
+/**
+ * Valores por omisión. `$ASMBIN` debe ser absoluta (ConfigError si no): una relativa dependería de la carpeta
+ * desde la que se lanza chimp, que puede ser un repositorio ajeno.
+ */
 export function defaultConfig(env: Record<string, string | undefined> = process.env): ChimpConfig {
   const home = env.HOME ?? homedir()
+  if (env.ASMBIN && !isAbsolute(env.ASMBIN))
+    throw new ConfigError(`ASMBIN must be an absolute path (got ${JSON.stringify(env.ASMBIN)})`)
   return {
     enginePath: join(REPO_ROOT, "build", "asm-moe"),
     modelPath: env.ASMBIN || join(home, "models", "qwen3-30b-a3b", "qwen3-30b-a3b-q4km.asmbin"),
@@ -230,11 +239,18 @@ function applyConfig(cfg: ChimpConfig, o: Record<string, unknown>, path: string)
   return cfg
 }
 
+/**
+ * La configuración efectiva: los valores por omisión con config.json encima. Las rutas relativas de config.json
+ * (`enginePath`, `modelPath`) se resuelven contra la carpeta del archivo, nunca contra la carpeta actual (que
+ * puede ser un repositorio ajeno); así el resultado siempre tiene rutas absolutas.
+ */
 export function loadConfig(path = configPath(), env: Record<string, string | undefined> = process.env): ChimpConfig {
   const cfg = defaultConfig(env)
   const text = readConfigText(path)
   if (text === null) return cfg
-  return applyConfig(cfg, parseObject(text, path), path)
+  const out = applyConfig(cfg, parseObject(text, path), path)
+  for (const k of PATH_KEYS) if (!isAbsolute(out[k])) out[k] = resolve(dirname(resolve(path)), out[k])
+  return out
 }
 
 const isPlainObject = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x)

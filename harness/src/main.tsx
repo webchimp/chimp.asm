@@ -6,8 +6,8 @@ import { createCliRenderer } from "@opentui/core"
 import { createRoot } from "@opentui/react"
 import { existsSync, statSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
-import { Controller, readPersisted } from "./app/controller"
-import { applyArgs, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, USAGE, type CliArgs } from "./cli"
+import { Controller, installProcessHandlers, readPersisted } from "./app/controller"
+import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, USAGE, type Check, type CliArgs } from "./cli"
 import { configPath, ConfigError, dataDir, loadConfig, saveConfigPatch, type ChimpConfig } from "./config"
 import { SessionStore } from "./sessions"
 import { App } from "./ui/App"
@@ -17,19 +17,23 @@ import { initialState, UiStore } from "./ui/state"
 
 const HARNESS = dirname(import.meta.dir)
 
-/** La carpeta del usuario: la que pasó bin/chimp (absoluta y existente) o la actual. */
+/** La carpeta del usuario: la que pasó bin/chimp en CHIMP_CWD, o la actual si no hay CHIMP_CWD (arranque
+ * directo con `bun src/main.tsx`). Una CHIMP_CWD relativa, inexistente o que no es una carpeta es un error:
+ * nunca se cae a la carpeta actual (con bin/chimp sería la del harness). */
 function projectDir(): string {
   const v = process.env.CHIMP_CWD
   // se quita antes de que corra nada: los comandos del usuario no la necesitan
   delete process.env.CHIMP_CWD
-  if (v && isAbsolute(v)) {
-    try {
-      if (statSync(v).isDirectory()) return v
-    } catch {
-      // no existe: la actual
-    }
+  if (v === undefined) return process.cwd()
+  if (!isAbsolute(v)) fail(`CHIMP_CWD must be an absolute path (got ${JSON.stringify(v)})`)
+  let dir = false
+  try {
+    dir = statSync(v).isDirectory()
+  } catch {
+    fail(`CHIMP_CWD does not exist: ${v}`)
   }
-  return process.cwd()
+  if (!dir) fail(`CHIMP_CWD is not a folder: ${v}`)
+  return v
 }
 
 function size(path: string): number {
@@ -52,26 +56,32 @@ function fail(msg: string): never {
   process.exit(1)
 }
 
-/** chimp --doctor: las rutas resueltas y si existen (0 si el motor y el modelo están, 1 si no). */
+/** chimp --doctor: las rutas resueltas y las comprobaciones baratas (el motor se puede ejecutar, el modelo
+ * tiene la cabecera de .asmbin v3 y su tamaño); no lanza el motor ni carga el modelo. 0 si todo está bien. */
 function doctor(cwd: string, config: ChimpConfig): number {
-  const mark = (ok: boolean) => (ok ? "ok" : "MISSING")
   const cfg = configPath()
-  const engineOk = existsSync(config.enginePath)
-  const modelOk = existsSync(config.modelPath)
+  const engine = checkEngine(config.enginePath)
+  const model = checkModel(config.modelPath)
   const grammars = availableGrammars().length
+  const show = (c: Check) => (c.ok ? c.detail : c.problem)
   const lines = [
     "chimp doctor",
     `  project   ${cwd}`,
     `  config    ${cfg} (${existsSync(cfg) ? "found" : "not found: defaults"})`,
     `  data      ${dataDir()}`,
-    `  engine    ${config.enginePath} (${engineOk ? `ok, ${Math.round(size(config.enginePath) / 1000)} KB` : mark(false)})`,
-    `  model     ${config.modelPath} (${modelOk ? `ok, ${(size(config.modelPath) / 1e9).toFixed(1)} GB` : mark(false)})`,
+    `  engine    ${config.enginePath} (${show(engine)})`,
+    `  model     ${config.modelPath} (${show(model)})`,
     `  threads   ${config.threads || "engine default"} · ctx ${config.ctx || 32768} · theme ${config.theme} · think ${config.think ? "on" : "off"}`,
     `  grammars  ${grammars}/${GRAMMARS.length} in ${GRAMMAR_DIR}${grammars < GRAMMARS.length ? " (bun run fetch-grammars)" : ""}`,
     `  bun       ${Bun.version} (${process.execPath})`,
   ]
+  const problems = [
+    ...(engine.ok ? [] : [`engine: ${engine.problem} (pass --engine or set enginePath)`]),
+    ...(model.ok ? [] : [`model: ${model.problem} (pass --model or set modelPath / ASMBIN)`]),
+  ]
+  if (problems.length) lines.push("", "problems:", ...problems.map((p) => "  " + p))
   console.log(lines.join("\n"))
-  return engineOk && modelOk ? 0 : 1
+  return problems.length ? 1 : 0
 }
 
 async function main() {
@@ -117,6 +127,7 @@ async function main() {
   // antes del primer render: el cliente de Tree-sitter lee las gramáticas al iniciarse
   registerGrammars()
   const renderer = await createCliRenderer({ exitOnCtrlC: false, targetFps: 30, useMouse: true })
+  activeRenderer = renderer
   const controller = new Controller({
     config,
     cwd,
@@ -129,17 +140,32 @@ async function main() {
     resume: args.resume,
     saveConfigPatch: (p) => saveConfigPatch(p),
     history: new HistoryFile(),
-    onExit: () => {
-      renderer.destroy()
-      process.exit(0)
-    },
+    onExit: (code, error) => exitNow(code, error),
   })
-  for (const sig of ["SIGTERM", "SIGHUP"] as const) process.on(sig, () => void controller.exit())
+  // señales de salida (también SIGINT: OpenTUI solo restaura la terminal con él) y errores no atrapados
+  installProcessHandlers(process, controller)
   createRoot(renderer).render(<App store={store} actions={controller} />)
   await controller.start()
 }
 
-main().catch((e) => {
-  process.stderr.write(`chimp: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}\n`)
-  process.exit(1)
-})
+let activeRenderer: { destroy(): void } | null = null
+
+/** Restaura la terminal (aunque destroy lance), escribe el error si lo hay y sale con `code`. */
+function exitNow(code: number, error?: unknown): never {
+  try {
+    activeRenderer?.destroy()
+  } catch {
+    // la terminal puede estar cerrada (SIGHUP): salir igual
+  }
+  activeRenderer = null
+  if (error !== undefined) {
+    try {
+      process.stderr.write(`chimp: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`)
+    } catch {
+      // sin stderr
+    }
+  }
+  process.exit(code)
+}
+
+main().catch((e) => exitNow(1, e))
