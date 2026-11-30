@@ -298,7 +298,7 @@ físicos del 5700G. Se puede cambiar con `-t`.
 - Caché KV: 48 · 2 · 512 · 4 B = 196,608 B por token. Con 8,192 por defecto son 1.5 GiB;
   se cambia con `--ctx N`.
 - Buffers de trabajo en una arena con `mmap` anónimo, como en el repo.
-- **`.wslconfig`:** `C:\Users\TechTailor\.wslconfig` con `[wsl2]` / `memory=40GB` /
+- **`.wslconfig`:** `C:\Users\<usuario>\.wslconfig` con `[wsl2]` / `memory=40GB` /
   `processors=12` (así se midieron M3 y M4). Cambiarlo requiere `wsl --shutdown`, que también
   detiene Docker Desktop, y confirmación de Rodrigo.
 

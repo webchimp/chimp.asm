@@ -346,7 +346,7 @@
     const terms = fold(input.value.trim()).split(/\s+/).filter(Boolean);
     list.innerHTML = "";
     selected = -1;
-    if (!terms.length) { status.textContent = t.empty; status.hidden = false; return; }
+    if (!terms.length) { status.classList.remove("sr-only"); status.textContent = t.empty; status.hidden = false; return; }
     const hits = index.filter(function (r) {
       return terms.every(function (term) { return r.key.indexOf(term) >= 0; });
     }).map(function (r) {
@@ -355,8 +355,11 @@
       terms.forEach(function (term) { score += head.indexOf(term) >= 0 ? 3 : 1; });
       return { r: r, score: score };
     }).sort(function (a, b) { return b.score - a.score; }).slice(0, 12);
-    status.hidden = hits.length > 0;
-    status.textContent = hits.length ? "" : t.none;
+    // Visible text only when there are no hits; screen readers always hear the count.
+    status.hidden = false;
+    status.classList.toggle("sr-only", hits.length > 0);
+    status.textContent = hits.length ? (lang === "es" ? hits.length + (hits.length === 1 ? " resultado" : " resultados")
+                                                     : hits.length + (hits.length === 1 ? " result" : " results")) : t.none;
     hits.forEach(function (h, n) {
       const li = document.createElement("li");
       li.id = "sr-" + n;
@@ -393,6 +396,7 @@
     input.value = "";
     list.innerHTML = "";
     input.focus();
+    status.classList.remove("sr-only");
     if (location.protocol === "file:") { status.textContent = t.offline; status.hidden = false; return; }
     status.textContent = t.loading;
     status.hidden = false;
