@@ -43,8 +43,11 @@ export class ToolError extends Error {}
  * fallan si el archivo ya no tiene ese contenido (ver contentHash en util.ts).
  * `env`: variables extra para bash (las que valen `undefined` se quitan del entorno). La política de
  * permisos la manda en sus decisiones "allow" (p. ej. el endurecimiento de git); el agente la pasa tal cual.
+ * `timeoutMs`: tope de tiempo de bash que el modelo no puede subir (se usa min(timeout_ms, timeoutMs)); la
+ * política lo manda para los comandos auto-permitidos.
  */
 export interface RunOptions {
   expectedHash?: string
   env?: Record<string, string | undefined>
+  timeoutMs?: number
 }

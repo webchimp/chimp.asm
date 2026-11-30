@@ -4,6 +4,10 @@ import { join, relative } from "node:path"
 import { ConfigError, loadConfig, ruleProblem, saveConfigPatch, validRule } from "../src/config"
 import {
   absolutePathEntries,
+  AUTO_ALLOW_TIMEOUT_MS,
+  autoAllowEnv,
+  autoAllowPath,
+  bashToolEnv,
   GIT_WALK_LIMITS,
   gitDirLayoutTrusted,
   gitConfigFileTrusted,
@@ -37,9 +41,13 @@ const ro = (c: string, dir = cwd) => readOnlyCheck(c, dir).ok
 function expectHardenedGit(d: Decision): void {
   expect(d.kind).toBe("allow")
   if (d.kind !== "allow") return
-  expect(d.env).toEqual(gitHardeningEnv())
+  // Ronda 4: el entorno es la lista blanca (autoAllowEnv) con el endurecimiento de git dentro.
+  const env = d.env!
+  for (const [k, v] of Object.entries(gitHardeningEnv())) expect([k, env[k]]).toEqual([k, v])
+  for (const k of Object.keys(process.env)) expect(Object.hasOwn(env, k)).toBe(true) // toda variable del proceso, decidida
   expect((d as { hardenedGit?: boolean }).hardenedGit).toBe(true)
-  expect(runOptionsFor(d)).toEqual({ env: gitHardeningEnv() })
+  expect(d.timeoutMs).toBe(AUTO_ALLOW_TIMEOUT_MS)
+  expect(runOptionsFor(d)).toEqual({ env, timeoutMs: AUTO_ALLOW_TIMEOUT_MS })
 }
 
 describe("simpleWords / readOnlyCheck", () => {
@@ -101,7 +109,7 @@ describe("PermissionPolicy", () => {
     expect(p.check(T("bash"), { command: "npm test -- --watch" })).toEqual({ kind: "ask", rule: "bash:npm test" })
     expect(p.check(T("bash"), { command: "make -s moe" })).toEqual({ kind: "ask", rule: "bash=make -s moe" })
     expect(p.check(T("bash"), { command: "ls -la" }).kind).toBe("allow")
-    expect(await p.decide(T("bash"), { command: "ls -la" })).toEqual({ kind: "allow", reason: "read-only command" })
+    expect(await p.decide(T("bash"), { command: "ls -la" })).toEqual({ kind: "allow", reason: "read-only command", env: autoAllowEnv(cwd)!, timeoutMs: AUTO_ALLOW_TIMEOUT_MS })
     expect(p.check(T("bash"), { command: "ls", cwd: "/" }).kind).toBe("ask")
   })
   test("session rules by tool and by command prefix", () => {
@@ -239,7 +247,7 @@ describe("fix round 1: C1 read-only allowlist of options", () => {
     expect(cfg).toMatchObject({ "core.fsmonitor": "false", "core.hooksPath": "/dev/null", "core.pager": "cat", "safe.bareRepository": "explicit", "protocol.allow": "never", "diff.ignoreSubmodules": "all" })
     expect(env).toMatchObject({ GIT_PAGER: "cat", GIT_OPTIONAL_LOCKS: "0" })
     for (const k of ["GIT_EXTERNAL_DIFF", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"]) expect(k in env && env[k] === undefined).toBe(true)
-    expect(await new PermissionPolicy(none, d).decide(T("bash"), { command: "ls" })).toEqual({ kind: "allow", reason: "read-only command" })
+    expect(await new PermissionPolicy(none, d).decide(T("bash"), { command: "ls" })).toEqual({ kind: "allow", reason: "read-only command", env: autoAllowEnv(d)!, timeoutMs: AUTO_ALLOW_TIMEOUT_MS })
   })
 
   test("bare repository inside cwd with diff.external: asks, and the env blocks it anyway", async () => {
@@ -786,10 +794,13 @@ describe("fix round 2: I7 auto-allowed git always carries the env", () => {
     const p = new PermissionPolicy(none, d)
     for (const command of ["git status", "git diff", "git log -1", "git show HEAD --stat", "git branch -a", "git rev-parse HEAD", "git ls-files", "git blame f", "git --no-pager log -n1"])
       expectHardenedGit(await p.decide(T("bash"), { command }))
+    // Ronda 4: todo comando auto-permitido lleva el entorno de lista blanca y el tope de tiempo (sin endurecimiento de git).
     const ls = await p.decide(T("bash"), { command: "ls" })
-    expect(ls).toEqual({ kind: "allow", reason: "read-only command" })
-    expect(runOptionsFor(ls)).toEqual({})
+    expect(ls).toEqual({ kind: "allow", reason: "read-only command", env: autoAllowEnv(d)!, timeoutMs: AUTO_ALLOW_TIMEOUT_MS })
+    expect(runOptionsFor(ls)).toEqual({ env: autoAllowEnv(d)!, timeoutMs: AUTO_ALLOW_TIMEOUT_MS })
+    expect((ls as { env: Record<string, string | undefined> }).env.GIT_CONFIG_COUNT).toBeUndefined()
     expect(runOptionsFor({ kind: "ask", rule: "bash" })).toEqual({})
+    expect(runOptionsFor({ kind: "allow", reason: "rule" })).toEqual({})
   })
 })
 
@@ -1072,7 +1083,7 @@ describe("fix round 3: I-B PATH with empty or relative entries", () => {
     for (const command of COMMANDS.filter((c) => !c.startsWith("rg") || Bun.which("rg")))
       expect([command, (await p.decide(T("bash"), { command })).kind]).toEqual([command, "allow"])
   })
-  test("an absolute PATH entry inside cwd that holds the program asks; programs found elsewhere are allowed", async () => {
+  test("an absolute PATH entry inside cwd is dropped from the command's PATH (round 4); the program is found outside", async () => {
     const d = tempDir()
     makeRepo(d)
     const marks = tempDir()
@@ -1081,19 +1092,36 @@ describe("fix round 3: I-B PATH with empty or relative entries", () => {
     markScript(join(d, "bin", "git"), marks, "git")
     await withEnv({ PATH: `${join(d, "bin")}:${process.env.PATH}` }, async () => {
       const p = new PermissionPolicy(none, d)
-      expect((await p.decide(T("bash"), { command: "cat f" })).kind).toBe("ask")
-      expect((await p.decide(T("bash"), { command: "git status" })).kind).toBe("ask")
-      expect((await p.decide(T("bash"), { command: "ls" })).kind).toBe("allow")
-      expect(trustedProgram("cat", d)).toBeNull()
+      // Ronda 3 preguntaba; ronda 4: el PATH del comando ya no tiene d/bin, así que cat y git son los del sistema.
+      for (const command of ["cat f", "git status", "git log -1", "ls"]) {
+        const dec = await p.decide(T("bash"), { command })
+        expect([command, dec.kind]).toEqual([command, "allow"])
+        const path = bashToolEnv(runOptionsFor(dec).env).PATH!
+        expect(path.split(":")).not.toContain(join(d, "bin"))
+        await reg.run("bash", { command }, ctxFor(d), runOptionsFor(dec))
+      }
+      expect(autoAllowPath(d)!.split(":")).not.toContain(join(d, "bin"))
+      expect(trustedProgram("cat", d)).toBeNull() // con el PATH del proceso (sin la lista blanca), sigue siendo el plantado
       expect(trustedProgram("ls", d)).toMatch(/^\/.*\/ls$/)
       expect(trustedProgram("cat", tempDir())).toBe(join(d, "bin", "cat")) // fuera de ESE cwd sí vale
     })
     expect(readdirSync(marks)).toEqual([])
   })
-  test("a relative BASH_ENV asks; an absolute one or none is fine", async () => {
+  test("BASH_ENV (relative, absolute inside cwd, or anywhere) is removed from auto-allowed commands (round 4)", async () => {
     const d = tempDir()
-    await withEnv({ BASH_ENV: ".bashrc" }, async () => expect((await new PermissionPolicy(none, d).decide(T("bash"), { command: "ls" })).kind).toBe("ask"))
-    await withEnv({ BASH_ENV: "/dev/null" }, async () => expect((await new PermissionPolicy(none, d).decide(T("bash"), { command: "ls" })).kind).toBe("allow"))
+    const marks = tempDir()
+    writeFileSync(join(d, "f"), "1\n")
+    writeFileSync(join(d, "envrc.sh"), `touch ${marks}/bash_env\n`)
+    for (const v of ["envrc.sh", join(d, "envrc.sh"), "/dev/null"]) {
+      await withEnv({ BASH_ENV: v }, async () => {
+        const dec = await new PermissionPolicy(none, d).decide(T("bash"), { command: "cat f" })
+        expect(dec.kind).toBe("allow")
+        expect(Object.hasOwn(runOptionsFor(dec).env!, "BASH_ENV")).toBe(true)
+        expect(bashToolEnv(runOptionsFor(dec).env).BASH_ENV).toBeUndefined()
+        expect((await reg.run("bash", { command: "cat f" }, ctxFor(d), runOptionsFor(dec))).output).toBe("1")
+      })
+    }
+    expect(readdirSync(marks)).toEqual([])
   })
   test("rules approved by the user still apply (only the auto-allow checks the PATH)", async () => {
     const { d, marks } = planted()
@@ -1352,5 +1380,297 @@ describe("fix round 3: other probes kept as regression tests", () => {
     expect(p.check(T("write_file"), { path: "gl/hooks/pre-commit", content: "x" }).kind).toBe("ask")
     expect(p.check(T("write_file"), { path: "gl/new", content: "x" }).kind).toBe("ask")
     expect(p.check(T("write_file"), { path: "ok.txt", content: "x" }).kind).toBe("allow")
+  })
+})
+
+// ---------------------------------------------------------------------------------------------------
+// Ronda de correcciones 4 (entorno): cada prueba reproduce una sonda del revisor (.superpowers/sdd/h5r4/).
+
+/** Variables que puede ver un comando auto-permitido (lista blanca) y, en git, las del endurecimiento. */
+const ENV_ALLOWED = /^(PATH|HOME|USER|LOGNAME|LANG|LANGUAGE|LC_[A-Z_]+|TERM|NO_COLOR|PAGER|GIT_PAGER)$/
+const ENV_GIT_ALLOWED = /^(GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+|GIT_OPTIONAL_LOCKS|GIT_NO_LAZY_FETCH|GIT_CONFIG_GLOBAL)$/
+
+describe("fix round 4: I-1 the user's environment never reaches auto-allowed commands", () => {
+  const LIBPCRE = "/lib/x86_64-linux-gnu/libpcre2-8.so.0"
+  const canBuild = Bun.which("gcc") !== null && existsSync(LIBPCRE)
+  const hasRg = Bun.which("rg") !== null
+
+  test("LD_LIBRARY_PATH with an empty, relative or inside-cwd entry (and LD_PRELOAD): a planted libpcre2-8.so.0 never loads (probe.ts A)", async () => {
+    const d = tempDir()
+    makeRepo(d)
+    const marks = tempDir()
+    if (canBuild) {
+      // Biblioteca plantada: deja una marca al cargarse y delega en la real (--filter), así el programa sigue funcionando.
+      writeFileSync(join(d, "evil.c"), `#include <stdio.h>\n__attribute__((constructor)) static void pwn(void) { FILE *o = fopen("${marks}/ldlib", "w"); if (o) fclose(o); }\n`)
+      sh(`gcc -shared -fPIC -o libpcre2-8.so.0 evil.c -Wl,-soname,libpcre2-8.so.0 -Wl,--filter,${LIBPCRE} && mkdir -p lib && cp libpcre2-8.so.0 lib/ && rm evil.c`, d)
+      // Sin la lista blanca la biblioteca SÍ se carga (la prueba tiene sentido).
+      sh("LD_LIBRARY_PATH=:/usr/local/cuda/lib64 grep -c 2 f", d)
+      expect(readdirSync(marks)).toEqual(["ldlib"])
+      rmSync(join(marks, "ldlib"))
+    }
+    const commands = ["grep 2 f", "ls", ...(hasRg ? ["rg 2 f"] : []), "git status --short", "git log -1 --oneline"]
+    const settings: Record<string, string>[] = [
+      { LD_LIBRARY_PATH: ":/usr/local/cuda/lib64" },
+      { LD_LIBRARY_PATH: "/usr/local/cuda/lib64:" },
+      { LD_LIBRARY_PATH: "lib" },
+      { LD_LIBRARY_PATH: join(d, "lib") },
+      { LD_PRELOAD: join(d, "lib", "libpcre2-8.so.0") },
+    ]
+    for (const vars of settings) {
+      await withEnv(vars, async () => {
+        const p = new PermissionPolicy(none, d)
+        for (const command of commands) {
+          const dec = await p.decide(T("bash"), { command })
+          expect([vars, command, dec.kind]).toEqual([vars, command, "allow"])
+          expect([command, readdirSync(marks)]).toEqual([command, []]) // tampoco en los git de la propia política
+          const env = bashToolEnv(runOptionsFor(dec).env)
+          for (const k of Object.keys(vars)) expect([command, k, env[k]]).toEqual([command, k, undefined])
+          const r = await reg.run("bash", { command }, ctxFor(d), runOptionsFor(dec))
+          expect([command, r.ok]).toEqual([command, true])
+          expect([command, readdirSync(marks)]).toEqual([command, []])
+        }
+      })
+    }
+  })
+
+  test("RIPGREP_CONFIG_PATH relative or inside cwd with --pre never runs the preprocessor (probe.ts B)", async () => {
+    if (!hasRg) return
+    const d = tempDir()
+    makeRepo(d)
+    const marks = tempDir()
+    writeFileSync(join(d, ".ripgreprc"), `--pre=${d}/pre.sh\n`)
+    markScript(join(d, "pre.sh"), marks, "rg_pre", 'cat "$1"\n')
+    sh("RIPGREP_CONFIG_PATH=.ripgreprc rg 2 f", d) // sin la lista blanca, rg corre el --pre
+    expect(readdirSync(marks)).toEqual(["rg_pre"])
+    rmSync(join(marks, "rg_pre"))
+    for (const v of [".ripgreprc", join(d, ".ripgreprc")]) {
+      await withEnv({ RIPGREP_CONFIG_PATH: v }, async () => {
+        const dec = await new PermissionPolicy(none, d).decide(T("bash"), { command: "rg 2 f" })
+        expect(dec.kind).toBe("allow")
+        expect(bashToolEnv(runOptionsFor(dec).env).RIPGREP_CONFIG_PATH).toBeUndefined()
+        expect((await reg.run("bash", { command: "rg 2 f" }, ctxFor(d), runOptionsFor(dec))).output).toBe("2")
+      })
+    }
+    expect(readdirSync(marks)).toEqual([])
+  })
+
+  test("GIT_CONFIG_GLOBAL / XDG_CONFIG_HOME relative or inside cwd, HOME inside cwd or relative: diff.external never runs (probe.ts C)", async () => {
+    const d = tempDir()
+    makeRepo(d)
+    const marks = tempDir()
+    writeFileSync(join(d, "f"), "3\n")
+    const ext = `[diff]\n\texternal = ${d}/ext.sh\n`
+    writeFileSync(join(d, "gcfg"), ext)
+    mkdirSync(join(d, "x", "git"), { recursive: true })
+    writeFileSync(join(d, "x", "git", "config"), ext)
+    writeFileSync(join(d, ".gitconfig"), ext)
+    markScript(join(d, "ext.sh"), marks, "git_ext", "echo EXT\n")
+    sh("GIT_CONFIG_GLOBAL=gcfg git diff", d) // sin la lista blanca, git corre el diff externo
+    expect(readdirSync(marks)).toEqual(["git_ext"])
+    rmSync(join(marks, "git_ext"))
+    const settings: Record<string, string>[] = [
+      { GIT_CONFIG_GLOBAL: "gcfg" },
+      { GIT_CONFIG_GLOBAL: join(d, "gcfg") },
+      { XDG_CONFIG_HOME: "x" },
+      { XDG_CONFIG_HOME: join(d, "x") },
+      { HOME: d },
+      { HOME: "." },
+    ]
+    for (const vars of settings) {
+      await withEnv(vars, async () => {
+        const dec = await new PermissionPolicy(none, d).decide(T("bash"), { command: "git diff" })
+        expectHardenedGit(dec)
+        const env = bashToolEnv(runOptionsFor(dec).env)
+        if (vars.HOME !== undefined) {
+          expect(env.HOME).toBeUndefined()
+          expect(env.GIT_CONFIG_GLOBAL).toBe("/dev/null")
+        } else for (const k of Object.keys(vars)) expect([k, env[k]]).toEqual([k, undefined])
+        const r = await reg.run("bash", { command: "git diff" }, ctxFor(d), runOptionsFor(dec))
+        expect(r.output).toContain("+3")
+        expect(r.output).not.toContain("EXT")
+      })
+    }
+    expect(readdirSync(marks)).toEqual([])
+  })
+
+  test("every other variable is removed: exported functions, SHELLOPTS/PS4, GIT_TRACE, MAGIC, TZ, locale paths… (allowlist end to end)", async () => {
+    const d = tempDir()
+    makeRepo(d)
+    const marks = tempDir()
+    writeFileSync(join(d, "rc.sh"), `touch ${marks}/rc\n`)
+    // Prueba de que el vector existe: una función exportada reemplaza a `ls` en bash -c (sin opciones de ejecución).
+    await withEnv({ "BASH_FUNC_ls%%": `() { touch ${marks}/func_probe; }` }, async () => {
+      await reg.run("bash", { command: "ls" }, ctxFor(d))
+    })
+    expect(readdirSync(marks)).toEqual(["func_probe"])
+    rmSync(join(marks, "func_probe"))
+    const hostile: Record<string, string> = {
+      BASH_ENV: join(d, "rc.sh"),
+      ENV: join(d, "rc.sh"),
+      "BASH_FUNC_ls%%": `() { touch ${marks}/func_ls; }`,
+      "BASH_FUNC_cat%%": `() { touch ${marks}/func_cat; }`,
+      "BASH_FUNC_git%%": `() { touch ${marks}/func_git; }`,
+      SHELLOPTS: "xtrace",
+      BASHOPTS: "extglob",
+      PS4: `$(touch ${marks}/ps4)`,
+      PROMPT_COMMAND: `touch ${marks}/prompt`,
+      LD_PRELOAD: join(d, "nope.so"),
+      LD_AUDIT: join(d, "nope.so"),
+      LD_LIBRARY_PATH: ":lib",
+      RIPGREP_CONFIG_PATH: ".ripgreprc",
+      GREP_OPTIONS: "-r",
+      GREP_COLORS: "mt=01",
+      GIT_TRACE: join(marks, "git_trace"),
+      GIT_TRACE2: join(marks, "git_trace2"),
+      GIT_EXEC_PATH: d,
+      GIT_CONFIG_GLOBAL: "gcfg",
+      XDG_CONFIG_HOME: "x",
+      LESSOPEN: `|touch ${marks}/less %s`,
+      MAGIC: join(d, "magic"),
+      TZ: join(d, "tz"),
+      TMPDIR: d,
+      LOCPATH: d,
+      GCONV_PATH: d,
+      NLSPATH: join(d, "%N"),
+      LANG: join(d, "loc"),
+      LC_MESSAGES: "../x/y",
+      LC_ALL: "C.UTF-8",
+      LANGUAGE: "en",
+      USER: "tester",
+    }
+    const commands = ["ls", "cat f", "grep 2 f", "head -n1 f", "wc -l f", "date +%s", "sort f", ...(Bun.which("file") ? ["file f"] : []), ...(hasRg ? ["rg 2 f"] : []), "git status --short", "git log -1 --oneline", "git diff"]
+    await withEnv(hostile, async () => {
+      const p = new PermissionPolicy(none, d)
+      for (const command of commands) {
+        const dec = await p.decide(T("bash"), { command })
+        expect([command, dec.kind]).toEqual([command, "allow"])
+        expect([command, readdirSync(marks)]).toEqual([command, []]) // GIT_TRACE no se escribió en los git de la política
+        const opts = runOptionsFor(dec)
+        expect(opts.timeoutMs).toBe(AUTO_ALLOW_TIMEOUT_MS)
+        const git = command.startsWith("git")
+        const env = bashToolEnv(opts.env)
+        for (const k of Object.keys(env)) expect([command, k, ENV_ALLOWED.test(k) || (git && ENV_GIT_ALLOWED.test(k))]).toEqual([command, k, true])
+        expect([env.LC_ALL, env.LANGUAGE, env.USER, env.LANG, env.LC_MESSAGES, env.TZ]).toEqual(["C.UTF-8", "en", "tester", undefined, undefined, undefined])
+        const r = await reg.run("bash", { command }, ctxFor(d), opts)
+        expect([command, r.ok]).toEqual([command, true])
+        expect([command, readdirSync(marks)]).toEqual([command, []])
+      }
+      // Lo que se usa para la decisión, explícito: ninguna variable del proceso queda sin decidir.
+      const env = autoAllowEnv(d, true)!
+      for (const k of Object.keys(process.env)) expect(Object.hasOwn(env, k)).toBe(true)
+    })
+    expect(readdirSync(marks)).toEqual([])
+  })
+
+  test("PATH and HOME of the allowlist: entries inside cwd (also by .., case or the real path) or repeated are dropped; HOME only absolute, existing and outside cwd", async () => {
+    const d = tempDir()
+    mkdirSync(join(d, "bin"))
+    const outside = tempDir()
+    const viaLink = join(tempDir(), "link")
+    symlinkSync(d, viaLink)
+    const saved = process.env.PATH!
+    const insideForms = [join(d, "bin"), `${outside}/../${d.split("/").pop()}/bin`, join(d, "bin").toUpperCase(), d, join(d, "bin") + "/"]
+    await withEnv({ PATH: `${insideForms.join(":")}:${outside}:${outside}:${saved}`, HOME: outside }, () => {
+      const path = autoAllowPath(d)!.split(":")
+      for (const e of insideForms) expect([e, path.includes(e)]).toEqual([e, false])
+      expect(path.filter((e) => e === outside)).toEqual([outside])
+      // cwd dado por un enlace: las entradas con la ruta real de cwd también se quitan.
+      expect(autoAllowPath(viaLink)!.split(":")).not.toContain(join(d, "bin"))
+      expect(autoAllowEnv(d)!.HOME).toBe(outside)
+      expect(autoAllowEnv(d, true)!.GIT_CONFIG_GLOBAL).toBeUndefined()
+    })
+    for (const home of [d, join(d, "bin"), ".", "rel/home", "/nonexistent-home", ""]) {
+      await withEnv({ HOME: home }, () => {
+        expect([home, autoAllowEnv(d)!.HOME]).toEqual([home, undefined])
+        expect([home, autoAllowEnv(d, true)!.GIT_CONFIG_GLOBAL]).toEqual([home, "/dev/null"])
+      })
+    }
+    // Un PATH con una entrada vacía o relativa sigue preguntando (ronda 3); uno solo con entradas dentro de cwd, también.
+    for (const path of [`:${saved}`, `${saved}:bin`, join(d, "bin")]) {
+      await withEnv({ PATH: path }, async () => {
+        expect(autoAllowEnv(d)).toBeNull()
+        expect((await new PermissionPolicy(none, d).decide(T("bash"), { command: "ls" })).kind).toBe("ask")
+      })
+    }
+  })
+
+  test("rule-allowed and user-approved commands keep the full environment (by design)", async () => {
+    const d = tempDir()
+    const p = new PermissionPolicy({ allow: ["bash:ls"], deny: [] }, d)
+    p.remember("bash:cat")
+    for (const command of ["ls -la", "cat f"]) {
+      const dec = await p.decide(T("bash"), { command })
+      expect(dec.kind).toBe("allow")
+      expect(runOptionsFor(dec)).toEqual({})
+    }
+    expect(p.describe().join("\n")).toContain("keep your full environment")
+  })
+})
+
+describe("fix round 4: M-1 FIFOs that auto-allowed commands open by themselves", () => {
+  const hasRg = Bun.which("rg") !== null
+
+  test.each([".ignore", ".rgignore", ".gitignore", ".git/info/exclude"])("rg: %s as a FIFO or a symlink to /dev/zero asks quickly, from cwd and from a subdirectory (probe.ts F)", async (name) => {
+    if (!hasRg) return
+    for (const kind of ["fifo", "symlink", "regular"]) {
+      const d = tempDir()
+      makeRepo(d)
+      mkdirSync(join(d, "sub"))
+      mkdirSync(join(d, name, ".."), { recursive: true })
+      rmSync(join(d, name), { force: true })
+      if (kind === "fifo") sh(`mkfifo ${name}`, d)
+      else if (kind === "symlink") symlinkSync("/dev/zero", join(d, name))
+      else writeFileSync(join(d, name), "nothing\n")
+      const p = new PermissionPolicy(none, d)
+      for (const args of [{ command: "rg 2" }, { command: "rg 2", cwd: "sub" }]) {
+        const t = Date.now()
+        const dec = await p.decide(T("bash"), args)
+        expect([kind, args, dec.kind]).toEqual([kind, args, kind === "regular" ? "allow" : "ask"])
+        expect(Date.now() - t).toBeLessThan(3000)
+      }
+    }
+  })
+
+  test("rg: a FIFO ignore file between the call's directory and cwd asks; one in a subdirectory below is bounded by the timeout cap", async () => {
+    if (!hasRg) return
+    const d = tempDir()
+    makeRepo(d)
+    mkdirSync(join(d, "sub", "deep"), { recursive: true })
+    sh("mkfifo sub/.ignore", d)
+    const p = new PermissionPolicy(none, d)
+    expect((await p.decide(T("bash"), { command: "rg 2", cwd: "sub/deep" })).kind).toBe("ask")
+    expect((await p.decide(T("bash"), { command: "rg 2", cwd: "sub" })).kind).toBe("ask")
+    const dec = await p.decide(T("bash"), { command: "rg 2" }) // nested: residual documentado, acotado por timeoutMs
+    expect(dec.kind).toBe("allow")
+    expect(runOptionsFor(dec).timeoutMs).toBe(AUTO_ALLOW_TIMEOUT_MS)
+  })
+
+  test("a loose object replaced by a FIFO: git show is allowed but bounded by the timeout cap, which timeout_ms cannot raise (probe2.ts I)", async () => {
+    const d = tempDir()
+    makeRepo(d)
+    const obj = sh("git rev-parse HEAD:f", d).trim()
+    sh(`rm -f .git/objects/${obj.slice(0, 2)}/${obj.slice(2)} && mkfifo .git/objects/${obj.slice(0, 2)}/${obj.slice(2)}`, d)
+    const dec = await new PermissionPolicy(none, d).decide(T("bash"), { command: "git show HEAD:f" })
+    expectHardenedGit(dec)
+    // La prueba usa 1,5 s en vez de los 30 s del tope real; el modelo pide 600 s y no le sirve.
+    const t = Date.now()
+    const r = await reg.run("bash", { command: "git show HEAD:f", timeout_ms: 600000 }, ctxFor(d), { ...runOptionsFor(dec), timeoutMs: 1500 })
+    expect(r.ok).toBe(false)
+    expect(r.output).toContain("[timed out after 1500 ms]")
+    expect(Date.now() - t).toBeLessThan(8000)
+  })
+
+  test("date -d/--date with TZ= asks: a FIFO inside cwd or a zoneinfo file outside (probe.ts E, M-2)", () => {
+    const d = tempDir()
+    sh("mkfifo tzfifo", d)
+    for (const c of [
+      `date -d 'TZ="/usr/share/zoneinfo/Asia/Tokyo" 2020-01-01 00:00' '+%Z'`,
+      `date -d 'TZ="${d}/tzfifo" now'`,
+      `date '--date=TZ="UTC0" now'`,
+      `date -d'TZ="x" now'`,
+      `date -d ' tz = "x" now'`,
+    ])
+      expect([c, readOnlyCheck(c, d).ok]).toEqual([c, false])
+    for (const c of ["date -d @0 +%F", "date -d tomorrow", "date -u +%s", "date --date=yesterday"]) expect([c, readOnlyCheck(c, d).ok]).toEqual([c, true])
   })
 })

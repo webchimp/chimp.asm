@@ -126,7 +126,8 @@ export const bash: Tool = {
       throw new ToolError(`directory not found: ${cwd}`)
     }
     if (!cst.isDirectory()) throw new ToolError(`${cwd} is not a directory`)
-    const timeout = Math.min(MAX_TIMEOUT, Math.max(1000, int(a, "timeout_ms", ctx.bashTimeoutMs)))
+    // opts.timeoutMs (la política, para comandos auto-permitidos) es un tope que timeout_ms no puede subir.
+    const timeout = Math.min(MAX_TIMEOUT, Math.max(1000, int(a, "timeout_ms", ctx.bashTimeoutMs)), opts?.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : MAX_TIMEOUT)
     // Entorno: el del proceso, lo fijo de abajo y luego opts.env (una clave en undefined se quita).
     const env: Record<string, string | undefined> = { ...process.env, TERM: "dumb", NO_COLOR: "1", PAGER: "cat", GIT_PAGER: "cat", ...opts?.env }
     for (const k of Object.keys(env)) if (env[k] === undefined) delete env[k]

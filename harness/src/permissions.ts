@@ -27,27 +27,42 @@
 // Programa ejecutado: un comando auto-permitido solo se acepta si el PATH que usará la herramienta bash tiene
 // solo entradas absolutas (una vacía o relativa es el directorio de la llamada: un `cat` plantado en el
 // repositorio se ejecutaría) y si `setsid`, `bash` y el programa se encuentran fuera del directorio de trabajo.
+//
+// Entorno (ronda 4): TODO comando auto-permitido corre con un entorno de LISTA BLANCA (autoAllowEnv): PATH
+// rehecho con las entradas absolutas fuera de cwd, HOME solo si es absoluto y fuera de cwd, USER, LOGNAME,
+// LANG/LANGUAGE/LC_* sin `/`, TERM/NO_COLOR/PAGER/GIT_PAGER fijos y, en git, el endurecimiento. Toda otra
+// variable del proceso va en Decision.env como `undefined` (la herramienta bash la quita): LD_*, BASH_ENV,
+// BASH_FUNC_*, RIPGREP_CONFIG_PATH, GIT_*, XDG_*, TZ, MAGIC… Además, un tope de tiempo corto (timeoutMs).
+// Los comandos permitidos por una regla o aprobados por el usuario conservan su entorno completo (a propósito).
 import { accessSync, constants, lstatSync, realpathSync, statSync, type Dirent, type Stats } from "node:fs"
 import { readdir } from "node:fs/promises"
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { configPath } from "./config"
 import type { Args, Tool } from "./tools/types"
 import { isInside, resolvePath, targetIdentity } from "./tools/util"
 
 export type GitEnv = Record<string, string | undefined>
 
-/** Permiso concedido. `env`: variables para la herramienta bash (RunOptions.env); el agente debe pasarlas tal cual. */
-export type AllowDecision = { kind: "allow"; reason: string; env?: GitEnv }
-/** Git de solo lectura auto-permitido: SIEMPRE trae el entorno de endurecimiento (gitHardeningEnv()). */
-export type GitAllowDecision = { kind: "allow"; reason: "read-only git command"; env: GitEnv; hardenedGit: true }
+/**
+ * Permiso concedido. `env`: variables para la herramienta bash (RunOptions.env); `timeoutMs`: tope de tiempo
+ * (RunOptions.timeoutMs). El agente debe pasar las dos tal cual (runOptionsFor(d)). Un comando auto-permitido
+ * las trae siempre; uno permitido por una regla no trae ninguna (entorno completo del usuario).
+ */
+export type AllowDecision = { kind: "allow"; reason: string; env?: GitEnv; timeoutMs?: number }
+/** Git de solo lectura auto-permitido: SIEMPRE trae el entorno de lista blanca con el endurecimiento (gitHardeningEnv()). */
+export type GitAllowDecision = { kind: "allow"; reason: "read-only git command"; env: GitEnv; timeoutMs: number; hardenedGit: true }
 
 export type Decision = AllowDecision | GitAllowDecision | { kind: "deny"; reason: string } | { kind: "ask"; rule: string }
 
 export type PermissionAnswer = "once" | "session" | "deny"
 
-/** Opciones de ejecución que corresponden a una decisión: hoy, el entorno de git. Usar en el agente. */
-export function runOptionsFor(d: Decision): { env?: GitEnv } {
-  return d.kind === "allow" && d.env ? { env: d.env } : {}
+/** Tope de tiempo de un comando auto-permitido (un FIFO o un archivo enorme que el programa abre solo lo cuelga a lo más esto). */
+export const AUTO_ALLOW_TIMEOUT_MS = 30_000
+
+/** Opciones de ejecución que corresponden a una decisión: el entorno y el tope de tiempo. Usar en el agente. */
+export function runOptionsFor(d: Decision): { env?: GitEnv; timeoutMs?: number } {
+  if (d.kind !== "allow") return {}
+  return { ...(d.env ? { env: d.env } : {}), ...(d.timeoutMs !== undefined ? { timeoutMs: d.timeoutMs } : {}) }
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -531,15 +546,22 @@ const MAX_GIT_FILE = 1 << 20
 /** Tope de cada git que corre la política para verificar un repositorio. */
 export const GIT_PROBE_TIMEOUT_MS = 2000
 
-/** El entorno del proceso con `extra` encima (undefined quita la variable), como lo arma la herramienta bash. */
-function mergedEnv(extra: GitEnv, dropGit = false): Record<string, string> {
-  const env: Record<string, string> = {}
-  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !(dropGit && k.startsWith("GIT_"))) env[k] = v
-  for (const [k, v] of Object.entries(extra)) {
-    if (v === undefined) delete env[k]
-    else env[k] = v
-  }
-  return env
+/** PATH fijo de los git que corre la propia política (el binario va por ruta absoluta; git no busca nada más ahí). */
+const PROBE_PATH = "/usr/local/bin:/usr/bin:/bin"
+
+/** Solo las variables con valor (para Bun.spawn). */
+function definedOnly(env: GitEnv): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(env)) if (v !== undefined) out[k] = v
+  return out
+}
+
+/**
+ * Entorno MÍNIMO y fijo de `git config --file` cuando lo corre la política: nada del entorno del usuario (ni LD_*,
+ * ni BASH_ENV, ni GIT_*, ni HOME), sin configuración de sistema ni global, con el endurecimiento.
+ */
+function probeEnv(): Record<string, string> {
+  return definedOnly({ PATH: PROBE_PATH, LANG: "C", ...gitHardeningEnv(), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" })
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -563,6 +585,85 @@ export function absolutePathEntries(extra?: GitEnv): string[] | null {
   if (!path) return null
   const entries = path.split(":")
   return entries.every((e) => e.startsWith("/")) ? entries : null
+}
+
+/** ¿`p` es absoluta y ni su texto ni su ruta real quedan dentro de `cwd`? */
+function outsideCwd(p: string, cwd: string): boolean {
+  if (!p.startsWith("/")) return false
+  const lexCwd = cwd.replace(/\/+$/, "")
+  if (p === lexCwd || p.startsWith(lexCwd + "/")) return false
+  return !isInside(p, cwd)
+}
+
+/**
+ * ¿La entrada de PATH `p` queda, por su TEXTO, fuera de `roots`? Sin `..`, y comparando sin distinguir mayúsculas
+ * (drvfs en /mnt/x no las distingue; en otro sistema solo puede quitar de más). Sin llamadas al sistema: con el
+ * PATH de WSL (más de 100 entradas en /mnt/c) un stat por entrada costaba ~1,5 s por decisión.
+ */
+function pathEntryOutside(p: string, roots: string[]): boolean {
+  if (!p.startsWith("/") || p.split("/").includes("..")) return false
+  const a = resolve(p).toLowerCase()
+  return roots.every((r) => {
+    const c = resolve(r).toLowerCase().replace(/\/+$/, "")
+    return !(a === c || a.startsWith(c + "/"))
+  })
+}
+
+/**
+ * PATH de un comando auto-permitido: las entradas del PATH (todas absolutas; si no, null) que por su texto quedan
+ * fuera de cwd (y de su ruta real), sin repetir. Las de dentro (node_modules/.bin, ./bin…) se quitan: ahí el
+ * repositorio puede plantar el programa. Que el programa que bash encontrará con este PATH no sea, por un enlace,
+ * un archivo de dentro de cwd lo revisa trustedProgram (ruta real). null si no queda ninguna.
+ */
+export function autoAllowPath(cwd: string, extra?: GitEnv): string | null {
+  const entries = absolutePathEntries(extra)
+  if (!entries) return null
+  let real = cwd
+  try {
+    real = realpathSync(cwd)
+  } catch {
+    // cwd no existe: solo el texto
+  }
+  const kept = [...new Set(entries.filter((e) => pathEntryOutside(e, [cwd, real])))]
+  return kept.length ? kept.join(":") : null
+}
+
+/** Variables del usuario que se conservan en un comando auto-permitido, si su valor no tiene `/` ni caracteres de control. */
+const ENV_KEEP = /^(USER|LOGNAME|LANG|LANGUAGE|LC_[A-Z_]+)$/
+const ENV_SAFE_VALUE = /^[^/\x00-\x1f\x7f]*$/
+/** Lo que la herramienta bash fija de todos modos (se repite para que la lista blanca sea completa). */
+const BASH_TOOL_FIXED: GitEnv = { TERM: "dumb", NO_COLOR: "1", PAGER: "cat", GIT_PAGER: "cat" }
+
+/**
+ * Entorno de LISTA BLANCA de un comando auto-permitido (Decision.env), o null si el PATH no sirve (falta, está
+ * vacío o tiene una entrada vacía/relativa: se pregunta). Toda variable del proceso que no esté en la lista va
+ * como `undefined` (la herramienta bash la quita): LD_LIBRARY_PATH/LD_PRELOAD (una biblioteca plantada en el
+ * repositorio), BASH_ENV/ENV/BASH_FUNC_* (código de bash), RIPGREP_CONFIG_PATH (--pre), GIT_CONFIG_GLOBAL,
+ * XDG_CONFIG_HOME (diff.external), GIT_TRACE (escribe archivos), TZ, MAGIC, LOCPATH, GCONV_PATH, TMPDIR…
+ * Se conservan: PATH (autoAllowPath), HOME (solo absoluto, existente y fuera de cwd; si no, se quita y git
+ * usa GIT_CONFIG_GLOBAL=/dev/null), USER, LOGNAME, LANG, LANGUAGE y LC_* (sin `/`: un nombre de locale con `/`
+ * es una ruta), TERM/NO_COLOR/PAGER/GIT_PAGER como los fija bash.ts y, si `git`, gitHardeningEnv().
+ */
+export function autoAllowEnv(cwd: string, git = false): GitEnv | null {
+  const path = autoAllowPath(cwd)
+  if (path === null) return null
+  const env: GitEnv = {}
+  for (const k of Object.keys(process.env)) env[k] = undefined
+  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && ENV_KEEP.test(k) && ENV_SAFE_VALUE.test(v)) env[k] = v
+  env.PATH = path
+  const home = process.env.HOME
+  if (home && outsideCwd(home, cwd) && isDir(home)) env.HOME = home
+  Object.assign(env, BASH_TOOL_FIXED)
+  if (git) {
+    Object.assign(env, gitHardeningEnv())
+    if (env.HOME === undefined) env.GIT_CONFIG_GLOBAL = "/dev/null"
+  }
+  return env
+}
+
+/** El entorno que verá el comando: el del proceso, lo fijo de bash.ts y `extra` encima (undefined quita), como en bash.ts. */
+export function bashToolEnv(extra?: GitEnv): Record<string, string | undefined> {
+  return definedOnly({ ...process.env, ...BASH_TOOL_FIXED, ...extra })
 }
 
 /** Como bash: el primer archivo regular ejecutable `<entrada>/<prog>` del PATH, o null. */
@@ -651,8 +752,7 @@ export async function gitConfigFileTrusted(file: string, git?: string): Promise<
   const entries = git ? null : absolutePathEntries()
   const bin = git ?? (entries ? lookPath("git", entries) : null)
   if (!bin) return false
-  const env = mergedEnv({ ...gitHardeningEnv(), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" }, true)
-  const out = await runGit(bin, ["config", "--file", file, "--no-includes", "--list", "-z"], "/", env)
+  const out = await runGit(bin, ["config", "--file", file, "--no-includes", "--list", "-z"], "/", probeEnv())
   if (out === null) return false
   const keys = out.split("\0").filter((e) => e !== "").map((e) => e.split("\n", 1)[0]!)
   return gitConfigKeysTrusted(keys)
@@ -789,7 +889,7 @@ export async function gitDirLayoutTrusted(gitdir: string): Promise<boolean> {
  *   y .mailmap del toplevel faltan o son archivos regulares;
  * - el `git` que se ejecutará (PATH) es confiable y está fuera de cwd (trustedProgram);
  * - .git/config y .git/config.worktree, leídos por git, solo tienen claves de la lista;
- * - `git rev-parse` (con el entorno de endurecimiento) confirma: no bare, no dentro de la carpeta de git,
+ * - `git rev-parse` (con el mismo entorno de lista blanca que tendrá el comando, autoAllowEnv) confirma: no bare, no dentro de la carpeta de git,
  *   toplevel y carpeta de git iguales a los encontrados.
  * Cualquier error o tope de tiempo → false (se pregunta).
  */
@@ -815,13 +915,15 @@ export async function gitRepoTrusted(dir: string, cwd: string): Promise<boolean>
     const st = lst(join(c, name))
     if (st && !st.isFile()) return false
   }
-  const git = trustedProgram("git", c, gitHardeningEnv())
-  if (!git) return false
+  // El git (y su entorno) que usará el comando: lista blanca, nunca LD_*, BASH_ENV ni GIT_* del usuario.
+  const env = autoAllowEnv(c, true)
+  const git = env && trustedProgram("git", c, env)
+  if (!env || !git) return false
   // El recorrido de .git y la lectura de la configuración por git, en paralelo.
   const configs = ["config", "config.worktree"].map((n) => join(gitdir, n)).filter((f) => lst(f))
   const checks = await Promise.all([gitDirLayoutTrusted(gitdir), ...configs.map((f) => gitConfigFileTrusted(f, git))])
   if (!checks.every(Boolean)) return false
-  const out = await runGit(git, ["rev-parse", "--is-bare-repository", "--is-inside-git-dir", "--show-toplevel", "--absolute-git-dir"], d, mergedEnv(gitHardeningEnv()))
+  const out = await runGit(git, ["rev-parse", "--is-bare-repository", "--is-inside-git-dir", "--show-toplevel", "--absolute-git-dir"], d, definedOnly(env))
   if (out === null) return false
   const lines = out.split("\n")
   if (lines.length < 4 || lines[0] !== "false" || lines[1] !== "false") return false
@@ -878,6 +980,8 @@ export function readOnlyCheck(command: string, cwd: string, dir: string = cwd): 
     case "text":
       return ok(true)
     case "date":
+      // M-2: `-d 'TZ="/ruta" …'` hace que date abra ese archivo (fuera de cwd, o un FIFO que lo cuelga): se pregunta.
+      if (p.opts.some((o) => (o.name === "-d" || o.name === "--date") && /TZ\s*=/i.test(o.value ?? ""))) return ok(false)
       return ok(ops.every((o) => o.startsWith("+")))
     case "one-path":
       return ok(ops.length <= 1 && ops.every(inside))
@@ -901,9 +1005,55 @@ export function readOnlyCheck(command: string, cwd: string, dir: string = cwd): 
  * en un PATH de solo entradas absolutas y, si es git, en un repositorio confiable?
  */
 export async function isReadOnlyCommand(command: string, cwd: string, dir: string = cwd): Promise<boolean> {
+  const a = autoAllowSync(command, cwd, dir)
+  return a !== null && (!a.git || (await gitRepoTrusted(dir, cwd)))
+}
+
+/** Archivos de ignorar que rg abre por su cuenta en cada carpeta: deben faltar o ser archivos regulares. */
+const RG_IGNORE_FILES = [".ignore", ".rgignore", ".gitignore", join(".git", "info", "exclude")]
+
+/**
+ * M-1: rg abre .ignore/.rgignore/.gitignore (y .git/info/exclude) de la carpeta donde corre y de sus padres. De
+ * `dir` hasta cwd, cada uno debe faltar o ser un archivo regular (un FIFO lo cuelga; un enlace a /dev/zero lo
+ * hace leer sin fin). Los de subcarpetas no se revisan: el tope de tiempo (AUTO_ALLOW_TIMEOUT_MS) los acota.
+ */
+function rgIgnoreFilesRegular(dir: string, cwd: string): boolean {
+  let x: string
+  let c: string
+  try {
+    x = realpathSync(dir)
+    c = realpathSync(cwd)
+  } catch {
+    return false
+  }
+  if (!within(x, c)) return false
+  for (;;) {
+    for (const n of RG_IGNORE_FILES) {
+      const st = lst(join(x, n))
+      if (st && !st.isFile()) return false
+    }
+    if (x === c) return true
+    const up = dirname(x)
+    if (up === x) return false
+    x = up
+  }
+}
+
+/**
+ * Parte síncrona del auto-permiso de un comando de bash: comando de la lista (readOnlyCheck), entorno de lista
+ * blanca (autoAllowEnv; null si el PATH no sirve), setsid/bash/programa encontrados con ESE PATH fuera de cwd y,
+ * para rg, archivos de ignorar regulares. Devuelve el entorno que debe llevar la decisión, o null (preguntar).
+ * Para git falta además gitRepoTrusted.
+ */
+function autoAllowSync(command: string, cwd: string, dir: string): { git: boolean; env: GitEnv } | null {
   const r = readOnlyCheck(command, cwd, dir)
-  if (!r.ok || !launchTrusted(parseCommand(command)!.words[0]!, cwd, r.git ? gitHardeningEnv() : undefined)) return false
-  return !r.git || (await gitRepoTrusted(dir, cwd))
+  if (!r.ok) return null
+  const env = autoAllowEnv(cwd, r.git)
+  if (!env) return null
+  const prog = parseCommand(command)!.words[0]!
+  if (!launchTrusted(prog, cwd, env)) return null
+  if (prog === "rg" && !rgIgnoreFilesRegular(dir, cwd)) return null
+  return { git: r.git, env }
 }
 
 function isDir(p: string): boolean {
@@ -1160,7 +1310,7 @@ export interface PolicyOptions {
 }
 
 /** Resultado intermedio: un git de solo lectura que falta verificar (gitRepoTrusted). */
-type Pending = { kind: "git"; dir: string; rule: string }
+type Pending = { kind: "git"; dir: string; rule: string; env: GitEnv }
 
 export class PermissionPolicy {
   readonly sessionRules = new Set<string>()
@@ -1212,10 +1362,14 @@ export class PermissionPolicy {
       // Las reglas de prefijo o exactas valen solo si la llamada corre dentro del directorio de trabajo.
       if (inCwd) for (const [r, src] of rules) if (matchesBashRule(r, args)) return { kind: "allow", reason: `rule "${r}" (${src})` }
       if (inCwd && !hasDotDot(String(args.cwd ?? ""))) {
-        const ro = readOnlyCheck(cmd, this.cwd, paths[0] ?? this.cwd)
-        // I-B: solo si bash encontraría el programa (y setsid y bash) fuera de cwd, con un PATH de entradas absolutas.
-        if (ro.ok && launchTrusted(parseCommand(cmd)!.words[0]!, this.cwd, ro.git ? gitHardeningEnv() : undefined))
-          return ro.git ? { kind: "git", dir: paths[0] ?? this.cwd, rule: ruleFor(tool, args) } : { kind: "allow", reason: "read-only command" }
+        const dir = paths[0] ?? this.cwd
+        // I-B/ronda 4: solo con el entorno de lista blanca y si bash encontraría el programa (y setsid y bash) con
+        // ESE PATH fuera de cwd. La decisión lleva el entorno y el tope de tiempo.
+        const auto = autoAllowSync(cmd, this.cwd, dir)
+        if (auto)
+          return auto.git
+            ? { kind: "git", dir, rule: ruleFor(tool, args), env: auto.env }
+            : { kind: "allow", reason: "read-only command", env: auto.env, timeoutMs: AUTO_ALLOW_TIMEOUT_MS }
       }
       return { kind: "ask", rule: ruleFor(tool, args) }
     }
@@ -1244,13 +1398,14 @@ export class PermissionPolicy {
 
   /**
    * La decisión completa (usar esta en el agente). Asíncrona porque un git de solo lectura se verifica
-   * corriendo git (configuración local y forma del repositorio, con tope de 2 s por proceso). Un git
-   * auto-permitido devuelve GitAllowDecision con `env`: pasarlo a la herramienta (runOptionsFor(d)).
+   * corriendo git (configuración local y forma del repositorio, con tope de 2 s por proceso). Todo comando
+   * auto-permitido trae `env` (lista blanca) y `timeoutMs`; un git, además, `hardenedGit`. El agente los pasa a la
+   * herramienta con runOptionsFor(d), justo antes de cada ejecución (M5).
    */
   async decide(tool: Tool, args: Args): Promise<Decision> {
     const r = this.evaluate(tool, args)
     if (r.kind !== "git") return r
-    if (await gitRepoTrusted(r.dir, this.cwd)) return { kind: "allow", reason: "read-only git command", env: gitHardeningEnv(), hardenedGit: true }
+    if (await gitRepoTrusted(r.dir, this.cwd)) return { kind: "allow", reason: "read-only git command", env: r.env, timeoutMs: AUTO_ALLOW_TIMEOUT_MS, hardenedGit: true }
     return { kind: "ask", rule: r.rule }
   }
 
@@ -1272,7 +1427,8 @@ export class PermissionPolicy {
       `config allow: ${this.cfg.allow.join(", ") || "(none)"}`,
       `config deny: ${this.cfg.deny.join(", ") || "(none)"}`,
       `session: ${[...this.sessionRules].join(", ") || "(none)"}`,
-      `always allowed: reads inside ${this.cwd}; read-only commands (${Object.keys(READ_ONLY).join(", ")}, find) with listed options only, when PATH has only absolute entries and the program is found outside the working directory`,
+      `always allowed: reads inside ${this.cwd}; read-only commands (${Object.keys(READ_ONLY).join(", ")}, find) with listed options only, when PATH has only absolute entries and the program is found outside the working directory; they run with a minimal environment (PATH outside the working directory, HOME, USER, LOGNAME, locale; no LD_*, BASH_ENV, GIT_*, XDG_*, RIPGREP_CONFIG_PATH…) and a ${AUTO_ALLOW_TIMEOUT_MS / 1000} s timeout`,
+      "commands allowed by a rule or approved by you keep your full environment",
       `read-only git (${Object.keys(GIT_READ_ONLY).join("/")}) only when the repository's top level is the working directory itself (not a parent), with a plain .git directory (no symlinks, FIFOs or devices inside, no worktree/submodules/alternates) and a trusted local config; otherwise it asks`,
       "always asked: writes inside .git directories, to hard-linked files and to the chimp configuration",
     ]

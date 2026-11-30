@@ -526,3 +526,20 @@ describe("fix round 5: launchers are pinned (setsid/bash are not resolved throug
     expect(r.output).toContain("bar")
   })
 })
+
+describe("permissions round 4: RunOptions.timeoutMs caps the model's timeout_ms", () => {
+  test("the effective timeout is min(timeout_ms, opts.timeoutMs): the model cannot raise it", async () => {
+    expect(Bun.spawnSync(["mkfifo", join(dir, "fifo")]).exitCode).toBe(0)
+    const t = Date.now()
+    const r = await reg.run("bash", { command: "cat fifo", timeout_ms: 600000 }, ctx, { timeoutMs: 1200 })
+    expect(r.ok).toBe(false)
+    expect(r.output).toContain("[timed out after 1200 ms]")
+    expect(Date.now() - t).toBeLessThan(6000)
+    // Un timeout_ms menor sigue mandando.
+    const r2 = await reg.run("bash", { command: "cat fifo", timeout_ms: 1000 }, ctx, { timeoutMs: 30000 })
+    expect(r2.output).toContain("[timed out after 1000 ms]")
+    // Sin tope (o con uno no positivo), como antes.
+    const r3 = await reg.run("bash", { command: "echo ok" }, ctx, { timeoutMs: 0 })
+    expect(r3.output).toBe("ok")
+  })
+})
