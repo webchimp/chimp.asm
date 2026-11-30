@@ -1,5 +1,5 @@
 // Sesiones guardadas en ~/.local/share/chimp/sessions/<id>.json (spec §4.6) para /sessions y /resume.
-import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs"
+import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync, type Stats } from "node:fs"
 import { join } from "node:path"
 import { stripEnvNote } from "./agent/prompt"
 import type { Msg } from "./agent/template"
@@ -31,6 +31,21 @@ export interface Session {
 /** Respaldo único del archivo v1 original, junto a la sesión ya migrada (list() lo salta). */
 export const V1_BACKUP_SUFFIX = ".v1.json"
 const LEVELS: readonly string[] = ["local", "no-train", "any"]
+
+/** Temporales de save() y del respaldo del v1 (`.<id>.<pid>.<azar>.tmp`, `.<id>.v1.json.<pid>.<azar>.tmp`). */
+const ORPHAN_TMP = /^\.[A-Za-z0-9_-]{1,100}(?:\.v1\.json)?\.\d+\.[a-z0-9]{0,8}\.tmp$/
+/** Un temporal más viejo que esto quedó de un corte (ninguna escritura tarda tanto): list() y save() lo borran. */
+export const ORPHAN_TMP_AGE_MS = 60 * 60 * 1000
+
+/** lstat sin seguir enlaces; null si no existe. Otros errores (permisos…) se propagan. */
+function lstatOrNull(path: string): Stats | null {
+  try {
+    return lstatSync(path)
+  } catch (e) {
+    if ((e as { code?: unknown }).code === "ENOENT") return null
+    throw e
+  }
+}
 
 export interface SessionInfo {
   id: string
@@ -170,11 +185,36 @@ export class SessionStore {
     }
   }
 
+  /** Borra `f` (nombre dentro de la carpeta) si es un temporal huérfano: archivo regular con la forma de los de save()
+   * y más viejo que ORPHAN_TMP_AGE_MS. Los errores se ignoran (otro proceso pudo borrarlo ya). */
+  private sweepOrphan(f: string, now: number) {
+    if (!ORPHAN_TMP.test(f)) return
+    const p = join(this.dir, f)
+    try {
+      const st = lstatSync(p)
+      if (st.isFile() && now - st.mtimeMs > ORPHAN_TMP_AGE_MS) unlinkSync(p)
+    } catch {
+      // ya no existe o no se puede: se sigue
+    }
+  }
+
+  private sweepOrphans() {
+    let names: string[]
+    try {
+      names = readdirSync(this.dir)
+    } catch {
+      return
+    }
+    const now = Date.now()
+    for (const f of names) this.sweepOrphan(f, now)
+  }
+
   /** Escritura atómica: temporal en la misma carpeta (0600) + fsync + rename; la carpeta es 0700. */
   save(s: Session): void {
     if (!isSafeSessionId(s.id)) throw new Error(`unsafe session id "${s.id}"`)
     mkdirSync(this.dir, { recursive: true, mode: 0o700 })
     this.tightenDir()
+    this.sweepOrphans()
     const path = join(this.dir, `${s.id}.json`)
     const tmp = join(this.dir, `.${s.id}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`)
     // Orden de llaves FIJO: metadatos ligeros primero y "messages" al final (ver readHeader).
@@ -222,9 +262,11 @@ export class SessionStore {
    * Si el archivo en disco es v1 y todavía no hay respaldo, lo copia byte por byte a `backup` de forma atómica: temporal
    * 0600 en la misma carpeta + fsync + link (nunca pisa un respaldo existente). Un respaldo a medias nunca queda con el
    * nombre final, así que un corte a mitad de la copia no deja que el siguiente save() pise el v1 sin respaldo.
+   * Solo un archivo regular cuenta como respaldo (lstat: un enlace simbólico, roto o no, o una carpeta con ese nombre
+   * no): si el nombre está ocupado por otra cosa, lanza y el v1 no se convierte.
    */
   private backupV1(path: string, backup: string) {
-    if (!existsSync(path) || existsSync(backup)) return
+    if (!existsSync(path)) return
     let head = ""
     try {
       const fd = openSync(path, "r")
@@ -249,6 +291,8 @@ export class SessionStore {
         return
       }
     }
+    // es v1: hace falta un respaldo válido antes de convertirlo
+    if (this.haveBackup(backup)) return
     const data = readFileSync(path)
     const tmp = join(this.dir, `.${backup.slice(this.dir.length + 1)}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`)
     const fd = openSync(tmp, "wx", 0o600)
@@ -264,10 +308,13 @@ export class SessionStore {
       try {
         linkSync(tmp, backup)
       } catch (e) {
-        const code = (e as { code?: unknown }).code
-        if (code === "EEXIST") return
+        // otro proceso lo creó entre tanto: sirve solo si es un archivo regular
+        if ((e as { code?: unknown }).code === "EEXIST") {
+          if (this.haveBackup(backup)) return
+          throw e
+        }
         // sistema de archivos sin enlaces duros: rename (ya se comprobó que no hay respaldo)
-        if (existsSync(backup)) return
+        if (this.haveBackup(backup)) return
         renameSync(tmp, backup)
       }
     } finally {
@@ -277,6 +324,14 @@ export class SessionStore {
         // ya se renombró
       }
     }
+  }
+
+  /** true si `backup` ya es un respaldo (archivo regular); false si no existe; lanza si el nombre lo ocupa otra cosa. */
+  private haveBackup(backup: string): boolean {
+    const st = lstatOrNull(backup)
+    if (!st) return false
+    if (st.isFile()) return true
+    throw new Error(`${backup} exists but is not a regular file, so the version 1 session cannot be backed up; move it away and save again`)
   }
 
   load(id: string): Session {
@@ -296,14 +351,16 @@ export class SessionStore {
   /**
    * Las sesiones de la más reciente a la más vieja (opcionalmente solo las de un directorio). Los archivos dañados se
    * saltan con aviso. Los archivos nuevos se listan leyendo solo su encabezado; los viejos (sin "turns") se parsean enteros
-   * si caben bajo el tope; los que lo superan se saltan con aviso sin leerse.
+   * si caben bajo el tope; los que lo superan se saltan con aviso sin leerse. De paso borra los temporales huérfanos.
    */
   list(cwd?: string): SessionInfo[] {
     this.warnings = []
     if (!existsSync(this.dir)) return []
     this.tightenDir()
     const out: SessionInfo[] = []
+    const now = Date.now()
     for (const f of readdirSync(this.dir)) {
+      this.sweepOrphan(f, now)
       if (!f.endsWith(".json") || f.startsWith(".")) continue
       if (f.endsWith(V1_BACKUP_SUFFIX)) continue
       const id = f.slice(0, -5)
