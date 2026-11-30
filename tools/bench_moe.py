@@ -12,6 +12,20 @@ import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(REPO, "build", "asm-moe")
+PP_SEED = 0x9E3779B97F4A7C15
+
+
+def pp_ids(vocab, n):
+    """The ids of `asm-moe --bench-pp` (xorshift64* 12/25/27, multiplier 0x2545F4914F6CDD1D,
+    id = ((r >> 32) * vocab) >> 32): uniform in [0, vocab), like llama-bench's random prompt."""
+    x, out, m = PP_SEED, [], (1 << 64) - 1
+    for _ in range(n):
+        x ^= x >> 12
+        x ^= (x << 25) & m
+        x ^= x >> 27
+        r = (x * 0x2545F4914F6CDD1D) & m
+        out.append(((r >> 32) * vocab) >> 32)
+    return out
 
 
 def tok_s(model, threads, n):

@@ -99,7 +99,9 @@
 %define CTX3_EMB_ROW_BYTES  (CTX_SIZE + 72)     ; bytes per token_embd row
 %define CTX3_OUT_ROW_BYTES  (CTX_SIZE + 80)     ; bytes per output row
 %define CTX3_OUT_DESC       (CTX_SIZE + 88)     ; 16 B, TD_* layout: output as a table entry
-%define CTX3_SIZE           (CTX_SIZE + 256)
+%define CTX3_PROF           (CTX_SIZE + 232)    ; u64 1 = --profile (moe/prof.asm)
+%define CTX3_BATCH          (CTX_SIZE + 240)    ; u64 tokens per prefill block (1 = token by token)
+%define CTX3_SIZE           (CTX_SIZE + 512)
 
 ; --- model3_init error codes and process exit codes ---
 %define ERR_OPEN            -3
@@ -178,3 +180,20 @@
 ; --- --dump file (format in tools/moe_dump.py) ---
 %define DUMP_MAGIC          0x44454F4D  ; "MOED"
 %define DUMP_VERSION        1
+
+; --- --profile stages (moe/prof.asm) ---
+%define PROF_EMB            0
+%define PROF_ROW            1           ; per-token work: norms, Q8_K, RoPE, stores, SiLU, sums
+%define PROF_QKV            2
+%define PROF_ATTN           3
+%define PROF_WO             4
+%define PROF_ROUTER         5
+%define PROF_GU             6
+%define PROF_DOWN           7
+%define PROF_OUT            8
+%define PROF_IDLE           9
+%define PROF_N              10
+
+; --- --bench-pp ids: xorshift64* (12, 25, 27) from a fixed seed ---
+%define PP_SEED             0x9E3779B97F4A7C15
+%define PP_MULT             0x2545F4914F6CDD1D

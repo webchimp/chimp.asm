@@ -229,3 +229,19 @@ def test_bench_ignores_eos(fwd, run6, tmp_path):
               if r["logits"] is not None]
     assert len(greedy) == 9 and greedy[:len(toks)] == toks
     assert q.stdout == b"".join(table[t] for t in greedy) + b"\n"   # 9 tokens, EOS included
+
+
+import hashlib
+
+# sha256 of the -t 1 dump of run6 (-p "hello hell" --raw -n 6 --ctx 64) for each synthetic model, measured
+# at 5f05778, before sub-project 3. The batched prefill must keep every bit (prefill spec, section 2): this
+# value never changes in that sub-project. If it does, the equivalence is broken.
+GOLDEN_DUMP_SHA256 = {"square": "0737c0b4724103b611b8143e2a3f752c9c34c5241e1f498b450830a223e6d429",
+                      "wide": "c249e2775fa852e761e4c78926120bdc1dbd56064fdca2ae90b09f9ac0132810"}
+
+
+def test_dump_golden(fwd, run6, request):
+    name = request.node.callspec.params["fwd"]
+    p, d, raw = run6
+    got = hashlib.sha256(raw).hexdigest()
+    assert GOLDEN_DUMP_SHA256.get(name) == got, f"{name}: {got}"

@@ -26,6 +26,7 @@ MOE_CORE_OBJS := \
 	$(MOE_BUILD)/attn.o \
 	$(MOE_BUILD)/jobs.o \
 	$(MOE_BUILD)/pool.o \
+	$(MOE_BUILD)/prof.o \
 	$(MOE_BUILD)/model.o \
 	$(MOE_BUILD)/sample.o \
 	$(MOE_BUILD)/pretok.o

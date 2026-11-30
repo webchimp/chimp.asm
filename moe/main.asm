@@ -4,6 +4,7 @@
 ;   -m FILE -p TEXT [--raw] [--no-think] [options]   one answer (chat template)
 ;   -m FILE --chat [--no-think] [options]             multi-turn chat on stdin
 ;   -m FILE --serve [-t N] [--ctx N]                  machine protocol (moe/serve.asm)
+;   -m FILE --bench-pp N [--depth D] [-t N] [--ctx N] [--dump F] [--profile]   prefill benchmark
 ; Every argument and the prompt are validated before the weights are pre-faulted
 ; (model3_populate), so a usage error costs no 18.6 GB read.
 ; ============================================================================
@@ -43,6 +44,10 @@ extern mode_sampling
 extern special_init
 extern serve_block_sigint
 extern serve_run
+extern prof_mark
+extern prof_reset
+extern prof_report
+extern sys_mmap_anon
 
 %define DEFAULT_N_BENCH  256            ; -n of --bench (-p and --chat: no limit)
 %define DEFAULT_THREADS  8
@@ -161,6 +166,11 @@ _start:
     mov     rdi, rax
     call    report_load_error           ; does not return
 .loaded:
+    cmp     qword [rel opt_bench_pp], 0
+    je      .no_pp
+    call    run_bench_pp
+    jmp     .exit_ok
+.no_pp:
     cmp     qword [rel opt_serve], 0
     je      .not_serve
     call    run_serve
@@ -206,6 +216,9 @@ check_args:
     or      rax, [rel opt_n]
     or      rax, [rel opt_no_think]
     or      rax, [rel opt_seed]
+    or      rax, [rel opt_bench_pp]
+    or      rax, [rel opt_depth]
+    or      rax, [rel opt_profile]
     mov     ecx, [rel opt_temp + 4]
     or      rax, rcx
     mov     ecx, [rel opt_top_p + 4]
@@ -215,6 +228,39 @@ check_args:
     add     rsp, 8
     ret
 .not_serve:
+    cmp     qword [rel opt_bench_pp], 0
+    je      .not_pp
+    mov     rax, [rel opt_prompt]       ; --bench-pp: only -t, --ctx, --depth, --dump, --profile
+    or      rax, [rel opt_chat]
+    or      rax, [rel opt_raw]
+    or      rax, [rel opt_bench]
+    or      rax, [rel opt_tok_text]
+    or      rax, [rel opt_info]
+    or      rax, [rel opt_n]
+    or      rax, [rel opt_no_think]
+    or      rax, [rel opt_seed]
+    mov     ecx, [rel opt_temp + 4]
+    or      rax, rcx
+    mov     ecx, [rel opt_top_p + 4]
+    or      rax, rcx
+    lea     rdi, [rel msg_e_bench_pp]
+    jnz     .fail
+    mov     rax, [rel opt_bench_pp]
+    add     rax, [rel opt_depth]
+    lea     rdi, [rel msg_e_pp_ctx]
+    cmp     rax, MAX_CTX
+    ja      .fail
+    mov     rcx, [rel opt_ctx]
+    test    rcx, rcx
+    jz      .ok
+    cmp     rax, rcx
+    ja      .fail
+    jmp     .ok
+.not_pp:
+    mov     rax, [rel opt_depth]
+    or      rax, [rel opt_profile]
+    lea     rdi, [rel msg_e_depth]
+    jnz     .fail
     mov     rax, [rel opt_prompt]
     or      rax, [rel opt_chat]
     mov     [rel gen_mode], rax
@@ -342,6 +388,14 @@ resolve_defaults:
     mov     rbx, r13
 .thr_ok:
     mov     [rel n_threads], rbx
+    cmp     qword [rel opt_bench_pp], 0
+    je      .pp_ctx_ok
+    cmp     qword [rel opt_ctx], 0
+    jne     .pp_ctx_ok
+    mov     rax, [rel opt_bench_pp]     ; --bench-pp without --ctx: N + D positions
+    add     rax, [rel opt_depth]
+    mov     [rel opt_ctx], rax
+.pp_ctx_ok:
     cmp     qword [rel opt_serve], 0
     je      .ctx_ok
     cmp     qword [rel opt_ctx], 0
@@ -582,6 +636,173 @@ run_serve:
     call    serve_run
     call    pool_shutdown
     add     rsp, 8
+    ret
+
+; ----------------------------------------------------------------------------
+; void run_bench_pp(void) — --bench-pp N [--depth D]: arena (ctx N + D by default), --dump,
+; pre-fault, pool; feeds D pseudo-random ids (not timed), then times the FEED of the next N
+; and prints "bench-pp: n=N depth=D batch=B threads=T ms=M tok_s=X.XX" (+ the --profile line).
+; ----------------------------------------------------------------------------
+run_bench_pp:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15                         ; 5 pushes + ret = 48: aligned
+    lea     rbx, [rel g_ctx]
+    call    session_init
+    mov     rdi, [rel opt_ctx]
+    call    model3_alloc
+    test    rax, rax
+    jz      .alloc_ok
+    lea     rdi, [rel msg_err_arena]
+    xor     esi, esi
+    mov     edx, EXIT_MMAP
+    call    fail
+.alloc_ok:
+    mov     rdi, [rel opt_dump]
+    test    rdi, rdi
+    jz      .ids
+    call    dump_open
+    test    rax, rax
+    jns     .ids
+    lea     rdi, [rel msg_err_dump]
+    mov     rsi, [rel opt_dump]
+    mov     edx, EXIT_OPEN
+    call    fail
+.ids:
+    mov     r12, [rel opt_bench_pp]     ; N
+    mov     r13, [rel opt_depth]        ; D
+    lea     rdi, [r12 + r13]
+    shl     rdi, 2
+    call    sys_mmap_anon               ; u32 ids[N + D]
+    test    rax, rax
+    jns     .ids_ok
+    lea     rdi, [rel msg_err_arena]
+    xor     esi, esi
+    mov     edx, EXIT_MMAP
+    call    fail
+.ids_ok:
+    mov     r14, rax
+    mov     rdi, r14
+    lea     rsi, [r12 + r13]
+    mov     rdx, [rbx + CTX_VOCAB_SIZE]
+    call    pp_fill_ids
+    call    model3_populate
+    test    rax, rax
+    jz      .populated
+    mov     rdi, rax
+    call    report_load_error
+.populated:
+    mov     rdi, [rel n_threads]
+    call    pool_init
+    test    r13, r13
+    jz      .timed
+    mov     rdi, r14
+    mov     rsi, r13
+    xor     edx, edx
+    call    session_feed                ; --depth: not timed
+.timed:
+    mov     rax, [rel opt_profile]
+    mov     [rbx + CTX3_PROF], rax
+    call    prof_reset
+    call    sys_clock_ns
+    mov     r15, rax
+    lea     rdi, [r14 + r13 * 4]
+    mov     rsi, r12
+    xor     edx, edx
+    call    session_feed
+    call    sys_clock_ns
+    sub     rax, r15
+    mov     r15, rax                    ; ns of the timed feed
+    mov     edi, PROF_IDLE
+    call    prof_mark
+    mov     edi, 2
+    lea     rsi, [rel s_pp_n]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, r12
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel s_pp_d]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, r13
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel s_pp_b]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, [rbx + CTX3_BATCH]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel s_bench_t]
+    call    write_cstr
+    call    pool_size
+    mov     edi, 2
+    mov     rsi, rax
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel s_bench_ms]
+    call    write_cstr
+    mov     rax, r15
+    xor     edx, edx
+    mov     ecx, 1000000
+    div     rcx
+    mov     edi, 2
+    mov     rsi, rax
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel s_bench_ts]
+    call    write_cstr
+    vcvtsi2sd xmm0, xmm0, r12
+    vmulsd  xmm0, xmm0, [rel d_1e9]
+    vcvtsi2sd xmm1, xmm1, r15
+    vdivsd  xmm0, xmm0, xmm1
+    mov     edi, 2
+    call    write_f64_2dp
+    mov     edi, 2
+    lea     rsi, [rel s_nl]
+    call    write_cstr
+    cmp     qword [rel opt_profile], 0
+    je      .done
+    mov     edi, 2
+    call    prof_report
+.done:
+    call    pool_shutdown
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; void pp_fill_ids(uint32 *out, uint64 n, uint64 vocab) — the ids of tools/bench_moe.pp_ids
+pp_fill_ids:
+    mov     rax, PP_SEED
+    mov     r8, PP_MULT
+    xor     ecx, ecx
+.lp:
+    cmp     rcx, rsi
+    jae     .done
+    mov     r9, rax
+    shr     r9, 12
+    xor     rax, r9
+    mov     r9, rax
+    shl     r9, 25
+    xor     rax, r9
+    mov     r9, rax
+    shr     r9, 27
+    xor     rax, r9
+    mov     r9, rax
+    imul    r9, r8                      ; r = x * PP_MULT mod 2^64
+    shr     r9, 32
+    imul    r9, rdx                     ; (r >> 32) * vocab < 2^54
+    shr     r9, 32
+    mov     [rdi + rcx * 4], r9d
+    inc     rcx
+    jmp     .lp
+.done:
     ret
 
 ; ----------------------------------------------------------------------------
@@ -907,6 +1128,9 @@ opt_tab:
     dq flg_dump,  OPT_STR,  opt_dump
     dq flg_bench, OPT_BOOL, opt_bench
     dq flg_serve, OPT_BOOL, opt_serve
+    dq flg_bench_pp, OPT_NUM, opt_bench_pp
+    dq flg_depth,    OPT_NUM, opt_depth
+    dq flg_profile,  OPT_BOOL, opt_profile
     dq 0, 0, 0
 
 info_tab:
@@ -946,6 +1170,9 @@ flg_seed:     db "--seed", 0
 flg_dump:     db "--dump", 0
 flg_bench:    db "--bench", 0
 flg_serve:    db "--serve", 0
+flg_bench_pp: db "--bench-pp", 0
+flg_depth:    db "--depth", 0
+flg_profile:  db "--profile", 0
 s_version:    db "version=", 0
 s_dim:        db "dim=", 0
 s_n_layers:   db "n_layers=", 0
@@ -973,6 +1200,7 @@ msg_usage:    db "uso: asm-moe -m MODELO.asmbin [--info] [--tokenize TEXTO]", 10
               db "     asm-moe -m MODELO.asmbin -p TEXTO [--raw] [--no-think] [opciones]", 10
               db "     asm-moe -m MODELO.asmbin --chat [--no-think] [opciones]", 10
               db "     asm-moe -m MODELO.asmbin --serve [-t N] [--ctx N]   (para programas; ver el README)", 10
+              db "     asm-moe -m MODELO.asmbin --bench-pp N [--depth D] [-t N] [--ctx N] [--dump F] [--profile]", 10
               db "  -p usa la plantilla de chat de Qwen3 (--raw: el texto tal cual); el pensamiento", 10
               db "  está activado salvo con --no-think. En --chat: /clear, /think, /no_think, /exit.", 10
               db "opciones: -n N (tokens por respuesta; sin -n, hasta el EOS o el fin del contexto;", 10
@@ -992,7 +1220,7 @@ msg_err_long: db "error: el prompt es demasiado largo (máximo 65536 bytes)", 0
 msg_err_empty: db "error: el prompt está vacío", 0
 msg_err_fit:  db "error: el prompt no cabe en el contexto; usa un --ctx mayor", 0
 msg_e_tok_long: db "error: el texto de --tokenize es demasiado largo (máximo 65536 bytes)", 0
-msg_e_gen_only: db "error: -n, --ctx, -t, --dump, --bench, --temp, --top-p, --seed, --raw y --no-think requieren -p o --chat (-t y --ctx, también --serve)", 0
+msg_e_gen_only: db "error: -n, --ctx, -t, --dump, --bench, --temp, --top-p, --seed, --raw y --no-think requieren -p o --chat (-t y --ctx, también --serve y --bench-pp)", 0
 msg_e_serve:  db "error: --serve solo se combina con -t y --ctx (lo demás va en los comandos del protocolo)", 0
 msg_e_chat_p: db "error: --chat no se combina con -p (en --chat los mensajes llegan por la entrada estándar)", 0
 msg_e_bench:  db "error: --bench solo se usa con -p", 0
@@ -1012,6 +1240,12 @@ s_bench_f:    db " forwards=", 0
 s_bench_t:    db " threads=", 0
 s_bench_ms:   db " ms=", 0
 s_bench_ts:   db " tok_s=", 0
+s_pp_n:       db "bench-pp: n=", 0
+s_pp_d:       db " depth=", 0
+s_pp_b:       db " batch=", 0
+msg_e_bench_pp: db "error: --bench-pp solo se combina con -t, --ctx, --depth, --dump y --profile", 0
+msg_e_pp_ctx: db "error: --bench-pp N + --depth D no cabe en el contexto (--ctx, o 1048576 como máximo)", 0
+msg_e_depth:  db "error: --depth y --profile solo se usan con --bench-pp", 0
 align 8
 d_1e9:        dq 1.0e9
 f_one:        dd 1.0
@@ -1037,6 +1271,9 @@ opt_seed:     resq 1
 opt_dump:     resq 1
 opt_bench:    resq 1
 opt_serve:    resq 1
+opt_bench_pp: resq 1
+opt_depth:    resq 1
+opt_profile:  resq 1
 gen_mode:     resq 1                    ; -p or --chat
 prompt_len:   resq 1
 n_threads:    resq 1

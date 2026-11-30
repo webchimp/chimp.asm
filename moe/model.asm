@@ -553,6 +553,7 @@ model3_alloc:
     or      rax, rcx
     mov     [rbx + CTX3_ATT_PACK], rax
     mov     qword [rbx + CTX3_DUMP_FD], -1
+    mov     qword [rbx + CTX3_BATCH], 1
 
     mov     rdi, [rbx + CTX_BUF_INV_FREQ]
     mov     rsi, [rbx + CTX_HEAD_DIM]

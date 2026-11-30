@@ -408,7 +408,8 @@ def test_same_output_for_any_thread_count(servem):
 
 @pytest.mark.parametrize("args", [["-p", "x"], ["--chat"], ["--raw"], ["--bench"], ["--dump", "x.dump"],
                                   ["--tokenize", "x"], ["--info"], ["-n", "3"], ["--no-think"], ["--temp", "0.5"],
-                                  ["--top-p", "0.5"], ["--seed", "3"]])
+                                  ["--top-p", "0.5"], ["--seed", "3"], ["--bench-pp", "8"], ["--depth", "8"],
+                                  ["--profile"]])
 def test_serve_rejects_other_options(args):
     p = subprocess.run([BIN, "-m", "/no/existe.asmbin", "--serve", *args], capture_output=True, timeout=60)
     assert p.returncode == 1 and "--serve solo se combina con -t y --ctx" in p.stderr.decode()

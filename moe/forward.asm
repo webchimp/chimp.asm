@@ -27,6 +27,7 @@ extern gemv_f32_range
 extern router_topk
 extern dump_token_begin
 extern dump_write
+extern prof_mark
 
 section .text
 
@@ -50,6 +51,12 @@ global moe_forward
     call    job_add_kq
 %endmacro
 
+; prof_mark(PROF_%1); only where no caller-saved register is live
+%macro MARK 1
+    mov     edi, PROF_%1
+    call    prof_mark
+%endmacro
+
 ; ----------------------------------------------------------------------------
 ; void moe_forward(uint64 token, uint64 pos, uint64 want_logits)
 ; rdi = token id, rsi = position (< CTX_MAX_SEQ), rdx = 1 to leave the logits in
@@ -70,6 +77,7 @@ moe_forward:
     mov     [rsp + 8], rsi
     mov     [rsp + 16], rdx
     call    dump_token_begin
+    MARK    EMB
 
     ; x = dequant(token_embd[token])
     mov     rdi, [rsp]
@@ -95,6 +103,7 @@ moe_forward:
     mov     rax, [rsp + 24]
     cmp     rax, [rbx + CTX_N_LAYERS]
     jae     .layers_done
+    MARK    ROW
 
     ; ---- attention ----
     mov     rdi, [rbx + CTX_BUF_XB]
@@ -113,8 +122,10 @@ moe_forward:
     ADD_KQ  T_ATTN_Q, 0, [rbx + CTX_Q_DIM], [rbx + CTX3_BUF_XQ8], [rbx + CTX_BUF_Q]
     ADD_KQ  T_ATTN_K, 0, [rbx + CTX_KV_DIM], [rbx + CTX3_BUF_XQ8], [rbx + CTX_BUF_K]
     ADD_KQ  T_ATTN_V, 0, [rbx + CTX_KV_DIM], [rbx + CTX3_BUF_XQ8], [rbx + CTX_BUF_V]
+    MARK    QKV
     mov     rdi, r12
     call    pool_run                    ; job 1: q_dim + 2 * kv_dim rows
+    MARK    ROW
 
     TENSOR_PTR T_ATTN_Q_NORM, rdi
     TENSOR_PTR T_ATTN_K_NORM, rsi
@@ -131,8 +142,10 @@ moe_forward:
     mov     rdx, [rsp + 8]
     mov     rcx, [rbx + CTX_N_HEADS]
     call    job_add_attn
+    MARK    ATTN
     mov     rdi, r12
     call    pool_run                    ; job 2: n_heads heads
+    MARK    ROW
 
     mov     rdi, [rbx + CTX_BUF_ATT_OUT]
     mov     rsi, [rbx + CTX3_BUF_XQ8]
@@ -141,8 +154,10 @@ moe_forward:
     mov     rdi, r12
     call    job_reset
     ADD_KQ  T_ATTN_OUTPUT, 0, [rbx + CTX_DIM], [rbx + CTX3_BUF_XQ8], [rbx + CTX_BUF_XB]
+    MARK    WO
     mov     rdi, r12
     call    pool_run                    ; job 3: dim rows of Wo -> xb
+    MARK    ROW
     mov     rdi, [rbx + CTX_BUF_X]
     mov     rsi, [rbx + CTX_BUF_XB]
     mov     rdx, [rbx + CTX_DIM]
@@ -161,6 +176,7 @@ moe_forward:
     vmovss  xmm0, [rbx + CTX_RMS_EPS]
     call    rmsnorm_avx2
 
+    MARK    ROUTER
     TENSOR_PTR T_FFN_GATE_INP, rdi
     mov     rsi, [rbx + CTX_BUF_XB]
     mov     rdx, [rbx + CTX3_BUF_ROUTER]
@@ -176,6 +192,7 @@ moe_forward:
     mov     r9, [rbx + CTX3_FLAGS]
     and     r9, H3_FLAG_NORM_TOPK_PROB
     call    router_topk
+    MARK    ROW
 
     mov     rdi, [rbx + CTX_BUF_XB]
     mov     rsi, [rbx + CTX3_BUF_XQ8]
@@ -201,8 +218,10 @@ moe_forward:
     inc     r13
     cmp     r13, [rbx + CTX3_N_EXP_USED]
     jb      .gu_lp
+    MARK    GU
     mov     rdi, r12
     call    pool_run                    ; 2 * n_used * ff rows
+    MARK    ROW
 
     ; h_i = SiLU(gate_i) * up_i, then Q8_K into its own HQ slot
     xor     r13d, r13d
@@ -244,8 +263,10 @@ moe_forward:
     inc     r13
     cmp     r13, [rbx + CTX3_N_EXP_USED]
     jb      .down_lp
+    MARK    DOWN
     mov     rdi, r12
     call    pool_run                    ; n_used * dim rows
+    MARK    ROW
 
     ; x += sum_i w_i * y_i, in slot order
     xor     r13d, r13d
@@ -300,8 +321,10 @@ moe_forward:
     mov     r8, [rbx + CTX3_BUF_XQ8]
     mov     r9, [rbx + CTX_BUF_LOGITS]
     call    job_add_kq
+    MARK    OUT
     mov     rdi, r12
     call    pool_run                    ; output: vocab rows
+    MARK    ROW
     mov     rdi, [rbx + CTX_BUF_LOGITS]
     mov     rsi, [rbx + CTX_VOCAB_SIZE]
     shl     rsi, 2
