@@ -230,6 +230,7 @@ a { color: inherit; }
 .term-body .ln.is-hidden { visibility: hidden; }
 .term .t-p { color: var(--t-ok); }
 .term .t-cmd { color: var(--t-cmd); }
+.term-body .ln:has(> .t-cmd) { white-space: pre; }
 .term .t-com { color: var(--t-com); }
 .term .t-acc { color: var(--t-acc); }
 .term .t-hl { color: var(--t-hl); }
