@@ -16,3 +16,7 @@ checkpoints/
 .venv/
 __pycache__/
 *.log
+
+# herramientas locales de desarrollo
+.superpowers/
+.impeccable/
