@@ -6,7 +6,7 @@ import { createCliRenderer } from "@opentui/core"
 import { createRoot } from "@opentui/react"
 import { existsSync, statSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
-import { Controller, installProcessHandlers, readPersisted } from "./app/controller"
+import { Controller, EXIT_SIGNALS, installProcessHandlers, readPersisted, readyTimeoutFor } from "./app/controller"
 import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, USAGE, type Check, type CliArgs } from "./cli"
 import { configPath, ConfigError, dataDir, loadConfig, saveConfigPatch, type ChimpConfig } from "./config"
 import { SessionStore } from "./sessions"
@@ -64,6 +64,11 @@ function doctor(cwd: string, config: ChimpConfig): number {
   const model = checkModel(config.modelPath)
   const grammars = availableGrammars().length
   const show = (c: Check) => (c.ok ? c.detail : c.problem)
+  const ready = readyTimeoutFor({
+    minMs: config.readyTimeoutMs,
+    modelBytes: model.ok ? size(config.modelPath) : 0,
+    lastLoadMs: readPersisted(join(dataDir(), "state.json")).lastLoadMs,
+  })
   const lines = [
     "chimp doctor",
     `  project   ${cwd}`,
@@ -72,6 +77,7 @@ function doctor(cwd: string, config: ChimpConfig): number {
     `  engine    ${config.enginePath} (${show(engine)})`,
     `  model     ${config.modelPath} (${show(model)})`,
     `  threads   ${config.threads || "engine default"} · ctx ${config.ctx || 32768} · theme ${config.theme} · think ${config.think ? "on" : "off"}`,
+    `  ready     ${ready ? `waits up to ${Math.ceil(ready / 1000)} s for the engine to load the model` : "waits for the engine without a time limit"} (--ready-timeout S)`,
     `  grammars  ${grammars}/${GRAMMARS.length} in ${GRAMMAR_DIR}${grammars < GRAMMARS.length ? " (bun run fetch-grammars)" : ""}`,
     `  bun       ${Bun.version} (${process.execPath})`,
   ]
@@ -112,6 +118,7 @@ async function main() {
     command = engineCommand(config)
   }
   const statePath = join(dataDir(), "state.json")
+  const modelBytes = fake ? 0 : size(config.modelPath)
   const store = new UiStore(
     initialState({
       cwd,
@@ -121,12 +128,13 @@ async function main() {
       // sin progreso del motor (madvise de una sola vez): la barra se estima con la duración de la última precarga
       expectedLoadMs: fake ? 1200 : (readPersisted(statePath).lastLoadMs ?? 0),
       engine: fake ? "fake engine (development)" : engineInfo(config.enginePath, config.threads, config.ctx),
-      modelBytes: fake ? 0 : size(config.modelPath),
+      modelBytes,
     }),
   )
   // antes del primer render: el cliente de Tree-sitter lee las gramáticas al iniciarse
   registerGrammars()
-  const renderer = await createCliRenderer({ exitOnCtrlC: false, targetFps: 30, useMouse: true })
+  // las señales con las que OpenTUI restaura la terminal son exactamente las que cierran chimp (EXIT_SIGNALS)
+  const renderer = await createCliRenderer({ exitOnCtrlC: false, targetFps: 30, useMouse: true, exitSignals: [...EXIT_SIGNALS] })
   activeRenderer = renderer
   const controller = new Controller({
     config,
@@ -137,6 +145,9 @@ async function main() {
     store,
     sessions: new SessionStore(join(dataDir(), "sessions")),
     statePath,
+    modelBytes,
+    // la precarga del motor falso no dice nada del modelo real: no se guarda
+    recordLoadMs: !fake,
     resume: args.resume,
     saveConfigPatch: (p) => saveConfigPatch(p),
     history: new HistoryFile(),

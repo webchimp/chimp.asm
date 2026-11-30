@@ -27,6 +27,9 @@ export interface ChimpConfig {
   stripThinkingMaxRefeed: number
   /** /resume y el reinicio del motor vuelven a leer la conversación; si pasa de esto (tokens) se resume. */
   maxRefeedTokens: number
+  /** Espera mínima del READY del motor (ms). La espera real es la mayor entre esta, el tamaño del modelo leído
+   * a 40 MB/s y 3 × la última precarga: un disco lento nunca impide arrancar. 0 = sin límite. */
+  readyTimeoutMs: number
   permissions: { allow: string[]; deny: string[] }
 }
 
@@ -56,6 +59,7 @@ export function defaultConfig(env: Record<string, string | undefined> = process.
     bashTimeoutMs: 120000,
     stripThinkingMaxRefeed: 256,
     maxRefeedTokens: 8192,
+    readyTimeoutMs: 120_000,
     permissions: { allow: [], deny: [] },
   }
 }
@@ -88,6 +92,8 @@ const NUMBER_RANGES: Record<string, [number, number]> = {
   bashTimeoutMs: [1, 600000],
   stripThinkingMaxRefeed: [0, 1 << 24],
   maxRefeedTokens: [1, 1 << 24],
+  // hasta 24 h; 0 = sin límite
+  readyTimeoutMs: [0, 86_400_000],
 }
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"])

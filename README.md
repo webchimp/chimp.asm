@@ -330,8 +330,9 @@ chimp --fake                                     # demostración con el motor fa
 ```
 
 Opciones: `--model RUTA`, `--engine RUTA`, `-t N`, `--ctx N`, `--theme NOMBRE`, `--no-think`,
-`--resume [ID]`, `--fake [GUION]`, `--doctor`, `-h`. Solo las rutas relativas de estas opciones se
-resuelven contra la carpeta desde la que se lanza (las escribió el usuario ahí). `chimp --doctor`
+`--ready-timeout S`, `--resume [ID]`, `--fake [GUION]`, `--doctor`, `-h`. Solo las rutas
+relativas de estas opciones se resuelven contra la carpeta desde la que se lanza (las escribió el
+usuario ahí). `chimp --doctor`
 muestra las rutas y revisa, sin cargar nada, que el motor sea un archivo ejecutable y que el modelo
 tenga la cabecera `.asmbin` v3 (`ASML`, versión, tamaño declarado igual al del archivo, banderas);
 con algún problema lo dice y sale con 1.
@@ -342,8 +343,8 @@ con algún problema lo dice y sale con 1.
   no, es un error al arrancar). Claves: `enginePath`, `modelPath`, `threads` (0 = las que decida el motor),
   `ctx` (0 = 32,768), `theme` (`tokyo-night`, `dracula`, `catppuccin-mocha`, `gruvbox-dark`), `think`,
   `maxTokensPerTurn`, `maxToolSteps`, `toolOutputMaxChars`, `bashTimeoutMs`,
-  `stripThinkingMaxRefeed`, `maxRefeedTokens` y `permissions`. Una clave desconocida o un valor
-  fuera de rango es un error al arrancar. `/theme` guarda el tema elegido.
+  `stripThinkingMaxRefeed`, `maxRefeedTokens`, `readyTimeoutMs` (ver "Arranque") y `permissions`.
+  Una clave desconocida o un valor fuera de rango es un error al arrancar. `/theme` guarda el tema elegido.
 
   ```json
   { "modelPath": "/home/yo/models/qwen3-30b-a3b-q4km.asmbin", "threads": 8, "theme": "dracula",
@@ -352,8 +353,13 @@ con algún problema lo dice y sale con 1.
 - **Arranque:** el logo y la barra de la precarga del modelo. El motor no reporta su avance (lee los
   18.6 GB de una vez), así que la barra se estima con la duración de la precarga anterior (la
   primera vez solo se mueve de un lado a otro). Al llegar `READY` el agente lee su prompt de
-  sistema y ya se puede escribir. Si el `READY` no llega en max(120 s, 3 × la precarga anterior),
-  el motor se detiene, la pantalla de arranque lo explica y Ctrl+C sale.
+  sistema y ya se puede escribir. La espera del `READY` es la mayor entre `readyTimeoutMs` (120 s
+  por omisión), el tamaño del modelo leído a 40 MB/s (465 s para 18.6 GB, para que la primera
+  precarga desde un disco lento no se corte) y 3 × la precarga anterior; `chimp --ready-timeout S`
+  (segundos) o `"readyTimeoutMs"` en `config.json` suben ese mínimo y `0` quita el límite. Si no
+  llega a tiempo, el motor se detiene, la pantalla de arranque lo explica (y dice cómo subir la
+  espera) y Ctrl+C sale. `chimp --doctor` muestra la espera calculada. `chimp --fake` no guarda la
+  duración de su precarga (no dice nada del modelo real).
 - **Herramientas:** `read_file`, `write_file`, `edit_file` (reemplazo exacto y único, o
   `replace_all`), `list_dir`, `glob`, `grep` (con `rg` si está) y `bash` (con límite de tiempo).
 - **Permisos:** leer dentro de la carpeta es libre. Leer fuera de ella, escribir, editar y `bash`
@@ -375,9 +381,9 @@ con algún problema lo dice y sale con 1.
   paleta de comandos (`/help`, `/clear`, `/compact`, `/think`, `/no_think`, `/theme`,
   `/permissions`, `/sessions`, `/resume`, `/exit`); un `/algo` que no es comando, `/` solo o `/ texto`
   nunca se mandan al modelo (con un espacio antes, sí). `@ruta` adjunta un archivo (con
-  autocompletado). Un `SIGTERM`, `SIGHUP`, `SIGINT` (`kill -INT`) o `SIGQUIT` cierra igual que
-  `/exit` (guarda la sesión y detiene el motor); un error interno no atrapado restaura la terminal,
-  guarda la sesión, mata el motor, escribe el error y sale con 1.
+  autocompletado). Un `SIGTERM`, `SIGHUP`, `SIGINT` (`kill -INT`), `SIGQUIT`, `SIGABRT`, `SIGPIPE`
+  o `SIGBUS` cierra igual que `/exit` (guarda la sesión y detiene el motor); un error interno no
+  atrapado restaura la terminal, guarda la sesión, mata el motor, escribe el error y sale con 1.
 - **Contexto:** 32,768 tokens medidos con el tokenizador del motor; aviso al 80 % y compactación
   automática al 95 % (el modelo resume, se vacía la caché y se lee sistema + resumen). Antes de cada
   respuesta se deja libre una reserva para generar; si no cabe, se compacta primero.
@@ -392,11 +398,23 @@ con algún problema lo dice y sale con 1.
 - **Seguridad al arrancar:** Bun leería `.env*` y `bunfig.toml` (que puede precargar código) de la
   carpeta actual; un repositorio ajeno podría así meter variables o código en chimp. `bin/chimp`
   corre Bun desde `harness/` con `--no-env-file --config=/dev/null` y pasa la carpeta del usuario
-  aparte. Además nunca ejecuta un programa del proyecto: su intérprete es `/bin/bash` (no
-  `env bash`), y Bun es `CHIMP_BUN` (absoluta y fuera de la carpeta actual), `~/.bun/bin/bun` o el
-  que se encuentre en el `PATH` sin entradas vacías, relativas, dentro de la carpeta actual o bajo
-  `/proc`; si no hay ninguno, lo dice y sale. Arrancar con `bun src/main.tsx` desde otra carpeta
+  aparte. Además nunca ejecuta un programa del proyecto: su intérprete es `/bin/bash -p` (no
+  `env bash`; `-p` ignora `BASH_ENV` y las funciones exportadas), y Bun es `CHIMP_BUN` (absoluta),
+  `~/.bun/bin/bun` o el primero que se encuentre en el `PATH` sin entradas vacías, relativas, bajo
+  `/proc` ni bajo `/mnt` (en WSL ahí están los programas de Windows; el Bun de Windows nunca se
+  usa). De cada candidato se resuelven los enlaces (su carpeta y el archivo) y el destino final
+  debe quedar fuera de la carpeta actual, de `/proc` y de `/mnt`; se ejecuta ese destino. La única
+  excepción es `cd ~ && chimp`: desde HOME (o una carpeta que lo contiene) se acepta
+  `~/.bun/bin/bun` aunque esté dentro de la carpeta actual, si `~/.bun` es una carpeta real y no un
+  enlace. Si no hay ningún Bun, lo dice y sale. Arrancar con `bun src/main.tsx` desde otra carpeta
   no tiene esa protección.
+
+  **Límite:** la protección cubre la carpeta desde la que se lanza `chimp` y lo que hay debajo de
+  ella, no las carpetas de arriba. Si se lanza desde una **subcarpeta** de un repositorio ajeno
+  cuyo `bin/` está en el `PATH` (por ejemplo con direnv, que también se aplica en las subcarpetas)
+  y no hay `~/.bun/bin/bun`, el `bun` de ese `bin/` está fuera de la carpeta actual y se usaría.
+  Con repositorios ajenos, lanzar `chimp` desde su raíz o tener Bun en `~/.bun/bin/bun` (que va
+  antes que el `PATH`), o fijar `CHIMP_BUN`.
 - **Pruebas:** `cd harness && ~/.bun/bin/bun test` (motor falso, sin modelo) y
   `~/.bun/bin/bun run typecheck`. `bun run snapshot DIR` guarda capturas de la interfaz en texto y
   HTML.

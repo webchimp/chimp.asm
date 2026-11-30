@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/bash -p
 # chimp: abre el agente en la carpeta actual. Instalar en el PATH (WSL/Linux):
 #   ln -sf "$REPO/harness/bin/chimp" ~/.local/bin/chimp      (o: cd harness && bun link)
 #
@@ -8,86 +8,140 @@
 # --no-env-file y --config=/dev/null, y la carpeta del usuario va en CHIMP_CWD.
 #
 # Tampoco se ejecuta nunca un programa del proyecto: el intérprete es /bin/bash (no "env bash", que lo
-# buscaría en el PATH), las herramientas de este script se buscan solo en /usr/bin y /bin, y Bun se busca
-# fuera de la carpeta actual: CHIMP_BUN (absoluta y fuera del proyecto), ~/.bun/bin/bun, o el PATH sin
-# entradas vacías, relativas, dentro del proyecto o bajo /proc.
+# buscaría en el PATH) en modo -p (no lee BASH_ENV ni importa funciones exportadas como BASH_FUNC_pwd%%),
+# las herramientas de este script se buscan solo en /usr/bin y /bin, y Bun se busca fuera de la carpeta
+# actual: CHIMP_BUN (absoluta), ~/.bun/bin/bun, o el PATH sin entradas vacías, relativas, bajo /proc ni
+# bajo /mnt (en WSL son programas de Windows). De cada candidato se resuelven los enlaces (su carpeta y el
+# archivo mismo, con readlink -e) y el destino final debe quedar fuera del proyecto, de /proc y de /mnt;
+# se ejecuta ese destino final.
 set -euo pipefail
 unset CDPATH
 
-# la carpeta del usuario, antes de buscar nada
-if ! project=$(pwd -P 2>/dev/null) || [ -z "$project" ]; then
+# la carpeta del usuario, antes de buscar nada. "cd -P ." y $PWD (no "$(pwd -P)", que se come los saltos
+# de línea finales del nombre de la carpeta)
+if ! cd -P . 2>/dev/null || [ -z "${PWD:-}" ] || [ "${PWD#/}" = "$PWD" ] || ! [ . -ef "$PWD" ]; then
   echo "chimp: cannot read the current folder (was it deleted?)" >&2
   exit 1
 fi
+project=$PWD
 user_path=${PATH-}
 PATH=/usr/bin:/bin
 hash -r
 
-# ¿$1 (ruta absoluta y canónica) está dentro del proyecto o bajo /proc?
-unsafe_dir() {
+# resolved = la ruta final de $1 (carpetas y enlaces resueltos; debe existir). Sin subshell por cada
+# entrada del PATH: solo se llama con los candidatos. Conserva los saltos de línea finales del nombre.
+resolved=
+resolve() {
+  local r
+  r=$(readlink -e -- "$1" && printf x) || return 1
+  r=${r%x}
+  resolved=${r%$'\n'}
+  [ -n "$resolved" ]
+}
+
+# ¿$1 (ruta canónica) está dentro del proyecto? Desde / todo lo está.
+in_project() {
+  [ "$project" = / ] && return 0
   case "$1" in
-    "$project" | "$project"/* | /proc | /proc/*) return 0 ;;
+    "$project" | "$project"/*) return 0 ;;
   esac
-  [ "$project" = / ]
+  return 1
 }
 
-# Ruta canónica de la carpeta $1 (absoluta), o nada si no existe.
-canon_dir() {
-  case "$1" in /*) ;; *) return 1 ;; esac
-  case "$1" in /proc | /proc/*) return 1 ;; esac
-  (cd "$1" 2>/dev/null && pwd -P)
+# ¿$1 (ruta canónica) está en un lugar del que nunca se ejecuta Bun? (proyecto, /proc, /mnt)
+forbidden() {
+  case "$1" in
+    /proc | /proc/* | /mnt | /mnt/*) return 0 ;;
+  esac
+  in_project "$1"
 }
 
-# ¿$1 es un ejecutable fuera del proyecto? (ruta absoluta; la carpeta se canoniza)
+# ¿$1 (ruta absoluta) es un ejecutable cuya carpeta y destino final quedan fuera del proyecto, /proc y /mnt?
+# Deja el destino final en $resolved.
 safe_exe() {
-  local dir name real
+  local dir
   case "$1" in /*) ;; *) return 1 ;; esac
+  [ -f "$1" ] && [ -x "$1" ] || return 1
   dir=${1%/*}
-  name=${1##*/}
-  [ -n "$name" ] || return 1
-  real=$(canon_dir "${dir:-/}") || return 1
-  unsafe_dir "$real" && return 1
-  [ -f "$real/$name" ] && [ -x "$real/$name" ]
+  resolve "${dir:-/}" || return 1
+  forbidden "$resolved" && return 1
+  resolve "$1" || return 1
+  forbidden "$resolved" && return 1
+  [ -f "$resolved" ] && [ -x "$resolved" ]
+}
+
+windows_bun() {
+  echo "chimp: $1 is the Windows Bun; install Bun inside WSL (~/.bun)" >&2
+  exit 1
 }
 
 bun=
 if [ -n "${CHIMP_BUN:-}" ]; then
+  case "$CHIMP_BUN" in /mnt/*) windows_bun "$CHIMP_BUN" ;; esac
   if ! safe_exe "$CHIMP_BUN"; then
+    case "$resolved" in /mnt/*) windows_bun "$CHIMP_BUN" ;; esac
     echo "chimp: CHIMP_BUN must be an absolute path to an executable outside the current folder ($CHIMP_BUN)" >&2
     exit 1
   fi
-  bun=$CHIMP_BUN
-elif [ -n "${HOME:-}" ] && [ "${HOME#/}" != "$HOME" ] && [ -f "$HOME/.bun/bin/bun" ] && [ -x "$HOME/.bun/bin/bun" ]; then
-  bun=$HOME/.bun/bin/bun
-else
-  # el PATH del usuario sin entradas vacías ("" = la carpeta actual), relativas, del proyecto ni de /proc
-  safe=
-  IFS=: read -r -a entries <<< "$user_path"
-  for d in "${entries[@]}"; do
-    real=$(canon_dir "$d") || continue
-    unsafe_dir "$real" && continue
-    safe=${safe:+$safe:}$real
-  done
-  if [ -n "$safe" ]; then
-    hash -r
-    bun=$(PATH=$safe type -P bun || true)
-    hash -r
-  fi
-  case "$bun" in
-    /*) safe_exe "$bun" || bun= ;;
-    *) bun= ;;
-  esac
+  bun=$resolved
 fi
+
+# ~/.bun/bin/bun: su destino final no puede estar dentro del proyecto (~/.bun enlazado a un repositorio).
+# Excepción: el proyecto es HOME o una carpeta que lo contiene (cd ~ && chimp) y el destino está dentro del
+# ~/.bun real de HOME (no en otra carpeta a la que ~/.bun apunte): ese Bun es el del usuario.
+if [ -z "$bun" ] && [ -n "${HOME:-}" ] && [ "${HOME#/}" != "$HOME" ] && [ -f "$HOME/.bun/bin/bun" ] && [ -x "$HOME/.bun/bin/bun" ]; then
+  if resolve "$HOME/.bun/bin/bun"; then
+    target=$resolved
+    case "$target" in
+      /proc | /proc/* | /mnt | /mnt/*) ;;
+      *)
+        if ! in_project "$target"; then
+          bun=$target
+        elif resolve "$HOME" && in_project "$resolved"; then
+          home_real=$resolved
+          [ "$home_real" = / ] && home_real=
+          case "$target" in
+            "$home_real"/.bun/*) [ -L "$HOME/.bun" ] || bun=$target ;;
+          esac
+        fi
+        ;;
+    esac
+  fi
+fi
+
+# el PATH del usuario, entrada por entrada sin subshells: se saltan las vacías ("" = la carpeta actual),
+# las relativas, /proc, /mnt (Windows) y las que dicen estar dentro del proyecto; solo un "bun" que existe
+# se canoniza (safe_exe)
+if [ -z "$bun" ] && [ "$project" != / ]; then
+  rest=$user_path:
+  while [ -n "$rest" ]; do
+    d=${rest%%:*}
+    rest=${rest#*:}
+    case "$d" in
+      /*) ;;
+      *) continue ;;
+    esac
+    case "$d" in
+      /proc | /proc/* | /mnt | /mnt/*) continue ;;
+    esac
+    in_project "$d" && continue
+    c=${d%/}/bun
+    [ -f "$c" ] && [ -x "$c" ] || continue
+    if safe_exe "$c"; then
+      bun=$resolved
+      break
+    fi
+  done
+fi
+
 if [ -z "$bun" ]; then
   echo "chimp: Bun not found outside the current folder: install it in ~/.bun (see \"El agente chimp\" in the README) or set CHIMP_BUN to its absolute path" >&2
   exit 1
 fi
-case "$bun" in
-  /mnt/*) echo "chimp: $bun is the Windows Bun; install Bun inside WSL (~/.bun)" >&2; exit 1 ;;
-esac
 
-here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
-harness=$(cd "$here/.." && pwd -P)
+resolve "${BASH_SOURCE[0]}" || { echo "chimp: cannot find the harness folder" >&2; exit 1; }
+harness=${resolved%/*}
+harness=${harness%/*}
 if [ ! -d "$harness/node_modules/@opentui" ]; then
   echo "chimp: run \"bun install\" in $harness first" >&2
   exit 1

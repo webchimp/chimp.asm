@@ -8,7 +8,7 @@
 //   veces en 5 minutos y la conversación se vuelve a leer.
 // - Salida idempotente: interrumpe, espera un poco a que el agente cierre el turno, guarda la sesión
 //   (escritura atómica de SessionStore) y manda QUIT (el cliente mata el motor si no sale en 3 s).
-//   SIGTERM/SIGHUP/SIGINT/SIGQUIT hacen lo mismo; un error no atrapado guarda, mata el motor y sale con 1.
+//   Las señales de EXIT_SIGNALS hacen lo mismo; un error no atrapado guarda, mata el motor y sale con 1.
 // - Sesiones: si para volver a leer la conversación (/resume, o tras una caída del motor) el agente tuvo que
 //   resumirla, se sigue en una sesión nueva y el archivo original conserva la transcripción completa.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
@@ -47,15 +47,23 @@ export interface ControllerOptions {
   history?: InputHistory
   /** Carpetas donde escribir siempre pregunta (por omisión, la de config.json). */
   protectedDirs?: string[]
-  /** Cuánto esperar el READY del motor (por omisión max(120 s, 3 × la última precarga)). */
+  /** Cuánto esperar el READY del motor, exacto (pruebas). Por omisión readyTimeoutFor(): la mayor entre
+   * `config.readyTimeoutMs`, `modelBytes` a 40 MB/s y 3 × la última precarga (0 = sin límite). */
   readyTimeoutMs?: number
+  /** Tamaño del modelo en bytes (para la espera mínima del READY). */
+  modelBytes?: number
+  /** Guardar la duración de la precarga en `statePath` (por omisión sí; chimp --fake no: la del motor falso
+   * no dice nada del modelo real). */
+  recordLoadMs?: boolean
   /** Al terminar: código 0 en una salida normal; 1 y el error tras un error fatal (fatal()). */
   onExit: (code: number, error?: unknown) => void
 }
 
 /** Las señales que cierran chimp limpiamente (guardar la sesión y QUIT al motor). En la TUI Ctrl+C es una
- * tecla, no una señal: un SIGINT viene de fuera (kill -INT). */
-export const EXIT_SIGNALS = ["SIGTERM", "SIGHUP", "SIGINT", "SIGQUIT"] as const
+ * tecla, no una señal: un SIGINT viene de fuera (kill -INT). Son también las `exitSignals` del renderer de
+ * OpenTUI (que con ellas solo restaura la terminal): con SIGABRT, SIGPIPE o SIGBUS el proceso seguía vivo con
+ * el motor y sin interfaz. Un EPIPE interno (escribir al motor caído) no entrega SIGPIPE en Bun. */
+export const EXIT_SIGNALS = ["SIGTERM", "SIGHUP", "SIGINT", "SIGQUIT", "SIGABRT", "SIGPIPE", "SIGBUS"] as const
 
 /** Instala en `proc` las señales de salida y los manejadores de errores no atrapados (que llaman a fatal()). */
 export function installProcessHandlers(
@@ -96,12 +104,21 @@ const EXIT_SETTLE_MS = 2000
 /** Reinicios del motor permitidos en RESTART_WINDOW_MS. */
 const MAX_RESTARTS = 3
 const RESTART_WINDOW_MS = 5 * 60_000
-/** Espera mínima del READY: la primera precarga de 18.6 GB desde un disco lento puede tardar minutos. */
-const MIN_READY_TIMEOUT_MS = 120_000
+/** Espera mínima del READY por omisión (config readyTimeoutMs). */
+export const MIN_READY_TIMEOUT_MS = 120_000
+/** Lectura del modelo que se supone en el peor caso (un disco lento): 40 MB/s. 18.6 GB → 465 s. */
+export const SLOW_DISK_BYTES_PER_S = 40_000_000
 
-/** Cuánto esperar el READY: max(120 s, 3 × la duración de la última precarga). */
-export function readyTimeoutFor(lastLoadMs: number | undefined): number {
-  return Math.max(MIN_READY_TIMEOUT_MS, 3 * (lastLoadMs ?? 0))
+/**
+ * Cuánto esperar el READY (ms; 0 = sin límite): la mayor entre la mínima configurada (`minMs`, por omisión
+ * 120 s), el modelo leído a 40 MB/s y 3 × la duración de la última precarga. Así la primera precarga desde
+ * un disco lento (sin `lastLoadMs`) no se corta.
+ */
+export function readyTimeoutFor(o: { minMs?: number; modelBytes?: number; lastLoadMs?: number } = {}): number {
+  const min = o.minMs ?? MIN_READY_TIMEOUT_MS
+  if (min === 0) return 0
+  const disk = Math.ceil(((o.modelBytes ?? 0) / SLOW_DISK_BYTES_PER_S) * 1000)
+  return Math.max(min, disk, 3 * (o.lastLoadMs ?? 0))
 }
 
 export class Controller implements AppActions {
@@ -157,7 +174,9 @@ export class Controller implements AppActions {
 
   private async spawnEngine(): Promise<EngineClient> {
     const t0 = Date.now()
-    const timeoutMs = this.o.readyTimeoutMs ?? readyTimeoutFor(readPersisted(this.o.statePath).lastLoadMs)
+    const timeoutMs =
+      this.o.readyTimeoutMs ??
+      readyTimeoutFor({ minMs: this.o.config.readyTimeoutMs, modelBytes: this.o.modelBytes, lastLoadMs: readPersisted(this.o.statePath).lastLoadMs })
     let engine: EngineClient
     try {
       engine = await EngineClient.start({
@@ -175,14 +194,17 @@ export class Controller implements AppActions {
       if (!this.exiting && /not ready after/.test(errMsg(e)))
         throw new Error(
           `The engine did not report READY within ${(timeoutMs / 1000).toFixed(timeoutMs < 10_000 ? 1 : 0)} s, so it was stopped. ` +
-            `It may be out of memory or stuck reading the model; run chimp --doctor to check the paths.`,
+            `Reading the model from a slow disk can take longer: raise the limit with chimp --ready-timeout SECONDS ` +
+            `(0 = no limit) or "readyTimeoutMs" in config.json. It may also be out of memory; run chimp --doctor to check the paths.`,
         )
       throw e
     }
-    try {
-      writePersisted(this.o.statePath, { ...readPersisted(this.o.statePath), lastLoadMs: Date.now() - t0 })
-    } catch {
-      // sin estado persistente solo se pierde la estimación de la barra
+    if (this.o.recordLoadMs !== false) {
+      try {
+        writePersisted(this.o.statePath, { ...readPersisted(this.o.statePath), lastLoadMs: Date.now() - t0 })
+      } catch {
+        // sin estado persistente solo se pierde la estimación de la barra
+      }
     }
     engine.onCrash((e) => void this.onCrash(e))
     return engine

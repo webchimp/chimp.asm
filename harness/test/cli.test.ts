@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs } from "../src/cli"
+import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, type Check } from "../src/cli"
 import { ConfigError, defaultConfig, loadConfig } from "../src/config"
 import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
@@ -34,6 +34,27 @@ describe("cli", () => {
     expect(() => parseArgs(["--model"])).toThrow("--model needs a value")
     expect(() => parseArgs(["--engine", "--model", "x"])).toThrow("--engine needs a value")
     expect(() => parseArgs(["--wat"])).toThrow("unknown option --wat")
+  })
+  test("--ready-timeout takes seconds (0 = no limit) and sets readyTimeoutMs; config.json validates readyTimeoutMs", () => {
+    expect(parseArgs(["--ready-timeout", "600"]).readyTimeout).toBe(600)
+    expect(parseArgs(["--ready-timeout", "0"]).readyTimeout).toBe(0)
+    for (const bad of ["-1", "1.5", "1e3", "86401", "x"])
+      expect(() => parseArgs(["--ready-timeout", bad])).toThrow("--ready-timeout must be a number of seconds from 0 (no limit) to 86400")
+    expect(() => parseArgs(["--ready-timeout"])).toThrow("--ready-timeout needs a value")
+    const base = defaultConfig({ HOME: "/h" })
+    expect(base.readyTimeoutMs).toBe(120_000)
+    expect(applyArgs(base, parseArgs(["--ready-timeout", "900"])).readyTimeoutMs).toBe(900_000)
+    expect(applyArgs(base, parseArgs(["--ready-timeout", "0"])).readyTimeoutMs).toBe(0)
+    expect(applyArgs(base, parseArgs([])).readyTimeoutMs).toBe(120_000)
+    const path = join(tempDir(), "config.json")
+    writeFileSync(path, JSON.stringify({ readyTimeoutMs: 0 }))
+    expect(loadConfig(path, { HOME: "/h" }).readyTimeoutMs).toBe(0)
+    writeFileSync(path, JSON.stringify({ readyTimeoutMs: 1_800_000 }))
+    expect(loadConfig(path, { HOME: "/h" }).readyTimeoutMs).toBe(1_800_000)
+    for (const bad of [-1, 1.5, 86_400_001, "600"]) {
+      writeFileSync(path, JSON.stringify({ readyTimeoutMs: bad }))
+      expect(() => loadConfig(path, { HOME: "/h" })).toThrow(ConfigError)
+    }
   })
   test("engine command", () => {
     const cfg = applyArgs(defaultConfig({ HOME: "/h" }), parseArgs(["--engine", "/e/asm-moe", "--model", "/m.asmbin", "-t", "8"]))
@@ -96,6 +117,23 @@ describe("doctor checks", () => {
     expect(checkModel(f("cut.asmbin", asmbin(1024, { declared: 4096 })))).toMatchObject({ ok: false, problem: expect.stringContaining("the header says 4096 bytes, the file has 1024") })
     expect(checkModel(f("flags.asmbin", asmbin(512, { flags: 1 })))).toMatchObject({ ok: false, problem: expect.stringContaining("flags 1") })
     expect(checkModel(f("good.asmbin", asmbin(1024)))).toEqual({ ok: true, detail: "ok, 0.0 GB, asmbin v3" })
+  })
+
+  test("checkModel: a file cut inside the first 8 bytes that starts like the header is truncated, not a foreign file", () => {
+    const d = tempDir()
+    const f = (name: string, data: Buffer | string) => {
+      const p = join(d, name)
+      writeFileSync(p, data)
+      return p
+    }
+    const truncated = (size: number): Check => ({ ok: false, problem: `truncated: ${size} bytes, smaller than the 256-byte header` })
+    expect(checkModel(f("t4.asmbin", "ASML"))).toEqual(truncated(4))
+    expect(checkModel(f("t3.asmbin", "ASM"))).toEqual(truncated(3))
+    expect(checkModel(f("t1.asmbin", "A"))).toEqual(truncated(1))
+    expect(checkModel(f("t6.asmbin", asmbin(256).subarray(0, 6)))).toEqual(truncated(6))
+    expect(checkModel(f("t100.asmbin", asmbin(100)))).toEqual(truncated(100))
+    for (const other of ["GGUF", "XY", "ASMX\x03\x00\x00\x00"])
+      expect(checkModel(f("o.asmbin", other))).toMatchObject({ ok: false, problem: expect.stringContaining("not an .asmbin model") })
   })
 
   test("checkEngine needs an executable regular file", () => {

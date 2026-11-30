@@ -3,12 +3,12 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { EXIT_SIGNALS, installProcessHandlers, readyTimeoutFor } from "../src/app/controller"
+import { EXIT_SIGNALS, installProcessHandlers, readPersisted, readyTimeoutFor } from "../src/app/controller"
 import { ConfigError } from "../src/config"
 import { EngineError } from "../src/engine/client"
 import { reply } from "./agent-helpers"
 import { tempDir } from "./helpers"
-import { startUi, type UiRig } from "./ui-helpers"
+import { STATE_FILE, startUi, type UiRig } from "./ui-helpers"
 
 let rigs: UiRig[] = []
 afterEach(async () => {
@@ -283,7 +283,9 @@ describe("full app with the fake engine", () => {
     const r = await ui({ responses: [], loadMs: 60000, readyTimeoutMs: 400 })
     await r.until(() => r.store.getState().phase === "failed", "failed phase")
     expect(r.store.getState().loading.error).toBe(
-      "The engine did not report READY within 0.4 s, so it was stopped. It may be out of memory or stuck reading the model; run chimp --doctor to check the paths.",
+      "The engine did not report READY within 0.4 s, so it was stopped. Reading the model from a slow disk can take longer: " +
+        'raise the limit with chimp --ready-timeout SECONDS (0 = no limit) or "readyTimeoutMs" in config.json. ' +
+        "It may also be out of memory; run chimp --doctor to check the paths.",
     )
     await r.until((f) => f.includes("the engine did not start") && f.includes("did not report READY"), "splash with the error")
     await r.key((m) => m.pressCtrlC())
@@ -343,14 +345,43 @@ describe("full app with the fake engine", () => {
     for (const s of EXIT_SIGNALS) em.emit(s)
     em.emit("uncaughtException", new Error("x"))
     em.emit("unhandledRejection", new Error("y"))
-    expect([...EXIT_SIGNALS]).toEqual(["SIGTERM", "SIGHUP", "SIGINT", "SIGQUIT"])
-    expect(calls).toEqual(["exit", "exit", "exit", "exit", "fatal:x", "fatal:y"])
+    // también las que OpenTUI usa para restaurar la terminal (SIGABRT, SIGPIPE, SIGBUS): antes dejaban el
+    // proceso y el motor vivos sin interfaz
+    expect([...EXIT_SIGNALS]).toEqual(["SIGTERM", "SIGHUP", "SIGINT", "SIGQUIT", "SIGABRT", "SIGPIPE", "SIGBUS"])
+    expect(calls).toEqual([...EXIT_SIGNALS.map(() => "exit"), "fatal:x", "fatal:y"])
   })
 
-  test("the READY timeout is max(120 s, 3 x the last preload)", () => {
-    expect(readyTimeoutFor(undefined)).toBe(120_000)
-    expect(readyTimeoutFor(10_000)).toBe(120_000)
-    expect(readyTimeoutFor(90_000)).toBe(270_000)
+  test("the READY timeout is the largest of the configured minimum, the model read at 40 MB/s and 3 x the last preload", () => {
+    expect(readyTimeoutFor()).toBe(120_000)
+    expect(readyTimeoutFor({ lastLoadMs: 10_000 })).toBe(120_000)
+    expect(readyTimeoutFor({ lastLoadMs: 90_000 })).toBe(270_000)
+    // la primera precarga de 18.6 GB desde un disco lento (sin lastLoadMs): 465 s, no 120 s
+    expect(readyTimeoutFor({ modelBytes: 18_600_000_000 })).toBe(465_000)
+    expect(readyTimeoutFor({ modelBytes: 18_600_000_000, lastLoadMs: 200_000 })).toBe(600_000)
+    expect(readyTimeoutFor({ minMs: 900_000, modelBytes: 18_600_000_000 })).toBe(900_000)
+    // un mínimo configurado menor no corta la carga de un modelo grande
+    expect(readyTimeoutFor({ minMs: 1000, modelBytes: 18_600_000_000 })).toBe(465_000)
+    // 0 = sin límite
+    expect(readyTimeoutFor({ minMs: 0, modelBytes: 18_600_000_000, lastLoadMs: 1 })).toBe(0)
+  })
+
+  test("the model size raises a small configured READY timeout (a slow disk never prevents startup)", async () => {
+    // mínimo configurado 100 ms, pero 40 MB a 40 MB/s = 1 s; el motor falso tarda 500 ms en dar READY
+    const r = await ui({ responses: ["Hi."], loadMs: 500, modelBytes: 40_000_000, config: { readyTimeoutMs: 100 } })
+    expect(r.store.getState().phase).toBe("ready")
+    // sin modelo (0 bytes) el mismo mínimo sí corta, con el mensaje que dice cómo subirlo
+    const slow = await ui({ responses: [], loadMs: 60_000, config: { readyTimeoutMs: 300 } })
+    await slow.until(() => slow.store.getState().phase === "failed", "failed phase")
+    expect(slow.store.getState().loading.error).toStartWith("The engine did not report READY within 0.3 s")
+    expect(slow.store.getState().loading.error).toContain("chimp --ready-timeout SECONDS (0 = no limit)")
+  })
+
+  test("the preload duration is saved for the progress bar, except when recordLoadMs is false (chimp --fake)", async () => {
+    const a = await ui({ responses: [] })
+    expect(readPersisted(join(a.dir, STATE_FILE)).lastLoadMs).toBeGreaterThan(0)
+    const b = await ui({ responses: [], recordLoadMs: false })
+    expect(b.store.getState().phase).toBe("ready")
+    expect(existsSync(join(b.dir, STATE_FILE))).toBe(false)
   })
 
   test("Ctrl+C twice exits once; exit is idempotent and saves the session", async () => {

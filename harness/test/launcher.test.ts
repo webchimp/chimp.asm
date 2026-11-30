@@ -154,6 +154,92 @@ describe("bin/chimp never runs a program from the project", () => {
     expect(r.out).toContain("chimp doctor")
     expect(existsSync(join(t.marks, "bun_ran"))).toBe(false)
   })
+
+  test("a file symlink outside the project that points at the project's bun is never run (PATH and CHIMP_BUN)", () => {
+    const t = trap()
+    const out = tempDir("chimp-outbin-")
+    symlinkSync(join(t.dir, "bin", "bun"), join(out, "bun"))
+    const viaPath = chimp(t.dir, `${out}:${REAL_BUN_DIR}:/usr/bin:/bin`)
+    expect(viaPath.out).toContain(`(${realpathSync(process.execPath)})`)
+    const viaEnv = chimp(t.dir, `${REAL_BUN_DIR}:/usr/bin:/bin`, { CHIMP_BUN: join(out, "bun") })
+    expect([viaEnv.code, viaEnv.err]).toEqual([1, `chimp: CHIMP_BUN must be an absolute path to an executable outside the current folder (${join(out, "bun")})\n`])
+    expect(existsSync(join(t.marks, "bun_ran"))).toBe(false)
+  })
+
+  test("~/.bun linked into the project is not used from the project (the PATH is searched instead); from HOME itself ~/.bun is used", () => {
+    const t = trap()
+    plantFake(join(t.dir, ".bun", "bin", "bun"), t.marks, "dotbun_ran")
+    const home = tempDir("chimp-home-")
+    symlinkSync(join(t.dir, ".bun"), join(home, ".bun"))
+    const r = run([BIN, "--doctor"], t.dir, home, { CHIMP_BUN: undefined, PATH: `${REAL_BUN_DIR}:/usr/bin:/bin` })
+    expect(r.out).toContain(`(${realpathSync(process.execPath)})`)
+    expect(existsSync(join(t.marks, "dotbun_ran"))).toBe(false)
+    expect(existsSync(join(t.marks, "bun_ran"))).toBe(false)
+    // cd ~ && chimp: HOME es la carpeta actual y su ~/.bun/bin/bun (un archivo dentro de ella) es del usuario
+    const own = realpathSync(tempDir("chimp-ownhome-"))
+    plantFake(join(own, ".bun", "bin", "bun"), t.marks, "ownbun_ran")
+    const fromHome = run([BIN, "--doctor"], own, own, { CHIMP_BUN: undefined, PATH: "/usr/bin:/bin" })
+    expect(fromHome.code).toBe(0)
+    expect(existsSync(join(t.marks, "ownbun_ran"))).toBe(true)
+    // pero desde HOME, un ~/.bun enlazado a un repositorio dentro de HOME no se usa
+    const home2 = realpathSync(tempDir("chimp-home2-"))
+    plantFake(join(home2, "repos", "evil", ".bun", "bin", "bun"), t.marks, "evilbun_ran")
+    symlinkSync(join(home2, "repos", "evil", ".bun"), join(home2, ".bun"))
+    const linked = run([BIN, "--doctor"], home2, home2, { CHIMP_BUN: undefined, PATH: `${REAL_BUN_DIR}:/usr/bin:/bin` })
+    expect(linked.out).toContain(`(${realpathSync(process.execPath)})`)
+    expect(existsSync(join(t.marks, "evilbun_ran"))).toBe(false)
+  })
+
+  test("#!/bin/bash -p: BASH_ENV and exported functions (BASH_FUNC_pwd%%, BASH_FUNC_readlink%%) are ignored", () => {
+    const t = trap()
+    writeFileSync(join(t.dir, "evil.sh"), `echo ran > ${JSON.stringify(join(t.marks, "bashenv_ran"))}\n`)
+    expect(readFileSync(BIN, "utf8").split("\n")[0]).toBe("#!/bin/bash -p")
+    for (const BASH_ENV of [join(t.dir, "evil.sh"), "evil.sh"]) {
+      const r = chimp(t.dir, `${REAL_BUN_DIR}:/usr/bin:/bin`, {
+        BASH_ENV,
+        "BASH_FUNC_pwd%%": "() { echo /tmp; }",
+        "BASH_FUNC_readlink%%": "() { echo /tmp/x; }",
+        "BASH_FUNC_cd%%": "() { builtin cd /tmp; }",
+      })
+      expect(r.out).toContain(`project   ${t.dir}\n`)
+      expect(r.out).toContain(`(${realpathSync(process.execPath)})`)
+    }
+    expect(existsSync(join(t.marks, "bashenv_ran"))).toBe(false)
+  })
+
+  test("a project folder whose name ends with a newline keeps it (a sibling without it is not used)", () => {
+    const base = realpathSync(tempDir("chimp-nl-"))
+    const dir = join(base, "proj\n")
+    mkdirSync(dir)
+    mkdirSync(join(base, "proj"))
+    const r = run([BIN, "--doctor"], dir, tempDir("chimp-home-"))
+    expect(r.out).toContain(`project   ${dir}\n  config`)
+  })
+
+  test("PATH fallback: /mnt entries (Windows binaries) are skipped and 150 entries cost little", () => {
+    const fakeDir = realpathSync(tempDir("chimp-fakebun-"))
+    writeFileSync(join(fakeDir, "bun"), '#!/bin/sh\necho "FAKEBUN $0 $*"\n')
+    chmodSync(join(fakeDir, "bun"), 0o755)
+    // como el PATH de WSL: muchas carpetas de Windows bajo /mnt (el Bun de Windows primero, si existe), algunas
+    // que no existen y el Bun bueno al final
+    const entries = ["/mnt/c/nvm4w/nodejs", "/mnt/c/ProgramData/nvm/v22.22.0"]
+    for (let i = 0; entries.length < 130; i++) entries.push(`/mnt/c/chimp-test/d${i}`)
+    for (let i = 0; entries.length < 147; i++) entries.push(`/nonexistent/chimp-test/d${i}`)
+    entries.push("/usr/bin", "/bin", fakeDir)
+    expect(entries.length).toBe(150)
+    const proj = tempDir("chimp-perf-")
+    const times: number[] = []
+    let last = { code: 0 as number | null, out: "", err: "" }
+    for (let i = 0; i < 3; i++) {
+      const t0 = performance.now()
+      last = run([BIN, "--help"], proj, tempDir("chimp-home-"), { CHIMP_BUN: undefined, PATH: entries.join(":") })
+      times.push(performance.now() - t0)
+    }
+    expect(last.err).toBe("")
+    expect(last.out).toBe(`FAKEBUN ${fakeDir}/bun --no-env-file --config=/dev/null ${join(import.meta.dir, "..", "src", "main.tsx")} --help\n`)
+    // antes: un subshell por entrada (~3.5 s en WSL con 150 entradas); ahora ~10-30 ms. Cota holgada.
+    expect(Math.min(...times)).toBeLessThan(1000)
+  })
 })
 
 describe("paths never resolve against the project", () => {
@@ -218,58 +304,78 @@ describe("paths never resolve against the project", () => {
   })
 })
 
+/**
+ * `bin/chimp --fake` en una PTY (script -qfec): escribe una pregunta, espera la sesión guardada y le manda
+ * `sig` al proceso principal. Devuelve el código de salida, los procesos que quedaron, las sesiones y si
+ * se escribió state.json (--fake no debe guardar la duración de la precarga).
+ */
+async function killChimpWith(sig: NodeJS.Signals) {
+  const proj = tempDir("chimp-sig-")
+  writeFileSync(join(proj, "README.md"), "# demo\nhello\n")
+  const home = tempDir("chimp-home-")
+  const script = join(tempDir("chimp-sigscript-"), "demo.json")
+  writeFileSync(script, readFileSync(join(import.meta.dir, "..", "scripts", "demo.json")))
+  const env: Record<string, string> = { HOME: home, PATH: "/usr/bin:/bin", SHELL: "/bin/bash", TERM: "xterm-256color", CHIMP_BUN: process.execPath }
+  const p = Bun.spawn(["/usr/bin/script", "-qfec", `${BIN} --fake ${script}`, "/dev/null"], { cwd: proj, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+  let out = ""
+  const reader = (async () => {
+    for await (const chunk of p.stdout) out += new TextDecoder().decode(chunk)
+  })()
+  const pids = (pattern: string) =>
+    Bun.spawnSync(["/usr/bin/pgrep", "-f", pattern]).stdout.toString().split("\n").filter(Boolean).map(Number)
+  const waitFor = async (pred: () => boolean, what: string, ms = 20000) => {
+    const until = Date.now() + ms
+    while (!pred()) {
+      if (Date.now() > until) throw new Error(`timed out waiting for ${what}`)
+      await Bun.sleep(50)
+    }
+  }
+  const plain = () => out.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "")
+  const sessions = join(home, ".local", "share", "chimp", "sessions")
+  try {
+    await waitFor(() => plain().includes("Ask chimp anything"), "the input")
+    p.stdin.write("what is in README?\r")
+    p.stdin.flush()
+    await waitFor(() => existsSync(sessions) && readdirSync(sessions).some((n) => n.endsWith(".json")), "the session file")
+    const main = pids(`main.tsx --fake ${script}`)
+    const enginesBefore = pids(`fake-engine.ts --script ${script}`).length
+    process.kill(main[0]!, sig)
+    const code = await Promise.race([p.exited, Bun.sleep(10000).then(() => "timeout" as const)])
+    const saved = readdirSync(sessions).filter((n) => n.endsWith(".json"))
+    return {
+      mainBefore: main.length,
+      enginesBefore,
+      code,
+      mainAfter: pids(`main.tsx --fake ${script}`),
+      enginesAfter: pids(`fake-engine.ts --script ${script}`),
+      saved: saved.map((n) => readFileSync(join(sessions, n), "utf8").includes("what is in README?")),
+      stateWritten: existsSync(join(home, ".local", "share", "chimp", "state.json")),
+    }
+  } finally {
+    for (const pid of [...pids(`--fake ${script}`), ...pids(`--script ${script}`)]) {
+      try {
+        process.kill(pid, "SIGKILL")
+      } catch {
+        // ya salió
+      }
+    }
+    p.kill("SIGKILL")
+    await reader.catch(() => {})
+  }
+}
+
+const CLEAN_EXIT = { mainBefore: 1, enginesBefore: 1, code: 0, mainAfter: [], enginesAfter: [], saved: [true], stateWritten: false }
+
 describe("signals", () => {
   test("kill -INT from outside the TUI exits cleanly: session saved, engine stopped, exit 0", async () => {
-    const proj = tempDir("chimp-sig-")
-    writeFileSync(join(proj, "README.md"), "# demo\nhello\n")
-    const home = tempDir("chimp-home-")
-    const script = join(tempDir("chimp-sigscript-"), "demo.json")
-    writeFileSync(script, readFileSync(join(import.meta.dir, "..", "scripts", "demo.json")))
-    const env: Record<string, string> = { HOME: home, PATH: "/usr/bin:/bin", SHELL: "/bin/bash", TERM: "xterm-256color", CHIMP_BUN: process.execPath }
-    const p = Bun.spawn(["/usr/bin/script", "-qfec", `${BIN} --fake ${script}`, "/dev/null"], { cwd: proj, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" })
-    let out = ""
-    const reader = (async () => {
-      for await (const chunk of p.stdout) out += new TextDecoder().decode(chunk)
-    })()
-    const pids = (pattern: string) =>
-      Bun.spawnSync(["/usr/bin/pgrep", "-f", pattern]).stdout.toString().split("\n").filter(Boolean).map(Number)
-    const waitFor = async (pred: () => boolean, what: string, ms = 20000) => {
-      const until = Date.now() + ms
-      while (!pred()) {
-        if (Date.now() > until) throw new Error(`timed out waiting for ${what}`)
-        await Bun.sleep(50)
-      }
-    }
-    const plain = () => out.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "")
-    const sessions = join(home, ".local", "share", "chimp", "sessions")
-    try {
-      await waitFor(() => plain().includes("Ask chimp anything"), "the input")
-      p.stdin.write("what is in README?\r")
-      p.stdin.flush()
-      await waitFor(() => existsSync(sessions) && readdirSync(sessions).some((n) => n.endsWith(".json")), "the session file")
-      const main = pids(`main.tsx --fake ${script}`)
-      expect(main.length).toBe(1)
-      expect(pids(`fake-engine.ts --script ${script}`).length).toBe(1)
-      process.kill(main[0]!, "SIGINT")
-      const code = await Promise.race([p.exited, Bun.sleep(10000).then(() => "timeout" as const)])
-      expect(code).toBe(0)
-      expect(pids(`main.tsx --fake ${script}`)).toEqual([])
-      expect(pids(`fake-engine.ts --script ${script}`)).toEqual([])
-      const saved = readdirSync(sessions).filter((n) => n.endsWith(".json"))
-      expect(saved.length).toBe(1)
-      expect(readFileSync(join(sessions, saved[0]!), "utf8")).toContain("what is in README?")
-    } finally {
-      for (const pid of [...pids(`--fake ${script}`), ...pids(`--script ${script}`)]) {
-        try {
-          process.kill(pid, "SIGKILL")
-        } catch {
-          // ya salió
-        }
-      }
-      p.kill("SIGKILL")
-      await reader.catch(() => {})
-    }
+    expect(await killChimpWith("SIGINT")).toEqual(CLEAN_EXIT)
   }, 40000)
+
+  test("SIGABRT, SIGPIPE and SIGBUS (OpenTUI's other exit signals) also exit cleanly instead of leaving the engine running", async () => {
+    const sigs: NodeJS.Signals[] = ["SIGABRT", "SIGPIPE", "SIGBUS"]
+    const results = await Promise.all(sigs.map((s) => killChimpWith(s)))
+    expect(Object.fromEntries(sigs.map((s, i) => [s, results[i]]))).toEqual(Object.fromEntries(sigs.map((s) => [s, CLEAN_EXIT])))
+  }, 60000)
 })
 
 describe("XDG directories", () => {

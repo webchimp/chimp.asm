@@ -9,6 +9,9 @@ import { App } from "../src/ui/App"
 import { initialState, UiStore } from "../src/ui/state"
 import { fakeCommand, tempDir, type ScriptItem } from "./helpers"
 
+/** El archivo de estado del controlador (lastLoadMs), dentro de la carpeta de trabajo del rig. */
+export const STATE_FILE = ".state.json"
+
 export interface UiRig {
   t: Awaited<ReturnType<typeof testRender>>
   store: UiStore
@@ -47,6 +50,10 @@ export async function startUi(o: {
   loadMs?: number
   /** Espera máxima del READY (ControllerOptions.readyTimeoutMs). */
   readyTimeoutMs?: number
+  /** Tamaño del modelo (ControllerOptions.modelBytes). */
+  modelBytes?: number
+  /** ControllerOptions.recordLoadMs. */
+  recordLoadMs?: boolean
 }): Promise<UiRig> {
   const dir = o.dir ?? tempDir()
   if (!o.dir) await Bun.write(join(dir, "README.md"), "# demo\nhello\n")
@@ -59,9 +66,11 @@ export async function startUi(o: {
     cwd: dir,
     engineCommand: fakeCommand({ responses: o.responses, tokDelayMs: o.tokDelayMs, ctx: 32768, log: o.log, crashOnGen: o.crashOnGen, loadMs: o.loadMs }),
     ...(o.readyTimeoutMs !== undefined ? { readyTimeoutMs: o.readyTimeoutMs } : {}),
+    ...(o.modelBytes !== undefined ? { modelBytes: o.modelBytes } : {}),
+    ...(o.recordLoadMs !== undefined ? { recordLoadMs: o.recordLoadMs } : {}),
     store,
     sessions: new SessionStore(sessionsDir),
-    statePath: join(dir, ".state.json"),
+    statePath: join(dir, STATE_FILE),
     protectedDirs: [join(dir, ".config", "chimp")],
     ...(o.resume !== undefined ? { resume: o.resume } : {}),
     ...(o.saveConfigPatch ? { saveConfigPatch: o.saveConfigPatch } : {}),

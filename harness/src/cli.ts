@@ -13,6 +13,8 @@ export interface CliArgs {
   ctx?: number
   theme?: ThemeName
   noThink: boolean
+  /** --ready-timeout: espera mínima del READY en segundos (0 = sin límite). */
+  readyTimeout?: number
   resume?: string
   /** Guion del motor falso ("" = el de demostración, scripts/demo.json). */
   fake?: string
@@ -27,6 +29,8 @@ usage: chimp [options]
   --ctx N           context size (default 32768)
   --theme NAME      ${THEME_NAMES.join(" | ")}
   --no-think        start with thinking off
+  --ready-timeout S wait at least S seconds for the engine to load the model (0 = no limit;
+                    by default the larger of 120 s, the model read at 40 MB/s and 3 x the last load)
   --resume [ID]     resume the latest session of this folder (or ID)
   --fake [SCRIPT]   use the fake engine with a JSON script (demo script by default)
   --doctor          show the resolved paths and check the engine and the model
@@ -35,6 +39,9 @@ usage: chimp [options]
 config: ~/.config/chimp/config.json · sessions: ~/.local/share/chimp/sessions/`
 
 export class CliError extends Error {}
+
+/** Tope de --ready-timeout (24 h, el mismo que readyTimeoutMs en config.json). */
+export const MAX_READY_TIMEOUT_S = 86_400
 
 export function parseArgs(argv: string[]): CliArgs {
   const a: CliArgs = { help: false, doctor: false, noThink: false }
@@ -85,6 +92,14 @@ export function parseArgs(argv: string[]): CliArgs {
       case "--no-think":
         a.noThink = true
         break
+      case "--ready-timeout": {
+        const v = need(i++, f)
+        const n = Number(v)
+        if (!/^\d+$/.test(v) || !Number.isSafeInteger(n) || n > MAX_READY_TIMEOUT_S)
+          throw new CliError(`${f} must be a number of seconds from 0 (no limit) to ${MAX_READY_TIMEOUT_S}`)
+        a.readyTimeout = n
+        break
+      }
       case "--resume": {
         const v = optional(i)
         a.resume = v ?? "latest"
@@ -121,6 +136,7 @@ export function applyArgs(cfg: ChimpConfig, a: CliArgs, base: string = process.c
     ctx: a.ctx ?? cfg.ctx,
     theme: a.theme ?? cfg.theme,
     think: a.noThink ? false : cfg.think,
+    readyTimeoutMs: a.readyTimeout !== undefined ? a.readyTimeout * 1000 : cfg.readyTimeoutMs,
   }
 }
 
@@ -175,11 +191,15 @@ export function checkModel(path: string): Check {
     if (st.size === 0) return { ok: false, problem: "empty file" }
     const h = Buffer.alloc(ASMBIN_HEADER_SIZE)
     const n = readSync(fd, h, 0, ASMBIN_HEADER_SIZE, 0)
-    if (n < 8 || h.toString("latin1", 0, 4) !== ASMBIN_MAGIC)
+    // lo que se leyó de la marca debe coincidir con "ASML" (un archivo de 1 a 7 bytes que empieza así está cortado)
+    const head = h.toString("latin1", 0, Math.min(n, ASMBIN_MAGIC.length))
+    if (n === 0 || head !== ASMBIN_MAGIC.slice(0, head.length))
       return { ok: false, problem: `not an .asmbin model (no "${ASMBIN_MAGIC}" header; convert the GGUF with tools/export_gguf.py)` }
+    const truncated = { ok: false, problem: `truncated: ${st.size} bytes, smaller than the ${ASMBIN_HEADER_SIZE}-byte header` } as const
+    if (n < 8) return truncated
     const version = h.readUInt32LE(4)
     if (version !== ASMBIN_VERSION) return { ok: false, problem: `.asmbin version ${version}; the engine reads version ${ASMBIN_VERSION} (convert it again)` }
-    if (n < ASMBIN_HEADER_SIZE) return { ok: false, problem: `truncated: ${st.size} bytes, smaller than the ${ASMBIN_HEADER_SIZE}-byte header` }
+    if (n < ASMBIN_HEADER_SIZE) return truncated
     const declared = h.readBigUInt64LE(128)
     if (declared !== BigInt(st.size))
       return { ok: false, problem: `truncated or damaged: the header says ${declared} bytes, the file has ${st.size}` }
