@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# chimp: abre el agente en la carpeta actual. Instalar en el PATH (WSL/Linux):
+#   ln -sf "$REPO/harness/bin/chimp" ~/.local/bin/chimp      (o: cd harness && bun link)
+#
+# Seguridad: Bun lee al arrancar .env, .env.local, .env.<NODE_ENV>… y bunfig.toml (que puede precargar
+# código) de la carpeta ACTUAL. Un repositorio ajeno podría así inyectar variables (PATH, BASH_ENV,
+# XDG_CONFIG_HOME…) o ejecutar código dentro de chimp. Por eso Bun corre desde la carpeta del harness, con
+# --no-env-file y --config=/dev/null, y la carpeta del usuario va en CHIMP_CWD.
+set -euo pipefail
+here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+harness=$(cd "$here/.." && pwd)
+bun=${CHIMP_BUN:-}
+if [ -z "$bun" ]; then
+  if [ -x "$HOME/.bun/bin/bun" ]; then bun="$HOME/.bun/bin/bun"; else bun=$(command -v bun || true); fi
+fi
+if [ -z "$bun" ]; then
+  echo "chimp: Bun is not installed (see \"El agente chimp\" in the README)" >&2
+  exit 1
+fi
+case "$bun" in
+  /mnt/*) echo "chimp: $bun is the Windows Bun; install Bun inside WSL (~/.bun)" >&2; exit 1 ;;
+esac
+if [ ! -d "$harness/node_modules/@opentui" ]; then
+  echo "chimp: run \"bun install\" in $harness first" >&2
+  exit 1
+fi
+project=$(pwd -P)
+cd "$harness"
+CHIMP_CWD="$project" exec "$bun" --no-env-file --config=/dev/null "$harness/src/main.tsx" "$@"

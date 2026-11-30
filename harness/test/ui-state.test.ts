@@ -6,7 +6,7 @@ import type { AgentEvent, PermissionRequest } from "../src/agent/events"
 import { parseAssistant } from "../src/agent/parse"
 import { REPO_ROOT, THEME_NAMES } from "../src/config"
 import { fmtK, fmtMs } from "../src/ui/context"
-import { EXTRA_GRAMMARS } from "../src/ui/parsers"
+import { availableGrammars, EXTRA_GRAMMARS, GRAMMAR_DIR, GRAMMARS, grammarUrls } from "../src/ui/parsers"
 import { initialState, reduce, UiStore, type UiAction } from "../src/ui/state"
 import { syntaxStyleFor, syntaxStyles, THEMES } from "../src/ui/theme"
 
@@ -235,8 +235,28 @@ describe("formatters and grammars", () => {
     expect([fmtMs(3_599_400), fmtMs(3_599_600), fmtMs(3_720_000), fmtMs(90_000_000)]).toEqual(["59m59s", "1h0m", "1h2m", "25h0m"])
     expect([fmtMs(NaN), fmtMs(-3), fmtMs(Infinity)]).toEqual(["0ms", "0ms", "0ms"])
   })
-  test("extra grammars: python, bash, json, rust and c", () => {
+  test("extra grammars: python, bash, json, rust and c, from local files (no network at run time)", () => {
     expect(EXTRA_GRAMMARS.map((g) => g.filetype)).toEqual(["python", "bash", "json", "rust", "c"])
-    for (const g of EXTRA_GRAMMARS) expect(g.wasm).toStartWith("https://github.com/tree-sitter/")
+    for (const g of EXTRA_GRAMMARS) {
+      expect(g.wasm).toStartWith(GRAMMAR_DIR + "/")
+      for (const q of g.queries.highlights) expect(q).toStartWith(GRAMMAR_DIR + "/")
+    }
+    // los archivos vienen en el repositorio (bun run fetch-grammars)
+    expect(availableGrammars().map((g) => g.filetype)).toEqual(["python", "bash", "json", "rust", "c"])
+    // sin los archivos no se registra nada (y nada se baja)
+    expect(availableGrammars("/nonexistent-grammar-dir")).toEqual([])
+    for (const g of GRAMMARS) expect(grammarUrls(g).wasm).toBe(`https://github.com/tree-sitter/${g.repo}/releases/download/${g.version}/${g.repo}.wasm`)
+  })
+  test("user-returned removes the question's bubble and hands its text back to the input", () => {
+    let s = initialState({ cwd: "/p", model: "m", theme: "tokyo-night", think: true, expectedLoadMs: 0 })
+    s = reduce(s, { type: "user", id: "u1", text: "first" })
+    s = reduce(s, { type: "user", id: "u2", text: "second" })
+    s = reduce(s, { type: "user-returned", id: "u2", text: "second" })
+    expect(s.items.map((i) => i.id)).toEqual(["u1"])
+    expect(s.inputRestore).toEqual({ seq: 1, text: "second" })
+    // sin id (nunca se mostró): no quita nada, pero el texto vuelve; cada devolución tiene otro seq
+    s = reduce(s, { type: "user-returned", text: "third" })
+    expect(s.items.map((i) => i.id)).toEqual(["u1"])
+    expect(s.inputRestore).toEqual({ seq: 2, text: "third" })
   })
 })

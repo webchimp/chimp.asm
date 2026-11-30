@@ -1,7 +1,7 @@
 // Configuración de chimp: ~/.config/chimp/config.json (o $XDG_CONFIG_HOME/chimp/config.json).
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, statSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { dirname, isAbsolute, join, resolve } from "node:path"
 import { ALL_TOOLS } from "./tools/registry"
 import { writeAtomic } from "./tools/util"
 
@@ -51,13 +51,19 @@ export function defaultConfig(env: Record<string, string | undefined> = process.
   }
 }
 
+/** Una variable XDG_* solo vale si es una ruta absoluta (especificación XDG): una relativa ("XDG_CONFIG_HOME=.cfg",
+ * p. ej. desde un .env del proyecto) apuntaría a una carpeta del repositorio, así que se ignora. */
+function xdgBase(v: string | undefined): string | undefined {
+  return v && isAbsolute(v) ? v : undefined
+}
+
 export function configPath(env: Record<string, string | undefined> = process.env): string {
-  const base = env.XDG_CONFIG_HOME || join(env.HOME ?? homedir(), ".config")
+  const base = xdgBase(env.XDG_CONFIG_HOME) ?? join(env.HOME ?? homedir(), ".config")
   return join(base, "chimp", "config.json")
 }
 
 export function dataDir(env: Record<string, string | undefined> = process.env): string {
-  const base = env.XDG_DATA_HOME || join(env.HOME ?? homedir(), ".local", "share")
+  const base = xdgBase(env.XDG_DATA_HOME) ?? join(env.HOME ?? homedir(), ".local", "share")
   return join(base, "chimp")
 }
 

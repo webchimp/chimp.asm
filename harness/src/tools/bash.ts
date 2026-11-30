@@ -127,7 +127,11 @@ export const bash: Tool = {
     }
     if (!cst.isDirectory()) throw new ToolError(`${cwd} is not a directory`)
     // opts.timeoutMs (la política, para comandos auto-permitidos) es un tope que timeout_ms no puede subir.
-    const timeout = Math.min(MAX_TIMEOUT, Math.max(1000, int(a, "timeout_ms", ctx.bashTimeoutMs)), opts?.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : MAX_TIMEOUT)
+    const asked = Math.min(MAX_TIMEOUT, Math.max(1000, int(a, "timeout_ms", ctx.bashTimeoutMs)))
+    const cap = opts?.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : MAX_TIMEOUT
+    const timeout = Math.min(asked, cap)
+    /** El tiempo lo fijó el tope de la política (menor que lo pedido), no el modelo. */
+    const capped = cap < asked
     // Entorno: el del proceso, lo fijo de abajo y luego opts.env (una clave en undefined se quita).
     const env: Record<string, string | undefined> = { ...process.env, TERM: "dumb", NO_COLOR: "1", PAGER: "cat", GIT_PAGER: "cat", ...opts?.env }
     for (const k of Object.keys(env)) if (env[k] === undefined) delete env[k]
@@ -180,7 +184,10 @@ export const bash: Tool = {
     if (e.trim()) s += (s ? "\n" : "") + "[stderr]\n" + e
     if (!s) s = "(no output)"
     if (!drained) s += "\n[background processes were stopped when the command finished; run long-lived servers outside chimp]"
-    if (st.why === "timeout") s += `\n[timed out after ${timeout} ms]`
+    // el tope de la política (comandos auto-permitidos) se explica: el modelo no debe reintentar igual
+    if (st.why === "timeout" && capped)
+      s += `\n[timed out after ${timeout} ms — auto-approved read-only commands are limited to ${timeout % 1000 === 0 ? timeout / 1000 : (timeout / 1000).toFixed(1)} s; ask the user to approve a longer run]`
+    else if (st.why === "timeout") s += `\n[timed out after ${timeout} ms]`
     else if (st.why === "interrupted") s += "\n[interrupted by the user]"
     else if (proc.signalCode) s += `\n[killed by signal ${proc.signalCode}]`
     else if (code !== 0) s += `\n[exit code ${code}]`

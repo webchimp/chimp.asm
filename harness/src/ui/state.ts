@@ -74,6 +74,9 @@ export interface UiState {
   expanded: boolean
   exitArmed: boolean
   queued: string[]
+  /** Texto que la entrada debe recuperar (una pregunta que el agente devolvió sin contestar, `user-returned`).
+   * `seq` cambia en cada devolución: la entrada lo aplica una vez por valor. */
+  inputRestore: { seq: number; text: string } | null
 }
 
 export type UiAction =
@@ -121,6 +124,7 @@ export function initialState(o: {
     expanded: false,
     exitArmed: false,
     queued: [],
+    inputRestore: null,
   }
 }
 
@@ -179,6 +183,11 @@ export function reduce(s: UiState, a: UiAction): UiState {
     }
     case "user":
       return { ...s, items: [...s.items, { kind: "user", id: a.id, text: a.text }] }
+    case "user-returned": {
+      // la pregunta no quedó en la conversación: se quita su burbuja (si se mostró) y el texto vuelve a la entrada
+      const items = a.id === undefined ? s.items : s.items.filter((it) => !(it.kind === "user" && it.id === a.id))
+      return { ...s, items, inputRestore: { seq: (s.inputRestore?.seq ?? 0) + 1, text: a.text } }
+    }
     case "assistant-start":
       return {
         ...s,

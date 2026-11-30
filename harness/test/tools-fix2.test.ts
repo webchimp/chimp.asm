@@ -533,11 +533,13 @@ describe("permissions round 4: RunOptions.timeoutMs caps the model's timeout_ms"
     const t = Date.now()
     const r = await reg.run("bash", { command: "cat fifo", timeout_ms: 600000 }, ctx, { timeoutMs: 1200 })
     expect(r.ok).toBe(false)
-    expect(r.output).toContain("[timed out after 1200 ms]")
+    // el tope de la política (no el timeout_ms del modelo) cortó el comando: el mensaje dice por qué
+    expect(r.output).toContain("[timed out after 1200 ms — auto-approved read-only commands are limited to 1.2 s; ask the user to approve a longer run]")
     expect(Date.now() - t).toBeLessThan(6000)
-    // Un timeout_ms menor sigue mandando.
+    // Un timeout_ms menor sigue mandando (y entonces el mensaje es el de siempre).
     const r2 = await reg.run("bash", { command: "cat fifo", timeout_ms: 1000 }, ctx, { timeoutMs: 30000 })
     expect(r2.output).toContain("[timed out after 1000 ms]")
+    expect(r2.output).not.toContain("auto-approved")
     // Sin tope (o con uno no positivo), como antes.
     const r3 = await reg.run("bash", { command: "echo ok" }, ctx, { timeoutMs: 0 })
     expect(r3.output).toBe("ok")

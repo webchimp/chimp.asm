@@ -1,0 +1,117 @@
+#!/usr/bin/env bun
+// Capturas de la TUI para revisión humana: escenarios con el motor falso en el renderer de prueba,
+// guardados como texto (.txt) y como HTML con los colores del tema (.html).
+// Uso: bun scripts/snapshot.tsx DIRECTORIO   (o: bun run snapshot DIRECTORIO)
+import { rgbToHex, TextAttributes, type CapturedFrame } from "@opentui/core"
+import { testRender } from "@opentui/react/test-utils"
+import { mkdirSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { act } from "react"
+import { THEME_NAMES } from "../src/config"
+import { App, type AppActions } from "../src/ui/App"
+import { initialState, UiStore } from "../src/ui/state"
+import { reply } from "../test/agent-helpers"
+import { startUi, type UiRig } from "../test/ui-helpers"
+
+const out = process.argv[2]
+if (!out) {
+  console.error("uso: bun scripts/snapshot.tsx DIRECTORIO")
+  process.exit(1)
+}
+mkdirSync(out, { recursive: true })
+
+const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+
+function toHtml(frame: CapturedFrame, title: string): string {
+  const rows = frame.lines.map((l) =>
+    l.spans
+      .map((s) => {
+        const css = [`color:${rgbToHex(s.fg)}`, `background:${rgbToHex(s.bg)}`]
+        if (s.attributes & TextAttributes.BOLD) css.push("font-weight:bold")
+        if (s.attributes & TextAttributes.ITALIC) css.push("font-style:italic")
+        if (s.attributes & TextAttributes.UNDERLINE) css.push("text-decoration:underline")
+        return `<span style="${css.join(";")}">${esc(s.text)}</span>`
+      })
+      .join(""),
+  )
+  return `<!doctype html><meta charset="utf-8"><title>${esc(title)}</title><body style="margin:0;background:#000"><pre style="font:14px/1.25 'Geist Mono',ui-monospace,monospace;margin:16px">${rows.join("\n")}</pre></body>\n`
+}
+
+async function save(name: string, t: UiRig["t"]) {
+  await act(async () => {
+    await t.renderOnce()
+  })
+  writeFileSync(join(out!, `${name}.txt`), t.captureCharFrame() + "\n")
+  writeFileSync(join(out!, `${name}.html`), toHtml(t.captureSpans(), name))
+  console.log(`${name}: ok`)
+}
+
+const SIZE = { width: 110, height: 34 }
+
+// 1. Arranque (sin motor: el estado de la precarga a mano)
+{
+  const store = new UiStore(
+    initialState({
+      cwd: "/home/chimp/proj",
+      model: "qwen3-30b-a3b-q4km",
+      theme: "tokyo-night",
+      think: true,
+      expectedLoadMs: 42000,
+      now: Date.now() - 17000,
+      engine: "engine 38 KB · 8 threads · ctx 32,768",
+      modelBytes: 18.6e9,
+    }),
+  )
+  const noop: AppActions = { submit() {}, interrupt() {}, answerPermission() {}, exit: async () => {}, searchFiles: async () => ({ paths: [], partial: false }) }
+  const t = await testRender(<App store={store} actions={noop} animate={false} />, { ...SIZE, exitOnCtrlC: false })
+  await save("01-splash", t)
+  await t.dispose()
+}
+
+// 2. Conversación con herramienta, Markdown y una edición como diff (los cuatro temas)
+const convo = () => [
+  reply({ think: "I should read the file first.", calls: [{ name: "read_file", arguments: { path: "README.md" } }] }),
+  reply({ think: "Now fix the greeting.", calls: [{ name: "edit_file", arguments: { path: "README.md", old_string: "hello", new_string: "hello, world" } }] }),
+  reply({
+    think: "Summarize.",
+    text: "Done. The README now says **hello, world**.\n\n```ts\nexport const greeting = \"hello, world\"\n```\n\n- one edit\n- no other files touched",
+  }),
+]
+for (const theme of THEME_NAMES) {
+  // un token cada 8 ms: tok/s creíbles en el encabezado (el motor falso sin pausa da cifras absurdas)
+  const r = await startUi({ responses: convo(), tokDelayMs: 8, ...SIZE, config: { theme, permissions: { allow: ["edit_file"], deny: [] } } })
+  await r.type("fix the greeting in README")
+  await r.key((m) => m.pressEnter())
+  await r.until((f) => f.includes("no other files touched") && f.includes("ready"), "conversation")
+  await save(`02-conversation-${theme}`, r.t)
+  if (theme === "tokyo-night") {
+    await r.key((m) => m.pressKey("o", { ctrl: true }))
+    await save("03-expanded", r.t)
+  }
+  await r.close()
+}
+
+// 3. Diálogo de permisos con un comando
+{
+  const r = await startUi({ responses: [reply({ think: "Run the tests.", calls: [{ name: "bash", arguments: { command: "make test && git status" } }] }), "Ok."], tokDelayMs: 8, ...SIZE })
+  await r.type("run the tests")
+  await r.key((m) => m.pressEnter())
+  await r.until((f) => f.includes("Allow bash?") && f.includes("$ make test && git status"), "dialog")
+  await save("04-permission", r.t)
+  await r.key((m) => m.pressEscape())
+  await r.close()
+}
+
+// 4. Paleta de comandos y autocompletado de rutas
+{
+  const r = await startUi({ responses: [], ...SIZE })
+  await r.type("/")
+  await r.until((f) => f.includes("/resume"), "palette")
+  await save("05-palette", r.t)
+  await r.key((m) => m.pressBackspace())
+  await r.type("explain @READ")
+  await r.until((f) => f.includes("@README.md"), "mention list")
+  await save("06-mention", r.t)
+  await r.close()
+}
+process.exit(0)

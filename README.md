@@ -308,6 +308,89 @@ calcula `n` del búfer exacto que se manda.
   un cliente de ejemplo en Python.
 
 
+## El agente `chimp`
+
+`chimp` es un agente de programación con interfaz de terminal, al estilo de Claude Code, que corre
+completo en local: lanza `build/asm-moe --serve` y le habla por entrada y salida estándar. Lee y
+edita archivos, busca en el repositorio y corre comandos, siempre con permiso. Vive en `harness/`
+(TypeScript + [Bun](https://bun.sh/) + [OpenTUI](https://opentui.com/)); el motor sigue siendo
+ensamblador puro. Funciona en Linux o WSL (el motor es un binario de Linux).
+
+```bash
+# Bun dentro de WSL/Linux (sin sudo; el Bun de Windows no sirve: el motor es un binario de Linux)
+curl -fsSL -o /tmp/bun.zip https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip
+python3 -m zipfile -e /tmp/bun.zip /tmp/bun
+install -D -m 755 /tmp/bun/bun-linux-x64/bun ~/.bun/bin/bun
+cd harness && ~/.bun/bin/bun install
+~/.bun/bin/bun link                              # crea ~/.bun/bin/chimp (~/.bun/bin debe estar en el PATH)
+#   o bien: ln -sf "$PWD/bin/chimp" ~/.local/bin/chimp
+cd ~/mi-proyecto && chimp                        # usa build/asm-moe y $ASMBIN
+chimp --doctor                                   # rutas resueltas: configuración, datos, motor, modelo
+chimp --fake                                     # demostración con el motor falso (sin modelo)
+```
+
+Opciones: `--model RUTA`, `--engine RUTA`, `-t N`, `--ctx N`, `--theme NOMBRE`, `--no-think`,
+`--resume [ID]`, `--fake [GUION]`, `--doctor`, `-h`. Las rutas relativas se resuelven contra la
+carpeta desde la que se lanza.
+
+- **Configuración** en `~/.config/chimp/config.json` (o `$XDG_CONFIG_HOME/chimp/`; una variable XDG
+  relativa se ignora). Claves: `enginePath`, `modelPath`, `threads` (0 = las que decida el motor),
+  `ctx` (0 = 32,768), `theme` (`tokyo-night`, `dracula`, `catppuccin-mocha`, `gruvbox-dark`), `think`,
+  `maxTokensPerTurn`, `maxToolSteps`, `toolOutputMaxChars`, `bashTimeoutMs`,
+  `stripThinkingMaxRefeed`, `maxRefeedTokens` y `permissions`. Una clave desconocida o un valor
+  fuera de rango es un error al arrancar. `/theme` guarda el tema elegido.
+
+  ```json
+  { "modelPath": "/home/yo/models/qwen3-30b-a3b-q4km.asmbin", "threads": 8, "theme": "dracula",
+    "permissions": { "allow": ["bash:make test", "bash:git commit"], "deny": ["bash:git push"] } }
+  ```
+- **Arranque:** el logo y la barra de la precarga del modelo. El motor no reporta su avance (lee los
+  18.6 GB de una vez), así que la barra se estima con la duración de la precarga anterior (la
+  primera vez solo se mueve de un lado a otro). Al llegar `READY` el agente lee su prompt de
+  sistema y ya se puede escribir.
+- **Herramientas:** `read_file`, `write_file`, `edit_file` (reemplazo exacto y único, o
+  `replace_all`), `list_dir`, `glob`, `grep` (con `rg` si está) y `bash` (con límite de tiempo).
+- **Permisos:** leer dentro de la carpeta es libre. Leer fuera de ella, escribir, editar y `bash`
+  preguntan con vista previa (diff o comando): `y` una vez, `a` siempre en esta sesión (por
+  herramienta, por prefijo del comando o el comando exacto), `n`/Esc no. Las teclas del diálogo se
+  aceptan 0.4 s después de que aparece (para no contestar con lo que se venía escribiendo).
+  Los comandos de solo lectura (`ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `find`, `diff`,
+  `git status`, `git diff`, `git log`, `git show`…, solo con opciones conocidas) no preguntan, pero
+  corren con un entorno mínimo (PATH fuera del proyecto, HOME, USER, idioma; sin `LD_*`, `BASH_ENV`,
+  `GIT_*`, `XDG_*`, `RIPGREP_CONFIG_PATH`…) y un tope de 30 s. Escribir dentro de `.git`, en
+  archivos con enlaces duros o en la configuración de chimp siempre pregunta. En `config.json`,
+  `permissions.allow` / `deny` aceptan una herramienta (`edit_file`), `bash:<prefijo>` o
+  `bash=<comando exacto>`; los comandos permitidos por una regla o aprobados por el usuario
+  conservan el entorno completo. `/permissions` muestra todo esto.
+- **Teclas:** Enter envía, Shift+Enter o Ctrl+J agregan una línea, Esc interrumpe (y devuelve a la
+  entrada una pregunta que el modelo aún no empezaba a contestar), Ctrl+O expande el pensamiento y
+  los resultados, PgUp/PgDn desplazan, ↑/↓ recorren el historial (que se guarda entre sesiones),
+  Ctrl+C dos veces sale. Lo que se escribe mientras el modelo trabaja queda en cola. `/` abre la
+  paleta de comandos (`/help`, `/clear`, `/compact`, `/think`, `/no_think`, `/theme`,
+  `/permissions`, `/sessions`, `/resume`, `/exit`); un `/algo` que no es comando nunca se manda al
+  modelo (con un espacio antes, sí). `@ruta` adjunta un archivo (con autocompletado).
+- **Contexto:** 32,768 tokens medidos con el tokenizador del motor; aviso al 80 % y compactación
+  automática al 95 % (el modelo resume, se vacía la caché y se lee sistema + resumen). Antes de cada
+  respuesta se deja libre una reserva para generar; si no cabe, se compacta primero.
+- **Sesiones** en `~/.local/share/chimp/sessions/` (archivos 0600, escritos de forma atómica después
+  de cada turno y al salir; `/sessions`, `/resume`, `chimp --resume`). Una sesión demasiado larga
+  para volver a leerla se retoma como resumen y sigue en una sesión nueva (el archivo original no
+  se toca). El historial de la entrada va en `~/.local/share/chimp/history`.
+- **Sin red:** el modelo es local y las gramáticas de resaltado extra (Python, Bash, JSON, Rust, C;
+  versiones fijas) vienen en `harness/assets/grammars/` (`bun run fetch-grammars` las vuelve a bajar).
+- **Seguridad al arrancar:** Bun leería `.env*` y `bunfig.toml` (que puede precargar código) de la
+  carpeta actual; un repositorio ajeno podría así meter variables o código en chimp. `bin/chimp`
+  corre Bun desde `harness/` con `--no-env-file --config=/dev/null` y pasa la carpeta del usuario
+  aparte. Arrancar con `bun src/main.tsx` desde otra carpeta no tiene esa protección.
+- **Pruebas:** `cd harness && ~/.bun/bin/bun test` (motor falso, sin modelo) y
+  `~/.bun/bin/bun run typecheck`. `bun run snapshot DIR` guarda capturas de la interfaz en texto y
+  HTML.
+- **Límites actuales:** sin prefill por lotes, leer cuesta lo mismo que generar; por eso los
+  resultados de las herramientas se recortan (12,000 caracteres, 400 líneas por lectura) y retomar
+  una sesión larga (o reiniciar el motor tras una caída) la resume en lugar de volver a leerla. Una
+  sola conversación por ventana, sin búsqueda web y solo Linux/WSL. Si el motor se cae, chimp lo
+  reinicia hasta 3 veces en 5 minutos.
+
 ## Validación
 
 | Nivel | Qué compara | Dónde |

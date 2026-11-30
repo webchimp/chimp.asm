@@ -1,0 +1,67 @@
+{
+  "python": {
+    "version": "v0.23.6",
+    "wasm": {
+      "url": "https://github.com/tree-sitter/tree-sitter-python/releases/download/v0.23.6/tree-sitter-python.wasm",
+      "sha256": "8c93692fb368e288a5824cee55773c9b3602804f513bda48c97661e52e9c2da2",
+      "bytes": 457796
+    },
+    "highlights": {
+      "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-python/v0.23.6/queries/highlights.scm",
+      "sha256": "a6708f209381618e2b398972c8f1ccd892f0c064eab35a2a3f911c3e22e79a7e",
+      "bytes": 1957
+    }
+  },
+  "bash": {
+    "version": "v0.23.3",
+    "wasm": {
+      "url": "https://github.com/tree-sitter/tree-sitter-bash/releases/download/v0.23.3/tree-sitter-bash.wasm",
+      "sha256": "d1844429a58620f306b6f42aebe92298243ca8120cd833a3ab5d87c7a2e7b9fd",
+      "bytes": 1364404
+    },
+    "highlights": {
+      "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-bash/v0.23.3/queries/highlights.scm",
+      "sha256": "b74220d954f485b7626d2b2b61f37b522e12eb1830803e388e57dd797dc99f11",
+      "bytes": 577
+    }
+  },
+  "json": {
+    "version": "v0.24.8",
+    "wasm": {
+      "url": "https://github.com/tree-sitter/tree-sitter-json/releases/download/v0.24.8/tree-sitter-json.wasm",
+      "sha256": "d2119fb98d5912719b13f9458574f8608d2d29dfbe45f6be1f860ea1fe2a2405",
+      "bytes": 5596
+    },
+    "highlights": {
+      "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-json/v0.24.8/queries/highlights.scm",
+      "sha256": "0511524465b56aed122580792254e68b6abbbfde7119f1d02b135acbe278233f",
+      "bytes": 172
+    }
+  },
+  "rust": {
+    "version": "v0.23.2",
+    "wasm": {
+      "url": "https://github.com/tree-sitter/tree-sitter-rust/releases/download/v0.23.2/tree-sitter-rust.wasm",
+      "sha256": "29e9f01adeff09377b8dc8f82b655348fc15649194e64fe4921c181ee1fd1163",
+      "bytes": 1044842
+    },
+    "highlights": {
+      "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-rust/v0.23.2/queries/highlights.scm",
+      "sha256": "0f0343107f14a7690157f51090a979eb8f8bfe4eada7c61763ddb4c54b1311d1",
+      "bytes": 3527
+    }
+  },
+  "c": {
+    "version": "v0.23.4",
+    "wasm": {
+      "url": "https://github.com/tree-sitter/tree-sitter-c/releases/download/v0.23.4/tree-sitter-c.wasm",
+      "sha256": "90c1677774593a0651a92659410944c4bc0253c6209539e433cb631fc9ee953c",
+      "bytes": 626154
+    },
+    "highlights": {
+      "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-c/v0.23.4/queries/highlights.scm",
+      "sha256": "3378d854dda695b2b282b9468247524ed4271ef74af691033d2e36883379409c",
+      "bytes": 1432
+    }
+  }
+}

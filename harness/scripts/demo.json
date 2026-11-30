@@ -1,0 +1,4 @@
+{"responses": [
+  "<think>\nThe user wants to know what is in the README. I will read it first.\n</think>\n\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"README.md\"}}\n</tool_call>",
+  "<think>\nNow answer with a short summary and a code sample.\n</think>\n\n## README\n\nIt describes the project. A tiny example in Python:\n\n```python\ndef hello(name):\n    return f\"hi {name}\"  # greet\n```\n\n- runs fully local\n- this answer comes from the **fake engine** (`chimp --fake`)"
+]}

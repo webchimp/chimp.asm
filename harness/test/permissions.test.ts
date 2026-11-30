@@ -1656,7 +1656,8 @@ describe("fix round 4: M-1 FIFOs that auto-allowed commands open by themselves",
     const t = Date.now()
     const r = await reg.run("bash", { command: "git show HEAD:f", timeout_ms: 600000 }, ctxFor(d), { ...runOptionsFor(dec), timeoutMs: 1500 })
     expect(r.ok).toBe(false)
-    expect(r.output).toContain("[timed out after 1500 ms]")
+    // el tope de la política se explica (el modelo no debe reintentar igual)
+    expect(r.output).toContain("[timed out after 1500 ms — auto-approved read-only commands are limited to 1.5 s; ask the user to approve a longer run]")
     expect(Date.now() - t).toBeLessThan(8000)
   })
 

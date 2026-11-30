@@ -2,7 +2,7 @@
 // Los manejadores de useKeyboard corren antes que la textarea enfocada y preventDefault() le quita la tecla:
 // así ↑/↓/Tab/Enter/Esc sirven a la lista y al historial sin llegar al editor.
 import type { TextareaRenderable } from "@opentui/core"
-import { useKeyboard, useTerminalDimensions } from "@opentui/react"
+import { useKeyboard } from "@opentui/react"
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { matchCommands, parseCommand } from "../../app/commands"
 import { mentionQuery, replaceMention } from "../../app/mentions"
@@ -48,9 +48,19 @@ function cursorRows(ta: TextareaRenderable): { row: number; rows: number } {
 }
 
 /** En memo: no se redibuja con cada token (sus props no cambian mientras el modelo escribe). */
-export const InputBar = memo(function InputBar({ actions, busy, disabled }: { actions: InputActions; busy: boolean; disabled: boolean }) {
-  const { theme: t, input: shared } = useUi()
-  const { width } = useTerminalDimensions()
+export const InputBar = memo(function InputBar({
+  actions,
+  busy,
+  disabled,
+  restore = null,
+}: {
+  actions: InputActions
+  busy: boolean
+  disabled: boolean
+  /** Texto devuelto por el agente (pregunta sin contestar): vuelve a la entrada, antes de lo que se esté escribiendo. */
+  restore?: { seq: number; text: string } | null
+}) {
+  const { theme: t, input: shared, width } = useUi()
   const ref = useRef<TextareaRenderable>(null)
   const [text, setText] = useState("")
   /** Filas visuales según el propio editor (partición por palabras); se suma a la estimación por celdas. */
@@ -107,6 +117,18 @@ export const InputBar = memo(function InputBar({ actions, busy, disabled }: { ac
     ta.gotoBufferEnd()
     setText(v)
   }
+
+  // Una pregunta devuelta (Esc antes de la respuesta, mensaje demasiado largo…) se aplica una sola vez por `seq`.
+  const restored = useRef(0)
+  useEffect(() => {
+    if (!restore || restore.seq === restored.current) return
+    const ta = ref.current
+    if (!ta) return
+    restored.current = restore.seq
+    const cur = ta.plainText
+    setValue(cur.trim() ? `${restore.text}\n${cur}` : restore.text)
+    histIdx.current = null
+  }, [restore])
 
   const complete = () => {
     const s = items[cur]
