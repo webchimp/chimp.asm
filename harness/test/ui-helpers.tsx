@@ -16,6 +16,8 @@ export interface UiRig {
   t: Awaited<ReturnType<typeof testRender>>
   store: UiStore
   controller: Controller
+  /** controller.start() (ya resuelta salvo con `waitStart: false`). */
+  started: Promise<void>
   dir: string
   sessionsDir: string
   exited: () => boolean
@@ -54,6 +56,10 @@ export async function startUi(o: {
   modelBytes?: number
   /** ControllerOptions.recordLoadMs. */
   recordLoadMs?: boolean
+  /** El motor falso lee cada token del FEED en este tiempo (prefill lento). */
+  feedDelayMs?: number
+  /** false: no espera a que termine controller.start() (para ver el splash); `started` es su promesa. */
+  waitStart?: boolean
 }): Promise<UiRig> {
   const dir = o.dir ?? tempDir()
   if (!o.dir) await Bun.write(join(dir, "README.md"), "# demo\nhello\n")
@@ -64,7 +70,7 @@ export async function startUi(o: {
   const controller = new Controller({
     config,
     cwd: dir,
-    engineCommand: fakeCommand({ responses: o.responses, tokDelayMs: o.tokDelayMs, ctx: 32768, log: o.log, crashOnGen: o.crashOnGen, loadMs: o.loadMs }),
+    engineCommand: fakeCommand({ responses: o.responses, tokDelayMs: o.tokDelayMs, ctx: 32768, log: o.log, crashOnGen: o.crashOnGen, loadMs: o.loadMs, feedDelayMs: o.feedDelayMs }),
     ...(o.readyTimeoutMs !== undefined ? { readyTimeoutMs: o.readyTimeoutMs } : {}),
     ...(o.modelBytes !== undefined ? { modelBytes: o.modelBytes } : {}),
     ...(o.recordLoadMs !== undefined ? { recordLoadMs: o.recordLoadMs } : {}),
@@ -83,9 +89,12 @@ export async function startUi(o: {
     height: o.height ?? 40,
     exitOnCtrlC: false,
   })
-  await act(async () => {
-    await controller.start()
-  })
+  let started: Promise<void> = Promise.resolve()
+  if (o.waitStart === false) started = controller.start()
+  else
+    await act(async () => {
+      await controller.start()
+    })
   /** El cuadro actual; null si el renderer está a media escritura (OutputBusy): se reintenta. */
   const capture = (): string | null => {
     try {
@@ -99,6 +108,7 @@ export async function startUi(o: {
     t,
     store,
     controller,
+    started,
     dir,
     sessionsDir,
     exited: () => exits.length > 0,

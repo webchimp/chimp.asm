@@ -1,7 +1,7 @@
 import { expect } from "bun:test"
 import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { Agent, splitForTokenize } from "../src/agent/agent"
+import { Agent, feedCutOk, splitForTokenize } from "../src/agent/agent"
 import { pyJson } from "../src/agent/pyjson"
 import type { AgentEvent, PermissionRequest } from "../src/agent/events"
 import { SPECIAL_TEXTS, renderConversation, type Wire } from "../src/agent/template"
@@ -49,6 +49,26 @@ export function recordFeeds(engine: EngineClient, feeds: string[], wireFeeds: st
     wireFeeds.push(text)
     return orig(text)
   }
+}
+
+/** ¿La carga empieza un texto nuevo? (si no, es la continuación de un texto largo partido con splitForFeed). */
+export const startsFeed = (f: string) => f.startsWith("\0<|im_start|>") || f.startsWith("\0<|im_end|>")
+
+/**
+ * Las cargas de MFEED unidas por texto: cada pedazo de continuación (no empieza con un especial marcado) se
+ * pega al anterior, y se comprueba que el corte entre ellos es uno de feedCutOk (los mismos ids que de una vez).
+ */
+export function feedGroups(wireFeeds: string[]): string[] {
+  const out: string[] = []
+  for (const f of wireFeeds) {
+    if (startsFeed(f) || out.length === 0) out.push(f)
+    else {
+      const prev = out.pop()!
+      expect([prev.slice(-20), f.slice(0, 20), feedCutOk(prev + f, prev.length)]).toEqual([prev.slice(-20), f.slice(0, 20), true])
+      out.push(prev + f)
+    }
+  }
+  return out
 }
 
 /** MTOKENIZE de un texto largo en pedazos (una respuesta TOKS debe caber en una línea del protocolo). */

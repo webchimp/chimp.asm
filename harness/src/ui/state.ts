@@ -52,16 +52,39 @@ export type Item =
   | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string }
   | { kind: "compacted"; id: string; before: number; after: number; summary: string }
 
+/** Una lectura larga en curso (evento prefill-progress): tokens leídos de `total`; `startedAt` (Date.now()) del
+ * primer evento de esta lectura y `at` del último, para estimar la velocidad y lo que falta. */
+export interface Prefill {
+  done: number
+  total: number
+  startedAt: number
+  at: number
+}
+
 export interface UiState {
   phase: "loading" | "ready" | "failed"
-  /** `modelBytes`: tamaño del archivo del modelo (0 si no se sabe); el splash estima cuánto lleva leído. */
-  loading: { startedAt: number; expectedMs: number; engine: string; modelBytes: number; lines: string[]; error: string }
+  /**
+   * `modelBytes`: tamaño del archivo del modelo (0 si no se sabe); el splash estima cuánto lleva leído.
+   * `loadedMs`: el motor ya dijo READY (tardó eso); falta leer el prompt de sistema (`prefill`, su avance).
+   */
+  loading: {
+    startedAt: number
+    expectedMs: number
+    engine: string
+    modelBytes: number
+    lines: string[]
+    error: string
+    loadedMs?: number
+    prefill: Prefill | null
+  }
   cwd: string
   model: string
   items: Item[]
   status: AgentStatus
   /** Desde cuándo (Date.now()) el agente está ocupado; 0 en reposo. */
   busySince: number
+  /** Una lectura larga en curso (un mensaje, resultados o la caché reconstruida), o null. */
+  prefill: Prefill | null
   /** false: la caché del motor ya no refleja la conversación y se reconstruye al enviar el siguiente mensaje. */
   cacheValid: boolean
   pos: number
@@ -82,6 +105,8 @@ export interface UiState {
 export type UiAction =
   | AgentEvent
   | { type: "loading-line"; line: string }
+  /** El motor dijo READY (en `ms`): el splash pasa a "leyendo el prompt de sistema". */
+  | { type: "loaded"; ms: number }
   | { type: "ready"; ctx: number }
   | { type: "failed"; error: string }
   | { type: "permission"; request: PermissionRequest | null }
@@ -108,12 +133,13 @@ export function initialState(o: {
 }): UiState {
   return {
     phase: "loading",
-    loading: { startedAt: o.now ?? Date.now(), expectedMs: o.expectedLoadMs, engine: o.engine ?? "", modelBytes: o.modelBytes ?? 0, lines: [], error: "" },
+    loading: { startedAt: o.now ?? Date.now(), expectedMs: o.expectedLoadMs, engine: o.engine ?? "", modelBytes: o.modelBytes ?? 0, lines: [], error: "", prefill: null },
     cwd: o.cwd,
     model: o.model,
     items: [],
     status: "idle",
     busySince: 0,
+    prefill: null,
     cacheValid: true,
     pos: 0,
     ctx: 0,
@@ -169,17 +195,43 @@ function closeThinking(it: Extract<Item, { kind: "assistant" }>, tokens: number)
   return { thinkTokens: tokens, thinkMs: Math.max(0, Date.now() - (it.startedAt ?? Date.now())) }
 }
 
+/** El avance tras un prefill-progress: una lectura nueva (done 0, otro total o ninguna antes) reinicia el reloj. */
+function nextPrefill(prev: Prefill | null, done: number, total: number, now: number): Prefill {
+  const fresh = !prev || done === 0 || prev.total !== total || done < prev.done
+  return { done, total, startedAt: fresh ? now : prev.startedAt, at: now }
+}
+
+/**
+ * Lo que falta de una lectura, en ms, con la velocidad medida hasta el último evento (done / (at - startedAt))
+ * menos lo que pasó desde él; undefined sin velocidad todavía (done 0).
+ */
+export function prefillEtaMs(p: Prefill, now: number): number | undefined {
+  const ms = p.at - p.startedAt
+  if (p.done <= 0 || ms <= 0) return undefined
+  const left = ((p.total - p.done) * ms) / p.done
+  return Math.max(0, left - Math.max(0, now - p.at))
+}
+
 export function reduce(s: UiState, a: UiAction): UiState {
   switch (a.type) {
     case "loading-line":
       return { ...s, loading: { ...s.loading, lines: [...s.loading.lines, a.line].slice(-6) } }
+    case "loaded":
+      return { ...s, loading: { ...s.loading, loadedMs: a.ms } }
     case "ready":
-      return { ...s, phase: "ready", ctx: a.ctx }
+      return { ...s, phase: "ready", ctx: a.ctx, prefill: null }
     case "failed":
       return { ...s, phase: "failed", loading: { ...s.loading, error: a.error } }
+    case "prefill-progress": {
+      const now = Date.now()
+      // en el arranque es la lectura del prompt de sistema (el splash); después, la fila de estado
+      if (s.phase === "loading") return { ...s, loading: { ...s.loading, prefill: nextPrefill(s.loading.prefill, a.done, a.total, now) } }
+      return { ...s, prefill: a.done >= a.total ? null : nextPrefill(s.prefill, a.done, a.total, now) }
+    }
     case "status": {
       const busySince = a.status === "idle" ? 0 : s.busySince || Date.now()
-      return a.status === s.status && busySince === s.busySince ? s : { ...s, status: a.status, busySince }
+      const prefill = a.status === "idle" ? null : s.prefill
+      return a.status === s.status && busySince === s.busySince && prefill === s.prefill ? s : { ...s, status: a.status, busySince, prefill }
     }
     case "user":
       return { ...s, items: [...s.items, { kind: "user", id: a.id, text: a.text }] }
@@ -294,6 +346,7 @@ export function reduce(s: UiState, a: UiAction): UiState {
         }
         return it
       })
+      if (s.prefill !== null) return { ...s, prefill: null, ...(changed ? { items } : {}) }
       return changed ? { ...s, items } : s
     }
     case "permission":

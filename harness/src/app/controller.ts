@@ -210,7 +210,13 @@ export class Controller implements AppActions {
     return engine
   }
 
+  /**
+   * Arranque en dos fases que muestra el splash: la precarga del modelo hasta READY ("loaded") y la lectura
+   * del prompt de sistema (agent.init(), con prefill-progress). La app queda lista ("ready") solo con el
+   * prompt de sistema en la caché, salvo que el usuario la salte con Esc (se lee antes del primer mensaje).
+   */
   async start(): Promise<void> {
+    const t0 = Date.now()
     try {
       this.engine = await this.spawnEngine()
     } catch (e) {
@@ -221,6 +227,7 @@ export class Controller implements AppActions {
       await this.engine.quit()
       return
     }
+    this.store.dispatch({ type: "loaded", ms: Date.now() - t0 })
     const gitRepo = existsSync(`${this.o.cwd}/.git`)
     this.agent = new Agent({
       engine: this.engine,

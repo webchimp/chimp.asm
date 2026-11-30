@@ -28,8 +28,8 @@ export type AgentEvent =
   | { type: "tool-status"; id: string; status: "asking" | "running" }
   /**
    * `durationMs`: solo la ejecución de la herramienta (0 si no corrió); `waitMs`: lo que tardó la respuesta
-   * del permiso, si se preguntó. `skipped`: la llamada no corrió por Esc (ok y denied en false): mostrarla
-   * como "omitida", no como error.
+   * del permiso, si se preguntó. `skipped`: la llamada no corrió por Esc o porque el usuario negó una
+   * llamada anterior de la misma respuesta (ok y denied en false): mostrarla como "omitida", no como error.
    */
   | {
       type: "tool-end"
@@ -43,6 +43,14 @@ export type AgentEvent =
       waitMs?: number
     }
   | { type: "context"; pos: number; ctx: number }
+  /**
+   * Avance de una lectura larga (prefill token por token): el prompt de sistema al arrancar, una
+   * reconstrucción de la caché, o un mensaje o resultados de herramientas que se mandan en varios pedazos.
+   * `done` tokens ya en la caché de `total`. Llega con done 0 al empezar, tras cada pedazo y con
+   * done === total al terminar; si la lectura se interrumpe no llega el final (la UI lo limpia con el
+   * siguiente status "idle" o turn-end).
+   */
+  | { type: "prefill-progress"; done: number; total: number }
   | { type: "notice"; level: "info" | "warn" | "error"; text: string }
   | { type: "compacted"; before: number; after: number; summary: string }
   /**

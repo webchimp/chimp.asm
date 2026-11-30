@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { LOST_BY_ESC, SKIPPED_NOTE, splitForTokenize } from "../src/agent/agent"
+import { DENIED_SKIP_NOTE, FEED_PIECE_BYTES, LOST_BY_ESC, SKIPPED_NOTE, feedCutOk, splitForFeed, splitForTokenize } from "../src/agent/agent"
 import type { AgentEvent } from "../src/agent/events"
-import { CONTINUE_TASK, SUMMARY_ACK, SUMMARY_HEADER, SUMMARY_REQUEST } from "../src/agent/prompt"
+import { CONTINUE_TASK, LANGUAGE_RULE, SUMMARY_ACK, SUMMARY_HEADER, SUMMARY_REQUEST, systemPrompt } from "../src/agent/prompt"
 import { REPLACEMENT_CHAR, SPECIAL_TEXTS, renderConversation, renderChunks, type Msg } from "../src/agent/template"
 import type { ChimpConfig } from "../src/config"
 import { EngineClient, EngineError } from "../src/engine/client"
@@ -11,7 +11,7 @@ import { QWEN3_SPECIALS } from "../src/engine/fake-tokenizer"
 import { PermissionPolicy, type Decision } from "../src/permissions"
 import { readFile, writeFile } from "../src/tools/fs"
 import type { Args, Tool } from "../src/tools/types"
-import { IM_START, checkKv, escOnFeed, escOnTokenize, makeAgent, mtokenizeAll, reply, type AgentRig } from "./agent-helpers"
+import { IM_START, checkKv, escOnFeed, escOnTokenize, feedGroups, makeAgent, mtokenizeAll, reply, type AgentRig } from "./agent-helpers"
 import { SessionStore } from "../src/sessions"
 import { fakeCommand, startFake, tempDir } from "./helpers"
 
@@ -30,11 +30,12 @@ afterEach(async () => {
 })
 const types = (r: AgentRig) => r.events.map((e) => e.type)
 
-/** Toda carga de MFEED empieza con un token especial marcado ("\0<|im_start|>" o "\0<|im_end|>") y termina en
- * salto de línea; cada marcador va justo antes del texto de un especial. */
+/** Todo texto alimentado (sus pedazos de MFEED unidos, cortados solo donde feedCutOk) empieza con un token
+ * especial marcado ("\0<|im_start|>" o "\0<|im_end|>") y termina en salto de línea; cada marcador va justo
+ * antes del texto de un especial. */
 function expectFeedBoundaries(r: AgentRig) {
   expect(r.wireFeeds.length).toBeGreaterThan(0)
-  for (const f of r.wireFeeds) {
+  for (const f of feedGroups(r.wireFeeds)) {
     expect(f.startsWith("\0<|im_start|>") || f.startsWith("\0<|im_end|>")).toBe(true)
     expect(f.endsWith("\n")).toBe(true)
     for (const part of f.split("\0").slice(1)) expect(QWEN3_SPECIALS.some(([s]) => part.startsWith(s))).toBe(true)
@@ -861,8 +862,10 @@ describe("Fix round 1: Esc, rollback, room to answer, kept conversation", () => 
   test("(A8) Esc during the user-message FEED: nothing appended, cache unchanged", async () => {
     const r = await rig({ responses: [reply({ think: "k", text: "ok" })] })
     const before = await r.dump()
-    escOnFeed(r, (t) => t.startsWith("<|im_start|>user\nzzz"))
+    // el mensaje va en dos MFEED ("<|im_start|>user\n" y las zetas): el Esc llega en el segundo y se deshace el primero
+    escOnFeed(r, (t) => t.startsWith("zzz"))
     expect(await r.agent.send("z".repeat(3000))).toBe("interrupted")
+    expect(r.feeds.at(-1)).toBe("<|im_start|>user\n")
     expect(await r.dump()).toBe(before)
     expect(roles(r)).toEqual(["system"])
     expect(await r.agent.send("short")).toBe("done")
@@ -1171,7 +1174,7 @@ describe("Fix round 2: ran calls, stale cache, reserve, returned questions", () 
     const r = await bigHistoryRig([reply({ think: "x".repeat(7000) }), "Summary.", reply({ think: "k", text: "ok" })])
     const n = r.events.length
     expect(await r.agent.send("two")).toBe("done")
-    const ev = r.events.slice(n).filter((e) => !["assistant-delta", "context", "status"].includes(e.type))
+    const ev = r.events.slice(n).filter((e) => !["assistant-delta", "context", "status", "prefill-progress"].includes(e.type))
     const seq = ev.map((e) => e.type)
     expect(seq).toEqual(["user", "assistant-start", "assistant-discard", "notice", "compacted", "assistant-start", "assistant-end", "turn-end"])
     const ids = ev.filter((e) => e.type.startsWith("assistant-")).map((e) => (e as { id: string }).id)
@@ -1479,7 +1482,7 @@ describe("Marked special tokens (MFEED / MTOKENIZE)", () => {
     expect(r.agent.messages.at(-1)).toMatchObject({ content: "Done <|im_end|> text." })
     await expectIdsMatchWire(r)
     await r.agent.compact(undefined, { fromTranscript: true })
-    const t = r.wireFeeds.find((f) => f.includes("<conversation>"))!
+    const t = feedGroups(r.wireFeeds).find((f) => f.includes("<conversation>"))!
     expect(t).toContain("<|im_start|>system")
     expect(t).toContain("ASSISTANT: Done <|im_end|> text.")
     // \0<|im_start|>user … \0<|im_end|> + \0<|im_start|>assistant\n\0<think>\n\n\0</think>\n\n
@@ -1844,5 +1847,216 @@ describe("splitForTokenize fuzz (fix round 3)", () => {
       }
     }
     expect(bad.slice(0, 5)).toEqual([])
+  })
+})
+
+/** El pre-tokenizador de Qwen2 (moe/pretok.asm) en JS: los especiales marcados son pedazos sueltos y el texto
+ * entre ellos se parte con la expresión de llama.cpp. El BPE nunca cruza estos pedazos. */
+const PRETOK = /(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+/gu
+const MARKED = new RegExp(`\\0(?:${SPECIAL_TEXTS.map((s) => s.replace(/[|<>/]/g, (c) => `\\${c}`)).join("|")})`, "g")
+function pretok(wire: string): string[] {
+  const out: string[] = []
+  const seg = (s: string) => {
+    for (const m of s.matchAll(PRETOK)) out.push(m[0])
+  }
+  let last = 0
+  for (const m of wire.matchAll(MARKED)) {
+    seg(wire.slice(last, m.index))
+    out.push(m[0])
+    last = m.index + m[0].length
+  }
+  seg(wire.slice(last))
+  return out
+}
+
+describe("Fix round 11b: prefill progress in pieces, denied calls skip the rest, language rule", () => {
+  const progress = (evs: AgentEvent[]) => evs.filter((e): e is Extract<AgentEvent, { type: "prefill-progress" }> => e.type === "prefill-progress")
+
+  test("splitForFeed cuts only at pre-tokenizer boundaries (fuzz against the Qwen2 regex), joins back, bounded", () => {
+    let seed = 11
+    const rnd = (n: number) => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff), seed % n)
+    const parts = ["a", "Zb", "é", "x́", "😀", " ", "  ", "\n", "\n\n", " \n", "\r\n", "\t", " ", "{", '"', ":", ",", ".", "-", "1", "23", "'s", "'T", "<", ">", "\0<|im_start|>", "\0<|im_end|>", "\0<think>", "\0</think>"]
+    const enc = new TextEncoder()
+    const bad: string[] = []
+    for (let it = 0; it < 800; it++) {
+      let t = ""
+      const len = 1 + rnd(it < 400 ? 80 : 2000)
+      while (t.length < len) t += parts[rnd(parts.length)]
+      const max = it < 400 ? 1 + rnd(32) : 16 + rnd(300)
+      const ps = splitForFeed(t, max)
+      if (ps.join("") !== t) bad.push(JSON.stringify({ it, join: true }))
+      const flat = ps.flatMap(pretok)
+      if (JSON.stringify(flat) !== JSON.stringify(pretok(t))) bad.push(JSON.stringify({ it, max, ps }))
+      let off = 0
+      for (const p of ps.slice(0, -1)) {
+        const start = off
+        off += p.length
+        if (!feedCutOk(t, off)) bad.push(JSON.stringify({ it, cut: off }))
+        // más grande que el tope solo si no había ningún corte permitido dentro del tope
+        if (enc.encode(p).length > max)
+          for (let q = start + 1; q < off; q++) if (feedCutOk(t, q) && enc.encode(t.slice(start, q)).length <= max) bad.push(JSON.stringify({ it, max, missed: q }))
+      }
+    }
+    expect(bad.slice(0, 5)).toEqual([])
+    expect(splitForFeed("abc", 0)).toEqual(["abc"])
+    expect(splitForFeed("x".repeat(600), 256)).toEqual(["x".repeat(600)]) // sin cortes posibles: una sola carga
+  })
+
+  test("init reads the system prompt in pieces with real progress events; the cache equals the template", async () => {
+    const r = await rig({ responses: [reply({ think: "k", text: "ok" })] })
+    const pos = r.agent.pos
+    const pp = progress(r.events)
+    expect(r.wireFeeds.length).toBeGreaterThan(10)
+    expect(r.wireFeeds.every((f) => new TextEncoder().encode(f).length <= FEED_PIECE_BYTES)).toBe(true)
+    expect(feedGroups(r.wireFeeds)).toEqual([r.wireTemplate()])
+    expect(pp[0]).toEqual({ type: "prefill-progress", done: 0, total: pos })
+    expect(pp.at(-1)).toEqual({ type: "prefill-progress", done: pos, total: pos })
+    expect(pp.length).toBeGreaterThanOrEqual(r.wireFeeds.length)
+    for (let i = 1; i < pp.length; i++) expect(pp[i]!.done).toBeGreaterThanOrEqual(pp[i - 1]!.done)
+    expect(await r.dump()).toBe(r.template())
+    await checkKv(r.agent)
+    expect(await r.agent.send("hi")).toBe("done")
+    expect(await r.dump()).toBe(r.template())
+  })
+
+  test("a long question and long tool results report progress; a short question does not", async () => {
+    const r = await rig({
+      responses: [reply({ think: "r", calls: [{ name: "read_file", arguments: { path: "big.txt" } }] }), reply({ think: "k", text: "ok" }), reply({ think: "k", text: "fine" })],
+    })
+    writeFileSync(join(r.dir, "big.txt"), Array.from({ length: 40 }, (_, i) => `line ${i}: lorem ipsum dolor sit amet`).join("\n") + "\n")
+    const n0 = r.events.length
+    expect(await r.agent.send("please read big.txt and tell me " + "what it says ".repeat(40))).toBe("done")
+    const ev = r.events.slice(n0)
+    // dos lecturas: la pregunta y los resultados, cada una de 0 a su total
+    const starts = ev.flatMap((e, i) => (e.type === "prefill-progress" && e.done === 0 ? [i] : []))
+    expect(starts.length).toBe(2)
+    const userAt = ev.findIndex((e) => e.type === "user")
+    const toolEndAt = ev.findIndex((e) => e.type === "tool-end")
+    expect(starts[0]!).toBeGreaterThan(userAt)
+    expect(starts[1]!).toBeGreaterThan(toolEndAt)
+    const ends = progress(ev).filter((e) => e.done === e.total)
+    expect(ends.length).toBe(2)
+    expect(await r.dump()).toBe(r.template())
+    await checkKv(r.agent)
+    const n1 = r.events.length
+    expect(await r.agent.send("thanks")).toBe("done")
+    // (el razonamiento del ciclo con resultados se queda: re-leerlo pasa de stripThinkingMaxRefeed)
+    expect(progress(r.events.slice(n1))).toEqual([])
+    await checkKv(r.agent)
+    expectFeedBoundaries(r)
+  })
+
+  test("Esc between pieces of the question: everything fed is rolled back, the question is returned", async () => {
+    const r = await rig({ responses: [reply({ think: "k", text: "ok" })] })
+    const before = await r.dump()
+    const posBefore = r.agent.pos
+    const q = "a long question " + "with many words ".repeat(60)
+    // el Esc llega justo después del segundo pedazo de la pregunta (sin MFEED en curso que reciba el SIGINT)
+    const orig = r.engine.mfeed.bind(r.engine)
+    let n = 0
+    r.engine.mfeed = async (t: string) => {
+      const res = await orig(t)
+      if (t.replaceAll("\0", "").includes("many words") && ++n === 2) r.agent.interrupt()
+      return res
+    }
+    const n0 = r.events.length
+    expect(await r.agent.send(q)).toBe("interrupted")
+    expect(n).toBe(2)
+    expect(r.events.slice(n0).find((e) => e.type === "user-returned")).toMatchObject({ text: q })
+    expect(roles(r)).toEqual(["system"])
+    expect(r.agent.pos).toBe(posBefore)
+    expect(await r.dump()).toBe(before)
+    await checkKv(r.agent)
+    r.engine.mfeed = orig
+    expect(await r.agent.send("short")).toBe("done")
+    expect(await r.dump()).toBe(r.template())
+    await checkKv(r.agent)
+  })
+
+  test("Esc mid-piece while the system prompt is read: nothing half-read stays; the next message reads it with progress", async () => {
+    const r = await rig({ responses: [reply({ think: "k", text: "ok" })] })
+    let n = 0
+    escOnFeed(r, () => ++n === 4)
+    const n0 = r.events.length
+    await r.agent.clear()
+    expect(r.agent.cacheValid).toBe(false)
+    expect(r.agent.pos).toBe(0)
+    expect(r.events.slice(n0).some((e) => e.type === "cache" && !e.valid)).toBe(true)
+    const n1 = r.events.length
+    expect(await r.agent.send("hi")).toBe("done")
+    const pp = progress(r.events.slice(n1))
+    expect(pp[0]).toMatchObject({ done: 0 })
+    expect(pp.some((e) => e.done === e.total && e.total === r.agent.kvStart[1])).toBe(true)
+    expect(await r.dump()).toBe(r.template())
+    await checkKv(r.agent)
+  })
+
+  test("a call the user denies skips the rest of that answer (edit then run tests): skipped, not run", async () => {
+    const r = await rig({
+      responses: [
+        reply({
+          think: "fix and test",
+          calls: [
+            { name: "write_file", arguments: { path: "calc.py", content: "x = 1\n" } },
+            { name: "bash", arguments: { command: "echo ran > ran.txt" } },
+            { name: "read_file", arguments: { path: "README.md" } },
+          ],
+        }),
+        reply({ think: "denied", text: "Ok, I will not change it." }),
+      ],
+      answer: (q) => (q.tool === "write_file" ? "deny" : "once"),
+    })
+    expect(await r.agent.send("fix the bug and run the tests")).toBe("done")
+    expect(r.asks.map((a) => a.tool)).toEqual(["write_file"])
+    expect(existsSync(join(r.dir, "calc.py"))).toBe(false)
+    expect(existsSync(join(r.dir, "ran.txt"))).toBe(false)
+    const ends = r.events.filter((e): e is Extract<AgentEvent, { type: "tool-end" }> => e.type === "tool-end")
+    expect(ends.map((e) => [e.ok, e.denied, e.skipped ?? false])).toEqual([
+      [false, true, false],
+      [false, false, true],
+      [false, false, true],
+    ])
+    expect(ends[1]!.output).toBe(DENIED_SKIP_NOTE)
+    const starts = r.events.filter((e): e is Extract<AgentEvent, { type: "tool-start" }> => e.type === "tool-start")
+    expect(starts.map((e) => e.name)).toEqual(["write_file", "bash", "read_file"])
+    expect(starts[1]!.summary).toContain("echo ran")
+    expect(r.agent.messages.filter((m) => m.role === "tool").map((m) => [m.status, m.content])).toEqual([
+      ["denied", "Error: the user denied this tool call. Do not retry it; ask the user how to continue."],
+      ["skipped", DENIED_SKIP_NOTE],
+      ["skipped", DENIED_SKIP_NOTE],
+    ])
+    expect(await r.dump()).toBe(r.template())
+    await checkKv(r.agent)
+  })
+
+  test("approved calls and a policy deny do not skip the next calls", async () => {
+    const r = await rig({
+      responses: [
+        reply({
+          think: "t",
+          calls: [
+            { name: "bash", arguments: { command: "echo a > a.txt" } },
+            { name: "write_file", arguments: { path: "b.txt", content: "b\n" } },
+          ],
+        }),
+        reply({ think: "k", text: "done" }),
+      ],
+      config: { permissions: { allow: [], deny: ["bash"] } },
+    })
+    expect(await r.agent.send("go")).toBe("done")
+    expect(r.agent.messages.filter((m) => m.role === "tool").map((m) => m.status)).toEqual(["denied", "ok"])
+    expect(readFileSync(join(r.dir, "b.txt"), "utf8")).toBe("b\n")
+    expect(await r.dump()).toBe(r.template())
+  })
+
+  test("the system prompt asks for the user's language near the top and again in the style rules", () => {
+    const p = systemPrompt({ cwd: "/p", date: "2026-11-30", platform: "linux (x64)", gitRepo: true })
+    const lines = p.split("\n")
+    expect(lines.slice(0, 4)).toContain(LANGUAGE_RULE)
+    expect(LANGUAGE_RULE).toContain("same language as the user's latest message")
+    expect(LANGUAGE_RULE).toContain("even when files, tool outputs or code are in English")
+    const style = p.slice(p.indexOf("# Style"))
+    expect(style).toContain("Reply in the language of the user's latest message.")
+    expect(p.length).toBeLessThan(2400)
   })
 })

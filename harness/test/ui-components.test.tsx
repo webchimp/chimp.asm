@@ -12,7 +12,8 @@ import { Ticker } from "../src/ui/context"
 import { contextBar, shortPath } from "../src/ui/components/Header"
 import { suggestionsFor } from "../src/ui/components/InputBar"
 import { CHOICES, previewRows } from "../src/ui/components/PermissionDialog"
-import { progressBar } from "../src/ui/components/Splash"
+import { fmtLeft, prefillBar, progressBar } from "../src/ui/components/Splash"
+import { statusLabel } from "../src/ui/components/StatusRow"
 import { preview, statusColor } from "../src/ui/components/ToolCard"
 import { initialState, UiStore, type UiAction } from "../src/ui/state"
 import { contrast, mix, readable, syntaxStyles, THEMES } from "../src/ui/theme"
@@ -256,6 +257,90 @@ describe("splash", () => {
     const g = t.captureCharFrame()
     expect(g).toContain("the engine did not start")
     expect(g).toContain("no existe el modelo")
+  })
+
+  test("after READY: the bar shows the system prompt being read (tokens, percent, time left); Esc skips it", async () => {
+    const store = new UiStore(
+      initialState({ cwd: "/p", model: "qwen3-30b-a3b-q4km", theme: "tokyo-night", think: true, expectedLoadMs: 40000, engine: "engine 34 KB · 8 threads · ctx 32,768", now: Date.now() }),
+    )
+    const { actions, log } = fakeActions()
+    const t = await testRender(<App store={store} actions={actions} animate={false} />, { width: 120, height: 40, exitOnCtrlC: false })
+    open.push(t)
+    const draw = async (...as: UiAction[]) => {
+      await act(async () => {
+        for (const a of as) store.dispatch(a)
+        await t.renderOnce()
+      })
+      return t.captureCharFrame()
+    }
+    // Esc mientras el modelo carga: no hay nada que saltar
+    await act(async () => {
+      t.mockInput.pressEscape()
+      await Bun.sleep(250)
+      await t.renderOnce()
+    })
+    expect(log.interrupts).toBe(0)
+    let f = await draw({ type: "loaded", ms: 204 })
+    expect(f).toContain("reading the system prompt…")
+    expect(f).toContain("model loaded in 0.2 s · esc skips · ctrl+c quits")
+    expect(f).not.toContain("into memory")
+    expect(f).toContain("░".repeat(40) + " 0%")
+    f = await draw({ type: "prefill-progress", done: 0, total: 1361 })
+    expect(f).toContain("reading the system prompt · 0 / 1,361 tokens")
+    expect(f).not.toContain("left")
+    // 640 tokens: la velocidad se mide entre el primer evento y el último
+    const p = store.getState().loading.prefill!
+    f = await draw({ type: "prefill-progress", done: 640, total: 1361 })
+    expect(f).toContain("reading the system prompt · 640 / 1,361 tokens")
+    expect(f).toContain("47%")
+    expect(f).toContain("█".repeat(19) + "░".repeat(21))
+    expect(p.startedAt).toBe(store.getState().loading.prefill!.startedAt)
+    expect(f).toContain("engine 34 KB · 8 threads · ctx 32,768")
+    // el Esc llega con retraso (el lector espera por si es una secuencia): sondeo
+    await act(async () => {
+      t.mockInput.pressEscape()
+      for (let i = 0; i < 100 && log.interrupts === 0; i++) {
+        await Bun.sleep(10)
+        await t.renderOnce()
+      }
+    })
+    expect(log.interrupts).toBe(1)
+    f = await draw({ type: "prefill-progress", done: 1361, total: 1361 })
+    expect(f).toContain("█".repeat(40) + " 100%")
+  })
+
+  test("status row: a long read shows its token progress, and it goes away when the read ends", async () => {
+    const m = await mount()
+    await m.send({ type: "status", status: "reading" }, { type: "prefill-progress", done: 0, total: 8000 }, { type: "prefill-progress", done: 3200, total: 8000 })
+    expect(await m.frame()).toContain("reading · 3,200 / 8,000 tokens")
+    await m.send({ type: "prefill-progress", done: 8000, total: 8000 })
+    const f = await m.frame()
+    expect(f).not.toContain("tokens ·")
+    expect(f).toContain("reading the context")
+  })
+
+  test("prefillBar, fmtLeft and the status row label", () => {
+    expect(prefillBar(null, 0)).toEqual({ bar: "░".repeat(40), label: "0%", caption: "reading the system prompt…" })
+    const p = { done: 640, total: 1361, startedAt: 0, at: 96_000 }
+    // 640 tokens en 96 s: faltan 721 → ~108 s, a los 100 s ~104 s → "~2 min left"
+    expect(prefillBar(p, 100_000)).toEqual({
+      bar: "█".repeat(19) + "░".repeat(21),
+      label: "47%",
+      caption: "reading the system prompt · 640 / 1,361 tokens · ~2 min left",
+    })
+    expect(prefillBar({ ...p, at: 60_000 }, 60_000).caption).toEndWith("· ~1 min left")
+    expect(prefillBar({ ...p, done: 1361 }, 0)).toMatchObject({ label: "100%", caption: "reading the system prompt · 1,361 / 1,361 tokens" })
+    expect(fmtLeft(400)).toBe("~1 s left")
+    expect(fmtLeft(42_400)).toBe("~42 s left")
+    expect(fmtLeft(89_000)).toBe("~1 min left")
+    expect(fmtLeft(200_000)).toBe("~3 min left")
+    const pr = { done: 3200, total: 8000, startedAt: 0, at: 0 }
+    expect(statusLabel("reading", true, pr)).toBe("reading · 3,200 / 8,000 tokens")
+    expect(statusLabel("tool", true, pr)).toBe("reading · 3,200 / 8,000 tokens")
+    expect(statusLabel("reading", false, pr)).toBe("rebuilding the engine cache · 3,200 / 8,000 tokens")
+    expect(statusLabel("compacting", true, pr)).toBe("compacting · 3,200 / 8,000 tokens")
+    expect(statusLabel("reading", true)).toBe("reading the context")
+    expect(statusLabel("tool", true)).toBe("running a tool")
   })
 
   test("a narrow terminal gets a smaller logo instead of a cut one", async () => {

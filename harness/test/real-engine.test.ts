@@ -14,9 +14,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { Agent, LOST_BY_ESC } from "../src/agent/agent"
+import { Agent, LOST_BY_ESC, splitForFeed } from "../src/agent/agent"
 import type { AgentEvent, PermissionRequest } from "../src/agent/events"
-import { SUMMARY_ACK, SUMMARY_HEADER } from "../src/agent/prompt"
+import { SUMMARY_ACK, SUMMARY_HEADER, systemPrompt } from "../src/agent/prompt"
 import { MARK, marksValid, renderAssistant, renderChunks, renderConversation, special, SPECIAL_TEXTS, type Msg } from "../src/agent/template"
 import { defaultConfig, REPO_ROOT, type ChimpConfig } from "../src/config"
 import { EngineClient, EngineError, type GenResult, type GenToken } from "../src/engine/client"
@@ -222,7 +222,7 @@ interface Rig {
 /** Un agente sobre `c` (init() hace RESET) en un directorio temporal; registra cada carga de MFEED. */
 async function newAgent(
   c: EngineClient,
-  o: { tools?: Tool[]; config?: Partial<ChimpConfig>; system?: string; answer?: PermissionAnswer; files?: Record<string, string> } = {},
+  o: { tools?: Tool[]; config?: Partial<ChimpConfig>; system?: string; answer?: PermissionAnswer; files?: Record<string, string>; feedPieceBytes?: number } = {},
 ): Promise<Rig> {
   const dir = tempDir("chimp-real-")
   for (const [name, text] of Object.entries(o.files ?? { "README.md": "# demo\nhello\n" })) writeFileSync(join(dir, name), text)
@@ -246,6 +246,7 @@ async function newAgent(
       events.push(e)
       rig.onEvent?.(e)
     },
+    ...(o.feedPieceBytes !== undefined ? { feedPieceBytes: o.feedPieceBytes } : {}),
   })
   await rig.agent.init()
   return rig
@@ -299,14 +300,14 @@ async function interruptingUntil<T>(done: Promise<T>, send: () => void, delayMs 
 }
 
 /** Un Esc de verdad (SIGINT, repetido cada 25 ms) a partir de INT_DELAY_MS después de mandar el MFEED cuya carga llana cumple `when` (una vez). */
-function escDuringFeed(c: EngineClient, agent: Agent, when: (plain: string) => boolean) {
+function escDuringFeed(c: EngineClient, agent: Agent, when: (plain: string) => boolean, delayMs = INT_DELAY_MS) {
   const seen: string[] = []
   let armed = true
   const unhook = hook(c, "mfeed", (orig) => (t: string) => {
     const p = orig(t)
     if (armed && when(t.replaceAll(MARK, ""))) {
       armed = false
-      void interruptingUntil(p, () => agent.interrupt()).then(({ result, ms }) => {
+      void interruptingUntil(p, () => agent.interrupt(), delayMs).then(({ result, ms }) => {
         // el Esc llegó con el MFEED todavía en marcha: terminó por ERR INT, no por haber acabado antes
         if (result.status === "fulfilled") seen.push(`FED ${result.value.tokens} after ${ms.toFixed(0)} ms`)
         else seen.push(result.reason instanceof EngineError ? `ERR ${result.reason.code}` : String(result.reason))
@@ -503,7 +504,8 @@ describe.skipIf(!ready)("real engine, synthetic model", () => {
   })
 
   test("Esc mid-MFEED of the question (real ERR INT): the question is returned, the cache is unchanged", async () => {
-    const rig = await newAgent(c, { config: { maxTokensPerTurn: 256 } })
+    // un solo MFEED largo (sin partir en pedazos): el SIGINT cae a media pasada
+    const rig = await newAgent(c, { config: { maxTokensPerTurn: 256 }, feedPieceBytes: 0 })
     gen.queue.push(scripted(wire, { think: "Greet.", text: "Hi." }))
     expect(await rig.agent.send("hi")).toBe("done")
     await expectCacheIsTemplate(rig.agent, rig.reg, checker)
@@ -526,6 +528,83 @@ describe.skipIf(!ready)("real engine, synthetic model", () => {
     // antes del MFEED de la pregunta ya se había quitado el razonamiento del turno anterior: la caché queda
     // en la forma de la siguiente pregunta
     expect(rig.agent.thinkTokens.every((n) => n === 0)).toBe(true)
+    await expectCacheIsTemplate(rig.agent, rig.reg, checker, { next: true })
+    gen.queue.push(scripted(wire, { think: "Shorter now.", text: "Got it." }))
+    expect(await rig.agent.send("shorter question")).toBe("done")
+    await expectCacheIsTemplate(rig.agent, rig.reg, checker)
+  })
+
+  test("splitForFeed pieces tokenize to the same ids as the whole text (real pre-tokenizer + BPE)", async () => {
+    const sys = renderChunks(
+      [{ role: "system", content: systemPrompt({ cwd: "/tmp/p", date: "2026-11-30", platform: "linux (x64)", gitRepo: true }) }],
+      new ToolRegistry().specs(),
+      new Set(SYNTH_SPECIALS),
+    )[0]!.text
+    const texts = [
+      sys,
+      "def add(a, b):\n    \"\"\"Return the sum.\"\"\"\n    return a + b\n\n\nclass X:\n\tpass  # it's ok, isn't it?\r\n",
+      "Añade «esto» — ¿sí? 3.14 + 42 = 45.14; naïve café 😀 x\u0301 \u00a0 multiple   spaces   here\n\n\nend",
+      JSON.stringify(new ToolRegistry().specs()),
+    ]
+    let seed = 5
+    const rnd = (n: number) => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff), seed % n)
+    const parts = ["a", "Zb", "é", "😀", " ", "  ", "\n", "\n\n", " \n", "\r\n", "\t", "{", '"', ":", ".", "1", "23", "'s", "'LL", "<", "\0<|im_start|>", "\0<|im_end|>", "\0<think>"]
+    for (let it = 0; it < 60; it++) {
+      let t = ""
+      const len = 1 + rnd(600)
+      while (t.length < len) t += parts[rnd(parts.length)]
+      texts.push(t)
+    }
+    let multi = 0
+    for (const [i, t] of texts.entries())
+      for (const max of [16, 64, 256]) {
+        const pieces = splitForFeed(t, max)
+        if (pieces.length > 1) multi++
+        const joined: number[] = []
+        for (const p of pieces) joined.push(...(await c.mtokenize(p)))
+        expect([i, max, joined]).toEqual([i, max, await c.mtokenize(t)])
+      }
+    expect(multi).toBeGreaterThan(100)
+  })
+
+  test("the system prompt is read in pieces with prefill-progress; the cache equals the template read at once", async () => {
+    const system = systemPrompt({ cwd: "/tmp/p", date: "2026-11-30", platform: "linux (x64)", gitRepo: true })
+    const rig = await newAgent(c, { tools: [readFile, listDir], system })
+    const pp = ofType(rig.events, "prefill-progress")
+    expect(pp.length).toBeGreaterThan(10)
+    expect(pp[0]).toMatchObject({ done: 0, total: c.pos })
+    expect(pp.at(-1)).toMatchObject({ done: c.pos, total: c.pos })
+    await expectCacheIsTemplate(rig.agent, rig.reg, checker)
+    gen.queue.push(scripted(wire, { think: "Greet.", text: "Hi." }))
+    expect(await rig.agent.send("hi")).toBe("done")
+    await expectCacheIsTemplate(rig.agent, rig.reg, checker)
+  })
+
+  test("Esc while a question is fed in pieces (real SIGINT): rolled back, the question is returned, next turn works", async () => {
+    const rig = await newAgent(c, { config: { maxTokensPerTurn: 256 } })
+    gen.queue.push(scripted(wire, { think: "Greet.", text: "Hi." }))
+    expect(await rig.agent.send("hi")).toBe("done")
+    const before = { msgs: structuredClone(rig.agent.messages), kv: [...rig.agent.kvStart] }
+    const long = "LONG-QUESTION " + LONG_FEED
+    const at = c.pos
+    // Esc (agent.interrupt() + SIGINT repetido) en cuanto sale el tercer pedazo de la pregunta: el motor contesta
+    // ERR INT a media pasada o, si el pedazo ya terminó, el agente corta antes del siguiente; igual se deshace todo
+    let k = 0
+    const esc = escDuringFeed(c, rig.agent, (t) => t.includes("lorem") && ++k === 3, 0)
+    const off = rig.events.length
+    let end: string
+    try {
+      end = await rig.agent.send(long)
+    } finally {
+      esc.unhook()
+    }
+    expect(end).toBe("interrupted")
+    expect(k).toBe(3)
+    expect(esc.seen.length).toBeLessThanOrEqual(1) // "ERR INT" (a media pasada) o "FED …" (terminó antes del SIGINT)
+    expect(ofType(rig.events.slice(off), "user-returned").map((e) => e.text)).toEqual([long])
+    expect(rig.agent.messages).toEqual(before.msgs)
+    expect(rig.agent.kvStart).toEqual(before.kv)
+    expect(c.pos).toBeLessThanOrEqual(at)
     await expectCacheIsTemplate(rig.agent, rig.reg, checker, { next: true })
     gen.queue.push(scripted(wire, { think: "Shorter now.", text: "Got it." }))
     expect(await rig.agent.send("shorter question")).toBe("done")
@@ -691,7 +770,8 @@ describe.skipIf(!readyQ)("real engine, synthetic model with the Qwen3 specials",
 
   test("Esc mid-MFEED of the tool results (real ERR INT): the call is answered as ran-but-lost, the next turn works", async () => {
     const big = Array.from({ length: 300 }, (_, i) => `line ${i}: lorem ipsum dolor sit amet, consectetur adipiscing elit`).join("\n")
-    const rig = await newAgent(c, { tools: TOOLS, files: { "big.txt": big + "\n" } })
+    // un solo MFEED largo (sin partir en pedazos): el SIGINT cae a media pasada
+    const rig = await newAgent(c, { tools: TOOLS, files: { "big.txt": big + "\n" }, feedPieceBytes: 0 })
     gen.queue.push(scripted(wire, { think: "Read the big file.", calls: [{ name: "read_file", arguments: { path: "big.txt" } }] }))
     const esc = escDuringFeed(c, rig.agent, (t) => t.includes("<tool_response>"))
     let end: string

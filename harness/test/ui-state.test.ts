@@ -7,7 +7,7 @@ import { parseAssistant } from "../src/agent/parse"
 import { REPO_ROOT, THEME_NAMES } from "../src/config"
 import { fmtK, fmtMs } from "../src/ui/context"
 import { availableGrammars, EXTRA_GRAMMARS, GRAMMAR_DIR, GRAMMARS, grammarUrls } from "../src/ui/parsers"
-import { initialState, reduce, UiStore, type UiAction } from "../src/ui/state"
+import { initialState, prefillEtaMs, reduce, UiStore, type UiAction } from "../src/ui/state"
 import { syntaxStyleFor, syntaxStyles, THEMES } from "../src/ui/theme"
 
 const fresh = () => initialState({ cwd: "/p", model: "m", theme: "tokyo-night", think: true, expectedLoadMs: 0, now: 0 })
@@ -185,6 +185,47 @@ describe("reducer", () => {
     s = reduce(s, { type: "set-items", items: [{ kind: "user", id: "h1", text: "old" }] })
     expect(s.items).toHaveLength(1)
     expect(reduce(s, { type: "failed", error: "boom" }).loading.error).toBe("boom")
+  })
+
+  test("startup phases: loaded, then the system prompt progress on the splash; later reads go to the status row", () => {
+    let s = fresh()
+    expect(s.loading).toMatchObject({ prefill: null })
+    expect(s.loading.loadedMs).toBeUndefined()
+    s = reduce(s, { type: "loaded", ms: 204 })
+    expect(s).toMatchObject({ phase: "loading", loading: { loadedMs: 204 } })
+    s = reduce(s, { type: "prefill-progress", done: 0, total: 1361 })
+    const first = s.loading.prefill!
+    expect(first).toMatchObject({ done: 0, total: 1361 })
+    expect(first.at).toBe(first.startedAt)
+    s = reduce(s, { type: "prefill-progress", done: 640, total: 1361 })
+    expect(s.loading.prefill).toMatchObject({ done: 640, total: 1361, startedAt: first.startedAt })
+    s = reduce(s, { type: "prefill-progress", done: 1361, total: 1361 })
+    expect(s.loading.prefill).toMatchObject({ done: 1361 }) // el splash muestra 100 % hasta "ready"
+    expect(s.prefill).toBeNull()
+    s = reduce(s, { type: "ready", ctx: 32768 })
+    expect(s.phase).toBe("ready")
+    // después del arranque: la fila de estado; termina al llegar al total, con status idle o con turn-end
+    s = reduce(s, { type: "status", status: "reading" })
+    s = reduce(s, { type: "prefill-progress", done: 0, total: 8000 })
+    s = reduce(s, { type: "prefill-progress", done: 3200, total: 8000 })
+    expect(s.prefill).toMatchObject({ done: 3200, total: 8000 })
+    expect(reduce(s, { type: "prefill-progress", done: 8000, total: 8000 }).prefill).toBeNull()
+    expect(reduce(s, { type: "status", status: "idle" }).prefill).toBeNull()
+    expect(reduce(s, { type: "turn-end", reason: "interrupted" }).prefill).toBeNull()
+    expect(reduce(s, { type: "status", status: "tool" }).prefill).toMatchObject({ done: 3200 })
+    // otra lectura (otro total) reinicia el reloj
+    const again = reduce(s, { type: "prefill-progress", done: 10, total: 500 })
+    expect(again.prefill).toMatchObject({ done: 10, total: 500 })
+    expect(again.prefill!.startedAt).toBe(again.prefill!.at)
+  })
+
+  test("prefillEtaMs: speed measured up to the last event, minus the time since it", () => {
+    const p = { done: 600, total: 1800, startedAt: 0, at: 60_000 }
+    expect(prefillEtaMs(p, 60_000)).toBe(120_000)
+    expect(prefillEtaMs(p, 70_000)).toBe(110_000)
+    expect(prefillEtaMs(p, 999_000)).toBe(0)
+    expect(prefillEtaMs({ ...p, done: 0 }, 60_000)).toBeUndefined()
+    expect(prefillEtaMs({ ...p, at: 0 }, 0)).toBeUndefined()
   })
 
   test("the store notifies subscribers", () => {

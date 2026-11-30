@@ -68,6 +68,39 @@ const SIZE = { width: 110, height: 34 }
   await t.dispose()
 }
 
+// 1b. Arranque, segunda fase: READY ya llegó y se lee el prompt de sistema (640 de 1,361 tokens en 96 s)
+{
+  const now = Date.now()
+  const s0 = initialState({
+    cwd: "/home/chimp/proj",
+    model: "qwen3-30b-a3b-q4km",
+    theme: "tokyo-night",
+    think: true,
+    expectedLoadMs: 42000,
+    now: now - 98000,
+    engine: "engine 38 KB · 8 threads · ctx 32,768",
+    modelBytes: 18.6e9,
+  })
+  const store = new UiStore({ ...s0, loading: { ...s0.loading, loadedMs: 204, prefill: { done: 640, total: 1361, startedAt: now - 98000, at: now - 2000 } } })
+  const noop: AppActions = { submit() {}, interrupt() {}, answerPermission() {}, exit: async () => {}, searchFiles: async () => ({ paths: [], partial: false }) }
+  const t = await testRender(<App store={store} actions={noop} animate={false} />, { width: 120, height: 40, exitOnCtrlC: false })
+  await save("01b-splash-system-prompt", t)
+  await t.dispose()
+}
+
+// 1c. Una lectura larga después del arranque: la fila de estado con su avance
+{
+  const r = await startUi({ responses: [], width: 120, height: 40 })
+  await act(async () => {
+    r.store.dispatch({ type: "status", status: "reading" })
+    r.store.dispatch({ type: "prefill-progress", done: 0, total: 8000 })
+    r.store.dispatch({ type: "prefill-progress", done: 3200, total: 8000 })
+  })
+  await save("01c-status-reading", r.t)
+  r.store.dispatch({ type: "status", status: "idle" })
+  await r.close()
+}
+
 // 2. Conversación con herramienta, Markdown y una edición como diff (los cuatro temas)
 const convo = () => [
   reply({ think: "I should read the file first.", calls: [{ name: "read_file", arguments: { path: "README.md" } }] }),

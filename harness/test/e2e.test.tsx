@@ -400,3 +400,67 @@ describe("full app with the fake engine", () => {
     expect(readdirSync(r.sessionsDir).filter((n) => n.endsWith(".json")).length).toBe(1)
   })
 })
+
+/** Sondea `pred` (cada 20 ms, dibujando) hasta `ms`; para esperas más largas que las de `until`. */
+async function waitFor(r: UiRig, pred: () => boolean, what: string, ms = 30_000) {
+  const end = Date.now() + ms
+  while (!pred()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}. Last frame:\n${r.frame()}`)
+    await r.key(async () => {
+      await r.t.renderOnce()
+      await Bun.sleep(20)
+    })
+  }
+}
+
+describe("startup: reading the system prompt (prefill progress)", () => {
+  // el motor falso lee 1 token por byte a 1 ms: el prompt de sistema con las 7 herramientas tarda unos segundos
+  test("after READY the splash shows the system prompt being read; ready only once it is in the cache", async () => {
+    const r = await ui({ responses: ["Hello."], feedDelayMs: 1, waitStart: false, width: 120, height: 40 })
+    const f = await r.until((f) => /reading the system prompt · [\d,]+ \/ [\d,]+ tokens/.test(f), "system prompt progress on the splash")
+    expect(f).toContain("model loaded in")
+    expect(f).toContain("esc skips · ctrl+c quits")
+    expect(r.store.getState().phase).toBe("loading")
+    const total = r.store.getState().loading.prefill!.total
+    await waitFor(r, () => (r.store.getState().loading.prefill?.done ?? 0) > 0, "some progress")
+    expect(r.store.getState().phase).toBe("loading")
+    await r.started
+    const s = r.store.getState()
+    expect(s.phase).toBe("ready")
+    expect(s.loading.prefill).toMatchObject({ done: total, total })
+    expect(r.controller.agent!.cacheValid).toBe(true)
+    expect(r.controller.engine!.pos).toBe(total)
+    await r.until((f) => f.includes("◆ chimp"), "header")
+    await r.type("hi")
+    await r.key((m) => m.pressEnter())
+    await r.until((f) => f.includes("Hello."), "answer")
+  }, 60_000)
+
+  test("Esc skips the reading: ready at once with a notice; the first message reads it (with progress) and is answered", async () => {
+    const r = await ui({ responses: ["Hello."], feedDelayMs: 1, waitStart: false })
+    await r.until((f) => /reading the system prompt · [\d,]+ \/ [\d,]+ tokens/.test(f), "system prompt progress on the splash")
+    await r.key((m) => m.pressEscape())
+    await waitFor(r, () => r.store.getState().phase === "ready", "ready after Esc", 5000)
+    await r.started
+    expect(r.controller.agent!.cacheValid).toBe(false)
+    expect(notices(r).some((n) => n.includes("will be read again before the next message"))).toBe(true)
+    await r.type("hi")
+    await r.key((m) => m.pressEnter())
+    await r.until((f) => /rebuilding the engine cache · [\d,]+ \/ [\d,]+ tokens/.test(f), "rebuild progress in the status row")
+    await waitFor(r, () => r.store.getState().items.some((it) => it.kind === "assistant" && it.content === "Hello."), "answer")
+    expect(r.controller.agent!.cacheValid).toBe(true)
+  }, 60_000)
+
+  test("Ctrl+C while the system prompt is read exits cleanly (engine stopped, exit code 0)", async () => {
+    const r = await ui({ responses: [], feedDelayMs: 1, waitStart: false })
+    await r.until((f) => /reading the system prompt · [\d,]+ \/ [\d,]+ tokens/.test(f), "system prompt progress on the splash")
+    const t0 = Date.now()
+    await r.key((m) => m.pressCtrlC())
+    await waitFor(r, () => r.exited(), "exit", 5000)
+    await r.started
+    expect(Date.now() - t0).toBeLessThan(3000)
+    expect(r.exitArgs()).toEqual([{ code: 0 }])
+    expect(r.controller.engine!.alive).toBe(false)
+    expect(r.store.getState().phase).toBe("loading")
+  }, 30_000)
+})

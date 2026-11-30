@@ -15,7 +15,10 @@
 // - Un mensaje entra a `messages` solo después de que su FEED entró; `kvStart[i]` es la posición de la
 //   caché donde empieza (undefined: va dentro del pedazo de otro, p. ej. el 2.º resultado de un grupo, o
 //   todavía no está en la caché).
-// - Toda carga de MFEED empieza con "\0<|im_start|>" o "\0<|im_end|>" y termina en "\n".
+// - Todo texto que se alimenta empieza con "\0<|im_start|>" o "\0<|im_end|>" y termina en "\n". Si es largo
+//   (más de `feedPieceBytes`) va en varios MFEED partidos solo donde el pre-tokenizador de Qwen2 ya corta
+//   (feedCutOk), así los ids son los mismos que de una vez; se emite `prefill-progress` tras cada pedazo, y
+//   si uno falla (Esc, error) se deshace lo alimentado desde el primero (TRUNC): igual que un solo MFEED.
 // - Frontera de confianza: las formas marcadas de un mensaje (los especiales que el modelo generó dentro del
 //   texto) solo las crea este agente; las de un archivo de sesión se descartan al cargarlo (sanitizeMsg).
 // - `messages` nunca se pierde por un Esc ni por una falla a medias. Si la caché deja de reflejarla (Esc a
@@ -79,6 +82,8 @@ export interface AgentOptions {
   /** `signal` se aborta con interrupt() (Esc): la UI debe cerrar el diálogo; la respuesta tardía se ignora. */
   ask: (req: PermissionRequest, signal: AbortSignal) => Promise<PermissionAnswer>
   emit: (e: AgentEvent) => void
+  /** Bytes máximos de cada MFEED de un texto largo (por omisión FEED_PIECE_BYTES; 0 = nunca partir). */
+  feedPieceBytes?: number
 }
 
 export const SAMPLING = {
@@ -127,6 +132,12 @@ export const CUT_NOTE = "\n… [output cut to fit the context]"
 export const SKIPPED_NOTE = "Error: interrupted by the user before this call ran."
 /** Motivo de la pérdida de resultados cuando el Esc llega mientras se leían. */
 export const LOST_BY_ESC = "interrupted by the user before this result was read"
+/** Resultado de las llamadas que siguen, en la misma respuesta, a una que el usuario negó (p. ej. "editar y
+ * luego correr las pruebas": si se niega la edición, las pruebas no corren). */
+export const DENIED_SKIP_NOTE = "Error: not run: an earlier call in this turn was denied by the user."
+/** Tamaño de cada MFEED de un texto largo: ~60-80 tokens, unos 10 s a ~7 tok/s (prefill token por token);
+ * cada pedazo es un evento prefill-progress. */
+export const FEED_PIECE_BYTES = 256
 
 /** El resultado de una llamada que ya pasó por runCalls (corrió o no). */
 interface CallResult {
@@ -194,6 +205,70 @@ export function splitForTokenize(text: string, maxBytes: number): string[] {
       while (b > start && badCut(text, b)) b--
       if (b > start) e = b
       else while (e < text.length && badCut(text, e)) e++
+    }
+    out.push(text.slice(start, e))
+    start = e
+  }
+  return out
+}
+
+/** Espacio para el pre-tokenizador: `\s` de JS más U+0085 (contar de más solo quita cortes posibles). */
+const isWs = (ch: string | undefined) => ch !== undefined && (ch === "\u0085" || /\s/u.test(ch))
+
+/**
+ * ¿Se puede partir un MFEED en `p` sin cambiar los ids? Sí si `p` es frontera de los pedazos del
+ * pre-tokenizador de Qwen2 (moe/pretok.asm:
+ * `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`)
+ * en el texto entero y en cada lado; el BPE nunca cruza esas fronteras. Dos casos seguros:
+ * - tras un "\n" seguido de algo que no es espacio: el pedazo que tiene ese "\n" (`\s*[\r\n]+` o
+ *   ` ?[^\s\p{L}\p{N}]+[\r\n]*`) termina ahí y ninguna alternativa empieza con "\n" para seguir;
+ * - antes de un " " entre dos caracteres que no son espacio: lo anterior (letras, un dígito, puntuación)
+ *   termina antes del espacio, y lo que sigue empieza en él (" palabra", " )") o es el espacio solo (" 5").
+ * Nunca corta tras un marcador 0x00 (los especiales no tienen "\n" ni " ", así que tampoco quedan partidos).
+ */
+export function feedCutOk(text: string, p: number): boolean {
+  if (p <= 0 || p >= text.length) return false
+  const prev = text[p - 1]!
+  if (prev === MARK) return false
+  if (prev === "\n") return !isWs(text[p])
+  const c = prev.charCodeAt(0)
+  if (c >= 0xd800 && c <= 0xdbff) return false
+  const after = text[p + 1]
+  return text[p] === " " && !isWs(prev) && after !== undefined && !isWs(after) && after !== MARK
+}
+
+/**
+ * Parte un texto para alimentarlo en varios MFEED con los mismos ids que de una vez: solo en cortes de
+ * feedCutOk, de preferencia tras un salto de línea. Cada pedazo ocupa a lo más `maxBytes` bytes UTF-8, salvo
+ * cuando no hay ningún corte antes (va hasta el siguiente). `maxBytes` <= 0: un solo pedazo.
+ */
+export function splitForFeed(text: string, maxBytes: number): string[] {
+  if (maxBytes <= 0) return [text]
+  // bytes UTF-8 antes de cada índice (un par sustituto: 2 + 2)
+  const off = new Array<number>(text.length + 1)
+  off[0] = 0
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    off[i + 1] = off[i]! + (c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c <= 0xdfff ? 2 : 3)
+  }
+  const out: string[] = []
+  let start = 0
+  while (start < text.length) {
+    if (off[text.length]! - off[start]! <= maxBytes) {
+      out.push(text.slice(start))
+      break
+    }
+    let best = -1
+    let bestNl = -1
+    for (let p = start + 1; p < text.length && off[p]! - off[start]! <= maxBytes; p++) {
+      if (!feedCutOk(text, p)) continue
+      best = p
+      if (text[p - 1] === "\n") bestNl = p
+    }
+    let e = bestNl >= 0 && off[bestNl]! - off[start]! >= maxBytes / 2 ? bestNl : best
+    if (e < 0) {
+      e = start + 1
+      while (e < text.length && !feedCutOk(text, e)) e++
     }
     out.push(text.slice(start, e))
     start = e
@@ -327,6 +402,9 @@ export class Agent {
   private pendingResults: CallResult[] | undefined
   /** La pregunta del send() en curso. */
   private turnQ: TurnQuestion | undefined
+  /** La lectura larga en curso (prefill-progress): desde qué posición de la caché y cuántos tokens en total.
+   * La abre refeedFrom (con el total ya contado) o feed() con un texto de varios pedazos. */
+  private reading: { start: number; total: number } | null = null
 
   constructor(private o: AgentOptions) {
     this.think = o.config.think
@@ -475,7 +553,7 @@ export class Agent {
    * TRUNC a `base` (RESET si k = 0) y alimenta los mensajes desde k en su forma "siguiente pregunta". Con
    * Esc a la mitad lanza Interrupted y la caché queda válida hasta el último pedazo que entró.
    */
-  private async refeedFrom(k: number, base: number, chunks = this.nextChunks(k)): Promise<void> {
+  private async refeedFrom(k: number, base: number, chunks = this.nextChunks(k), total?: number): Promise<void> {
     this.staleFrom = k
     this.staleAt = undefined
     for (let i = k; i < this.messages.length; i++) {
@@ -485,15 +563,27 @@ export class Agent {
     if (k === 0) await this.o.engine.reset()
     else await this.o.engine.trunc(base)
     this.staleAt = this.pos
-    for (let j = 0; j < chunks.length; j++) {
-      const c = chunks[j]!
-      this.checkInterrupt()
-      const at = this.pos
-      await this.feedSure(c.text)
-      this.kvStart[c.index === PREAMBLE ? 0 : c.index] = at
-      const nx = chunks[j + 1]
-      this.staleFrom = nx ? (nx.index === PREAMBLE ? 0 : nx.index) : this.messages.length
-      this.staleAt = this.pos
+    // con el total ya contado (rebuild), un solo avance para toda la lectura (el prompt de sistema al arrancar)
+    const own = total !== undefined && total > 0 && this.reading === null
+    if (own) {
+      this.reading = { start: this.pos, total }
+      this.emitProgress(0)
+    }
+    try {
+      for (let j = 0; j < chunks.length; j++) {
+        const c = chunks[j]!
+        this.checkInterrupt()
+        const at = this.pos
+        await this.feedSure(c.text)
+        this.kvStart[c.index === PREAMBLE ? 0 : c.index] = at
+        const nx = chunks[j + 1]
+        this.staleFrom = nx ? (nx.index === PREAMBLE ? 0 : nx.index) : this.messages.length
+        this.staleAt = this.pos
+        this.emitProgress()
+      }
+      if (own && this.pos - this.reading!.start < total) this.emitProgress(total)
+    } finally {
+      if (own) this.reading = null
     }
     this.staleFrom = null
     this.staleAt = undefined
@@ -535,7 +625,7 @@ export class Agent {
       await this.doCompact(undefined, { fromTranscript: true })
       this.status("reading")
       summarized = true
-    } else await this.refeedFrom(k, base, chunks)
+    } else await this.refeedFrom(k, base, chunks, total)
     if (this.staleAnnounced && this.staleFrom === null) {
       this.staleAnnounced = false
       this.emit({ type: "cache", valid: true })
@@ -550,14 +640,49 @@ export class Agent {
       throw new Error(`internal error: a FEED must start with a marked special token and end with a newline (${JSON.stringify(text.slice(0, 40))})`)
   }
 
-  /** MFEED de un texto en la forma para el motor. */
-  private async feed(text: string) {
+  private get pieceBytes(): number {
+    return this.o.feedPieceBytes ?? FEED_PIECE_BYTES
+  }
+
+  /** prefill-progress de la lectura en curso (si hay una). */
+  private emitProgress(done?: number) {
+    const r = this.reading
+    if (!r) return
+    this.safeEmit({ type: "prefill-progress", done: done ?? Math.max(0, Math.min(r.total, this.pos - r.start)), total: r.total })
+  }
+
+  /**
+   * MFEED de un texto en la forma para el motor. Si es largo va en pedazos (splitForFeed: los mismos ids
+   * que de una vez) con un prefill-progress tras cada uno. Todo o nada, como un solo MFEED: si un pedazo
+   * falla, o llega un Esc entre pedazos (ERR INT, salvo `evenIfInterrupted`), se deshace lo alimentado.
+   */
+  private async feed(text: string, opts: { evenIfInterrupted?: boolean } = {}) {
     this.checkBoundary(text)
+    const pieces = splitForFeed(text, this.pieceBytes)
+    // los cierres cortos que deben entrar aunque haya un Esc no muestran avance (contar podría dar Interrupted)
+    const own = pieces.length > 1 && this.reading === null && !opts.evenIfInterrupted
+    const start = this.pos
     try {
-      await this.o.engine.mfeed(text)
+      if (own) {
+        let total = 0
+        for (const p of pieces) total += await this.countTokens(p)
+        this.reading = { start, total }
+        this.emitProgress(0)
+      }
+      for (let i = 0; i < pieces.length; i++) {
+        // un Esc entre pedazos no tiene MFEED en curso que lo reciba: se trata como el ERR INT de un solo MFEED
+        if (i > 0 && this.interrupted && !opts.evenIfInterrupted) throw new EngineError("INT", [])
+        await this.o.engine.mfeed(pieces[i]!)
+        this.emitProgress()
+      }
+      // el conteo puede ser una cota (un pedazo enorme cuenta un token por byte): el final siempre llega
+      if (own && this.pos - start < this.reading!.total) this.emitProgress(this.reading!.total)
     } catch (e) {
+      if (this.pos !== start) await this.rollbackTo(start)
       if (e instanceof EngineError && e.code === "CTX") throw new ContextFull(`the context is full (${e.args.join(" / ")} tokens)`)
       throw e
+    } finally {
+      if (own) this.reading = null
     }
   }
 
@@ -568,7 +693,7 @@ export class Agent {
   private async feedSure(text: string, opts: { evenIfInterrupted?: boolean } = {}) {
     for (let i = 0; ; i++) {
       try {
-        return await this.feed(text)
+        return await this.feed(text, opts)
       } catch (e) {
         if (!isInt(e)) throw e
         if (this.interrupted && !opts.evenIfInterrupted) throw new Interrupted()
@@ -1077,6 +1202,8 @@ export class Agent {
 
   private async runCalls(calls: ParsedCall[]): Promise<CallResult[]> {
     const results: CallResult[] = []
+    /** El usuario negó una llamada de esta respuesta: las siguientes pueden depender de ella y no corren. */
+    let userDenied = false
     for (const c of calls) {
       const id = this.id("t")
       let tRun: number | undefined
@@ -1104,8 +1231,20 @@ export class Agent {
         finish(false, SKIPPED_NOTE, { skipped: true })
         continue
       }
+      if (userDenied) {
+        const tool = c.ok ? this.o.tools.get(c.name) : undefined
+        let summary = ""
+        try {
+          summary = c.ok && tool ? tool.summary(c.arguments) : ""
+        } catch {
+          // un resumen roto no importa aquí
+        }
+        this.safeEmit({ type: "tool-start", id, name: c.ok ? c.name : "invalid", icon: tool?.icon ?? "!", summary, args: c.ok ? c.arguments : {} })
+        finish(false, DENIED_SKIP_NOTE, { skipped: true })
+        continue
+      }
       try {
-        await this.runCall(c, id, finish, {
+        const outcome = await this.runCall(c, id, finish, {
           started: () => {
             tRun = performance.now()
           },
@@ -1113,6 +1252,7 @@ export class Agent {
             waitMs = ms
           },
         })
+        if (outcome === "user-denied") userDenied = true
       } catch (e) {
         finish(false, `Error: ${errMsg(e)}`)
       }
@@ -1125,7 +1265,7 @@ export class Agent {
     id: string,
     finish: (ok: boolean, output: string, extra?: { denied?: boolean; skipped?: boolean; display?: Preview }) => void,
     timing: { started: () => void; waited: (ms: number) => void },
-  ): Promise<void> {
+  ): Promise<"user-denied" | void> {
     if (!c.ok) {
       this.emit({ type: "tool-start", id, name: "invalid", icon: "!", summary: c.raw.slice(0, 80), args: {} })
       finish(false, `Error: ${c.error}. Write the call again as <tool_call>\n{"name": "<tool>", "arguments": {...}}\n</tool_call> with valid JSON.`)
@@ -1194,7 +1334,7 @@ export class Agent {
       }
       if (ans === "deny") {
         finish(false, "Error: the user denied this tool call. Do not retry it; ask the user how to continue.", { denied: true })
-        return
+        return "user-denied"
       }
       if (ans === "session") this.o.policy.remember(d.rule)
       // lo aprobado obliga: si el archivo cambió desde la vista previa, la herramienta falla

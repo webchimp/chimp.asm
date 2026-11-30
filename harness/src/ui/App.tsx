@@ -73,7 +73,11 @@ export function App({
       exitTimer.current = setTimeout(() => store.dispatch({ type: "exit-armed", on: false }), 2000)
       return
     }
-    if (st.phase !== "ready") return
+    if (st.phase !== "ready") {
+      // leyendo el prompt de sistema (el motor ya dijo READY): Esc la salta; se lee antes del primer mensaje
+      if (k.name === "escape" && st.phase === "loading" && st.loading.loadedMs !== undefined) actions.interrupt()
+      return
+    }
     if (st.permission) {
       // con el permiso abierto, PgUp/PgDn mueven su vista previa (el resto de las teclas son del diálogo)
       if (k.name === "pageup" || k.name === "pagedown") {
@@ -103,7 +107,7 @@ export function App({
             <Header s={s} />
             <Transcript s={s} scrollRef={scrollRef} start={win.start} />
             <box flexShrink={0} flexDirection="column" paddingLeft={1} paddingRight={1}>
-              <StatusRow status={s.status} busySince={s.busySince} queued={s.queued.length} cacheValid={s.cacheValid} width={width} />
+              <StatusRow status={s.status} busySince={s.busySince} queued={s.queued.length} cacheValid={s.cacheValid} width={width} prefill={s.prefill} />
               {s.permission ? (
                 <PermissionDialog key={s.permission.id} req={s.permission} onAnswer={(a) => actions.answerPermission(a)} apiRef={dialogRef} armMs={permissionArmMs} />
               ) : null}
