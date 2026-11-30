@@ -1,7 +1,7 @@
 // grep: usa ripgrep si está instalado; si no, una búsqueda propia equivalente (más lenta).
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, sep } from "node:path"
-import { isProcPath, rgIgnoreProblem } from "../permissions"
+import { isProcPath, rgIgnoreProblem } from "./fsguard"
 import { SKIP_DIRS } from "./fs"
 import { ToolError, type Args, type Tool, type ToolContext, type ToolOutput } from "./types"
 import { bool, displayPath, int, isBinary, isInside, resolvePath, str, userPath } from "./util"
