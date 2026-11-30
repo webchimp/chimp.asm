@@ -39,6 +39,31 @@ def answer_within(e, secs):
         t.cancel()
 
 
+def answer_interrupting(e, secs):
+    """e.answer() while resending SIGINT every 25 ms (like the agent's client): a single SIGINT can
+    land before the engine has read the payload and cleared its flag, and would be lost. The engine
+    is killed if nothing comes within secs."""
+    stop = threading.Event()
+
+    def spam():
+        while not stop.wait(0.025):
+            try:
+                e.sigint()
+            except OSError:
+                return
+
+    th = threading.Thread(target=spam)
+    t = threading.Timer(secs, e.p.kill)
+    th.start()
+    t.start()
+    try:
+        return e.answer()
+    finally:
+        stop.set()
+        th.join()
+        t.cancel()
+
+
 def prompt_run(path, text, n, *extra):
     """-p --raw of the same text: the reference for FEED + GEN."""
     p = subprocess.run([BIN, "-m", path, "-p", text, "--raw", "-n", str(n), "--ctx", "256", "-t", "1", *extra],
@@ -320,9 +345,7 @@ def test_sigint_during_feed_restores_the_position(servem):
         a, _ = e.gen(2)
         data = b"x" * 60000                              # 60000 tokens: minutes on one core
         e.send(b"FEED %d\n" % len(data) + data)
-        time.sleep(1.0)
-        e.sigint()
-        assert e.answer() == ("ERR", "INT")
+        assert answer_interrupting(e, 120) == ("ERR", "INT")
         assert e.info() == dict(pos=5, ctx=65536, vocab=synth.VOCAB_SIZE, threads=2, gen=1)
         b, end = e.gen(2)                                 # the logits are those of position 4
     with Serve(path, "--ctx", "64", "-t", "1") as f:
@@ -365,9 +388,7 @@ def test_sigint_during_tokenization_answers_err_int(servem):
         assert e.feed(b"hello hell") == ("FED", 3, 3)
         for cmd in (b"FEED", b"TOKENIZE"):
             e.send(b"%s %d\n" % (cmd, len(data)) + data)
-            time.sleep(1.0)
-            e.sigint()
-            assert answer_within(e, 30) == ("ERR", "INT"), cmd
+            assert answer_interrupting(e, 120) == ("ERR", "INT"), cmd
             assert e.info() == dict(pos=3, ctx=64, vocab=synth.VOCAB_SIZE, threads=1, gen=1)
         assert e.tokenize(b"hello hell") == ("TOKS", encode_special(s["tokenizer"], b"hello hell"))
         a, end = e.gen(3)                                # the logits are still those of position 2
