@@ -64,8 +64,71 @@ describe("reducer", () => {
     expect(s.items.map((i) => (i.kind === "tool" ? i.status : ""))).toEqual(["ok", "error", "skipped"])
     expect(s.items[0]).toMatchObject({ display: { kind: "path", path: "a" } })
     expect(s.items[2]).toMatchObject({ waitMs: 1200 })
-    s = reduce(s, { type: "tool-status", id: "t1", status: "skipped" } as unknown as UiAction)
-    expect(s.items[0]).toMatchObject({ status: "skipped" })
+    // un tool-status tardío no regresa una tarjeta ya terminada
+    const done = s
+    s = reduce(s, { type: "tool-status", id: "t1", status: "running" })
+    expect(s).toBe(done)
+    expect(s.items[0]).toMatchObject({ status: "ok" })
+  })
+
+  test("runningAt marks when the tool really started (the permission wait does not count)", () => {
+    let s = fresh()
+    s = reduce(s, { type: "tool-start", id: "t1", name: "bash", icon: "❯", summary: "ls", args: {} })
+    expect(s.items[0]).not.toHaveProperty("runningAt")
+    s = reduce(s, { type: "tool-status", id: "t1", status: "asking" })
+    expect(s.items[0]).not.toHaveProperty("runningAt")
+    const before = Date.now()
+    s = reduce(s, { type: "tool-status", id: "t1", status: "running" })
+    const it = s.items[0]!
+    expect(it.kind === "tool" && it.status === "running" && it.runningAt! >= before).toBe(true)
+  })
+
+  test("assistant-discard removes the reply; cache validity; assistant-end reason ctx", () => {
+    let s = fresh()
+    s = reduce(s, { type: "user", id: "u1", text: "hi" })
+    s = reduce(s, { type: "assistant-start", id: "a1", think: false })
+    s = reduce(s, { type: "assistant-delta", id: "a1", raw: "partial", tokens: 1, tokPerSec: 5 })
+    s = reduce(s, { type: "assistant-discard", id: "a1" })
+    expect(s.items.map((i) => i.id)).toEqual(["u1"])
+    expect(reduce(s, { type: "assistant-discard", id: "nope" })).toBe(s)
+    expect(s.cacheValid).toBe(true)
+    s = reduce(s, { type: "cache", valid: false })
+    expect(s.cacheValid).toBe(false)
+    s = reduce(s, { type: "cache", valid: true })
+    expect(s.cacheValid).toBe(true)
+    s = reduce(s, { type: "assistant-start", id: "a2", think: false })
+    s = reduce(s, { type: "assistant-end", id: "a2", parsed: parseAssistant("cut", false), reason: "ctx", tokens: 3, ms: 10 })
+    expect(s.items.at(-1)).toMatchObject({ endReason: "ctx", streaming: false, interrupted: false })
+  })
+
+  test("thinking time and tokens are recorded when </think> arrives", () => {
+    let s = fresh()
+    s = reduce(s, { type: "assistant-start", id: "a1", think: true })
+    s = reduce(s, { type: "assistant-delta", id: "a1", raw: "<think>\nhm", tokens: 4, tokPerSec: 5 })
+    expect(s.items[0]).not.toHaveProperty("thinkTokens")
+    s = reduce(s, { type: "assistant-delta", id: "a1", raw: "<think>\nhm\n</think>", tokens: 7, tokPerSec: 5 })
+    expect(s.items[0]).toMatchObject({ thinkTokens: 7 })
+    s = reduce(s, { type: "assistant-delta", id: "a1", raw: "<think>\nhm\n</think>\n\nok", tokens: 9, tokPerSec: 5 })
+    expect(s.items[0]).toMatchObject({ thinkTokens: 7 })
+  })
+
+  test("turn-end closes whatever is still open; busySince follows the status", () => {
+    let s = fresh()
+    s = reduce(s, { type: "status", status: "generating" })
+    expect(s.busySince).toBeGreaterThan(0)
+    const since = s.busySince
+    s = reduce(s, { type: "status", status: "tool" })
+    expect(s.busySince).toBe(since)
+    s = reduce(s, { type: "assistant-start", id: "a1", think: true })
+    s = reduce(s, { type: "assistant-delta", id: "a1", raw: "<think>\nhm", tokens: 2, tokPerSec: 5 })
+    s = reduce(s, { type: "tool-start", id: "t1", name: "bash", icon: "❯", summary: "ls", args: {} })
+    s = reduce(s, { type: "tool-start", id: "t2", name: "bash", icon: "❯", summary: "ls", args: {} })
+    s = reduce(s, { type: "tool-end", id: "t2", ok: true, denied: false, output: "", durationMs: 1 })
+    s = reduce(s, { type: "turn-end", reason: "error" })
+    expect(s.items[0]).toMatchObject({ streaming: false, thinkingOpen: false, callOpen: false })
+    expect(s.items.slice(1).map((i) => (i.kind === "tool" ? i.status : ""))).toEqual(["skipped", "ok"])
+    s = reduce(s, { type: "status", status: "idle" })
+    expect(s.busySince).toBe(0)
   })
 
   test("unknown events and unknown ids leave the state untouched", () => {
@@ -164,6 +227,13 @@ describe("formatters and grammars", () => {
   test("fmtK and fmtMs", () => {
     expect([fmtK(999), fmtK(27000), fmtK(32768)]).toEqual(["999", "27.0k", "32.8k"])
     expect([fmtMs(42), fmtMs(1500), fmtMs(61000), fmtMs(119700)]).toEqual(["42ms", "1.5s", "1m1s", "2m0s"])
+  })
+  test("fmtK and fmtMs at the edges", () => {
+    expect([fmtK(0), fmtK(999.6), fmtK(999_949), fmtK(999_999), fmtK(1_250_000)]).toEqual(["0", "1.0k", "999.9k", "1.0M", "1.3M"])
+    expect([fmtK(NaN), fmtK(-5), fmtK(Infinity)]).toEqual(["0", "0", "0"])
+    expect([fmtMs(999.4), fmtMs(999.6), fmtMs(59_949), fmtMs(59_999), fmtMs(60_000)]).toEqual(["999ms", "1.0s", "59.9s", "1m0s", "1m0s"])
+    expect([fmtMs(3_599_400), fmtMs(3_599_600), fmtMs(3_720_000), fmtMs(90_000_000)]).toEqual(["59m59s", "1h0m", "1h2m", "25h0m"])
+    expect([fmtMs(NaN), fmtMs(-3), fmtMs(Infinity)]).toEqual(["0ms", "0ms", "0ms"])
   })
   test("extra grammars: python, bash, json, rust and c", () => {
     expect(EXTRA_GRAMMARS.map((g) => g.filetype)).toEqual(["python", "bash", "json", "rust", "c"])

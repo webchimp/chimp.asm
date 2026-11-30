@@ -26,6 +26,11 @@ export type Item =
       ms: number
       /** Por qué terminó la generación ("limit", "ctx"…); solo al terminar. */
       endReason?: EndReason
+      /** Cuándo empezó (Date.now()); para medir cuánto pensó. */
+      startedAt?: number
+      /** Tokens y milisegundos hasta `</think>` (se fijan al cerrarse el razonamiento en streaming). */
+      thinkTokens?: number
+      thinkMs?: number
     }
   | {
       kind: "tool"
@@ -35,6 +40,8 @@ export type Item =
       summary: string
       status: ToolStatus
       startedAt: number
+      /** Cuándo pasó a "running" (después del permiso): la duración en vivo se mide desde aquí. */
+      runningAt?: number
       /** Lo que tardó la herramienta (sin contar la espera del permiso, si el agente la manda aparte). */
       durationMs: number
       /** Lo que se esperó la respuesta del permiso, si el agente la manda. */
@@ -52,6 +59,10 @@ export interface UiState {
   model: string
   items: Item[]
   status: AgentStatus
+  /** Desde cuándo (Date.now()) el agente está ocupado; 0 en reposo. */
+  busySince: number
+  /** false: la caché del motor ya no refleja la conversación y se reconstruye al enviar el siguiente mensaje. */
+  cacheValid: boolean
   pos: number
   ctx: number
   tokPerSec: number
@@ -96,6 +107,8 @@ export function initialState(o: {
     model: o.model,
     items: [],
     status: "idle",
+    busySince: 0,
+    cacheValid: true,
     pos: 0,
     ctx: 0,
     tokPerSec: 0,
@@ -110,13 +123,23 @@ export function initialState(o: {
 
 let noticeSeq = 0
 
+/** Cambia un item por id; si no existe o `f` lo deja igual, devuelve el mismo arreglo. */
 function updateItem(items: Item[], id: string, f: (it: Item) => Item): Item[] {
   const i = items.findIndex((x) => x.id === id)
   if (i < 0) return items
+  const next = f(items[i]!)
+  if (next === items[i]) return items
   const copy = items.slice()
-  copy[i] = f(items[i]!)
+  copy[i] = next
   return copy
 }
+
+/** El estado con otros items, o el mismo estado si no cambiaron (así el store no redibuja de más). */
+function withItems(s: UiState, items: Item[]): UiState {
+  return items === s.items ? s : { ...s, items }
+}
+
+const ACTIVE_TOOL: ReadonlySet<ToolStatus> = new Set(["pending", "asking", "running"])
 
 const THINK_OPEN = "<think>"
 const THINK_CLOSE = "</think>"
@@ -133,8 +156,11 @@ function streamingView(raw: string, think: boolean): { reasoning: string; thinki
   return { reasoning: p.reasoning, thinkingOpen: p.thinkingOpen, content: p.content, callOpen: p.callOpen }
 }
 
-/** Campos de `tool-end` que el agente puede agregar (llamada saltada con Esc, espera del permiso). */
-type ToolEndExtra = { skipped?: boolean; status?: string; waitMs?: number }
+/** Cierra el razonamiento: fija cuántos tokens y milisegundos llevó (una sola vez). */
+function closeThinking(it: Extract<Item, { kind: "assistant" }>, tokens: number): { thinkTokens?: number; thinkMs?: number } {
+  if (!it.thinkingOpen || it.thinkTokens !== undefined) return {}
+  return { thinkTokens: tokens, thinkMs: Math.max(0, Date.now() - (it.startedAt ?? Date.now())) }
+}
 
 export function reduce(s: UiState, a: UiAction): UiState {
   switch (a.type) {
@@ -144,8 +170,10 @@ export function reduce(s: UiState, a: UiAction): UiState {
       return { ...s, phase: "ready", ctx: a.ctx }
     case "failed":
       return { ...s, phase: "failed", loading: { ...s.loading, error: a.error } }
-    case "status":
-      return { ...s, status: a.status }
+    case "status": {
+      const busySince = a.status === "idle" ? 0 : s.busySince || Date.now()
+      return a.status === s.status && busySince === s.busySince ? s : { ...s, status: a.status, busySince }
+    }
     case "user":
       return { ...s, items: [...s.items, { kind: "user", id: a.id, text: a.text }] }
     case "assistant-start":
@@ -153,14 +181,32 @@ export function reduce(s: UiState, a: UiAction): UiState {
         ...s,
         items: [
           ...s.items,
-          { kind: "assistant", id: a.id, think: a.think, raw: "", reasoning: "", thinkingOpen: a.think, content: "", callOpen: false, streaming: true, interrupted: false, tokens: 0, ms: 0 },
+          {
+            kind: "assistant",
+            id: a.id,
+            think: a.think,
+            raw: "",
+            reasoning: "",
+            thinkingOpen: a.think,
+            content: "",
+            callOpen: false,
+            streaming: true,
+            interrupted: false,
+            tokens: 0,
+            ms: 0,
+            startedAt: Date.now(),
+          },
         ],
       }
     case "assistant-delta":
       return {
         ...s,
         tokPerSec: a.tokPerSec,
-        items: updateItem(s.items, a.id, (it) => (it.kind === "assistant" ? { ...it, raw: a.raw, ...streamingView(a.raw, it.think), tokens: a.tokens } : it)),
+        items: updateItem(s.items, a.id, (it) => {
+          if (it.kind !== "assistant") return it
+          const view = streamingView(a.raw, it.think)
+          return { ...it, raw: a.raw, ...view, tokens: a.tokens, ...(view.thinkingOpen ? {} : closeThinking(it, a.tokens)) }
+        }),
       }
     case "assistant-end":
       return {
@@ -170,6 +216,7 @@ export function reduce(s: UiState, a: UiAction): UiState {
           it.kind === "assistant"
             ? {
                 ...it,
+                ...closeThinking(it, a.tokens),
                 reasoning: a.parsed.reasoning,
                 thinkingOpen: false,
                 content: a.parsed.content,
@@ -183,25 +230,37 @@ export function reduce(s: UiState, a: UiAction): UiState {
             : it,
         ),
       }
+    case "assistant-discard":
+      return withItems(s, s.items.some((it) => it.id === a.id) ? s.items.filter((it) => it.id !== a.id) : s.items)
     case "tool-start":
       return {
         ...s,
         items: [...s.items, { kind: "tool", id: a.id, name: a.name, icon: a.icon, summary: a.summary, status: "pending", startedAt: Date.now(), durationMs: 0, output: "" }],
       }
     case "tool-status":
-      return { ...s, items: updateItem(s.items, a.id, (it) => (it.kind === "tool" ? { ...it, status: a.status as ToolStatus } : it)) }
-    case "tool-end": {
-      const x = a as typeof a & ToolEndExtra
-      const status: ToolStatus = x.skipped || x.status === "skipped" ? "skipped" : a.denied ? "denied" : a.ok ? "ok" : "error"
-      return {
-        ...s,
-        items: updateItem(s.items, a.id, (it) =>
-          it.kind === "tool"
-            ? { ...it, status, output: a.output, display: a.display, durationMs: a.durationMs, ...(typeof x.waitMs === "number" ? { waitMs: x.waitMs } : {}) }
+      // Solo mueve tarjetas que siguen activas: un tool-status tardío no regresa una tarjeta terminada.
+      return withItems(
+        s,
+        updateItem(s.items, a.id, (it) =>
+          it.kind === "tool" && ACTIVE_TOOL.has(it.status) && it.status !== a.status
+            ? { ...it, status: a.status as ToolStatus, ...(a.status === "running" ? { runningAt: Date.now() } : {}) }
             : it,
         ),
-      }
+      )
+    case "tool-end": {
+      // `status: "skipped"` se acepta por compatibilidad con la forma que suponía la tarea 7.
+      const status: ToolStatus = a.skipped || (a as { status?: string }).status === "skipped" ? "skipped" : a.denied ? "denied" : a.ok ? "ok" : "error"
+      return withItems(
+        s,
+        updateItem(s.items, a.id, (it) =>
+          it.kind === "tool"
+            ? { ...it, status, output: a.output, display: a.display, durationMs: a.durationMs, ...(typeof a.waitMs === "number" ? { waitMs: a.waitMs } : {}) }
+            : it,
+        ),
+      )
     }
+    case "cache":
+      return a.valid === s.cacheValid ? s : { ...s, cacheValid: a.valid }
     case "context":
       return { ...s, pos: a.pos, ctx: a.ctx }
     case "notice":
@@ -209,8 +268,22 @@ export function reduce(s: UiState, a: UiAction): UiState {
       return { ...s, items: [...s.items, { kind: "notice", id: `n${++noticeSeq}`, level: a.level, text: a.text }] }
     case "compacted":
       return { ...s, items: [...s.items, { kind: "compacted", id: `c${++noticeSeq}`, before: a.before, after: a.after, summary: a.summary }] }
-    case "turn-end":
-      return s
+    case "turn-end": {
+      // Nada queda girando al terminar el turno (p. ej. si el agente falló a media respuesta o a media herramienta).
+      let changed = false
+      const items = s.items.map((it): Item => {
+        if (it.kind === "assistant" && (it.streaming || it.thinkingOpen || it.callOpen)) {
+          changed = true
+          return { ...it, ...closeThinking(it, it.tokens), streaming: false, thinkingOpen: false, callOpen: false }
+        }
+        if (it.kind === "tool" && ACTIVE_TOOL.has(it.status)) {
+          changed = true
+          return { ...it, status: "skipped" }
+        }
+        return it
+      })
+      return changed ? { ...s, items } : s
+    }
     case "permission":
       return { ...s, permission: a.request }
     case "set-theme":
