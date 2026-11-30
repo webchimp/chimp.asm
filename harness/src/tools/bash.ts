@@ -1,0 +1,129 @@
+// bash: corre un comando en su propio grupo de procesos (setsid) para poder matarlo completo
+// por timeout o por Esc. La salida se lee con tope de memoria (principio + final).
+import { existsSync } from "node:fs"
+import { ToolError, type Tool } from "./types"
+import { int, resolvePath, str } from "./util"
+
+const MAX_TIMEOUT = 600_000
+/** Tras terminar el proceso principal, tiempo que se espera por el resto de la salida antes de matar al grupo. */
+const DRAIN_GRACE_MS = 300
+
+function killGroup(pid: number, sig: NodeJS.Signals) {
+  try {
+    process.kill(-pid, sig)
+  } catch {
+    // el grupo ya no existe
+  }
+}
+
+/** Lee un flujo conservando solo el principio (40 %) y el final (60 %) hasta `max` caracteres. */
+function capture(stream: ReadableStream<Uint8Array>, max: number) {
+  const headMax = Math.floor(max * 0.4)
+  const tailMax = max - headMax
+  let head = ""
+  let tail = ""
+  let omitted = 0
+  const dec = new TextDecoder()
+  const push = (s: string) => {
+    if (head.length < headMax) {
+      const room = headMax - head.length
+      head += s.slice(0, room)
+      s = s.slice(room)
+    }
+    if (!s) return
+    tail += s
+    if (tail.length > tailMax) {
+      omitted += tail.length - tailMax
+      tail = tail.slice(tail.length - tailMax)
+    }
+  }
+  const done = (async () => {
+    const reader = stream.getReader()
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        push(dec.decode(value, { stream: true }))
+      }
+      push(dec.decode())
+    } catch {
+      // el flujo se cerró de golpe
+    }
+  })()
+  return {
+    done,
+    text: () => (omitted > 0 ? `${head}\n… [${omitted} characters omitted] …\n${tail}` : head + tail),
+    cancel: () => void stream.cancel().catch(() => {}),
+  }
+}
+
+export const bash: Tool = {
+  spec: {
+    name: "bash",
+    description:
+      "Run a command with bash -c in the working directory. Returns stdout, stderr and the exit code. Not for interactive programs. Default timeout 120000 ms.",
+    parameters: {
+      type: "object",
+      properties: {
+        command: { type: "string", description: "The command line." },
+        timeout_ms: { type: "integer", description: "Timeout in milliseconds (max 600000)." },
+        cwd: { type: "string", description: "Directory to run in. Default: the working directory." },
+      },
+      required: ["command"],
+    },
+  },
+  kind: "exec",
+  icon: "❯",
+  summary: (a) => str(a, "command").split("\n")[0]!,
+  paths: (a, cwd) => [resolvePath(str(a, "cwd", "."), cwd)],
+  async preview(a, ctx) {
+    return { kind: "command", command: str(a, "command"), cwd: resolvePath(str(a, "cwd", "."), ctx.cwd) }
+  },
+  async run(a, ctx) {
+    const cwd = resolvePath(str(a, "cwd", "."), ctx.cwd)
+    if (!existsSync(cwd)) throw new ToolError(`directory not found: ${cwd}`)
+    const timeout = Math.min(MAX_TIMEOUT, Math.max(1000, int(a, "timeout_ms", ctx.bashTimeoutMs)))
+    // El comando va como un único argumento de `bash -c`; nada del modelo se interpola en otra cadena de shell.
+    const proc = Bun.spawn(["setsid", "bash", "-c", str(a, "command")], {
+      cwd,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, TERM: "dumb", NO_COLOR: "1", PAGER: "cat", GIT_PAGER: "cat" },
+    })
+    const st = { why: "" as "" | "timeout" | "interrupted" }
+    const stop = (reason: "timeout" | "interrupted") => {
+      if (st.why) return
+      st.why = reason
+      killGroup(proc.pid, "SIGTERM")
+      setTimeout(() => killGroup(proc.pid, "SIGKILL"), 2000).unref()
+    }
+    const timer = setTimeout(() => stop("timeout"), timeout)
+    const onAbort = () => stop("interrupted")
+    if (ctx.signal.aborted) onAbort()
+    else ctx.signal.addEventListener("abort", onAbort)
+    const max = ctx.maxOutputChars
+    const out = capture(proc.stdout, max)
+    const err = capture(proc.stderr, max)
+    const code = await proc.exited
+    // Un proceso en segundo plano puede conservar las tuberías abiertas: se da un margen y se mata al grupo.
+    const both = Promise.all([out.done, err.done])
+    const drained = await Promise.race([both.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), DRAIN_GRACE_MS))])
+    if (!drained) {
+      killGroup(proc.pid, "SIGKILL")
+      await Promise.race([both, new Promise((r) => setTimeout(r, 500))])
+      out.cancel()
+      err.cancel()
+    }
+    clearTimeout(timer)
+    ctx.signal.removeEventListener("abort", onAbort)
+    let s = out.text().replace(/\s+$/, "")
+    const e = err.text().replace(/\s+$/, "")
+    if (e.trim()) s += (s ? "\n" : "") + "[stderr]\n" + e
+    if (!s) s = "(no output)"
+    if (st.why === "timeout") s += `\n[timed out after ${timeout} ms]`
+    else if (st.why === "interrupted") s += "\n[interrupted by the user]"
+    else if (code !== 0) s += `\n[exit code ${code}]`
+    return { ok: code === 0 && !st.why, output: s }
+  },
+}

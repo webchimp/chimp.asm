@@ -1,0 +1,210 @@
+// grep: usa ripgrep si está instalado; si no, una búsqueda propia equivalente (más lenta).
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
+import { join, relative } from "node:path"
+import { SKIP_DIRS } from "./fs"
+import { ToolError, type Args, type Tool, type ToolContext, type ToolOutput } from "./types"
+import { bool, int, isBinary, resolvePath, str } from "./util"
+
+const MAX_COL = 300
+const MAX_FILE_BYTES = 2 * 1024 * 1024
+const MAX_FILES = 20000
+
+function clip(line: string): string {
+  return line.length > MAX_COL ? line.slice(0, MAX_COL) + " …" : line
+}
+
+async function withRg(rg: string, a: Args, ctx: ToolContext, max: number): Promise<ToolOutput> {
+  const args = [rg, "--line-number", "--no-heading", "--color", "never", "--hidden", "--max-filesize", "2M", "--glob", "!.git", "--glob", "!node_modules"]
+  if (bool(a, "ignore_case")) args.push("-i")
+  const g = str(a, "glob")
+  if (g) args.push("--glob", g)
+  args.push("-e", str(a, "pattern"))
+  if (str(a, "path")) args.push("--", str(a, "path"))
+  const proc = Bun.spawn(args, { cwd: ctx.cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore" })
+  const abort = () => proc.kill("SIGKILL")
+  ctx.signal.addEventListener("abort", abort)
+  // Se lee la salida por partes y se corta al pasar el máximo, para no acumular millones de líneas.
+  const errP = new Response(proc.stderr).text()
+  const lines: string[] = []
+  const dec = new TextDecoder()
+  let pending = ""
+  let capped = false
+  try {
+    for await (const chunk of proc.stdout as unknown as AsyncIterable<Uint8Array>) {
+      pending += dec.decode(chunk, { stream: true })
+      const parts = pending.split("\n")
+      pending = parts.pop()!
+      for (const p of parts) if (p !== "") lines.push(p)
+      if (lines.length > max) {
+        capped = true
+        proc.kill("SIGKILL")
+        break
+      }
+    }
+  } finally {
+    ctx.signal.removeEventListener("abort", abort)
+  }
+  if (!capped && pending !== "") lines.push(pending)
+  const [err, code] = await Promise.all([errP, proc.exited])
+  if (code === 2 && !capped && lines.length === 0) throw new ToolError(`rg: ${err.trim()}`)
+  return format(lines, max, capped)
+}
+
+function format(lines: string[], max: number, capped = false): ToolOutput {
+  if (lines.length === 0) return { ok: true, output: "(no matches)" }
+  const shown = lines.slice(0, max).map(clip)
+  const more = lines.length > max ? `\n(${capped ? "more matches" : `${lines.length - max} more matches`} not shown; narrow the search)` : ""
+  return { ok: true, output: shown.join("\n") + more }
+}
+
+/** Reglas de un .gitignore (versión simple: comentarios, !, / inicial y final, *, **, ?). */
+interface IgnoreRule {
+  negate: boolean
+  dirOnly: boolean
+  anchored: boolean
+  glob: Bun.Glob
+}
+
+function parseGitignore(text: string): IgnoreRule[] {
+  const rules: IgnoreRule[] = []
+  for (let raw of text.split(/\r?\n/)) {
+    raw = raw.replace(/(?<!\\)\s+$/, "")
+    if (raw === "" || raw.startsWith("#")) continue
+    let negate = false
+    if (raw.startsWith("!")) {
+      negate = true
+      raw = raw.slice(1)
+    }
+    let dirOnly = false
+    if (raw.endsWith("/")) {
+      dirOnly = true
+      raw = raw.slice(0, -1)
+    }
+    const anchored = raw.includes("/")
+    raw = raw.replace(/^\//, "")
+    if (raw === "") continue
+    rules.push({ negate, dirOnly, anchored, glob: new Bun.Glob(raw) })
+  }
+  return rules
+}
+
+/** Reglas por carpeta, cargadas bajo demanda: cada una aplica a lo que está debajo de su carpeta. */
+class Ignorer {
+  private cache = new Map<string, IgnoreRule[]>()
+  private chain: { dir: string; rules: IgnoreRule[] }[] = []
+  constructor(private base: string) {}
+  private rulesFor(dir: string): IgnoreRule[] {
+    let r = this.cache.get(dir)
+    if (!r) {
+      const f = join(dir, ".gitignore")
+      try {
+        r = existsSync(f) && statSync(f).size < 1_000_000 ? parseGitignore(readFileSync(f, "utf8")) : []
+      } catch {
+        r = []
+      }
+      this.cache.set(dir, r)
+    }
+    return r
+  }
+  /** Prepara las reglas de `dir` y de sus ancestros hasta la base de la búsqueda. */
+  enter(dir: string): void {
+    const dirs: string[] = []
+    let cur = dir
+    for (;;) {
+      dirs.unshift(cur)
+      if (cur === this.base) break
+      const up = join(cur, "..")
+      if (up === cur || !up.startsWith(this.base)) break
+      cur = up
+    }
+    this.chain = dirs.map((d) => ({ dir: d, rules: this.rulesFor(d) })).filter((c) => c.rules.length)
+  }
+  ignored(abs: string, name: string, isDir: boolean): boolean {
+    let result = false
+    for (const { dir, rules } of this.chain) {
+      const rel = relative(dir, abs)
+      for (const r of rules) {
+        if (r.dirOnly && !isDir) continue
+        if (r.glob.match(r.anchored ? rel : name) || (!r.anchored && r.glob.match(rel))) result = !r.negate
+      }
+    }
+    return result
+  }
+}
+
+/** Recorre root (sin seguir enlaces simbólicos, respetando .gitignore) y devuelve archivos ordenados. */
+function listFiles(root: string, ctx: ToolContext): string[] {
+  if (statSync(root).isFile()) return [root]
+  const files: string[] = []
+  const ign = new Ignorer(root)
+  const stack = [root]
+  while (stack.length && files.length < MAX_FILES && !ctx.signal.aborted) {
+    const dir = stack.pop()!
+    ign.enter(dir)
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name)
+      // Dirent no sigue enlaces: un enlace no es ni archivo ni carpeta aquí, así que se omite.
+      if (e.isDirectory()) {
+        if (!SKIP_DIRS.has(e.name) && !ign.ignored(p, e.name, true)) stack.push(p)
+      } else if (e.isFile()) {
+        if (!ign.ignored(p, e.name, false)) files.push(p)
+      }
+    }
+  }
+  return files.sort()
+}
+
+export function grepFallback(a: Args, ctx: ToolContext, max: number): ToolOutput {
+  const root = resolvePath(str(a, "path", "."), ctx.cwd)
+  if (!existsSync(root)) throw new ToolError(`path not found: ${root}`)
+  let re: RegExp
+  try {
+    re = new RegExp(str(a, "pattern"), bool(a, "ignore_case") ? "i" : "")
+  } catch (e) {
+    throw new ToolError(`invalid regular expression: ${(e as Error).message}`)
+  }
+  const g = str(a, "glob")
+  const matcher = g ? new Bun.Glob(g) : null
+  const lines: string[] = []
+  for (const abs of listFiles(root, ctx)) {
+    if (ctx.signal.aborted || lines.length > max) break
+    const rel = relative(ctx.cwd, abs) || abs
+    if (matcher && !matcher.match(rel) && !matcher.match(abs.split("/").at(-1)!)) continue
+    if (statSync(abs).size > MAX_FILE_BYTES) continue
+    const buf = readFileSync(abs)
+    if (isBinary(buf)) continue
+    const text = buf.toString("utf8").split("\n")
+    for (let i = 0; i < text.length && lines.length <= max; i++) {
+      if (re.test(text[i]!)) lines.push(`${rel}:${i + 1}:${text[i]}`)
+    }
+  }
+  return format(lines, max)
+}
+
+export const grep: Tool = {
+  spec: {
+    name: "grep",
+    description:
+      "Search file contents with a regular expression. Returns matching lines as path:line:text. Skips .git and node_modules.",
+    parameters: {
+      type: "object",
+      properties: {
+        pattern: { type: "string", description: "Regular expression (ripgrep / JavaScript syntax)." },
+        path: { type: "string", description: "File or directory to search. Default: the working directory." },
+        glob: { type: "string", description: "Only search files matching this glob, e.g. *.ts" },
+        ignore_case: { type: "boolean", description: "Case-insensitive search." },
+        max_results: { type: "integer", description: "Maximum matching lines to return. Default 200." },
+      },
+      required: ["pattern"],
+    },
+  },
+  kind: "read",
+  icon: "⌕",
+  summary: (a) => str(a, "pattern") + (str(a, "path") ? `  in ${str(a, "path")}` : ""),
+  paths: (a, cwd) => [resolvePath(str(a, "path", "."), cwd)],
+  async run(a, ctx) {
+    const max = Math.max(1, int(a, "max_results", 200))
+    const rg = Bun.which("rg")
+    return rg ? withRg(rg, a, ctx, max) : grepFallback(a, ctx, max)
+  },
+}

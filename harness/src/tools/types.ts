@@ -1,0 +1,39 @@
+import type { ToolSpec } from "../agent/template"
+
+export interface ToolContext {
+  cwd: string
+  signal: AbortSignal
+  maxOutputChars: number
+  bashTimeoutMs: number
+}
+
+/** Lo que se muestra en el diálogo de permisos y en la tarjeta de la herramienta. */
+export type Preview =
+  | { kind: "diff"; path: string; diff: string; filetype?: string }
+  | { kind: "command"; command: string; cwd: string }
+  | { kind: "path"; path: string }
+  | { kind: "error"; message: string }
+
+export interface ToolOutput {
+  ok: boolean
+  /** Texto que recibe el modelo dentro de <tool_response>. */
+  output: string
+  display?: Preview
+}
+
+export type Args = Record<string, unknown>
+
+export interface Tool {
+  spec: ToolSpec
+  kind: "read" | "write" | "exec"
+  /** Un carácter de ancho 1 para la tarjeta. */
+  icon: string
+  /** Resumen de una línea de los argumentos (ruta, patrón o comando). */
+  summary(args: Args): string
+  /** Rutas absolutas que la herramienta va a tocar (para los permisos; usar isInside para saber si salen del cwd). */
+  paths(args: Args, cwd: string): string[]
+  preview?(args: Args, ctx: ToolContext): Promise<Preview>
+  run(args: Args, ctx: ToolContext): Promise<ToolOutput>
+}
+
+export class ToolError extends Error {}
