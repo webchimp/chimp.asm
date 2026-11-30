@@ -1,11 +1,21 @@
 // Permisos (spec §4.5): lectura libre dentro del directorio de trabajo; escribir, editar y bash
 // preguntan, salvo reglas explícitas (config o "siempre en esta sesión") o comandos de solo lectura.
 //
+// Principio: auto-permitir es una comodidad; ante la duda se pregunta. La superficie auto-permitida es
+// chica a propósito (pocos comandos, pocas opciones) en vez de un análisis ingenioso.
+//
 // Comandos de solo lectura: lista de comandos y, por cada uno, lista de opciones PERMITIDAS (una opción
 // que no esté en la lista, o una abreviatura GNU como --outp, hace que se pregunte). Toda ruta (operandos
-// y valores de opciones que son rutas) debe quedar dentro del cwd, resuelta desde el `cwd` de la llamada.
-// Los git de solo lectura llevan además un entorno que neutraliza la configuración que ejecuta programas
-// (Decision.env, que el agente pasa a la herramienta bash en RunOptions.env).
+// y valores de opciones que son rutas) debe quedar dentro del cwd, resuelta desde el `cwd` de la llamada,
+// y ninguna palabra puede tener un componente `..` (bash resuelve `enlace/..` físicamente).
+// En git, el valor de una opción solo se acepta pegado (`--nombre=valor`, `-n5`): nunca se toma la palabra
+// siguiente como valor, porque git y este analizador podrían no estar de acuerdo.
+//
+// Git de solo lectura: solo se auto-permite en `decide()` (asíncrono), después de verificar el repositorio
+// con el propio git (`git config --file … --list -z` para la configuración local; `git rev-parse` para la
+// forma del repositorio). La decisión lleva un entorno que neutraliza la configuración que ejecuta
+// programas (Decision.env): el agente DEBE pasarlo a la herramienta bash en RunOptions.env.
+// `check()` (síncrono) nunca auto-permite git: pregunta.
 //
 // Reglas "deny" de bash: se comparan con las palabras ya sin comillas, quitando envolturas (env, sudo,
 // command, nohup, VAR=x…) y rutas (/usr/bin/git → git) y, para git, las opciones globales (-c, -C…).
@@ -13,19 +23,27 @@
 // texto armado, alias de git…) puede ejecutar cualquier cosa. Si existe alguna regla deny de bash y el
 // comando tiene sintaxis que no se puede analizar ($, `, ;, |…) o menciona el prefijo negado en otro
 // lugar, se pregunta en vez de permitir.
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path"
+import { existsSync, lstatSync, realpathSync, statSync, type Stats } from "node:fs"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { configPath } from "./config"
 import type { Args, Tool } from "./tools/types"
 import { isInside, resolvePath } from "./tools/util"
 
-export type Decision =
-  /** `env`: variables para la herramienta bash (RunOptions.env); el agente debe pasarlas tal cual. */
-  | { kind: "allow"; reason: string; env?: Record<string, string | undefined> }
-  | { kind: "deny"; reason: string }
-  | { kind: "ask"; rule: string }
+export type GitEnv = Record<string, string | undefined>
+
+/** Permiso concedido. `env`: variables para la herramienta bash (RunOptions.env); el agente debe pasarlas tal cual. */
+export type AllowDecision = { kind: "allow"; reason: string; env?: GitEnv }
+/** Git de solo lectura auto-permitido: SIEMPRE trae el entorno de endurecimiento (gitHardeningEnv()). */
+export type GitAllowDecision = { kind: "allow"; reason: "read-only git command"; env: GitEnv; hardenedGit: true }
+
+export type Decision = AllowDecision | GitAllowDecision | { kind: "deny"; reason: string } | { kind: "ask"; rule: string }
 
 export type PermissionAnswer = "once" | "session" | "deny"
+
+/** Opciones de ejecución que corresponden a una decisión: hoy, el entorno de git. Usar en el agente. */
+export function runOptionsFor(d: Decision): { env?: GitEnv } {
+  return d.kind === "allow" && d.env ? { env: d.env } : {}
+}
 
 // ---------------------------------------------------------------------------------------------------
 // Palabras de un comando
@@ -129,29 +147,44 @@ export function simpleWords(command: string): string[] | null {
   return parseCommand(command)?.words ?? null
 }
 
+/**
+ * ¿Tiene un componente `..`? Se parte en / y \ y también en : y = (valores pegados como --file=../x o
+ * revisiones de git como HEAD:../x). `HEAD..main` no es un componente `..`.
+ */
+export function hasDotDot(s: string): boolean {
+  return s.split(/[\\/:=]/).includes("..")
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Lista de comandos de solo lectura, con sus opciones permitidas
 
-/** Tipo del valor de una opción: "path" se comprueba con isInside; "text" es libre. */
-type Val = "path" | "text"
+/** Tipo del valor de una opción: "path" se comprueba con isInside; "text" es libre; una RegExp lo valida. */
+type Val = "path" | "text" | RegExp
+
+const DIGITS = /^\d+$/
 
 interface CmdSpec {
   /** Letras sin argumento (se pueden juntar: -la). */
   flags?: string
-  /** Letras con argumento obligatorio, pegado (-n5) o en la palabra siguiente (-n 5). */
+  /** Letras con argumento obligatorio: pegado (-n5) o, si no es `gitStyle`, en la palabra siguiente (-n 5). */
   arg?: Record<string, Val>
   /** Letras con argumento opcional, solo pegado (-U3, -uno). */
   optArg?: Record<string, Val>
   /** Opciones largas sin argumento. Se comparan exactas: nada de abreviaturas GNU. */
   long?: string[]
-  /** Opciones largas con argumento obligatorio (--n=v o --n v). */
+  /** Opciones largas con argumento obligatorio (--n=v o, si no es `gitStyle`, --n v). */
   longArg?: Record<string, Val>
-  /** Opciones largas con argumento opcional (--n o --n=v). */
+  /** Opciones largas con argumento opcional (--n o --n=v); nunca toman la palabra siguiente. */
   longOpt?: Record<string, Val>
   /** Acepta -NUM (head -5, grep -3, git log -5). */
   digits?: boolean
+  /**
+   * Reglas de git: un valor solo se acepta pegado (--nombre=valor; -n5 con la letra sola al inicio de la
+   * palabra, sin juntarla con otras). Nunca se consume la palabra siguiente.
+   */
+  gitStyle?: boolean
   /** Qué son los operandos. */
-  operands: "paths" | "text" | "none" | "pattern-paths" | "date" | "one-path" | "files" | "git" | "git-branch"
+  operands: "paths" | "text" | "none" | "pattern-paths" | "date" | "one-path" | "files" | "git" | "git-branch" | "head-tail"
 }
 
 interface ParsedOpts {
@@ -164,6 +197,7 @@ interface ParsedOpts {
 function parseOpts(spec: CmdSpec, args: string[], check: (v: string, kind: Val) => boolean): ParsedOpts | null {
   const opts: ParsedOpts["opts"] = []
   const operands: string[] = []
+  const strict = spec.gitStyle === true
   const take = (name: string, kind: Val, value: string | undefined): boolean => {
     if (value === undefined || !check(value, kind)) return false
     opts.push({ name, value })
@@ -185,6 +219,7 @@ function parseOpts(spec: CmdSpec, args: string[], check: (v: string, kind: Val) 
       const value = eq < 0 ? undefined : a.slice(eq + 1)
       if (spec.long?.includes(name) && value === undefined) opts.push({ name: "--" + name })
       else if (spec.longArg && Object.hasOwn(spec.longArg, name)) {
+        if (value === undefined && strict) return null
         if (!take("--" + name, spec.longArg[name]!, value ?? args[++i])) return null
       } else if (spec.longOpt && Object.hasOwn(spec.longOpt, name)) {
         if (value === undefined) opts.push({ name: "--" + name })
@@ -204,12 +239,14 @@ function parseOpts(spec: CmdSpec, args: string[], check: (v: string, kind: Val) 
       }
       if (spec.arg && Object.hasOwn(spec.arg, c)) {
         const rest = a.slice(j + 1)
+        if (strict && (j !== 1 || rest === "")) return null
         if (!take("-" + c, spec.arg[c]!, rest !== "" ? rest : args[++i])) return null
         break
       }
       if (spec.optArg && Object.hasOwn(spec.optArg, c)) {
         const rest = a.slice(j + 1)
         if (rest === "") opts.push({ name: "-" + c })
+        else if (strict && j !== 1) return null
         else if (!take("-" + c, spec.optArg[c]!, rest)) return null
         break
       }
@@ -222,6 +259,10 @@ function parseOpts(spec: CmdSpec, args: string[], check: (v: string, kind: Val) 
 const T: Val = "text"
 const P: Val = "path"
 const texts = (s: string): Record<string, Val> => Object.fromEntries(s.split(" ").map((k) => [k, T]))
+const digitsFor = (s: string): Record<string, Val> => Object.fromEntries(s.split(" ").map((k) => [k, DIGITS]))
+
+/** head/tail: solo cuentas (-n 5, -n +5, -c 10K…), nunca modos de seguimiento ni la forma vieja +N. */
+const COUNT = /^[+-]?\d+[A-Za-z]{0,3}$/
 
 /** Comandos de solo lectura (GNU coreutils, grep, ripgrep, findutils, git). */
 const READ_ONLY: Record<string, CmdSpec> = {
@@ -233,27 +274,19 @@ const READ_ONLY: Record<string, CmdSpec> = {
     operands: "paths",
   },
   cat: { flags: "AbeEnstTuv", long: "show-all number-nonblank show-ends number squeeze-blank show-tabs show-nonprinting".split(" "), operands: "paths" },
-  head: { flags: "qvz", arg: texts("n c"), long: ["quiet", "silent", "verbose", "zero-terminated"], longArg: texts("lines bytes"), digits: true, operands: "paths" },
-  tail: { flags: "qvz", arg: texts("n c"), long: ["quiet", "silent", "verbose", "zero-terminated"], longArg: texts("lines bytes"), digits: true, operands: "paths" },
+  head: { flags: "qvz", arg: { n: COUNT, c: COUNT }, long: ["quiet", "silent", "verbose", "zero-terminated"], longArg: { lines: COUNT, bytes: COUNT }, digits: true, operands: "head-tail" },
+  tail: { flags: "qvz", arg: { n: COUNT, c: COUNT }, long: ["quiet", "silent", "verbose", "zero-terminated"], longArg: { lines: COUNT, bytes: COUNT }, digits: true, operands: "head-tail" },
   wc: { flags: "cmlwL", long: ["bytes", "chars", "lines", "words", "max-line-length"], longArg: texts("total"), operands: "paths" },
   pwd: { flags: "LP", operands: "none" },
   echo: { flags: "neE", operands: "text" },
   which: { flags: "as", operands: "text" },
+  // file: sin -z/-Z (descomprime con programas externos), -s (dispositivos), -p (cambia la fecha de acceso), -f/-m/-C.
   file: {
-    flags: "bhiLkNnprszE0",
-    arg: texts("F e"),
-    long: "brief mime mime-type mime-encoding dereference no-dereference keep-going no-pad print0 raw special-files uncompress extension".split(" "),
-    longArg: texts("separator exclude"),
+    flags: "bhiLNnrE0",
+    long: "brief mime mime-type mime-encoding dereference no-dereference no-pad print0 raw extension".split(" "),
     operands: "paths",
   },
   stat: { flags: "Lft", arg: texts("c"), long: ["dereference", "file-system", "terse"], longArg: texts("format printf"), operands: "paths" },
-  tree: {
-    flags: "adfxiqNQpugshDFvtcrUCnAJXS",
-    arg: texts("L P I"),
-    long: "noreport dirsfirst filesfirst prune matchdirs ignore-case du si inodes device".split(" "),
-    longArg: texts("charset filelimit timefmt sort"),
-    operands: "paths",
-  },
   grep: {
     flags: "iyvnclLhHoqswxrEFGPaIzZbUT",
     arg: { e: T, f: P, m: T, A: T, B: T, C: T },
@@ -321,34 +354,36 @@ function findReadOnly(args: string[], inside: (p: string) => boolean): boolean {
   return true
 }
 
-// git: subcomandos de solo lectura y sus opciones
+// git: subcomandos de solo lectura y sus opciones. Todas con gitStyle: valores solo pegados.
 
 const GIT_DIFF_LONG = "patch no-patch raw patch-with-raw patch-with-stat numstat shortstat summary name-only name-status full-index no-color exit-code quiet no-renames text ignore-all-space ignore-space-change ignore-space-at-eol ignore-cr-at-eol ignore-blank-lines minimal patience histogram no-ext-diff no-textconv no-prefix function-context compact-summary find-copies-harder irreversible-delete".split(" ")
 const GIT_DIFF_LONGOPT = texts("stat dirstat color color-moved color-words word-diff abbrev find-renames find-copies break-rewrites")
 const GIT_DIFF_LONGARG = texts("diff-filter unified inter-hunk-context diff-algorithm word-diff-regex anchored stat-width")
 const GIT_DIFF_FLAGS = "pusazRwbW"
-const GIT_DIFF_OPTARG = texts("U M C B l")
+const GIT_DIFF_OPTARG = digitsFor("U M C B l")
 const GIT_LOG_LONG = "oneline graph all tags remotes abbrev-commit no-abbrev-commit no-decorate reverse first-parent merges no-merges follow relative-date topo-order date-order author-date-order left-right cherry-pick cherry-mark boundary full-history simplify-by-decoration source regexp-ignore-case extended-regexp fixed-strings perl-regexp all-match invert-grep children parents use-mailmap no-mailmap no-walk".split(" ")
 const GIT_LOG_LONGARG = texts("max-count skip since after until before author committer grep format date")
 const GIT_LOG_LONGOPT = texts("decorate pretty branches")
 
 const gitLogSpec: CmdSpec = {
   flags: GIT_DIFF_FLAGS + "iEF",
-  arg: texts("n S G"),
+  arg: digitsFor("n"),
   optArg: GIT_DIFF_OPTARG,
   long: [...GIT_DIFF_LONG, ...GIT_LOG_LONG],
   longArg: { ...GIT_DIFF_LONGARG, ...GIT_LOG_LONGARG },
   longOpt: { ...GIT_DIFF_LONGOPT, ...GIT_LOG_LONGOPT },
   digits: true,
+  gitStyle: true,
   operands: "git",
 }
 
 const GIT_READ_ONLY: Record<string, CmdSpec> = {
   status: {
     flags: "sbvz",
-    optArg: texts("u"),
+    optArg: { u: /^(no|normal|all)$/ },
     long: ["short", "branch", "long", "verbose", "show-stash", "ahead-behind", "no-ahead-behind", "renames", "no-renames", "null", "no-column"],
-    longOpt: texts("porcelain untracked-files ignored ignore-submodules find-renames"),
+    longOpt: { porcelain: /^v?[12]$/, "untracked-files": /^(no|normal|all)$/, ignored: /^(traditional|matching|no)$/, "find-renames": DIGITS },
+    gitStyle: true,
     operands: "git",
   },
   diff: {
@@ -357,6 +392,7 @@ const GIT_READ_ONLY: Record<string, CmdSpec> = {
     long: [...GIT_DIFF_LONG, "cached", "staged", "merge-base"],
     longArg: GIT_DIFF_LONGARG,
     longOpt: GIT_DIFF_LONGOPT,
+    gitStyle: true,
     operands: "git",
   },
   log: gitLogSpec,
@@ -364,31 +400,35 @@ const GIT_READ_ONLY: Record<string, CmdSpec> = {
   branch: {
     flags: "arvl",
     long: ["all", "remotes", "list", "verbose", "show-current", "ignore-case", "omit-empty"],
-    longArg: texts("sort format points-at"),
-    longOpt: texts("contains no-contains merged no-merged abbrev color"),
+    // --contains/--merged… toman la palabra siguiente en git: solo con =.
+    longArg: texts("sort format points-at contains no-contains merged no-merged"),
+    longOpt: texts("abbrev color"),
+    gitStyle: true,
     operands: "git-branch",
   },
   "rev-parse": {
     flags: "q",
     long: "show-toplevel git-dir absolute-git-dir git-common-dir is-inside-work-tree is-inside-git-dir is-bare-repository is-shallow-repository show-prefix show-cdup verify quiet symbolic symbolic-full-name show-superproject-working-tree".split(" "),
     longOpt: texts("abbrev-ref short"),
+    gitStyle: true,
     operands: "git",
   },
   "ls-files": {
     flags: "cdmoskiuvtfz",
-    arg: texts("x"),
     long: "cached deleted modified others ignored stage killed unmerged directory no-empty-directory eol full-name error-unmatch exclude-standard deduplicate".split(" "),
     longArg: texts("exclude exclude-per-directory format"),
     longOpt: texts("abbrev"),
+    gitStyle: true,
     operands: "git",
   },
   blame: {
     flags: "bcflnpstwe",
-    arg: texts("L"),
-    optArg: texts("M C"),
+    arg: { L: /^\d+(,[+-]?\d+)?$/ },
+    optArg: digitsFor("M C"),
     long: "root show-stats porcelain line-porcelain incremental show-name show-number show-email no-textconv minimal".split(" "),
     longArg: texts("date"),
     longOpt: texts("abbrev"),
+    gitStyle: true,
     operands: "git",
   },
 }
@@ -400,7 +440,7 @@ const GIT_GLOBAL_OK = new Set(["--no-pager", "--no-optional-locks"])
  * Configuración de git que se fuerza en los git de solo lectura (tiene prioridad sobre los archivos de
  * configuración): sin fsmonitor, hooks, paginador, firmas, transportes ni submódulos; repositorios
  * "bare" solo explícitos. diff.external no se puede anular (vacío rompe git diff): se cubre revisando
- * la configuración local (gitConfigTrusted).
+ * la configuración local (gitConfigKeysTrusted).
  */
 const GIT_SAFE_CONFIG: [string, string][] = [
   ["core.fsmonitor", "false"],
@@ -408,6 +448,8 @@ const GIT_SAFE_CONFIG: [string, string][] = [
   ["core.pager", "cat"],
   ["safe.bareRepository", "explicit"],
   ["diff.ignoreSubmodules", "all"],
+  ["status.submoduleSummary", "false"],
+  ["submodule.recurse", "false"],
   ["protocol.allow", "never"],
   ["log.showSignature", "false"],
   ["gpg.program", "false"],
@@ -415,19 +457,19 @@ const GIT_SAFE_CONFIG: [string, string][] = [
   ["gpg.x509.program", "false"],
 ]
 
+/** Variables de git que se quitan: cambian qué repositorio, índice u objetos se leen, o qué programa se ejecuta. */
+const GIT_ENV_UNSET = "GIT_EXTERNAL_DIFF GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_ATTR_SOURCE GIT_CONFIG_PARAMETERS GIT_SSH GIT_SSH_COMMAND GIT_ASKPASS".split(" ")
+
 /** Entorno que acompaña a un git de solo lectura (Decision.env). */
-export function gitHardeningEnv(): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = {
+export function gitHardeningEnv(): GitEnv {
+  const env: GitEnv = {
     GIT_CONFIG_COUNT: String(GIT_SAFE_CONFIG.length),
     GIT_PAGER: "cat",
     PAGER: "cat",
     GIT_OPTIONAL_LOCKS: "0",
     GIT_NO_LAZY_FETCH: "1",
-    GIT_EXTERNAL_DIFF: undefined,
-    GIT_DIR: undefined,
-    GIT_WORK_TREE: undefined,
-    GIT_CONFIG_PARAMETERS: undefined,
   }
+  for (const k of GIT_ENV_UNSET) env[k] = undefined
   GIT_SAFE_CONFIG.forEach(([k, v], i) => {
     env[`GIT_CONFIG_KEY_${i}`] = k
     env[`GIT_CONFIG_VALUE_${i}`] = v
@@ -437,155 +479,196 @@ export function gitHardeningEnv(): Record<string, string | undefined> {
 
 /**
  * Claves que se aceptan en la configuración LOCAL del repositorio (.git/config, config.worktree). Esa
- * configuración viene con el repositorio (un tar, un repositorio "bare" dentro del proyecto…) y puede
- * definir programas: diff.<x>.textconv, filter.<x>.clean, diff.external, include.path… Cualquier
- * sección o clave fuera de esta lista hace que el git de solo lectura pregunte.
+ * configuración viene con el repositorio (un tar, un repositorio dentro del proyecto…) y puede definir
+ * programas: diff.<x>.textconv, filter.<x>.clean, diff.external, include.path… Cualquier clave fuera de
+ * esta lista hace que el git de solo lectura pregunte. `sub`: la sección lleva subsección (remote.<x>.url).
  */
-const GIT_LOCAL_CONFIG_OK: Record<string, Set<string> | "any"> = {
-  core: new Set("repositoryformatversion filemode bare logallrefupdates ignorecase precomposeunicode symlinks autocrlf eol safecrlf quotepath checkstat trustctime sharedrepository untrackedcache splitindex commitgraph multipackindex compression loosecompression abbrev preloadindex fscache longpaths sparsecheckout sparsecheckoutcone".split(" ")),
-  remote: new Set("url pushurl fetch push tagopt prune prunetags mirror skipdefaultupdate skipfetchall promisor partialclonefilter".split(" ")),
-  branch: new Set("remote pushremote merge rebase description".split(" ")),
-  user: new Set("name email signingkey useconfigonly".split(" ")),
-  extensions: new Set("objectformat worktreeconfig partialclone refstorage preciousobjects".split(" ")),
-  submodule: new Set("url active branch ignore shallow".split(" ")),
-  pull: new Set(["rebase", "ff"]),
-  push: new Set(["default", "autosetupremote", "followtags"]),
-  fetch: new Set(["prune", "prunetags", "writecommitgraph"]),
-  init: new Set(["defaultbranch"]),
-  gc: new Set(["auto", "autopacklimit", "autodetach"]),
-  maintenance: new Set(["auto", "strategy"]),
-  index: new Set(["version", "skiphash"]),
-  feature: new Set(["manyfiles", "experimental"]),
-  lfs: new Set(["repositoryformatversion"]),
-  color: "any",
+const GIT_LOCAL_CONFIG_OK: Record<string, { sub: boolean; names: Set<string> | "any" }> = {
+  core: { sub: false, names: new Set("repositoryformatversion filemode bare logallrefupdates ignorecase precomposeunicode symlinks autocrlf eol safecrlf quotepath checkstat trustctime sharedrepository untrackedcache splitindex commitgraph multipackindex compression loosecompression abbrev preloadindex fscache longpaths sparsecheckout sparsecheckoutcone".split(" ")) },
+  remote: { sub: true, names: new Set("url pushurl fetch push tagopt prune prunetags mirror skipdefaultupdate skipfetchall promisor partialclonefilter".split(" ")) },
+  branch: { sub: true, names: new Set("remote pushremote merge rebase description".split(" ")) },
+  user: { sub: false, names: new Set("name email signingkey useconfigonly".split(" ")) },
+  extensions: { sub: false, names: new Set("objectformat worktreeconfig partialclone refstorage preciousobjects".split(" ")) },
+  pull: { sub: false, names: new Set(["rebase", "ff"]) },
+  push: { sub: false, names: new Set(["default", "autosetupremote", "followtags"]) },
+  fetch: { sub: false, names: new Set(["prune", "prunetags", "writecommitgraph"]) },
+  init: { sub: false, names: new Set(["defaultbranch"]) },
+  gc: { sub: false, names: new Set(["auto", "autopacklimit", "autodetach"]) },
+  maintenance: { sub: false, names: new Set(["auto", "strategy"]) },
+  index: { sub: false, names: new Set(["version", "skiphash"]) },
+  feature: { sub: false, names: new Set(["manyfiles", "experimental"]) },
+  lfs: { sub: false, names: new Set(["repositoryformatversion"]) },
+  color: { sub: false, names: "any" },
 }
 
-/** ¿La configuración local de git solo usa claves de la lista? (texto de .git/config) */
-export function gitConfigTrusted(text: string): boolean {
-  let section: string | null = null
-  let continued = false
-  for (const raw of text.replace(/^\uFEFF/, "").split("\n")) {
-    let s = raw.replace(/^[ \t]+/, "").replace(/\r$/, "")
-    const wasContinued = continued
-    continued = /(^|[^\\])(\\\\)*\\$/.test(s)
-    if (s === "" || s[0] === "#" || s[0] === ";") continue
-    if (s[0] === "[") {
-      const m = /^\[[ \t]*([A-Za-z0-9.-]+)(?:[ \t]+"(?:[^"\\\n]|\\.)*")?[ \t]*\]/.exec(s)
-      if (!m) return false
-      section = m[1]!.toLowerCase().split(".")[0]!
-      s = s.slice(m[0].length).replace(/^[ \t]+/, "")
-      if (s === "" || s[0] === "#" || s[0] === ";") continue
-    }
-    const k = /^([A-Za-z][A-Za-z0-9-]*)[ \t]*(=|$|[#;])/.exec(s)
-    if (!k) {
-      if (wasContinued) continue // resto de un valor que terminaba en \
-      return false
-    }
-    if (section === null) return false
-    const ok = GIT_LOCAL_CONFIG_OK[section]
-    if (!ok || (ok !== "any" && !ok.has(k[1]!.toLowerCase()))) return false
+/** Por si la lista crece: nombres que nunca se aceptan (sección.nombre, sin la subsección). */
+const GIT_CONFIG_DANGER = /^(include|includeif|filter|diff|alias|pager|gpg|credential|url|safe|uploadpack|submodule)\.|textconv|external|fsmonitor|hookspath|sshcommand|askpass|editor|program|command|proxy|^core\.(worktree|pager|attributesfile|excludesfile)$/
+
+/** ¿Todas las claves (como las lista `git config --list`: sección.[subsección.]nombre) están en la lista? */
+export function gitConfigKeysTrusted(keys: string[]): boolean {
+  for (const key of keys) {
+    const first = key.indexOf(".")
+    const last = key.lastIndexOf(".")
+    if (first <= 0 || last === key.length - 1) return false
+    const section = key.slice(0, first).toLowerCase()
+    const name = key.slice(last + 1).toLowerCase()
+    const hasSub = last > first
+    if (GIT_CONFIG_DANGER.test(`${section}.${name}`)) return false
+    const ok = Object.hasOwn(GIT_LOCAL_CONFIG_OK, section) ? GIT_LOCAL_CONFIG_OK[section]! : null
+    if (!ok) return false
+    if (ok.names !== "any" && (ok.sub !== hasSub || !ok.names.has(name))) return false
   }
   return true
 }
 
-function isDir(p: string): boolean {
+/** Tope de los archivos que la política le pide a git leer (.git/config). */
+const MAX_GIT_FILE = 1 << 20
+/** Tope de cada git que corre la política para verificar un repositorio. */
+export const GIT_PROBE_TIMEOUT_MS = 2000
+
+/** El entorno del proceso con `extra` encima (undefined quita la variable), como lo arma la herramienta bash. */
+function mergedEnv(extra: GitEnv, dropGit = false): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !(dropGit && k.startsWith("GIT_"))) env[k] = v
+  for (const [k, v] of Object.entries(extra)) {
+    if (v === undefined) delete env[k]
+    else env[k] = v
+  }
+  return env
+}
+
+/** Corre git sin entrada, con tope de tiempo; la salida estándar si termina bien, o null. */
+async function runGit(args: string[], cwd: string, env: Record<string, string>): Promise<string | null> {
+  const spawn = () => Bun.spawn(["git", ...args], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "ignore" })
+  let proc: ReturnType<typeof spawn>
   try {
-    return statSync(p).isDirectory()
+    proc = spawn()
   } catch {
-    return false
+    return null
+  }
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    proc.kill("SIGKILL")
+  }, GIT_PROBE_TIMEOUT_MS)
+  try {
+    const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
+    return !timedOut && code === 0 ? out : null
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
   }
 }
 
-function isFile(p: string): boolean {
+const lst = (p: string): Stats | null => {
   try {
-    return statSync(p).isFile()
+    return lstatSync(p)
   } catch {
-    return false
+    return null
   }
-}
-
-/** ¿Parece una carpeta de git (como la reconoce git: HEAD y objects/ o commondir)? */
-function looksLikeGitDir(d: string): boolean {
-  return isFile(join(d, "HEAD")) && (isDir(join(d, "objects")) || isFile(join(d, "commondir"))) && (isDir(join(d, "refs")) || isFile(join(d, "commondir")))
 }
 
 /**
- * ¿Es seguro auto-permitir un git de solo lectura que corre en `dir`? Se busca el repositorio como git
- * (subiendo desde dir); se pregunta si dir está dentro de una carpeta de git o de un repositorio "bare",
- * o si la configuración local (config, config.worktree y la del commondir) tiene claves fuera de la lista.
+ * ¿La configuración local en `file` solo usa claves de la lista? Las claves las da el analizador del
+ * propio git (`git config --file … --no-includes --list -z`, solo ese archivo), no uno propio. El archivo
+ * debe ser regular (no enlace, FIFO ni dispositivo) y de a lo más 1 MiB. Error o tope de tiempo → false.
  */
-export function gitRepoTrusted(dir: string): boolean {
-  let d = dir
+export async function gitConfigFileTrusted(file: string): Promise<boolean> {
+  const st = lst(file)
+  if (!st || !st.isFile() || st.size > MAX_GIT_FILE) return false
+  const env = mergedEnv({ ...gitHardeningEnv(), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" }, true)
+  const out = await runGit(["config", "--file", file, "--no-includes", "--list", "-z"], "/", env)
+  if (out === null) return false
+  const keys = out.split("\0").filter((e) => e !== "").map((e) => e.split("\n", 1)[0]!)
+  return gitConfigKeysTrusted(keys)
+}
+
+/** ¿`p` está dentro de `root` (las dos rutas ya reales)? */
+function within(p: string, root: string): boolean {
+  const rel = relative(root, p)
+  return rel === "" || (rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel))
+}
+
+/** ¿Parece una carpeta de git (HEAD y objects/refs/commondir)? Solo lstat: un HEAD enlace colgante cuenta. */
+function looksLikeGitDir(d: string): boolean {
+  return lst(join(d, "HEAD")) !== null && (lst(join(d, "objects")) !== null || lst(join(d, "refs")) !== null || lst(join(d, "commondir")) !== null)
+}
+
+/**
+ * ¿Es seguro auto-permitir un git de solo lectura que corre en `dir` (dentro de `cwd`)? Solo si:
+ * - el repositorio es una carpeta real `.git` (no archivo `gitdir:`, no enlace) en un toplevel que es el
+ *   cwd o un ancestro suyo, sin nada que parezca carpeta de git en el camino (repositorios "bare");
+ * - no es un worktree enlazado (commondir), no tiene submódulos (.gitmodules, .git/modules) ni
+ *   objetos prestados (objects/info/alternates);
+ * - .git/config y .git/config.worktree, leídos por git, solo tienen claves de la lista;
+ * - `git rev-parse` (con el entorno de endurecimiento) confirma: no bare, no dentro de la carpeta de git,
+ *   toplevel y carpeta de git iguales a los encontrados.
+ * Cualquier error o tope de tiempo → false (se pregunta).
+ */
+export async function gitRepoTrusted(dir: string, cwd: string): Promise<boolean> {
+  let d: string
+  let c: string
   try {
     d = realpathSync(dir)
+    c = realpathSync(cwd)
   } catch {
-    // no existe: git fallará solo
+    return false
   }
-  for (;;) {
-    if (hasGitComponent(d)) return false
-    const dotgit = join(d, ".git")
-    if (existsSync(dotgit)) {
-      let gitdir: string
-      if (isDir(dotgit)) {
-        if (!looksLikeGitDir(dotgit)) return false
-        gitdir = dotgit
-      } else {
-        let text: string
-        try {
-          text = readFileSync(dotgit, "utf8")
-        } catch {
-          return false
-        }
-        const m = /^gitdir: (.+?)\r?\n?$/.exec(text)
-        if (!m) return false
-        gitdir = resolve(d, m[1]!)
-      }
-      const files = [join(gitdir, "config"), join(gitdir, "config.worktree")]
-      const cd = join(gitdir, "commondir")
-      if (existsSync(cd)) {
-        try {
-          const common = resolve(gitdir, readFileSync(cd, "utf8").trim())
-          files.push(join(common, "config"), join(common, "config.worktree"))
-        } catch {
-          return false
-        }
-      }
-      for (const f of files) {
-        if (!existsSync(f)) continue
-        try {
-          if (!gitConfigTrusted(readFileSync(f, "utf8"))) return false
-        } catch {
-          return false
-        }
-      }
-      return true
+  if (hasGitComponent(d)) return false
+  let top: string | null = null
+  for (let x = d; ; ) {
+    if (lst(join(x, ".git"))) {
+      top = x
+      break
     }
-    if (looksLikeGitDir(d)) return false // repositorio "bare" o dentro de una carpeta de git
-    const parent = dirname(d)
-    if (parent === d) return true // no hay repositorio: git falla sin ejecutar nada
-    d = parent
+    if (looksLikeGitDir(x)) return false
+    const parent = dirname(x)
+    if (parent === x) return false // no hay repositorio
+    x = parent
+  }
+  if (!within(c, top)) return false
+  const gitdir = join(top, ".git")
+  if (!lst(gitdir)?.isDirectory()) return false
+  for (const extra of ["commondir", "modules", join("objects", "info", "alternates")]) if (lst(join(gitdir, extra))) return false
+  if (lst(join(top, ".gitmodules"))) return false
+  for (const name of ["config", "config.worktree"]) {
+    const f = join(gitdir, name)
+    if (lst(f) && !(await gitConfigFileTrusted(f))) return false
+  }
+  const out = await runGit(["rev-parse", "--is-bare-repository", "--is-inside-git-dir", "--show-toplevel", "--absolute-git-dir"], d, mergedEnv(gitHardeningEnv()))
+  if (out === null) return false
+  const lines = out.split("\n")
+  if (lines.length < 4 || lines[0] !== "false" || lines[1] !== "false") return false
+  try {
+    return realpathSync(lines[2]!) === top && realpathSync(lines[3]!) === gitdir
+  } catch {
+    return false
   }
 }
 
 export interface ReadOnlyResult {
+  /** Comando de la lista, con opciones permitidas y rutas dentro de cwd. */
   ok: boolean
-  /** Entorno para la herramienta bash (git). */
-  env?: Record<string, string | undefined>
+  /** Es un git: además hay que verificar el repositorio (gitRepoTrusted) y pasar gitHardeningEnv(). */
+  git: boolean
 }
 
 /**
- * ¿Es un comando de solo lectura de la lista, con opciones permitidas y sin rutas fuera de cwd?
- * `dir` es la carpeta donde corre (el `cwd` de la llamada a bash, ya resuelto); por omisión, cwd.
+ * Parte síncrona de la revisión de solo lectura: ¿es un comando de la lista, con opciones permitidas, sin
+ * `..` y sin rutas fuera de cwd? `dir` es la carpeta donde corre (el `cwd` de la llamada a bash, ya
+ * resuelto); por omisión, cwd. Para git, `ok` NO basta: falta gitRepoTrusted (ver isReadOnlyCommand).
  */
 export function readOnlyCheck(command: string, cwd: string, dir: string = cwd): ReadOnlyResult {
-  const no = { ok: false }
+  const no = { ok: false, git: false }
   const parsed = parseCommand(command)
   if (!parsed || parsed.glob || parsed.tilde) return no
   if (!isInside(dir, cwd)) return no
   const [prog, ...rest] = parsed.words as [string, ...string[]]
-  const inside = (p: string) => p !== "" && isInside(resolvePath(p, dir), cwd)
-  const check = (v: string, kind: Val) => kind === "text" || inside(v)
-  if (prog === "find") return { ok: findReadOnly(rest, inside) }
+  if (rest.some(hasDotDot)) return no
+  const inside = (p: string) => p !== "" && !hasDotDot(p) && isInside(resolvePath(p, dir), cwd)
+  const check = (v: string, kind: Val) => !hasDotDot(v) && (kind === "path" ? inside(v) : kind === "text" ? true : kind.test(v))
+  if (prog === "find") return { ok: findReadOnly(rest, inside), git: false }
   if (prog === "git") {
     let i = 0
     while (i < rest.length && GIT_GLOBAL_OK.has(rest[i]!)) i++
@@ -596,38 +679,50 @@ export function readOnlyCheck(command: string, cwd: string, dir: string = cwd): 
     if (!p) return no
     if (spec.operands === "git-branch" && p.operands.length && !p.opts.some((o) => o.name === "-l" || o.name === "--list")) return no
     if (spec.operands === "git" && p.operands.some((o) => o.startsWith(":") || !inside(o))) return no
-    if (!gitRepoTrusted(dir)) return no
-    return { ok: true, env: gitHardeningEnv() }
+    return { ok: true, git: true }
   }
   if (!Object.hasOwn(READ_ONLY, prog)) return no
   const spec = READ_ONLY[prog]!
   const p = parseOpts(spec, rest, check)
   if (!p) return no
   const ops = p.operands
+  const ok = (b: boolean) => ({ ok: b, git: false })
   switch (spec.operands) {
     case "none":
-      return { ok: ops.length === 0 }
+      return ok(ops.length === 0)
     case "text":
-      return { ok: true }
+      return ok(true)
     case "date":
-      return { ok: ops.every((o) => o.startsWith("+")) }
+      return ok(ops.every((o) => o.startsWith("+")))
     case "one-path":
-      return { ok: ops.length <= 1 && ops.every(inside) }
+      return ok(ops.length <= 1 && ops.every(inside))
+    case "head-tail":
+      // "+N" como operando es la forma vieja de tail (+1f sigue el archivo): se pregunta.
+      return ok(ops.every((o) => !o.startsWith("+") && inside(o)))
     case "pattern-paths": {
       const given = p.opts.some((o) => ["-e", "-f", "--regexp", "--file", "--files"].includes(o.name))
-      return { ok: (given ? ops : ops.slice(1)).every(inside) }
+      return ok((given ? ops : ops.slice(1)).every(inside))
     }
     case "files":
       // diff lee los archivos de dentro de dos carpetas siguiendo enlaces: solo archivos.
-      return { ok: ops.every((o) => inside(o) && !isDir(resolvePath(o, dir))) }
+      return ok(ops.every((o) => inside(o) && !isDir(resolvePath(o, dir))))
     default:
-      return { ok: ops.every(inside) }
+      return ok(ops.every(inside))
   }
 }
 
-/** ¿Es un comando de solo lectura de la lista permitida, sin rutas fuera de cwd? */
-export function isReadOnlyCommand(command: string, cwd: string, dir: string = cwd): boolean {
-  return readOnlyCheck(command, cwd, dir).ok
+/** ¿Es un comando de solo lectura de la lista, sin rutas fuera de cwd y, si es git, en un repositorio confiable? */
+export async function isReadOnlyCommand(command: string, cwd: string, dir: string = cwd): Promise<boolean> {
+  const r = readOnlyCheck(command, cwd, dir)
+  return r.ok && (!r.git || (await gitRepoTrusted(dir, cwd)))
+}
+
+function isDir(p: string): boolean {
+  try {
+    return statSync(p).isDirectory()
+  } catch {
+    return false
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -638,26 +733,34 @@ export function isReadOnlyCommand(command: string, cwd: string, dir: string = cw
  * que "siempre" guarda el comando exacto.
  */
 const LAUNCHERS = new Set(
-  "env xargs sudo doas su nohup time nice ionice timeout stdbuf setsid chroot command builtin exec eval source . sh bash zsh dash ksh mksh fish csh tcsh busybox node nodejs bun deno npx bunx pnpx perl ruby php lua luajit ssh watch script flock parallel awk gawk mawk nawk sed find strace ltrace gdb valgrind unbuffer expect tmux screen nsenter unshare firejail systemd-run run-parts wsl cmd powershell pwsh ! coproc [[ { if while until for case select function".split(" "),
+  "env xargs sudo doas su nohup time nice ionice timeout stdbuf setsid chroot command builtin exec eval source . sh bash zsh dash ksh mksh fish csh tcsh busybox node nodejs deno npx bunx pnpx uvx perl ruby php lua luajit ssh watch script flock parallel awk gawk mawk nawk sed find strace ltrace gdb valgrind unbuffer expect tmux screen nsenter unshare firejail systemd-run run-parts wsl cmd powershell pwsh ! coproc [[ { if while until for case select function".split(" "),
 )
 const isLauncher = (w: string) => LAUNCHERS.has(w) || /^python[0-9.]*$/.test(w) || /^pypy[0-9.]*$/.test(w)
-/** Programas cuya regla es de dos palabras (git status, npm test). */
-const TWO_WORD = new Set(["git", "npm", "pnpm", "yarn", "make", "cargo"])
-/** Subcomandos que ejecutan paquetes o programas cualesquiera. */
+/** Programas que copian, transfieren o escriben donde se les diga: "siempre" solo para el comando exacto. */
+const EXACT_ONLY = new Set(["tar", "rsync", "scp", "dd", "curl", "wget", "ssh"])
+/** CLIs con subcomandos: la regla es de dos palabras (git status, docker ps, make <objetivo>). */
+const MULTIPLEXERS = new Set("git docker podman kubectl helm npm pnpm yarn bun pip pip3 uv go cargo make terraform gh aws gcloud az systemctl brew apt".split(" "))
+/** Subcomandos que ejecutan paquetes, archivos o programas cualesquiera: regla exacta. */
 const SUB_LAUNCHERS: Record<string, Set<string>> = {
   npm: new Set(["exec", "x", "explore"]),
   pnpm: new Set(["exec", "dlx"]),
   yarn: new Set(["exec", "dlx", "node"]),
+  bun: new Set(["x", "run", "exec"]),
+  uv: new Set(["run", "tool"]),
+  go: new Set(["run", "generate", "tool"]),
   cargo: new Set(["install"]),
-  git: new Set([]),
-  make: new Set([]),
+  docker: new Set(["run", "exec"]),
+  podman: new Set(["run", "exec"]),
+  kubectl: new Set(["exec", "run", "debug"]),
 }
+/** Un subcomando "simple" (o un objetivo de make): sin rutas, puntos, comodines ni opciones. */
+const PLAIN_SUB = /^[A-Za-z][A-Za-z0-9_-]*(:[A-Za-z0-9_-]+)*$/
 const isAssignment = (w: string) => /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(w)
 
 /**
- * Regla de "siempre en esta sesión": la herramienta, o para bash el prefijo del comando (`bash:npm test`)
- * o, si un prefijo no limitaría nada (intérpretes, envolturas, opciones en la segunda palabra, sintaxis
- * de shell), el comando exacto (`bash=<comando>`).
+ * Regla de "siempre en esta sesión": la herramienta, o para bash el prefijo del comando (`bash:rm`,
+ * `bash:docker ps`) o, si un prefijo no limitaría nada (intérpretes, envolturas, copias/transferencias,
+ * opciones o rutas en la segunda palabra, sintaxis de shell), el comando exacto (`bash=<comando>`).
  */
 export function ruleFor(tool: Tool, args: Args): string {
   if (tool.spec.name !== "bash") return tool.spec.name
@@ -668,10 +771,15 @@ export function ruleFor(tool: Tool, args: Args): string {
   const w = parsed.words
   const w0 = w[0]!
   const plain = (x: string | undefined) => x !== undefined && x !== "" && !x.startsWith("-") && !/[*?[\]{}~=\\'"]/.test(x)
-  if (!plain(w0) || isAssignment(w0) || isLauncher(basename(w0))) return exact
-  if (!TWO_WORD.has(w0)) return "bash:" + w0
-  if (!plain(w[1]) || SUB_LAUNCHERS[w0]?.has(w[1]!)) return exact
-  return `bash:${w0} ${w[1]}`
+  const base = basename(w0)
+  if (!plain(w0) || isAssignment(w0) || isLauncher(base) || EXACT_ONLY.has(base)) return exact
+  if (MULTIPLEXERS.has(base)) {
+    if (w0 !== base) return exact // /usr/bin/git …: no se generaliza
+    const sub = w[1]
+    if (sub === undefined || !PLAIN_SUB.test(sub) || SUB_LAUNCHERS[w0]?.has(sub)) return exact
+    return `bash:${w0} ${sub}`
+  }
+  return "bash:" + w0
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -866,10 +974,8 @@ function hasGitComponent(p: string): boolean {
 
 // ---------------------------------------------------------------------------------------------------
 
-function matchesAllow(rule: string, tool: Tool, args: Args): boolean {
-  const name = tool.spec.name
-  if (rule === name) return true
-  if (name !== "bash") return false
+/** ¿Una regla de bash con prefijo (`bash:…`) o exacta (`bash=…`) permite el comando? (no la regla "bash") */
+function matchesBashRule(rule: string, args: Args): boolean {
   const cmd = String(args.command ?? "").trim()
   if (rule.startsWith("bash=")) return cmd !== "" && cmd === rule.slice(5).trim()
   if (!rule.startsWith("bash:")) return false
@@ -883,6 +989,9 @@ export interface PolicyOptions {
   protectedDirs?: string[]
 }
 
+/** Resultado intermedio: un git de solo lectura que falta verificar (gitRepoTrusted). */
+type Pending = { kind: "git"; dir: string; rule: string }
+
 export class PermissionPolicy {
   readonly sessionRules = new Set<string>()
   private protectedDirs: string[]
@@ -894,54 +1003,90 @@ export class PermissionPolicy {
     this.protectedDirs = opts.protectedDirs ?? [dirname(configPath())]
   }
 
-  /** Motivo por el que una escritura siempre pregunta (.git, configuración de chimp), o null. */
+  /** Motivo por el que una escritura siempre pregunta (.git, configuración de chimp, enlace duro), o null. */
   private protectedWrite(paths: string[]): string | null {
     for (const p of paths) {
       const real = realish(p)
       if (hasGitComponent(p) || hasGitComponent(real)) return "writes inside a .git directory always ask"
       for (const d of this.protectedDirs) if (isInside(p, d)) return "writes to the chimp configuration always ask"
+      try {
+        // Un enlace duro puede ser .git/config u otro archivo protegido con otro nombre.
+        const st = statSync(p)
+        if (st.isFile() && st.nlink > 1) return "writes to hard-linked files always ask"
+      } catch {
+        // no existe todavía
+      }
     }
     return null
   }
 
-  check(tool: Tool, args: Args): Decision {
+  /** Toda la política salvo la verificación de repositorio de git, que es asíncrona. */
+  private evaluate(tool: Tool, args: Args): Decision | Pending {
     const name = tool.spec.name
     for (const r of this.cfg.deny) if (r === name) return { kind: "deny", reason: `denied by rule "${r}" in config.json` }
     const rules = [...this.cfg.allow.map((r) => [r, "config"] as const), ...[...this.sessionRules].map((r) => [r, "session"] as const)]
+    const paths = tool.paths(args, this.cwd)
+    const inCwd = paths.every((p) => isInside(p, this.cwd))
     if (name === "bash") {
       const cmd = String(args.command ?? "")
       const d = bashDeny(this.cfg.deny, cmd)
       if (d.kind === "deny") return { kind: "deny", reason: `denied by rule "${d.rule}" in config.json` }
       if (d.kind === "uncertain") {
         // Solo una regla exacta aprobada por el usuario permite un comando que podría esquivar una regla deny.
-        for (const [r, src] of rules) if (r.startsWith("bash=") && matchesAllow(r, tool, args)) return { kind: "allow", reason: `rule "${r}" (${src})` }
+        if (inCwd) for (const [r, src] of rules) if (r.startsWith("bash=") && matchesBashRule(r, args)) return { kind: "allow", reason: `rule "${r}" (${src})` }
         return { kind: "ask", rule: "bash=" + cmd.trim() }
       }
+      for (const [r, src] of rules) if (r === "bash") return { kind: "allow", reason: `rule "${r}" (${src})` }
+      // Las reglas de prefijo o exactas valen solo si la llamada corre dentro del directorio de trabajo.
+      if (inCwd) for (const [r, src] of rules) if (matchesBashRule(r, args)) return { kind: "allow", reason: `rule "${r}" (${src})` }
+      if (inCwd && !hasDotDot(String(args.cwd ?? ""))) {
+        const ro = readOnlyCheck(cmd, this.cwd, paths[0] ?? this.cwd)
+        if (ro.ok) return ro.git ? { kind: "git", dir: paths[0] ?? this.cwd, rule: ruleFor(tool, args) } : { kind: "allow", reason: "read-only command" }
+      }
+      return { kind: "ask", rule: ruleFor(tool, args) }
     }
-    const paths = tool.paths(args, this.cwd)
+    const rawPath = String(args.path ?? "")
     if (tool.kind === "write") {
       if (this.protectedWrite(paths)) return { kind: "ask", rule: name }
-      for (const r of this.cfg.allow) if (matchesAllow(r, tool, args)) return { kind: "allow", reason: `rule "${r}" (config)` }
-      // "siempre en esta sesión" para escribir solo vale dentro del directorio de trabajo.
-      if (paths.every((p) => isInside(p, this.cwd)))
-        for (const r of this.sessionRules) if (matchesAllow(r, tool, args)) return { kind: "allow", reason: `rule "${r}" (session)` }
+      for (const r of this.cfg.allow) if (r === name) return { kind: "allow", reason: `rule "${r}" (config)` }
+      // "siempre en esta sesión" para escribir solo vale dentro del directorio de trabajo y sin "..".
+      if (inCwd && !hasDotDot(rawPath)) for (const r of this.sessionRules) if (r === name) return { kind: "allow", reason: `rule "${r}" (session)` }
       return { kind: "ask", rule: name }
     }
-    for (const [r, src] of rules) if (matchesAllow(r, tool, args)) return { kind: "allow", reason: `rule "${r}" (${src})` }
+    for (const [r, src] of rules) if (r === name) return { kind: "allow", reason: `rule "${r}" (${src})` }
     if (tool.kind === "read") {
       if (name === "glob") {
         // La herramienta ya rechaza estos patrones; aquí, por si acaso, se pregunta.
         const pattern = String(args.pattern ?? "")
         if (isAbsolute(pattern) || /^[A-Za-z]:/.test(pattern) || /^[\\/~]/.test(pattern) || pattern.includes("..")) return { kind: "ask", rule: name }
       }
-      if (paths.every((p) => isInside(p, this.cwd))) return { kind: "allow", reason: "read inside the working directory" }
+      // "enlace/.." se resuelve léxicamente aquí, pero físicamente si la ruta llega cruda a otro programa (rg).
+      if (hasDotDot(rawPath)) return { kind: "ask", rule: name }
+      if (inCwd) return { kind: "allow", reason: "read inside the working directory" }
       return { kind: "ask", rule: name }
     }
-    if (name === "bash" && paths.every((p) => isInside(p, this.cwd))) {
-      const ro = readOnlyCheck(String(args.command ?? ""), this.cwd, paths[0] ?? this.cwd)
-      if (ro.ok) return ro.env ? { kind: "allow", reason: "read-only command", env: ro.env } : { kind: "allow", reason: "read-only command" }
-    }
     return { kind: "ask", rule: ruleFor(tool, args) }
+  }
+
+  /**
+   * La decisión completa (usar esta en el agente). Asíncrona porque un git de solo lectura se verifica
+   * corriendo git (configuración local y forma del repositorio, con tope de 2 s por proceso). Un git
+   * auto-permitido devuelve GitAllowDecision con `env`: pasarlo a la herramienta (runOptionsFor(d)).
+   */
+  async decide(tool: Tool, args: Args): Promise<Decision> {
+    const r = this.evaluate(tool, args)
+    if (r.kind !== "git") return r
+    if (await gitRepoTrusted(r.dir, this.cwd)) return { kind: "allow", reason: "read-only git command", env: gitHardeningEnv(), hardenedGit: true }
+    return { kind: "ask", rule: r.rule }
+  }
+
+  /**
+   * Versión síncrona y más estricta de decide(): igual en todo, salvo que un git de solo lectura nunca se
+   * auto-permite (pregunta), porque verificar el repositorio requiere correr git.
+   */
+  check(tool: Tool, args: Args): Decision {
+    const r = this.evaluate(tool, args)
+    return r.kind === "git" ? { kind: "ask", rule: r.rule } : r
   }
 
   remember(rule: string): void {
@@ -954,7 +1099,7 @@ export class PermissionPolicy {
       `config deny: ${this.cfg.deny.join(", ") || "(none)"}`,
       `session: ${[...this.sessionRules].join(", ") || "(none)"}`,
       `always allowed: reads inside ${this.cwd}; read-only commands (${Object.keys(READ_ONLY).join(", ")}, find, git ${Object.keys(GIT_READ_ONLY).join("/")}) with listed options only`,
-      "always asked: writes inside .git directories and to the chimp configuration",
+      "always asked: writes inside .git directories, to hard-linked files and to the chimp configuration",
     ]
   }
 }

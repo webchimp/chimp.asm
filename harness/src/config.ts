@@ -1,7 +1,8 @@
 // Configuración de chimp: ~/.config/chimp/config.json (o $XDG_CONFIG_HOME/chimp/config.json).
-import { existsSync, mkdirSync, readFileSync } from "node:fs"
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
+import { ALL_TOOLS } from "./tools/registry"
 import { writeAtomic } from "./tools/util"
 
 export const THEME_NAMES = ["tokyo-night", "dracula", "catppuccin-mocha", "gruvbox-dark"] as const
@@ -76,6 +77,64 @@ const NUMBER_RANGES: Record<string, [number, number]> = {
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"])
 
+/** Tope de config.json. */
+export const MAX_CONFIG_BYTES = 1 << 20
+
+const errCode = (e: unknown): string => (e as NodeJS.ErrnoException | undefined)?.code ?? "unknown error"
+
+/**
+ * Lee config.json sin colgarse: debe ser un archivo regular (o un enlace a uno) de a lo más 1 MiB. Se abre
+ * sin bloquear (un FIFO puesto en su lugar no detiene el arranque) y se vuelve a comprobar con fstat.
+ * null si no existe; ConfigError con un mensaje claro en cualquier otro caso (carpeta, EACCES…).
+ */
+function readConfigText(path: string): string | null {
+  let st
+  try {
+    st = statSync(path)
+  } catch (e) {
+    if (errCode(e) === "ENOENT") {
+      let dangling = false
+      try {
+        dangling = lstatSync(path).isSymbolicLink()
+      } catch {
+        // no existe
+      }
+      if (!dangling) return null
+      throw new ConfigError(`${path}: is a symbolic link to a file that does not exist`)
+    }
+    throw new ConfigError(`${path}: cannot read the configuration (${errCode(e)})`)
+  }
+  const kind = (s: { isFile(): boolean; isDirectory(): boolean; size: number }) => {
+    if (s.isDirectory()) throw new ConfigError(`${path}: is a directory; expected a JSON file`)
+    if (!s.isFile()) throw new ConfigError(`${path}: is not a regular file`)
+    if (s.size > MAX_CONFIG_BYTES) throw new ConfigError(`${path}: too large (${s.size} bytes; the limit is ${MAX_CONFIG_BYTES})`)
+  }
+  kind(st)
+  let fd: number
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+  } catch (e) {
+    throw new ConfigError(`${path}: cannot read the configuration (${errCode(e)})`)
+  }
+  try {
+    kind(fstatSync(fd))
+    const buf = Buffer.alloc(MAX_CONFIG_BYTES + 1)
+    let n = 0
+    for (;;) {
+      const r = readSync(fd, buf, n, buf.length - n, null)
+      if (r <= 0) break
+      n += r
+      if (n > MAX_CONFIG_BYTES) throw new ConfigError(`${path}: too large (the limit is ${MAX_CONFIG_BYTES} bytes)`)
+    }
+    return buf.subarray(0, n).toString("utf8")
+  } catch (e) {
+    if (e instanceof ConfigError) throw e
+    throw new ConfigError(`${path}: cannot read the configuration (${errCode(e)})`)
+  } finally {
+    closeSync(fd)
+  }
+}
+
 /** Lee JSON quitando un BOM inicial; lanza ConfigError si no es JSON o no es un objeto. */
 function parseObject(text: string, path: string): Record<string, unknown> {
   let raw: unknown
@@ -88,10 +147,34 @@ function parseObject(text: string, path: string): Record<string, unknown> {
   return raw as Record<string, unknown>
 }
 
-function stringList(x: unknown, path: string, key: string): string[] {
+/** Nombres de las herramientas (los de las reglas sin sufijo). */
+const TOOL_NAMES = new Set(ALL_TOOLS.map((t) => t.spec.name))
+
+/** Prefijo de una regla `bash:<prefijo>`: palabras simples, sin sintaxis de shell ni comillas. */
+const BASH_PREFIX = /^[^\s;&|<>()`$'"\\#][^\s;&|<>()`$'"\\]*(?:[ \t]+[^\s;&|<>()`$'"\\#][^\s;&|<>()`$'"\\]*)*$/
+
+/**
+ * ¿Regla válida? Una herramienta (`read_file`, `bash`…), `bash:<prefijo>` (palabras simples) o
+ * `bash=<comando exacto>` (sin espacios al inicio o al final, sin caracteres de control).
+ */
+export function validRule(r: string): boolean {
+  if (TOOL_NAMES.has(r)) return true
+  const m = /^bash([:=])([^]*)$/.exec(r)
+  if (!m) return false
+  const body = m[2]!
+  if (body === "" || body !== body.trim() || /[\x00-\x08\x0a-\x1f\x7f]/.test(body)) return false
+  return m[1] === "=" || BASH_PREFIX.test(body)
+}
+
+function ruleList(x: unknown, path: string, key: string): string[] {
   if (x === undefined) return []
   if (!Array.isArray(x) || !x.every((s) => typeof s === "string"))
     throw new ConfigError(`${path}: "permissions.${key}" must be an array of strings`)
+  for (const r of x)
+    if (!validRule(r))
+      throw new ConfigError(
+        `${path}: invalid rule ${JSON.stringify(r)} in "permissions.${key}" (expected a tool name — ${[...TOOL_NAMES].join(", ")} —, "bash:<command prefix>" or "bash=<exact command>")`,
+      )
   return [...x]
 }
 
@@ -108,8 +191,8 @@ function applyConfig(cfg: ChimpConfig, o: Record<string, unknown>, path: string)
       for (const pk of Object.keys(p))
         if (pk !== "allow" && pk !== "deny") throw new ConfigError(`${path}: unknown key "permissions.${pk}" (expected "allow" and "deny")`)
       cfg.permissions = {
-        allow: stringList(Object.hasOwn(p, "allow") ? p.allow : undefined, path, "allow"),
-        deny: stringList(Object.hasOwn(p, "deny") ? p.deny : undefined, path, "deny"),
+        allow: ruleList(Object.hasOwn(p, "allow") ? p.allow : undefined, path, "allow"),
+        deny: ruleList(Object.hasOwn(p, "deny") ? p.deny : undefined, path, "deny"),
       }
       continue
     }
@@ -130,22 +213,40 @@ function applyConfig(cfg: ChimpConfig, o: Record<string, unknown>, path: string)
 
 export function loadConfig(path = configPath(), env: Record<string, string | undefined> = process.env): ChimpConfig {
   const cfg = defaultConfig(env)
-  if (!existsSync(path)) return cfg
-  return applyConfig(cfg, parseObject(readFileSync(path, "utf8"), path), path)
+  const text = readConfigText(path)
+  if (text === null) return cfg
+  return applyConfig(cfg, parseObject(text, path), path)
 }
 
+const isPlainObject = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x)
+
 /**
- * Guarda solo las claves dadas, conservando el resto del archivo. Si el archivo actual no es JSON válido
- * (o el resultado no sería una configuración válida) lanza ConfigError y no lo toca. Escribe con un
- * temporal en la misma carpeta y rename, conservando los permisos del archivo.
+ * Guarda solo las claves dadas, conservando el resto del archivo. `permissions` se fusiona por lista: las
+ * reglas de `allow`/`deny` del parche se AGREGAN a las que ya hay (sin duplicados); nunca se quita una regla
+ * (para eso se edita el archivo). Si el archivo actual no es JSON válido (o el resultado no sería una
+ * configuración válida) lanza ConfigError y no lo toca. Escribe con un temporal en la misma carpeta y
+ * rename, conservando los permisos del archivo.
  */
 export function saveConfigPatch(patch: Partial<ChimpConfig>, path = configPath()): void {
-  let cur: Record<string, unknown> = {}
-  if (existsSync(path)) cur = parseObject(readFileSync(path, "utf8"), path)
+  const text = readConfigText(path)
+  const cur: Record<string, unknown> = text === null ? {} : parseObject(text, path)
   const next: Record<string, unknown> = { ...cur }
   for (const k of Object.keys(patch)) {
     if (FORBIDDEN_KEYS.has(k)) throw new ConfigError(`${path}: unknown key "${k}"`)
-    next[k] = (patch as Record<string, unknown>)[k]
+    const v = (patch as Record<string, unknown>)[k]
+    if (k === "permissions" && isPlainObject(v)) {
+      const old = isPlainObject(cur.permissions) ? cur.permissions : {}
+      const merged: Record<string, unknown> = { ...old }
+      for (const pk of Object.keys(v)) {
+        if (FORBIDDEN_KEYS.has(pk)) throw new ConfigError(`${path}: unknown key "permissions.${pk}"`)
+        const a = old[pk]
+        const b = v[pk]
+        merged[pk] = Array.isArray(a) && Array.isArray(b) ? [...a, ...b.filter((r) => !a.includes(r))] : b
+      }
+      next[k] = merged
+      continue
+    }
+    next[k] = v
   }
   applyConfig(defaultConfig({ HOME: "/" }), next, path)
   mkdirSync(dirname(path), { recursive: true })
