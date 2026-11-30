@@ -1,3 +1,4 @@
+import { expect } from "bun:test"
 import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { Agent } from "../src/agent/agent"
@@ -5,7 +6,7 @@ import { pyJson } from "../src/agent/pyjson"
 import type { AgentEvent, PermissionRequest } from "../src/agent/events"
 import { renderConversation } from "../src/agent/template"
 import { defaultConfig, type ChimpConfig } from "../src/config"
-import type { EngineClient } from "../src/engine/client"
+import { EngineError, type EngineClient } from "../src/engine/client"
 import { PermissionPolicy, type PermissionAnswer } from "../src/permissions"
 import { ToolRegistry } from "../src/tools/registry"
 import type { Tool } from "../src/tools/types"
@@ -16,6 +17,8 @@ export interface AgentRig {
   engine: EngineClient
   events: AgentEvent[]
   asks: PermissionRequest[]
+  /** La señal que recibió cada `ask` (en el mismo orden que `asks`). */
+  signals: AbortSignal[]
   /** Cada carga de FEED que mandó el agente, en orden. */
   feeds: string[]
   dir: string
@@ -43,11 +46,12 @@ export async function makeAgent(o: {
   responses: ScriptItem[]
   ctx?: number
   tokDelayMs?: number
+  feedDelayMs?: number
   crashOnGen?: number
   config?: Partial<ChimpConfig>
   tools?: Tool[]
   system?: string
-  answer?: (r: PermissionRequest) => PermissionAnswer | Promise<PermissionAnswer>
+  answer?: (r: PermissionRequest, signal: AbortSignal) => PermissionAnswer | Promise<PermissionAnswer>
   /** Política propia (por omisión, PermissionPolicy con la configuración y el directorio temporal). */
   policy?: (config: ChimpConfig, dir: string) => PermissionPolicy
 }): Promise<AgentRig> {
@@ -55,13 +59,21 @@ export async function makeAgent(o: {
   writeFileSync(join(dir, "README.md"), "# demo\nhello\n")
   const log = join(tempDir(), "engine.log")
   writeFileSync(log, "")
-  const engine = await startFake({ responses: o.responses, ctx: o.ctx ?? 32768, tokDelayMs: o.tokDelayMs, crashOnGen: o.crashOnGen, log })
+  const engine = await startFake({
+    responses: o.responses,
+    ctx: o.ctx ?? 32768,
+    tokDelayMs: o.tokDelayMs,
+    feedDelayMs: o.feedDelayMs,
+    crashOnGen: o.crashOnGen,
+    log,
+  })
   const feeds: string[] = []
   recordFeeds(engine, feeds)
   const config = { ...defaultConfig({ HOME: dir }), ...o.config }
   const tools = new ToolRegistry(o.tools)
   const events: AgentEvent[] = []
   const asks: PermissionRequest[] = []
+  const signals: AbortSignal[] = []
   const agent = new Agent({
     engine,
     tools,
@@ -69,9 +81,10 @@ export async function makeAgent(o: {
     config,
     cwd: dir,
     system: o.system ?? "You are chimp.",
-    ask: async (r) => {
+    ask: async (r, signal) => {
       asks.push(r)
-      return o.answer ? o.answer(r) : "once"
+      signals.push(signal)
+      return o.answer ? o.answer(r, signal) : "once"
     },
     emit: (e) => events.push(e),
   })
@@ -81,6 +94,7 @@ export async function makeAgent(o: {
     engine,
     events,
     asks,
+    signals,
     feeds,
     dir,
     log,
@@ -105,4 +119,49 @@ export function reply(o: { think?: string; text?: string; calls?: { name: string
     s += `<tool_call>\n${pyJson({ name: c.name, arguments: c.arguments })}\n</tool_call>`
   })
   return s
+}
+
+const IM_START = 151644
+
+/**
+ * Invariante de la caché: `pos` es el largo de la caché y cada kvStart definido apunta a un <|im_start|>
+ * (los mensajes por reconstruir no tienen kvStart).
+ */
+export async function checkKv(agent: Agent): Promise<void> {
+  const d = await agent.engine.dump()
+  const toks = await agent.engine.tokenize(d)
+  expect(agent.engine.pos).toBe(toks.length)
+  agent.kvStart.forEach((k, i) => {
+    if (k !== undefined) expect([i, toks[k]]).toEqual([i, IM_START])
+  })
+}
+
+/**
+ * Simula un Esc que llega durante un FEED cuya carga cumple `when` (una vez): llama a interrupt() y el FEED
+ * contesta ERR INT sin tocar la caché, como el motor real. Determinista (no depende de tiempos).
+ */
+export function escOnFeed(r: AgentRig, when: (text: string) => boolean): void {
+  const orig = r.engine.feed.bind(r.engine)
+  let fired = false
+  r.engine.feed = (text: string) => {
+    if (!fired && when(text)) {
+      fired = true
+      r.agent.interrupt()
+      return Promise.reject(new EngineError("INT", []))
+    }
+    return orig(text)
+  }
+}
+
+/** Simula un Esc durante un TOKENIZE cuyo texto cumple `when` (una vez): el TOKENIZE termina normal. */
+export function escOnTokenize(r: AgentRig, when: (text: string) => boolean): void {
+  const orig = r.engine.tokenize.bind(r.engine)
+  let fired = false
+  r.engine.tokenize = (text: string) => {
+    if (!fired && when(text)) {
+      fired = true
+      r.agent.interrupt()
+    }
+    return orig(text)
+  }
 }

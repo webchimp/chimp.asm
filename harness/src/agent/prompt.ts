@@ -40,3 +40,12 @@ export const SUMMARY_REQUEST =
 export const SUMMARY_HEADER = "This session continues an earlier conversation that was compacted to save context. Summary of the earlier conversation:\n\n"
 
 export const SUMMARY_ACK = "Understood. I have the summary and will continue from there."
+
+/** Tras el resumen, cuando la compactación ocurrió a media tarea (resultados pendientes o falta de espacio
+ * para la siguiente respuesta): el ciclo sigue con un solo mensaje de usuario que termina con esto. */
+export const CONTINUE_TASK = "\n\nContinue the task."
+
+/** Entre el resumen y los resultados de herramientas que no cupieron antes de compactar. */
+export const PENDING_RESULTS_HEADER = "\n\nResults of the tool calls you made just before the compaction:\n\n"
+
+export const PENDING_RESULTS_SEPARATOR = "\n\n---\n\n"

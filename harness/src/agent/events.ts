@@ -12,13 +12,38 @@ export type AgentEvent =
   | { type: "assistant-start"; id: string; think: boolean }
   /** `raw`: todo el texto generado hasta ahora en este turno (acumulado, no solo el token nuevo). */
   | { type: "assistant-delta"; id: string; raw: string; tokens: number; tokPerSec: number }
+  /** `reason` "ctx": la respuesta se cortó porque se llenó el contexto (se guardó cerrada; hay un aviso). */
   | { type: "assistant-end"; id: string; parsed: ParsedAssistant; reason: EndReason; tokens: number; ms: number }
+  /** La respuesta `id` (ya empezada en pantalla) se quitó de la conversación: el GEN falló, o se llenó el
+   * contexto y se va a compactar y generar de nuevo. La UI debe borrarla o marcarla como descartada. */
+  | { type: "assistant-discard"; id: string }
   | { type: "tool-start"; id: string; name: string; icon: string; summary: string; args: Args }
   | { type: "tool-status"; id: string; status: "asking" | "running" }
-  | { type: "tool-end"; id: string; ok: boolean; denied: boolean; output: string; display?: Preview; durationMs: number }
+  /**
+   * `durationMs`: solo la ejecución de la herramienta (0 si no corrió); `waitMs`: lo que tardó la respuesta
+   * del permiso, si se preguntó. `skipped`: la llamada no corrió por Esc (ok y denied en false): mostrarla
+   * como "omitida", no como error.
+   */
+  | {
+      type: "tool-end"
+      id: string
+      ok: boolean
+      denied: boolean
+      skipped?: boolean
+      output: string
+      display?: Preview
+      durationMs: number
+      waitMs?: number
+    }
   | { type: "context"; pos: number; ctx: number }
   | { type: "notice"; level: "info" | "warn" | "error"; text: string }
   | { type: "compacted"; before: number; after: number; summary: string }
+  /**
+   * La caché del motor dejó de reflejar la conversación (`valid: false`, p. ej. Esc a media compactación o a
+   * media re-lectura) o se reconstruyó (`valid: true`). Los mensajes nunca se pierden: la reconstrucción
+   * ocurre sola al empezar el siguiente send()/compact().
+   */
+  | { type: "cache"; valid: boolean }
   | { type: "turn-end"; reason: TurnEndReason }
 
 export interface PermissionRequest {

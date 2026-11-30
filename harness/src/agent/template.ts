@@ -29,11 +29,15 @@ export interface ToolCallRecord {
   invalidRaw?: string
 }
 
+/** Resultado de una llamada: "skipped" = no corrió por Esc; "denied" = el usuario o la política la negó. */
+export type ToolResultStatus = "ok" | "error" | "denied" | "skipped"
+
 export type Msg =
   | { role: "system"; content: string }
   | { role: "user"; content: string }
   | { role: "assistant"; content: string; reasoning?: string; toolCalls?: ToolCallRecord[] }
-  | { role: "tool"; content: string; name?: string }
+  /** `status`: cómo terminó la llamada (para el historial de sesiones); la plantilla lo ignora. */
+  | { role: "tool"; content: string; name?: string; status?: ToolResultStatus }
 
 const TOOLS_HEAD =
   "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>"
