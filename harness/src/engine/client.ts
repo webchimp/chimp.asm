@@ -9,9 +9,11 @@
 // - Un callback de usuario que lanza (`onToken`) NO es fatal: el motor sigue sano, así que se pide
 //   SIGINT para acabar el GEN pronto, se siguen leyendo eventos hasta el END (la caché y `pos` quedan
 //   consistentes) y entonces el GEN rechaza con el error del usuario. Los comandos siguientes funcionan.
-// - `interrupt()` antes de que el comando llegue al motor (justo después de `gen()`/`feed()`) se
-//   recuerda y el SIGINT se manda (y se reintenta cada 25 ms, por si el motor aún no arrancaba el
-//   comando y reinicia su bandera) en cuanto el comando va en camino, hasta que termine.
+// - `interrupt()` sobre un GEN/FEED en curso (antes o después de escribirse) manda SIGINT y lo reintenta
+//   cada 25 ms: el motor real solo levanta una bandera y FEED/GEN la limpian al arrancar, así que un
+//   SIGINT que llega antes se pierde. GEN deja de reenviar al primer TOK posterior a la petición (la
+//   bandera ya se limpió); FEED reenvía hasta FED/ERR. Si la petición llega antes de escribir el
+//   comando, se anota y el SIGINT sale en cuanto va en camino.
 import type { Subprocess } from "bun"
 import {
   EventParser,
@@ -286,6 +288,16 @@ export class EngineClient {
     if (i >= 0) this.outstanding.splice(i, 1)
   }
 
+  private startResend(slot: Slot) {
+    this.sigint()
+    if (!slot.timer) slot.timer = setInterval(() => this.sigint(), RESEND_MS)
+  }
+
+  private stopResend(slot: Slot) {
+    if (slot.timer) clearInterval(slot.timer)
+    slot.timer = null
+  }
+
   private sigint() {
     if (this._alive) this.proc.kill("SIGINT")
   }
@@ -321,15 +333,22 @@ export class EngineClient {
           } catch (e) {
             return rej(asError(e))
           }
-          const cur: Pending = { slot, handler: make(res, rej), reject: rej }
+          const inner = make(res, rej)
+          const handler: Handler = (ev) => {
+            // GEN: el primer TOK tras pedir la interrupción prueba que el motor ya limpió su bandera;
+            // un último SIGINT (posterior a ese TOK, así que no se pierde) basta y se deja de reenviar
+            if (ev.type === "tok" && slot.kind === "gen" && slot.intr && slot.timer) {
+              this.sigint()
+              this.stopResend(slot)
+            }
+            return inner(ev)
+          }
+          const cur: Pending = { slot, handler, reject: rej }
           this.current = cur
           this.send(bytes).then(
             () => {
               slot.sent = true
-              if (slot.intr && this.current === cur) {
-                this.sigint()
-                slot.timer = setInterval(() => this.sigint(), RESEND_MS)
-              }
+              if (slot.intr && this.current === cur) this.startResend(slot)
             },
             async (e) => {
               // el proceso probablemente murió: darle un momento para dar su código de salida
@@ -370,7 +389,7 @@ export class EngineClient {
         onToken(t)
       } catch (e) {
         userErr = asError(e)
-        this.interrupt()
+        if (!t.flush) this.interrupt() // en el vaciado tras END el motor ya terminó: un SIGINT llegaría tarde
       }
     }
     return this.run("gen", () => encodeGen(params), (resolve, reject) => (ev) => {
@@ -457,8 +476,8 @@ export class EngineClient {
     if (!this._alive) return false
     const s = this.outstanding[0]
     if (!s || (s.kind !== "gen" && s.kind !== "feed")) return false
-    if (s.sent) this.sigint()
-    else s.intr = true
+    s.intr = true
+    if (s.sent) this.startResend(s) // se reenvía hasta TOK (GEN) o FED/ERR (FEED): el motor limpia su bandera al arrancar
     return true
   }
 

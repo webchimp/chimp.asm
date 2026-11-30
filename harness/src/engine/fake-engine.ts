@@ -38,15 +38,18 @@ const ENDOFTEXT = 151643
 const enc = new TextEncoder()
 let kv: number[] = []
 let genCount = 0
-let busy = false // GEN o FEED en curso: solo entonces cuenta SIGINT (fuera de ellos se ignora)
-let interrupted = false
+let interrupted = false // como el motor real: el handler solo levanta la bandera; FEED/GEN la limpian al arrancar
 let hasLogits = false // como el motor real: sin logits no hay GEN (ERR STATE)
 const MAX_TEXT = 1048576
 const VOCAB = 151936
 
 process.on("SIGINT", () => {
-  if (busy) interrupted = true
+  interrupted = true
 })
+
+/** Cede al loop (setImmediate) para que un SIGINT ya enviado se procese ANTES de limpiar la bandera.
+ *  Bun puede entregar la señal después de resolver la lectura de stdin del comando siguiente. */
+const yieldLoop = () => new Promise<void>((r) => setImmediate(r))
 
 /** Entero decimal de 1 a 18 dígitos (como el motor real) o null. */
 function num(s: string | undefined): number | null {
@@ -106,21 +109,22 @@ async function gen(max: number, stops: Set<number>) {
   const ids = fakeTokenize(r.text)
   if ((r.stop ?? "eos") === "eos") ids.push(IM_END)
   const t0 = Date.now()
-  busy = true
+  await yieldLoop()
   interrupted = false
   let n = 0
   let reason = "limit"
   for (const id of ids) {
-    if (interrupted) {
-      reason = "int"
-      break
-    }
+    // orden por token como el motor real: limit -> ctx -> SIGINT
     if (max > 0 && n >= max) {
       reason = "limit"
       break
     }
     if (kv.length >= ctx) {
       reason = "ctx"
+      break
+    }
+    if (interrupted) {
+      reason = "int"
       break
     }
     if (crashOnGen && genCount === crashOnGen && n === 2) process.exit(3)
@@ -139,8 +143,6 @@ async function gen(max: number, stops: Set<number>) {
     }
     await Bun.sleep(tokDelay)
   }
-  if (interrupted && reason !== "int") reason = "int"
-  busy = false
   if (badLineOnGen && genCount === 1) {
     out(`END ${reason} muchos ${kv.length} 0\n`) // deliberadamente inválida (solo prueba)
     return
@@ -187,7 +189,7 @@ async function main() {
           break
         }
         // prefill token por token: SIGINT entre tokens -> se deshace todo (la caché no cambió aún)
-        busy = true
+        await yieldLoop()
         interrupted = false
         let aborted = false
         for (let i = 0; i < ids.length; i++) {
@@ -198,7 +200,6 @@ async function main() {
           if (feedDelay > 0) await Bun.sleep(feedDelay)
         }
         if (interrupted) aborted = true
-        busy = false
         if (aborted) {
           out("ERR INT\n")
           break
@@ -269,7 +270,7 @@ async function main() {
         out("OK 0\n")
         break
       case "INFO":
-        out(`INFO pos=${kv.length} ctx=${ctx}\n`)
+        out(`INFO pos=${kv.length} ctx=${ctx} vocab=${VOCAB} threads=1 gen=0\n`)
         break
       case "DUMP": {
         const b = enc.encode(fakeDetokenize(kv))

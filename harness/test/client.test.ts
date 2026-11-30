@@ -25,7 +25,7 @@ describe("EngineClient with the fake engine", () => {
     expect(fed).toEqual({ tokens: 1 + 5 + 2 + 1 + 1, pos: 10 })
     expect(c.pos).toBe(10)
     expect(await c.tokenize("<think>")).toEqual([151667])
-    expect(await c.info()).toEqual({ pos: "10", ctx: "512" })
+    expect(await c.info()).toEqual({ pos: "10", ctx: "512", vocab: "151936", threads: "1", gen: "0" })
   })
 
   test("GEN streams tokens, assembles UTF-8 and reports END", async () => {
@@ -65,7 +65,7 @@ describe("EngineClient with the fake engine", () => {
     expect(e).toBeInstanceOf(EngineError)
     expect((e as EngineError).code).toBe("CTX")
     expect((e as EngineError).args).toEqual(["10", "8"])
-    expect(await c.info()).toEqual({ pos: "0", ctx: "8" })
+    expect(await c.info()).toEqual({ pos: "0", ctx: "8", vocab: "151936", threads: "1", gen: "0" })
   })
 
   test("interrupt() sends SIGINT and GEN ends with reason int", async () => {

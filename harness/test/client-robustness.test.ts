@@ -209,7 +209,7 @@ describe("EngineClient robustness", () => {
     expect((e1 as EngineError).args).toEqual(["1048576"])
     const e2 = await c.tokenize(big).catch((x) => x)
     expect((e2 as EngineError).code).toBe("BIG")
-    expect(await c.info()).toEqual({ pos: "0", ctx: "4096" }) // sigue sincronizado
+    expect(await c.info()).toEqual({ pos: "0", ctx: "4096", vocab: "151936", threads: "1", gen: "0" }) // sigue sincronizado
   })
 
   test("stderr tail before READY is complete even under load (50 in parallel)", async () => {
