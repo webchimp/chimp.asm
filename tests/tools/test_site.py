@@ -1,0 +1,431 @@
+"""Pruebas del sitio estático (site/): árbol bilingüe, enlaces, metadatos, lista de la búsqueda,
+HTML bien formado, diagramas, peso y codificación. Solo biblioteca estándar, sin red ni modelo:
+corre con el Python de Windows (python -m pytest -q tests/tools/test_site.py) y en la suite de WSL."""
+import gzip
+import re
+import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+REPO = Path(__file__).resolve().parents[2]
+SITE = REPO / "site"
+BASE = "https://webchimp.github.io/chimp.asm/"
+GITHUB_EDIT = "https://github.com/webchimp/chimp.asm/blob/main/site/"
+LANGS = ("en", "es")
+LOCALES = {"en": "en_US", "es": "es_MX"}
+
+# Páginas de cada idioma, en el orden de lectura (anterior / siguiente). Debe coincidir con PAGES
+# de site/assets/site.js y con los archivos.
+PAGES = [
+    "index.html",
+    "docs/index.html",
+    "docs/guide/install.html",
+    "docs/guide/cli.html",
+    "docs/guide/chat.html",
+    "docs/guide/sampling.html",
+    "docs/guide/troubleshooting.html",
+    "docs/architecture/forward.html",
+    "docs/architecture/moe.html",
+    "docs/architecture/attention.html",
+    "docs/architecture/threads.html",
+    "docs/architecture/kernels.html",
+    "docs/format/asmbin.html",
+    "docs/format/converter.html",
+    "docs/format/tokenizer.html",
+    "docs/validation/levels.html",
+    "docs/validation/benchmarks.html",
+]
+DOCS = [p for p in PAGES if p.startswith("docs/")]
+
+# Secciones (ids de <h2>) que cada página debe tener ya escrita; las agregan las tareas de
+# contenido. Una página de esta lista no puede conservar el marcador data-stub.
+REQUIRED_IDS = {}
+
+VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+TEXT_EXT = {".html", ".css", ".js", ".svg", ".xml", ".txt"}
+HOME_BUDGET = 200_000      # bytes transferidos (texto con gzip) de la portada
+SITE_BUDGET = 1_000_000    # bytes transferidos de todo site/
+
+
+class Page(HTMLParser):
+    """Recorre una página: errores de anidamiento, atributos y lo que revisan las pruebas."""
+
+    def __init__(self, text):
+        super().__init__(convert_charrefs=True)
+        self.stack, self.errors, self.ids, self.refs = [], [], [], []
+        self.meta, self.alternates, self.links = {}, {}, []
+        self.lang = self.title = self.canonical = None
+        self.headings = []          # (tag, id, dentro de <article>)
+        self.toc, self.nav_links, self.nav_current = [], [], []
+        self.pager = {}
+        self.h1 = 0
+        self.lang_switch = None
+        self.edit = None
+        self.has_breadcrumbs = False
+        self.stub = False
+        self._open = {}             # zona ("article", "toc", "nav", "title") -> profundidad de la pila
+        self._title = []
+        self.feed(text)
+        self.close()
+        for tag in self.stack:
+            self.errors.append(f"<{tag}> sin cerrar")
+
+    def _zone(self, tag, a):
+        if tag == "article":
+            return "article"
+        if tag == "aside" and "toc" in (a.get("class") or "").split():
+            return "toc"
+        if tag == "nav" and a.get("id") == "docs-nav":
+            return "nav"
+        if tag == "title" and "svg" not in self.stack:
+            return "title"
+        return None
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        self._tag(tag, a)
+        if tag not in VOID:
+            zone = self._zone(tag, a)
+            if zone and zone not in self._open:
+                self._open[zone] = len(self.stack)
+            self.stack.append(tag)
+
+    def handle_startendtag(self, tag, attrs):
+        self._tag(tag, dict(attrs))
+
+    def handle_endtag(self, tag):
+        if tag in VOID:
+            return
+        if not self.stack or self.stack[-1] != tag:
+            self.errors.append(f"</{tag}> no cierra <{self.stack[-1] if self.stack else '-'}>")
+            if tag in self.stack:
+                while self.stack and self.stack.pop() != tag:
+                    pass
+            return
+        self.stack.pop()
+        for zone, depth in list(self._open.items()):
+            if depth == len(self.stack):
+                del self._open[zone]
+                if zone == "title":
+                    self.title = "".join(self._title).strip()
+
+    def handle_data(self, data):
+        if "title" in self._open:
+            self._title.append(data)
+
+    def _tag(self, tag, a):
+        if "id" in a:
+            self.ids.append(a["id"])
+        if "data-stub" in a:
+            self.stub = True
+        if tag == "html":
+            self.lang = a.get("lang")
+        for attr in ("href", "src", "data"):
+            if a.get(attr):
+                self.refs.append((tag, attr, a[attr], a))
+        if tag == "meta":
+            key = a.get("name") or a.get("property")
+            if key:
+                self.meta[key] = a.get("content", "")
+        if tag == "link":
+            rel = a.get("rel", "")
+            if rel == "canonical":
+                self.canonical = a.get("href")
+            if rel == "alternate" and a.get("hreflang"):
+                self.alternates[a["hreflang"]] = a.get("href")
+        if tag in ("h1", "h2", "h3"):
+            if tag == "h1":
+                self.h1 += 1
+            self.headings.append((tag, a.get("id"), "article" in self._open))
+        if tag == "a":
+            href = a.get("href", "")
+            if "toc" in self._open:
+                self.toc.append(href)
+            if "nav" in self._open:
+                self.nav_links.append(href)
+                if a.get("aria-current") == "page":
+                    self.nav_current.append(href)
+            if "data-lang-switch" in a:
+                self.lang_switch = href
+            if a.get("rel") in ("prev", "next"):
+                self.pager[a["rel"]] = href
+            if "data-edit" in a:
+                self.edit = href
+        if tag == "nav" and a.get("class") == "breadcrumbs":
+            self.has_breadcrumbs = True
+
+
+def site_files():
+    return sorted(p for p in SITE.rglob("*") if p.is_file())
+
+
+def html_pages():
+    return [p for p in site_files() if p.suffix == ".html"]
+
+
+_cache = {}
+
+
+def parse(path):
+    if path not in _cache:
+        _cache[path] = Page(path.read_text(encoding="utf-8"))
+    return _cache[path]
+
+
+def rel(path):
+    return path.relative_to(SITE).as_posix()
+
+
+def lang_files(lang):
+    base = SITE / lang
+    return sorted(p.relative_to(base).as_posix() for p in base.rglob("*.html"))
+
+
+def resolve(page_path, ref):
+    """Archivo de site/ al que apunta una referencia relativa (sin #fragmento), o None."""
+    parts = urlsplit(ref)
+    if parts.scheme or ref.startswith("//") or not parts.path:
+        return None
+    return (page_path.parent / unquote(parts.path)).resolve()
+
+
+def is_external(ref):
+    return bool(urlsplit(ref).scheme) or ref.startswith("//")
+
+
+def test_page_tree_is_identical_in_both_languages():
+    for lang in LANGS:
+        assert lang_files(lang) == sorted(PAGES), f"site/{lang}/ no tiene exactamente las páginas de PAGES"
+    assert (SITE / "index.html").is_file() and (SITE / "404.html").is_file()
+
+
+def test_search_page_list_matches_files():
+    js = (SITE / "assets" / "site.js").read_text(encoding="utf-8")
+    m = re.search(r"const PAGES = \[(.*?)\];", js, re.S)
+    assert m, "site.js no define const PAGES = [...]"
+    assert re.findall(r'"([^"]+)"', m.group(1)) == PAGES
+
+
+def test_internal_links_resolve():
+    bad = []
+    for path in html_pages():
+        page = parse(path)
+        for tag, attr, ref, _ in page.refs:
+            if is_external(ref) or ref.startswith(("mailto:", "data:")):
+                continue
+            if path.name == "404.html" and path.parent == SITE:
+                # GitHub Pages sirve 404.html en cualquier ruta: sus enlaces son absolutos al sitio
+                if not ref.startswith("/chimp.asm/"):
+                    bad.append(f"{rel(path)}: {ref} (404.html usa rutas /chimp.asm/...)")
+                elif not (SITE / unquote(urlsplit(ref).path[len("/chimp.asm/"):])).is_file():
+                    bad.append(f"{rel(path)}: {ref}")
+                continue
+            if ref.startswith("/"):
+                bad.append(f"{rel(path)}: {ref} (ruta absoluta; usa una relativa)")
+                continue
+            frag = urlsplit(ref).fragment
+            target = resolve(path, ref) if urlsplit(ref).path else path
+            if target is None or not target.is_file() or SITE.resolve() not in target.parents:
+                bad.append(f"{rel(path)}: {attr}={ref}")
+                continue
+            # una página aún en esqueleto (data-stub) no tiene sus secciones: su #fragmento se revisa
+            # cuando la escriba su tarea de contenido
+            if frag and target.suffix == ".html" and not parse(target).stub and unquote(frag) not in parse(target).ids:
+                bad.append(f"{rel(path)}: {ref} (no existe el id)")
+    css = (SITE / "assets" / "site.css").read_text(encoding="utf-8")
+    assert "@import" not in css
+    for ref in re.findall(r"url\(\s*['\"]?([^'\")]+)", css):
+        target = SITE / "assets" / unquote(ref)
+        if is_external(ref) or not target.is_file():
+            bad.append(f"assets/site.css: url({ref})")
+    assert not bad, "enlaces rotos:\n" + "\n".join(bad)
+
+
+def test_no_external_resources():
+    """Nada se descarga de otro sitio: scripts, estilos, fuentes, imágenes e iconos son locales."""
+    bad = []
+    for path in html_pages():
+        for tag, attr, ref, a in parse(path).refs:
+            loads = tag in ("script", "img", "source", "iframe", "video", "audio", "embed", "object", "image", "use")
+            loads = loads or (tag == "link" and a.get("rel") not in ("canonical", "alternate"))
+            if loads and is_external(ref):
+                bad.append(f"{rel(path)}: <{tag} {attr}={ref}>")
+    for name in ("site.js", "site.css"):
+        if re.search(r"https?://", (SITE / "assets" / name).read_text(encoding="utf-8")):
+            bad.append(f"assets/{name} contiene una URL externa")
+    assert not bad, "\n".join(bad)
+
+
+def test_head_metadata():
+    for lang in LANGS:
+        other = "es" if lang == "en" else "en"
+        titles = set()
+        for page_name in PAGES:
+            path = SITE / lang / page_name
+            page = parse(path)
+            where = f"{lang}/{page_name}"
+            url = BASE + where
+            assert page.lang == lang, f"{where}: <html lang>"
+            assert page.title and page.title.endswith("chimp.asm"), f"{where}: <title> debe terminar en chimp.asm"
+            assert page.title not in titles, f"{where}: <title> repetido"
+            titles.add(page.title)
+            desc = page.meta.get("description", "")
+            assert 50 <= len(desc) <= 170, f"{where}: description de {len(desc)} caracteres (50 a 170)"
+            assert page.canonical == url, f"{where}: canonical"
+            assert page.alternates == {"en": BASE + "en/" + page_name, "es": BASE + "es/" + page_name,
+                                       "x-default": BASE + "en/" + page_name}, f"{where}: hreflang"
+            assert page.meta.get("og:url") == url, f"{where}: og:url"
+            assert page.meta.get("og:title") and page.meta.get("og:description"), f"{where}: og:title/description"
+            assert page.meta.get("og:image") == BASE + "assets/og.png", f"{where}: og:image"
+            assert page.meta.get("og:locale") == LOCALES[lang], f"{where}: og:locale"
+            assert page.meta.get("twitter:card") == "summary_large_image", f"{where}: twitter:card"
+            assert page.lang_switch, f"{where}: falta el enlace data-lang-switch"
+            assert resolve(path, page.lang_switch) == (SITE / other / page_name).resolve(), \
+                f"{where}: el cambio de idioma no lleva a la misma página"
+
+
+def test_html_is_well_formed():
+    bad = []
+    for path in html_pages():
+        text = path.read_text(encoding="utf-8")
+        page = parse(path)
+        if not text.startswith("<!doctype html>\n"):
+            bad.append(f"{rel(path)}: debe empezar con <!doctype html>")
+        bad += [f"{rel(path)}: {e}" for e in page.errors]
+        dup = sorted({i for i in page.ids if page.ids.count(i) > 1})
+        if dup:
+            bad.append(f"{rel(path)}: ids repetidos {dup}")
+        if path.parent != SITE:
+            if not re.search(r"<header[ >]", text) or not re.search(r'<main id="content"', text):
+                bad.append(f"{rel(path)}: faltan <header> o <main id=\"content\">")
+            if 'class="skip" href="#content"' not in text:
+                bad.append(f"{rel(path)}: falta el enlace para saltar al contenido")
+    assert not bad, "\n".join(bad)
+
+
+def test_docs_structure():
+    """Migas, un solo h1, menú con la página actual, "En esta página" = h2/h3 del artículo,
+    anterior / siguiente en el orden de PAGES y "Editar en GitHub" a su propio archivo."""
+    bad = []
+    for lang in LANGS:
+        for n, page_name in enumerate(DOCS):
+            path = SITE / lang / page_name
+            page = parse(path)
+            where = f"{lang}/{page_name}"
+            if page.h1 != 1:
+                bad.append(f"{where}: {page.h1} <h1>")
+            if not page.has_breadcrumbs:
+                bad.append(f"{where}: faltan las migas (nav.breadcrumbs)")
+            targets = {resolve(path, h) for h in page.nav_links}
+            if targets != {(SITE / lang / d).resolve() for d in DOCS}:
+                bad.append(f"{where}: el menú lateral no enlaza exactamente las páginas de docs")
+            if [resolve(path, h) for h in page.nav_current] != [path.resolve()]:
+                bad.append(f"{where}: aria-current=page del menú no es esta página")
+            sub = [(t, i) for t, i, inside in page.headings if inside and t in ("h2", "h3")]
+            for t, i in sub:
+                if not i or not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", i):
+                    bad.append(f"{where}: <{t}> sin id válido ({i})")
+            if page.toc != ["#" + i for _, i in sub]:
+                bad.append(f"{where}: 'En esta página' no coincide con los h2/h3 del artículo")
+            want_prev = DOCS[n - 1] if n > 0 else None
+            want_next = DOCS[n + 1] if n + 1 < len(DOCS) else None
+            for key, want in (("prev", want_prev), ("next", want_next)):
+                got = page.pager.get(key)
+                if (got is None) != (want is None) or (got and resolve(path, got) != (SITE / lang / want).resolve()):
+                    bad.append(f"{where}: enlace {key} debe ir a {want}")
+            if page.edit != GITHUB_EDIT + f"{lang}/{page_name}":
+                bad.append(f"{where}: 'Editar en GitHub' debe ser {GITHUB_EDIT}{lang}/{page_name}")
+    for page_name in PAGES:
+        ids = [[i for t, i, _ in parse(SITE / lg / page_name).headings if t in ("h2", "h3")] for lg in LANGS]
+        if ids[0] != ids[1]:
+            bad.append(f"{page_name}: los ids de h2/h3 difieren entre en y es")
+    assert not bad, "\n".join(bad)
+
+
+def test_required_sections():
+    bad = []
+    for page_name, ids in REQUIRED_IDS.items():
+        for lang in LANGS:
+            page = parse(SITE / lang / page_name)
+            h2 = [i for t, i, _ in page.headings if t == "h2"]
+            missing = [i for i in ids if i not in h2]
+            if missing:
+                bad.append(f"{lang}/{page_name}: faltan las secciones {missing}")
+            if page.stub:
+                bad.append(f"{lang}/{page_name}: conserva data-stub")
+    assert not bad, "\n".join(bad)
+
+
+def test_diagrams():
+    """Cada diagrama existe en los dos idiomas, es XML válido y accesible, sus ids llevan el
+    prefijo de su archivo y cada página lo incluye tal cual (copia exacta del archivo)."""
+    bad = []
+    names = {}
+    for lang in LANGS:
+        folder = SITE / "assets" / "diagrams" / lang
+        files = sorted(folder.glob("*.svg")) if folder.is_dir() else []
+        names[lang] = [f.name for f in files]
+        pages_text = [(SITE / lang / p).read_text(encoding="utf-8") for p in PAGES]
+        sources = {}
+        for f in files:
+            src = f.read_text(encoding="utf-8").strip()
+            sources[src] = f.name
+            try:
+                svg = ET.fromstring(src)
+            except ET.ParseError as e:
+                bad.append(f"{rel(f)}: XML inválido ({e})")
+                continue
+            ns = "{http://www.w3.org/2000/svg}"
+            if svg.tag != ns + "svg" or svg.get("role") != "img" or not svg.get("aria-labelledby"):
+                bad.append(f"{rel(f)}: la raíz debe ser <svg xmlns=... role=\"img\" aria-labelledby=...>")
+            title = svg.find(ns + "title")
+            if title is None or not (title.text or "").strip():
+                bad.append(f"{rel(f)}: falta <title>")
+            stem = f.stem + "-"
+            for el in svg.iter():
+                if el.get("id") and not el.get("id").startswith(stem):
+                    bad.append(f"{rel(f)}: id '{el.get('id')}' sin el prefijo {stem}")
+            for ref in (svg.get("aria-labelledby") or "").split():
+                if not any(el.get("id") == ref for el in svg.iter()):
+                    bad.append(f"{rel(f)}: aria-labelledby apunta a '{ref}', que no existe")
+            if not any(src in text for text in pages_text):
+                bad.append(f"{rel(f)}: ninguna página de {lang}/ lo incluye tal cual")
+        for p, text in zip(PAGES, pages_text):
+            for block in re.findall(r"<svg\b[^>]*\brole=\"img\"[\s\S]*?</svg>", text):
+                if block.strip() not in sources:
+                    bad.append(f"{lang}/{p}: un <svg role=\"img\"> no es copia exacta de un archivo de assets/diagrams/{lang}/")
+    if names["en"] != names["es"]:
+        bad.append(f"diagramas distintos: en={names['en']} es={names['es']}")
+    assert not bad, "\n".join(bad)
+
+
+def transferred(path):
+    data = path.read_bytes()
+    return len(gzip.compress(data, 9)) if path.suffix in TEXT_EXT else len(data)
+
+
+def test_weight_budget():
+    assets = SITE / "assets"
+    for lang in LANGS:
+        home = [SITE / lang / "index.html", assets / "site.css", assets / "site.js", assets / "favicon.svg",
+                assets / "fonts" / "Geist-Variable.woff2", assets / "fonts" / "GeistMono-Variable.woff2"]
+        size = sum(transferred(p) for p in home)
+        assert size < HOME_BUDGET, f"portada {lang}: {size} bytes transferidos (máximo {HOME_BUDGET})"
+    total = sum(transferred(p) for p in site_files())
+    assert total < SITE_BUDGET, f"site/: {total} bytes transferidos (máximo {SITE_BUDGET})"
+
+
+def test_text_encoding():
+    files = [p for p in site_files() if p.suffix in TEXT_EXT]
+    files += [Path(__file__)] + sorted((REPO / ".github").rglob("*.yml"))
+    bad = []
+    for p in files:
+        data = p.read_bytes()
+        if data.startswith(b"\xef\xbb\xbf"):
+            bad.append(f"{p}: BOM")
+        if b"\r" in data:
+            bad.append(f"{p}: CR")
+        if chr(0xC3) in data.decode("utf-8"):
+            bad.append(f"{p}: mojibake (U+00C3)")
+    assert not bad, "\n".join(bad)

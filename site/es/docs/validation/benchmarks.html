@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="es" data-root="../../" data-term="tokyo-night">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Benchmarks · chimp.asm</title>
+<meta name="description" content="Velocidad de generación de chimp.asm contra llama.cpp b12818 en un Ryzen 7 5700G: tablas de M4 y M5, kernels de un hilo y cómo reproducir las mediciones.">
+<link rel="canonical" href="https://webchimp.github.io/chimp.asm/es/docs/validation/benchmarks.html">
+<link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/validation/benchmarks.html">
+<link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/validation/benchmarks.html">
+<link rel="alternate" hreflang="x-default" href="https://webchimp.github.io/chimp.asm/en/docs/validation/benchmarks.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="chimp.asm">
+<meta property="og:title" content="Benchmarks · chimp.asm">
+<meta property="og:description" content="Velocidad de generación de chimp.asm contra llama.cpp b12818 en un Ryzen 7 5700G: tablas de M4 y M5, kernels de un hilo y cómo reproducir las mediciones.">
+<meta property="og:url" content="https://webchimp.github.io/chimp.asm/es/docs/validation/benchmarks.html">
+<meta property="og:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
+<meta property="og:locale" content="es_MX">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#0a0a0a">
+<link rel="icon" href="../../../assets/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="../../../assets/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../../../assets/site.css">
+<script src="../../../assets/site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Saltar al contenido</a>
+<header class="site-header">
+  <div class="header-inner">
+    <a class="brand" href="../../index.html"><span class="brand-mark" aria-hidden="true">&gt;_</span>chimp.asm</a>
+    <nav class="top-nav" aria-label="Principal">
+      <a href="../../docs/index.html">Docs</a>
+      <a href="../../docs/architecture/forward.html">Arquitectura</a>
+      <a href="../../docs/validation/benchmarks.html">Benchmarks</a>
+    </nav>
+    <div class="header-actions">
+      <button class="search-btn" type="button" data-search-open hidden><svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="search-label">Buscar en la documentación</span><kbd data-kbd>Ctrl K</kbd></button>
+      <a class="lang-switch" href="../../../en/docs/validation/benchmarks.html" hreflang="en" lang="en" data-lang-switch><span class="sr-only">Read in English: </span>EN</a>
+      <a class="icon-btn" href="https://github.com/webchimp/chimp.asm" aria-label="chimp.asm en GitHub"><svg aria-hidden="true" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg></a>
+      <a class="icon-btn menu-btn" href="#docs-nav" aria-controls="docs-nav" aria-expanded="false" data-menu-toggle><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg><span class="sr-only">Menú de la documentación</span></a>
+    </div>
+  </div>
+</header>
+<div class="docs-layout">
+  <nav class="docs-nav" id="docs-nav" aria-label="Documentación">
+    <div class="nav-group">
+      <p class="nav-title">Empezar</p>
+      <ul>
+        <li><a href="../index.html">Introducción</a></li>
+      </ul>
+    </div>
+    <div class="nav-group">
+      <p class="nav-title">Guía de uso</p>
+      <ul>
+        <li><a href="../guide/install.html">Instalación</a></li>
+        <li><a href="../guide/cli.html">Línea de comandos</a></li>
+        <li><a href="../guide/chat.html">Chat y pensamiento</a></li>
+        <li><a href="../guide/sampling.html">Muestreo</a></li>
+        <li><a href="../guide/troubleshooting.html">Problemas comunes</a></li>
+      </ul>
+    </div>
+    <div class="nav-group">
+      <p class="nav-title">Arquitectura</p>
+      <ul>
+        <li><a href="../architecture/forward.html">El forward</a></li>
+        <li><a href="../architecture/moe.html">MoE y enrutador</a></li>
+        <li><a href="../architecture/attention.html">Atención GQA</a></li>
+        <li><a href="../architecture/threads.html">Hilos deterministas</a></li>
+        <li><a href="../architecture/kernels.html">Kernels AVX2</a></li>
+      </ul>
+    </div>
+    <div class="nav-group">
+      <p class="nav-title">Formato y herramientas</p>
+      <ul>
+        <li><a href="../format/asmbin.html">.asmbin v3</a></li>
+        <li><a href="../format/converter.html">Conversor</a></li>
+        <li><a href="../format/tokenizer.html">Tokenizador</a></li>
+      </ul>
+    </div>
+    <div class="nav-group">
+      <p class="nav-title">Validación</p>
+      <ul>
+        <li><a href="../validation/levels.html">Niveles 1–3</a></li>
+        <li><a href="../validation/benchmarks.html" aria-current="page">Benchmarks</a></li>
+      </ul>
+    </div>
+  </nav>
+  <main id="content" class="docs-main">
+    <nav class="breadcrumbs" aria-label="Migas de pan">
+      <ol>
+        <li><a href="../index.html">Docs</a></li>
+        <li>Validación</li>
+        <li aria-current="page">Benchmarks</li>
+      </ol>
+    </nav>
+    <article class="prose">
+      <h1>Benchmarks</h1>
+      <p class="lead">Contenido en preparación.</p>
+      <p data-stub>Esta página se escribe en la tarea de contenido de su sección.</p>
+    </article>
+    <nav class="pager" aria-label="Anterior y siguiente">
+      <a class="prev" rel="prev" href="../validation/levels.html"><span>Anterior</span>Niveles 1–3</a>
+    </nav>
+    <p class="edit-link"><a data-edit href="https://github.com/webchimp/chimp.asm/blob/main/site/es/docs/validation/benchmarks.html">Editar esta página en GitHub</a></p>
+  </main>
+  <aside class="toc" aria-label="En esta página">
+    <p class="toc-title">En esta página</p>
+    <ul>
+    </ul>
+  </aside>
+</div>
+<footer class="site-footer">
+  <div class="footer-inner">
+    <p>chimp.asm · licencia MIT · fork de <a href="https://github.com/alesha-pro/llm.asm">alesha-pro/llm.asm</a></p>
+    <p><a href="https://github.com/webchimp/chimp.asm">Código en GitHub</a></p>
+  </div>
+</footer>
+<dialog class="search-dialog" data-search-dialog aria-label="Buscar en la documentación">
+  <form class="search-form" method="dialog" role="search">
+    <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input type="search" placeholder="Buscar en la documentación…" aria-label="Buscar" aria-controls="search-results" autocomplete="off" spellcheck="false">
+    <kbd>Esc</kbd>
+  </form>
+  <p class="search-status" role="status"></p>
+  <ul class="search-results" id="search-results" role="listbox" aria-label="Resultados"></ul>
+</dialog>
+</body>
+</html>

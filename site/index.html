@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>chimp.asm</title>
+<meta name="description" content="chimp.asm: Qwen3-30B-A3B MoE inference in pure x86-64 NASM assembly. Choose English or Español.">
+<link rel="canonical" href="https://webchimp.github.io/chimp.asm/en/index.html">
+<link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/index.html">
+<link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/index.html">
+<link rel="alternate" hreflang="x-default" href="https://webchimp.github.io/chimp.asm/en/index.html">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<style>
+  html { color-scheme: dark; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0a0a0a; color: #fafafa;
+         font: 16px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  a { color: #fafafa; }
+  p { margin: .5rem 0; text-align: center; }
+</style>
+<script>
+  (function () {
+    var lang = null;
+    try { lang = localStorage.getItem("chimp.lang"); } catch (e) { /* private mode */ }
+    if (lang !== "es" && lang !== "en") {
+      var prefs = navigator.languages || [navigator.language || ""];
+      lang = "en";
+      for (var i = 0; i < prefs.length; i++) {
+        var p = String(prefs[i]).toLowerCase();
+        if (p.indexOf("es") === 0) { lang = "es"; break; }
+        if (p.indexOf("en") === 0) { break; }
+      }
+    }
+    location.replace(lang + "/index.html" + location.hash);
+  }());
+</script>
+</head>
+<body>
+<main>
+  <p><strong>chimp.asm</strong></p>
+  <p><a href="en/index.html" hreflang="en" lang="en">English</a> · <a href="es/index.html" hreflang="es" lang="es">Español</a></p>
+</main>
+</body>
+</html>
