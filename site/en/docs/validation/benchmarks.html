@@ -17,6 +17,7 @@
 <meta property="og:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta property="og:locale" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta name="theme-color" content="#0a0a0a">
 <link rel="icon" href="../../../assets/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="../../../assets/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
@@ -164,10 +165,10 @@ Mem:              39           2           1           0          35          36
       <p>The two files, 18.6 GB each, do not fit together in the 40 GB page cache, so each engine is warmed up with two uncounted 64-token runs before its 5 measured ones. Results in tok/s (tg64, 8 threads):</p>
       <div class="table-wrap">
         <table>
-          <thead><tr><th scope="col">Engine</th><th scope="col" class="num">Run 1</th><th scope="col" class="num">2</th><th scope="col" class="num">3</th><th scope="col" class="num">4</th><th scope="col" class="num">5</th><th scope="col" class="num">Mean ± std. dev.</th><th scope="col" class="num">Median</th></tr></thead>
+          <thead><tr><th scope="col">Engine</th><th scope="col" class="num">Mean ± std. dev.</th><th scope="col" class="num">Median</th><th scope="col" class="num">Run 1</th><th scope="col" class="num">2</th><th scope="col" class="num">3</th><th scope="col" class="num">4</th><th scope="col" class="num">5</th></tr></thead>
           <tbody>
-            <tr><td>llama.cpp b12818</td><td class="num">11.39</td><td class="num">11.57</td><td class="num">11.15</td><td class="num">14.33</td><td class="num">11.48</td><td class="num"><strong>11.98 ± 1.32</strong></td><td class="num">11.48</td></tr>
-            <tr><td>asm-moe</td><td class="num">11.18</td><td class="num">10.99</td><td class="num">11.30</td><td class="num">10.94</td><td class="num">11.27</td><td class="num">11.14 ± 0.16</td><td class="num">11.18</td></tr>
+            <tr><td>llama.cpp b12818</td><td class="num"><strong>11.98 ± 1.32</strong></td><td class="num">11.48</td><td class="num">11.39</td><td class="num">11.57</td><td class="num">11.15</td><td class="num">14.33</td><td class="num">11.48</td></tr>
+            <tr><td>asm-moe</td><td class="num">11.14 ± 0.16</td><td class="num">11.18</td><td class="num">11.18</td><td class="num">10.99</td><td class="num">11.30</td><td class="num">10.94</td><td class="num">11.27</td></tr>
           </tbody>
         </table>
       </div>
@@ -193,8 +194,8 @@ Mem:              39           2           1           0          35          36
       <h2 id="history">The first baseline<a class="anchor" href="#history" aria-label="Link to this section">#</a></h2>
       <p>Before M4, on 2026-11-27, llama.cpp was measured with <code>memory=48GB</code> and 16 CPUs in WSL:</p>
       <figure class="code-block">
-        <figcaption>bash</figcaption>
-        <pre data-copy><code><span class="p">$ </span><span class="k">llama-bench</span> -p <span class="n">0</span> -n <span class="n">64</span> -t <span class="n">4,8,16</span> -r <span class="n">3</span> -o md</code></pre>
+        <figcaption>docs/benchmarks/llama-cpp-baseline.md · command as recorded (it omits -m; to repeat it, use the M4 command)</figcaption>
+        <pre><code><span class="p">$ </span><span class="k">llama-bench</span> -p <span class="n">0</span> -n <span class="n">64</span> -t <span class="n">4,8,16</span> -r <span class="n">3</span> -o md</code></pre>
       </figure>
       <p>Results in tok/s (tg64):</p>
       <div class="table-wrap">

@@ -17,6 +17,7 @@
 <meta property="og:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta property="og:locale" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta name="theme-color" content="#0a0a0a">
 <link rel="icon" href="../../../assets/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="../../../assets/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
@@ -125,7 +126,7 @@
         <li><strong>Threshold.</strong> <code>T</code> is the largest probability value whose mass (the sum of the candidates with <code>p ≥ T</code>, in double precision and in id order) is still ≥ <code>top_p</code>. It is found by bisection over the bit patterns of non-negative floats, which sort like their values. With <code>top_p</code> = 1, <code>T</code> = 0.</li>
         <li><strong>Draw.</strong> <code>u</code> = <code>rng_next_f64</code>, in [0, 1). The ids with <code>p ≥ T</code> are walked in id order and the first one whose running sum exceeds <code>u · mass(T)</code> is picked (the last one if none does).</li>
       </ol>
-      <p>The nucleus is <code>{i : p_i ≥ T}</code>, so every id tied with the smallest kept probability stays in, even when a shorter prefix of a stable sort would already reach <code>top_p</code>. That is a finer definition than the engine spec's ("the smallest set of the most probable tokens with mass ≥ p"): with ties, the set does not depend on how they are ordered.</p>
+      <p>The nucleus is <code>{i : p_i ≥ T}</code>, so every id tied with the smallest kept probability stays in, even when a shorter prefix of a stable sort would already reach <code>top_p</code>. That is a finer definition than the usual "smallest set of the most probable tokens with mass ≥ p": with ties, the set does not depend on how they are ordered (engine spec, §5, step 4).</p>
       <p>To go fast without changing the result, the bisection only covers the range between the smallest and the largest candidate, and when every candidate is a finite float ≥ 2<sup>-29</sup> and their total is below 2, the sum of any subset is an exact multiple of 2<sup>-52</sup>, so the mass is added 16 at a time in any order with no rounding. The result is the same, bit for bit.</p>
 
       <h2 id="seed">The seed<a class="anchor" href="#seed" aria-label="Link to this section">#</a></h2>

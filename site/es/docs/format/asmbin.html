@@ -17,6 +17,7 @@
 <meta property="og:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta property="og:locale" content="es_MX">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta name="theme-color" content="#0a0a0a">
 <link rel="icon" href="../../../assets/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="../../../assets/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
@@ -275,10 +276,10 @@ HEADER_FIELDS = [
       <p>La opción <code>--info</code> de <code>build/asm-moe</code> muestra lo que el motor leyó del encabezado (versión, dimensiones, los dos EOS, <code>flags</code>, los tipos de <code>token_embd</code> y <code>output</code> y el tamaño del archivo) y una línea por capa con los tipos de sus 12 tensores (<a href="../guide/cli.html#info-and-tokenize">Línea de comandos</a>).</p>
 
       <h2 id="tokenizer-section">Sección del tokenizador<a class="anchor" href="#tokenizer-section" aria-label="Enlace a esta sección">#</a></h2>
-      <p>Empieza en <code>off_tokenizer</code> = 256, justo después del encabezado, y tiene el mismo formato que la sección de tokenizador de los <code>.asmbin</code> v1/v2 del repo original. La arma <code>build_tokenizer_blob</code> de <code>tools/asmbin_tokenizer.py</code> a partir de <code>tokenizer.json</code>. Su encabezado de 64 B guarda cuatro offsets u64 relativos al inicio de la sección, y cada arreglo empieza en un múltiplo de 64:</p>
+      <p>Empieza en <code>off_tokenizer</code> = 256, justo después del encabezado, y tiene el mismo formato que la sección de tokenizador de los <code>.asmbin</code> v1/v2 del repo original. La arma <code>build_tokenizer_blob</code> de <code>tools/asmbin_tokenizer.py</code> a partir de <code>tokenizer.json</code>. Su encabezado de 64 B guarda cuatro offsets u64 relativos al inicio de la sección, y cada arreglo empieza en un múltiplo de 64. La primera columna es la posición de cada u64 dentro de ese encabezado de 64 B, no donde queda el arreglo: los arreglos van después del encabezado, y el primero, <code>byte_to_tok</code>, empieza en el byte 64 de la sección (<code>tools/asmbin_tokenizer.py</code>, líneas 119-126):</p>
       <div class="table-wrap">
         <table>
-          <thead><tr><th scope="col" class="num">Offset</th><th scope="col">Arreglo</th><th scope="col">Contenido</th></tr></thead>
+          <thead><tr><th scope="col" class="num">Campo del encabezado (byte)</th><th scope="col">Arreglo</th><th scope="col">Contenido</th></tr></thead>
           <tbody>
             <tr><td class="num">0</td><td><code>byte_to_tok</code></td><td>u32[256]: el token base de cada byte</td></tr>
             <tr><td class="num">8</td><td><code>offsets</code></td><td>u32[vocab + 1]: dónde empiezan los bytes de cada token; el último es el total</td></tr>
@@ -387,7 +388,7 @@ HEADER_FIELDS = [
           </tbody>
         </table>
       </div>
-      <p>Si algo falla, <code>model3_init</code> desmapea el archivo, deja <code>g_ctx</code> en ceros y devuelve <code>ERR_HEADER</code>; la línea de comandos imprime un solo mensaje, con la ruta, y sale con código 4:</p>
+      <p>Si falla una revisión, <code>model3_init</code> desmapea el archivo, deja <code>g_ctx</code> en ceros y devuelve <code>ERR_HEADER</code>. Un archivo de menos de 256 bytes se rechaza antes, sin mapearlo: el cargador solo lo cierra (<code>.err_hdr_close</code>) y no toca <code>g_ctx</code>, con el mismo <code>ERR_HEADER</code>. En los dos casos la línea de comandos imprime un solo mensaje, con la ruta, y sale con código 4:</p>
       <figure class="code-block">
         <figcaption>stderr</figcaption>
         <pre><code><span class="o">error: no es un .asmbin v3 válido o está truncado: RUTA</span></code></pre>

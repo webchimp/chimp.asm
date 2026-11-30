@@ -17,6 +17,7 @@
 <meta property="og:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta property="og:locale" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta name="theme-color" content="#0a0a0a">
 <link rel="icon" href="../../../assets/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="../../../assets/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
@@ -103,7 +104,7 @@
         <table>
           <thead><tr><th scope="col">Level</th><th scope="col">What it compares</th><th scope="col">Where</th></tr></thead>
           <tbody>
-            <tr><td><a href="#level-1">1</a></td><td>Q8_K / Q4_K / Q6_K kernels against <code>gguf.quants</code> and a NumPy replica of llama.cpp (error &lt; 1e-5, Q8_K byte for byte)</td><td><code>tests/test_kernels.asm</code>, <code>tests/tools/test_kernels.py</code></td></tr>
+            <tr><td><a href="#level-1">1</a></td><td>Q8_K / Q4_K / Q6_K kernels against <code>gguf.quants</code> and a NumPy replica of llama.cpp (dot products with relative error &lt; 1e-5, Q8_K byte for byte)</td><td><code>tests/test_kernels.asm</code>, <code>tests/tools/test_kernels.py</code></td></tr>
             <tr><td><a href="#level-2">2</a></td><td>Every layer (attention, router, MoE) and the logits against a float64 NumPy forward pass that reads the weights from the GGUF, across all 48 layers</td><td><code>tools/ref_numpy.py</code>, <code>tests/tools/test_real_forward.py</code></td></tr>
             <tr><td><a href="#level-3">3</a></td><td>Tokenization (raw and with the chat template) and 32 greedy tokens from 5 prompts against llama.cpp with the same GGUF</td><td><code>tools/compare.py</code></td></tr>
           </tbody>
@@ -135,12 +136,12 @@
           <thead><tr><th scope="col">What</th><th scope="col">Criterion</th></tr></thead>
           <tbody>
             <tr><td>Q4_K × Q8_K and Q6_K × Q8_K dot products</td><td>Relative error &lt; 1e-5</td></tr>
-            <tr><td>Dequantizing one Q4_K row (the embedding's)</td><td>Error &lt; 1e-6 of the row's maximum</td></tr>
+            <tr><td>Dequantizing Q4_K rows with <code>dequant_row_q4_k</code>, the kernel the engine uses to read the embedding: random rows with K = 256 and 2048, and all 16 rows read from each real Q4_K tensor</td><td>Error &lt; 1e-6 of the row's maximum</td></tr>
             <tr><td>Quantizing to Q8_K</td><td>Byte for byte identical to the replica</td></tr>
           </tbody>
         </table>
       </div>
-      <p><code>test_real_gguf_rows</code> takes 16 rows from real tensors in the GGUF: <code>blk.0.attn_q</code>, <code>blk.0.attn_output</code>, <code>output</code> and <code>token_embd</code>, plus one <code>attn_v</code> and one <code>ffn_down_exps</code> of each type (Q4_K and Q6_K). The other tests use random rows with K from 256 to 4096 and edge cases: all-zero blocks, a negative maximum, sign ties, a negative <code>d</code>, K = 0 and an unknown type (which must give NaN). The same binary also exposes the top-k router, the thread pool, the sampler and the pre-tokenizer, each with its own tests. The block formats are described in <a href="../architecture/kernels.html#block-formats">AVX2 kernels</a>.</p>
+      <p><code>test_real_gguf_rows</code> takes the first 16 rows of each of 8 real tensors in the GGUF: <code>blk.0.attn_q</code>, <code>blk.0.attn_output</code>, <code>output</code> and <code>token_embd</code>, plus one <code>attn_v</code> and one <code>ffn_down_exps</code> of each type (Q4_K and Q6_K). It multiplies the 16 rows of each tensor by a random vector and, when the tensor is Q4_K, also dequantizes each of the 16 rows. The other tests use random rows with K from 256 to 4096 and edge cases: all-zero blocks, a negative maximum, sign ties, a negative <code>d</code>, K = 0 and an unknown type (which must give NaN). The same binary also exposes the top-k router, the thread pool, the sampler and the pre-tokenizer, each with its own tests. The block formats are described in <a href="../architecture/kernels.html#block-formats">AVX2 kernels</a>.</p>
 
       <h2 id="level-2">Level 2: layer by layer<a class="anchor" href="#level-2" aria-label="Link to this section">#</a></h2>
       <p><code>--dump FILE</code> makes the engine write, for every token and every layer, <code>x</code> after attention, the 8 indices and weights the router picked and <code>x</code> after the MoE block, plus the logits of the tokens that compute them (format in <code>tools/moe_dump.py</code>; see <a href="../guide/cli.html#bench-and-dump">--bench and --dump</a>).</p>
@@ -182,13 +183,13 @@ LOGIT_MARGIN = <span class="n">1e-3</span>     <span class="c"># top1-top2 logit
     <span class="k">assert</span> stats[<span class="s">"free"</span>][<span class="s">"cos_logits"</span>] &gt; <span class="n">0.9</span>
     <span class="k">assert</span> int(np.argmax(ref[<span class="s">"free"</span>][<span class="s">"logits"</span>][P - <span class="n">1</span>])) == int(np.argmax(recs[P - <span class="n">1</span>][<span class="s">"logits"</span>]))</code></pre>
       </figure>
-      <p>The test also requires the engine to have used some expert above 100, so that addressing the high experts is covered. The result recorded in the README:</p>
+      <p>The test also requires the engine to have used some expert above 100, so that addressing the high experts is covered. Criterion and measurement on the real model (the forced result is the one recorded in the README; the free one comes from the engine spec, §10):</p>
       <div class="table-wrap">
         <table>
-          <thead><tr><th scope="col">Mode</th><th scope="col">Result on the real model</th></tr></thead>
+          <thead><tr><th scope="col">Mode</th><th scope="col">Criterion</th><th scope="col">Measured</th></tr></thead>
           <tbody>
-            <tr><td><em>forced</em></td><td>Minimum cosine 0.99999969; the same 8 experts in each of the 48 layers, with indices up to 127</td></tr>
-            <tr><td><em>free</em></td><td>Logits cosine &gt; 0.9 and the same first token (0.98 measured with a correct engine)</td></tr>
+            <tr><td><em>forced</em></td><td>Cosine &gt; 0.9999; the same 8 experts in every layer</td><td>Minimum cosine 0.99999969; the same 8 experts in each of the 48 layers, with indices up to 127</td></tr>
+            <tr><td><em>free</em></td><td>Logits cosine &gt; 0.9 and the same first token</td><td>Logits cosine 0.98 with a correct engine</td></tr>
           </tbody>
         </table>
       </div>
@@ -223,7 +224,7 @@ LOGIT_MARGIN = <span class="n">1e-3</span>     <span class="c"># top1-top2 logit
                 <span class="k">return</span> <span class="s">"aviso"</span>, detail + <span class="s">f" (empate: cada uno es el top-2 del otro, {swing:.4f} &lt; {tie})"</span>
             <span class="k">return</span> <span class="s">"FALLA"</span>, detail</code></pre>
       </figure>
-      <p>The verdicts are printed in Spanish: <code>igual</code> (identical), <code>aviso</code> (warning) and <code>FALLA</code> (failure); <code class="msg">empate: cada uno es el top-2 del otro</code> means "tie: each is the other's top-2". These are the results of the M5 run (2026-11-28, <code>-t 8 -n 32</code>), taken from the baseline (<code>llama-cpp-baseline.md</code>, in <code>docs/benchmarks/</code>). Tokenization matches everywhere:</p>
+      <p><code>judge</code> returns at the first divergence: after a tolerated tie the two sequences continue from different tokens, so it does not compare the rest. The verdicts are printed in Spanish: <code>igual</code> (identical), <code>aviso</code> (warning) and <code>FALLA</code> (failure); <code class="msg">empate: cada uno es el top-2 del otro</code> means "tie: each is the other's top-2". These are the results of the M5 run (2026-11-28, <code>-t 8 -n 32</code>), taken from the baseline (<code>llama-cpp-baseline.md</code>, in <code>docs/benchmarks/</code>). Tokenization matches everywhere:</p>
       <div class="table-wrap">
         <table>
           <thead><tr><th scope="col">Prompt</th><th scope="col">Thinking</th><th scope="col" class="num">Raw tokens</th><th scope="col" class="num">With template</th><th scope="col">Result</th></tr></thead>
@@ -249,7 +250,7 @@ LOGIT_MARGIN = <span class="n">1e-3</span>     <span class="c"># top1-top2 logit
           </tbody>
         </table>
       </div>
-      <div class="callout"><p><strong>0 failures.</strong> 4 of the 5 prompts produce the same tokens; the Python one diverges at the first token because of a numerical tie: in asm-moe the two candidates are 0.0074 logits apart. The <code>--bench</code> run in the same session gave the same result.</p></div>
+      <div class="callout"><p><strong>0 failures.</strong> 4 of the 5 prompts produce the same tokens; the Python one diverges at the first token because of a numerical tie: in asm-moe the two candidates are 0.0074 logits apart. The <code>--bench</code> run in the same session gave the same result.</p><p>This is a limit of level 3: since <code>judge</code> stops at the tie, none of the tokens generated for the Python prompt after it was checked against llama.cpp.</p></div>
       <p>Is the tie caused by some llama.cpp setting? That prompt was tested while writing the plan. With llama-server on <code>-ctk f32 -ctv f32 -fa off</code> (f32 KV cache, no flash attention), its margin drops from 0.78 to 0.31 and it still picks 39814. Adding <code>--no-repack -ub 1</code> (token-by-token prefill, like asm-moe) makes it pick 8420, same as asm-moe, and diverge later, at token 3, with margins of 0.12 and 0.28. The logits of two correct engines differ by ~0.1–0.4 because Q8_K rounding is amplified over 48 layers, the same effect as level 2's free mode; hence the tie rule with <code>--tie 1.0</code>. The speed measured in the same session is in <a href="benchmarks.html#m5">Benchmarks</a>.</p>
 
       <h2 id="determinism">Determinism<a class="anchor" href="#determinism" aria-label="Link to this section">#</a></h2>

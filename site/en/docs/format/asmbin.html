@@ -17,6 +17,7 @@
 <meta property="og:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta property="og:locale" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta name="theme-color" content="#0a0a0a">
 <link rel="icon" href="../../../assets/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="../../../assets/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
@@ -275,10 +276,10 @@ HEADER_FIELDS = [
       <p>The <code>--info</code> option of <code>build/asm-moe</code> shows what the engine read from the header (version, dimensions, both EOS ids, <code>flags</code>, the <code>token_embd</code> and <code>output</code> types and the file size) and one line per layer with the types of its 12 tensors (<a href="../guide/cli.html#info-and-tokenize">Command line</a>).</p>
 
       <h2 id="tokenizer-section">Tokenizer section<a class="anchor" href="#tokenizer-section" aria-label="Link to this section">#</a></h2>
-      <p>It starts at <code>off_tokenizer</code> = 256, right after the header, and uses the same format as the tokenizer section of the original repo's v1/v2 <code>.asmbin</code> files. <code>build_tokenizer_blob</code> in <code>tools/asmbin_tokenizer.py</code> builds it from <code>tokenizer.json</code>. Its 64 B header holds four u64 offsets, relative to the start of the section, and every array starts at a multiple of 64:</p>
+      <p>It starts at <code>off_tokenizer</code> = 256, right after the header, and uses the same format as the tokenizer section of the original repo's v1/v2 <code>.asmbin</code> files. <code>build_tokenizer_blob</code> in <code>tools/asmbin_tokenizer.py</code> builds it from <code>tokenizer.json</code>. Its 64 B header holds four u64 offsets, relative to the start of the section, and every array starts at a multiple of 64. The first column is the position of each u64 within that 64 B header, not where the array lies: the arrays come after the header, and the first one, <code>byte_to_tok</code>, starts at byte 64 of the section (<code>tools/asmbin_tokenizer.py</code>, lines 119-126):</p>
       <div class="table-wrap">
         <table>
-          <thead><tr><th scope="col" class="num">Offset</th><th scope="col">Array</th><th scope="col">Contents</th></tr></thead>
+          <thead><tr><th scope="col" class="num">Field in the header (byte)</th><th scope="col">Array</th><th scope="col">Contents</th></tr></thead>
           <tbody>
             <tr><td class="num">0</td><td><code>byte_to_tok</code></td><td>u32[256]: the base token of each byte</td></tr>
             <tr><td class="num">8</td><td><code>offsets</code></td><td>u32[vocab + 1]: where the bytes of each token start; the last one is the total</td></tr>
@@ -387,7 +388,7 @@ HEADER_FIELDS = [
           </tbody>
         </table>
       </div>
-      <p>If anything fails, <code>model3_init</code> unmaps the file, zeroes <code>g_ctx</code> and returns <code>ERR_HEADER</code>; the command line prints a single message, with the path, and exits with code 4:</p>
+      <p>If a check fails, <code>model3_init</code> unmaps the file, zeroes <code>g_ctx</code> and returns <code>ERR_HEADER</code>. A file shorter than 256 bytes is rejected earlier, before it is mapped: the loader only closes it (<code>.err_hdr_close</code>) and does not touch <code>g_ctx</code>, with the same <code>ERR_HEADER</code>. Either way the command line prints a single message, with the path, and exits with code 4:</p>
       <figure class="code-block">
         <figcaption>stderr</figcaption>
         <pre><code><span class="o">error: no es un .asmbin v3 válido o está truncado: RUTA</span></code></pre>

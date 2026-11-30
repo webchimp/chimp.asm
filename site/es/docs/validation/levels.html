@@ -17,6 +17,7 @@
 <meta property="og:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta property="og:locale" content="es_MX">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta name="theme-color" content="#0a0a0a">
 <link rel="icon" href="../../../assets/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="../../../assets/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
@@ -103,7 +104,7 @@
         <table>
           <thead><tr><th scope="col">Nivel</th><th scope="col">Qué compara</th><th scope="col">Dónde</th></tr></thead>
           <tbody>
-            <tr><td><a href="#level-1">1</a></td><td>Kernels Q8_K / Q4_K / Q6_K contra <code>gguf.quants</code> y una réplica NumPy de llama.cpp (error &lt; 1e-5, Q8_K byte a byte)</td><td><code>tests/test_kernels.asm</code>, <code>tests/tools/test_kernels.py</code></td></tr>
+            <tr><td><a href="#level-1">1</a></td><td>Kernels Q8_K / Q4_K / Q6_K contra <code>gguf.quants</code> y una réplica NumPy de llama.cpp (productos punto con error relativo &lt; 1e-5, Q8_K byte a byte)</td><td><code>tests/test_kernels.asm</code>, <code>tests/tools/test_kernels.py</code></td></tr>
             <tr><td><a href="#level-2">2</a></td><td>Cada capa (atención, enrutador, MoE) y los logits contra un forward NumPy en float64 que lee los pesos del GGUF, en las 48 capas</td><td><code>tools/ref_numpy.py</code>, <code>tests/tools/test_real_forward.py</code></td></tr>
             <tr><td><a href="#level-3">3</a></td><td>La tokenización (cruda y con plantilla) y 32 tokens greedy de 5 prompts contra llama.cpp con el mismo GGUF</td><td><code>tools/compare.py</code></td></tr>
           </tbody>
@@ -135,12 +136,12 @@
           <thead><tr><th scope="col">Qué</th><th scope="col">Criterio</th></tr></thead>
           <tbody>
             <tr><td>Producto punto Q4_K × Q8_K y Q6_K × Q8_K</td><td>Error relativo &lt; 1e-5</td></tr>
-            <tr><td>Dequantización de una fila Q4_K (la del embedding)</td><td>Error &lt; 1e-6 del máximo de la fila</td></tr>
+            <tr><td>Dequantización de filas Q4_K con <code>dequant_row_q4_k</code>, el kernel con el que el motor lee el embedding: filas aleatorias con K = 256 y 2048, y las 16 filas que se leen de cada tensor Q4_K real</td><td>Error &lt; 1e-6 del máximo de la fila</td></tr>
             <tr><td>Cuantización a Q8_K</td><td>Idéntica byte a byte a la réplica</td></tr>
           </tbody>
         </table>
       </div>
-      <p><code>test_real_gguf_rows</code> toma 16 filas de tensores reales del GGUF: <code>blk.0.attn_q</code>, <code>blk.0.attn_output</code>, <code>output</code> y <code>token_embd</code>, más un <code>attn_v</code> y un <code>ffn_down_exps</code> de cada tipo (Q4_K y Q6_K). Las demás pruebas usan filas aleatorias con K de 256 a 4096 y casos borde: bloques en cero, el máximo negativo, empates de signo, <code>d</code> negativa, K = 0 y un tipo desconocido (que debe dar NaN). El mismo binario expone el enrutador top-k, el pool de hilos, el muestreo y el pre-tokenizador, que tienen sus propias pruebas. Los formatos de bloque están en <a href="../architecture/kernels.html#block-formats">Kernels AVX2</a>.</p>
+      <p><code>test_real_gguf_rows</code> toma las primeras 16 filas de cada uno de 8 tensores reales del GGUF: <code>blk.0.attn_q</code>, <code>blk.0.attn_output</code>, <code>output</code> y <code>token_embd</code>, más un <code>attn_v</code> y un <code>ffn_down_exps</code> de cada tipo (Q4_K y Q6_K). Multiplica las 16 filas de cada tensor por un vector aleatorio y, si el tensor es Q4_K, además dequantiza cada una de las 16 filas. Las demás pruebas usan filas aleatorias con K de 256 a 4096 y casos borde: bloques en cero, el máximo negativo, empates de signo, <code>d</code> negativa, K = 0 y un tipo desconocido (que debe dar NaN). El mismo binario expone el enrutador top-k, el pool de hilos, el muestreo y el pre-tokenizador, que tienen sus propias pruebas. Los formatos de bloque están en <a href="../architecture/kernels.html#block-formats">Kernels AVX2</a>.</p>
 
       <h2 id="level-2">Nivel 2: capa por capa<a class="anchor" href="#level-2" aria-label="Enlace a esta sección">#</a></h2>
       <p><code>--dump ARCHIVO</code> hace que el motor escriba, por cada token y cada capa, <code>x</code> después de la atención, los 8 índices y pesos que eligió el enrutador y <code>x</code> después del MoE, más los logits de los tokens que los calculan (formato en <code>tools/moe_dump.py</code>; ver <a href="../guide/cli.html#bench-and-dump">--bench y --dump</a>).</p>
@@ -182,13 +183,13 @@ LOGIT_MARGIN = <span class="n">1e-3</span>     <span class="c"># top1-top2 logit
     <span class="k">assert</span> stats[<span class="s">"free"</span>][<span class="s">"cos_logits"</span>] &gt; <span class="n">0.9</span>
     <span class="k">assert</span> int(np.argmax(ref[<span class="s">"free"</span>][<span class="s">"logits"</span>][P - <span class="n">1</span>])) == int(np.argmax(recs[P - <span class="n">1</span>][<span class="s">"logits"</span>]))</code></pre>
       </figure>
-      <p>La prueba también exige que el motor haya usado algún experto por arriba del 100, para que el direccionamiento de los expertos altos quede cubierto. El resultado registrado en el README:</p>
+      <p>La prueba también exige que el motor haya usado algún experto por arriba del 100, para que el direccionamiento de los expertos altos quede cubierto. Criterio y medición en el modelo real (el resultado de forced es el que registra el README; el de free sale del spec del motor, §10):</p>
       <div class="table-wrap">
         <table>
-          <thead><tr><th scope="col">Modo</th><th scope="col">Resultado en el modelo real</th></tr></thead>
+          <thead><tr><th scope="col">Modo</th><th scope="col">Criterio</th><th scope="col">Medido</th></tr></thead>
           <tbody>
-            <tr><td><em>forced</em></td><td>Coseno mínimo 0.99999969; los mismos 8 expertos en cada una de las 48 capas, con índices hasta el 127</td></tr>
-            <tr><td><em>free</em></td><td>Coseno de logits &gt; 0.9 y el mismo primer token (se midió 0.98 con un motor correcto)</td></tr>
+            <tr><td><em>forced</em></td><td>Coseno &gt; 0.9999; los mismos 8 expertos en cada capa</td><td>Coseno mínimo 0.99999969; los mismos 8 expertos en cada una de las 48 capas, con índices hasta el 127</td></tr>
+            <tr><td><em>free</em></td><td>Coseno de logits &gt; 0.9 y el mismo primer token</td><td>Coseno de logits de 0.98 con un motor correcto</td></tr>
           </tbody>
         </table>
       </div>
@@ -222,16 +223,16 @@ LOGIT_MARGIN = <span class="n">1e-3</span>     <span class="c"># top1-top2 logit
                 <span class="k">return</span> <span class="s">"aviso"</span>, detail + <span class="s">f" (empate: cada uno es el top-2 del otro, {swing:.4f} &lt; {tie})"</span>
             <span class="k">return</span> <span class="s">"FALLA"</span>, detail</code></pre>
       </figure>
-      <p>Este es el resultado de la medición M5 (2026-11-28, <code>-t 8 -n 32</code>), tomado del baseline (<code>llama-cpp-baseline.md</code>, en <code>docs/benchmarks/</code>). La tokenización coincide en todo:</p>
+      <p><code>judge</code> regresa en la primera divergencia: después de un empate tolerado las dos secuencias siguen desde tokens distintos, así que no compara el resto. Este es el resultado de la medición M5 (2026-11-28, <code>-t 8 -n 32</code>), tomado del baseline (<code>llama-cpp-baseline.md</code>, en <code>docs/benchmarks/</code>). La tokenización coincide en todo:</p>
       <div class="table-wrap">
         <table>
           <thead><tr><th scope="col">Prompt</th><th scope="col">Pensamiento</th><th scope="col" class="num">Tokens crudos</th><th scope="col" class="num">Con plantilla</th><th scope="col">Resultado</th></tr></thead>
           <tbody>
-            <tr><td>Explain how a CPU cache works in 3 concise sentences.</td><td>no</td><td class="num">13</td><td class="num">25</td><td>igual</td></tr>
-            <tr><td>Escribe un haiku sobre el mar.</td><td>no</td><td class="num">9</td><td class="num">21</td><td>igual</td></tr>
-            <tr><td>Write a Python function that checks whether a number is prime.</td><td>no</td><td class="num">12</td><td class="num">24</td><td>igual</td></tr>
-            <tr><td>What is 17 * 23?</td><td>sí</td><td class="num">10</td><td class="num">18</td><td>igual</td></tr>
-            <tr><td>¿Cuál es la capital de Australia y por qué no es Sídney?</td><td>sí</td><td class="num">17</td><td class="num">25</td><td>igual</td></tr>
+            <tr><td>Explain how a CPU cache works in 3 concise sentences.</td><td>no</td><td class="num">13</td><td class="num">25</td><td><code>igual</code></td></tr>
+            <tr><td>Escribe un haiku sobre el mar.</td><td>no</td><td class="num">9</td><td class="num">21</td><td><code>igual</code></td></tr>
+            <tr><td>Write a Python function that checks whether a number is prime.</td><td>no</td><td class="num">12</td><td class="num">24</td><td><code>igual</code></td></tr>
+            <tr><td>What is 17 * 23?</td><td>sí</td><td class="num">10</td><td class="num">18</td><td><code>igual</code></td></tr>
+            <tr><td>¿Cuál es la capital de Australia y por qué no es Sídney?</td><td>sí</td><td class="num">17</td><td class="num">25</td><td><code>igual</code></td></tr>
           </tbody>
         </table>
       </div>
@@ -240,15 +241,15 @@ LOGIT_MARGIN = <span class="n">1e-3</span>     <span class="c"># top1-top2 logit
         <table>
           <thead><tr><th scope="col">Prompt</th><th scope="col">Resultado</th><th scope="col">Detalle</th></tr></thead>
           <tbody>
-            <tr><td>Explain how a CPU cache works…</td><td>igual</td><td>32 tokens idénticos, margen mínimo 0.6610</td></tr>
-            <tr><td>Escribe un haiku sobre el mar.</td><td>igual</td><td>30 tokens idénticos (los dos terminan en EOS en el token 30), margen mínimo 0.1554</td></tr>
-            <tr><td>Write a Python function…</td><td>aviso</td><td>Difieren en el token 0: asm 8420, llama 39814; márgenes 0.0074 y 0.7784, suma 0.7858 &lt; 1.0 (empate)</td></tr>
-            <tr><td>What is 17 * 23?</td><td>igual</td><td>32 tokens idénticos, margen mínimo 0.9599</td></tr>
-            <tr><td>¿Cuál es la capital de Australia…?</td><td>igual</td><td>32 tokens idénticos, margen mínimo 0.8974</td></tr>
+            <tr><td>Explain how a CPU cache works…</td><td><code>igual</code></td><td>32 tokens idénticos, margen mínimo 0.6610</td></tr>
+            <tr><td>Escribe un haiku sobre el mar.</td><td><code>igual</code></td><td>30 tokens idénticos (los dos terminan en EOS en el token 30), margen mínimo 0.1554</td></tr>
+            <tr><td>Write a Python function…</td><td><code>aviso</code></td><td>Difieren en el token 0: asm 8420, llama 39814; márgenes 0.0074 y 0.7784, suma 0.7858 &lt; 1.0 (empate)</td></tr>
+            <tr><td>What is 17 * 23?</td><td><code>igual</code></td><td>32 tokens idénticos, margen mínimo 0.9599</td></tr>
+            <tr><td>¿Cuál es la capital de Australia…?</td><td><code>igual</code></td><td>32 tokens idénticos, margen mínimo 0.8974</td></tr>
           </tbody>
         </table>
       </div>
-      <div class="callout"><p><strong>0 fallas.</strong> 4 de los 5 prompts dan los mismos tokens; el de Python diverge en el primer token por un empate numérico: en asm-moe los dos candidatos quedan a 0.0074 logits uno del otro. La corrida con <code>--bench</code> de la misma sesión dio el mismo resultado.</p></div>
+      <div class="callout"><p><strong>0 fallas.</strong> 4 de los 5 prompts dan los mismos tokens; el de Python diverge en el primer token por un empate numérico: en asm-moe los dos candidatos quedan a 0.0074 logits uno del otro. La corrida con <code>--bench</code> de la misma sesión dio el mismo resultado.</p><p>Es un límite del nivel 3: como <code>judge</code> se detiene en el empate, ninguno de los tokens que se generaron después para el prompt de Python se comparó con llama.cpp.</p></div>
       <p>¿Es el empate culpa de alguna configuración de llama.cpp? Se probó sobre ese prompt al escribir el plan. Con llama-server en <code>-ctk f32 -ctv f32 -fa off</code> (caché KV en f32 y sin flash attention), su margen baja de 0.78 a 0.31 y sigue eligiendo 39814. Con además <code>--no-repack -ub 1</code> (prefill token a token, como asm-moe) elige 8420, igual que asm-moe, y diverge después, en el token 3, con márgenes de 0.12 y 0.28. Los logits de dos motores correctos difieren ~0.1–0.4 porque el redondeo a Q8_K se amplifica en 48 capas, el mismo efecto que el modo free del nivel 2; de ahí la regla de empate con <code>--tie 1.0</code>. La velocidad que se midió en la misma sesión está en <a href="benchmarks.html#m5">Benchmarks</a>.</p>
 
       <h2 id="determinism">Determinismo<a class="anchor" href="#determinism" aria-label="Enlace a esta sección">#</a></h2>

@@ -17,6 +17,7 @@
 <meta property="og:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta property="og:locale" content="es_MX">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta name="theme-color" content="#0a0a0a">
 <link rel="icon" href="../../../assets/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="../../../assets/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
@@ -125,7 +126,7 @@
         <li><strong>Umbral.</strong> <code>T</code> es el mayor valor de probabilidad cuya masa (la suma de los candidatos con <code>p ≥ T</code>, en double y en orden de id) sigue siendo ≥ <code>top_p</code>. Se busca por bisección sobre los patrones de bits de los floats no negativos, que se ordenan igual que sus valores. Con <code>top_p</code> = 1, <code>T</code> = 0.</li>
         <li><strong>Sorteo.</strong> <code>u</code> = <code>rng_next_f64</code>, en [0, 1). Se recorren los ids con <code>p ≥ T</code> en orden de id y se elige el primero cuya suma acumulada pase de <code>u · masa(T)</code> (el último, si ninguno).</li>
       </ol>
-      <p>El núcleo es <code>{i : p_i ≥ T}</code>, así que se conservan todos los ids empatados con la menor probabilidad que entra, aunque un prefijo más corto de un orden estable ya alcanzara <code>top_p</code>. Es una definición más fina que la del spec del motor ("el menor conjunto de los tokens más probables con masa ≥ p"): con empates, el conjunto no depende de cómo se ordenen.</p>
+      <p>El núcleo es <code>{i : p_i ≥ T}</code>, así que se conservan todos los ids empatados con la menor probabilidad que entra, aunque un prefijo más corto de un orden estable ya alcanzara <code>top_p</code>. Es una definición más fina que la habitual, "el menor conjunto de los tokens más probables con masa ≥ p": con empates, el conjunto no depende de cómo se ordenen (spec del motor, §5, paso 4).</p>
       <p>Para ir rápido sin cambiar el resultado, la bisección solo recorre el intervalo entre el menor y el mayor candidato, y cuando todos los candidatos son floats finitos ≥ 2<sup>-29</sup> con suma menor que 2, la suma de cualquier subconjunto es un múltiplo exacto de 2<sup>-52</sup>, así que la masa se suma de 16 en 16 en cualquier orden sin redondeo. El resultado es el mismo bit por bit.</p>
 
       <h2 id="seed">La semilla<a class="anchor" href="#seed" aria-label="Enlace a esta sección">#</a></h2>
