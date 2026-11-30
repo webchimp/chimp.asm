@@ -1,0 +1,142 @@
+# chimp — agente de programación sobre chimp.asm
+
+**Fecha:** 2026-11-30
+**Estado:** diseño aprobado (Rodrigo pidió avanzar sin más preguntas; decisiones tomadas por el controlador)
+**Relacionado:** `2026-11-27-qwen3-moe-asm-design.md` (el motor), `2026-11-29-chimp-asm-site-design.md` (el sitio)
+
+## 1. Objetivo
+
+Un agente de programación de uso diario, al estilo de Claude Code, que corre **todo en local** sobre
+chimp.asm (Qwen3-30B-A3B en NASM puro): lee y edita archivos, busca en repos completos, corre
+comandos con permisos, busca en la web y conversa, con una interfaz de terminal **espectacular**
+hecha con [OpenTUI](https://opentui.com/).
+
+El motor sigue siendo ensamblador puro. El agente (`chimp`) es un programa aparte en TypeScript que
+lanza el motor y le habla por entrada/salida estándar.
+
+## 2. Sub-proyectos y orden
+
+| # | Sub-proyecto | Lenguaje | Entregable |
+|---|---|---|---|
+| 1 | Modo para máquinas del motor (`--serve`) | NASM | Protocolo, tokens especiales, interrupción, caché KV f16, contexto 32k |
+| 2 | Núcleo del agente `chimp` | TypeScript + OpenTUI | TUI, ciclo del agente, herramientas, permisos, compactación, sesiones |
+| 3 | Prefill por lotes | NASM | Procesar el prompt en lotes (GEMM y agrupación por experto) |
+| 4 | Búsqueda web | TypeScript | Herramientas `web_search` y `web_fetch` |
+
+Cada uno tiene su plan, su ejecución con revisión por tarea y su revisión final. Este documento
+detalla 1 y 2; 3 y 4 se detallan al empezar (con mediciones reales del agente funcionando).
+
+## 3. Sub-proyecto 1: `asm-moe --serve`
+
+### 3.1 Principio
+El agente arma todo el texto de la conversación (plantilla de Qwen3, herramientas, respuestas de
+herramienta); el motor solo ofrece primitivas sobre su caché KV. Así el formato vive en TypeScript
+(fácil de cambiar) y el ensamblador queda chico y estable.
+
+### 3.2 Arranque
+`build/asm-moe -m MODELO.asmbin --serve [-t N] [--ctx N]` valida, mapea y precarga el modelo y
+escribe una línea `READY ctx=<N> vocab=<V> threads=<T>`. Contexto por omisión en `--serve`: 32,768
+(el nativo de Qwen3-30B-A3B). `--serve` es incompatible con `-p`, `--chat`, `--raw`, `--bench` y
+`--dump`.
+
+### 3.3 Protocolo
+Entrada: líneas ASCII terminadas en `\n`. Los comandos con carga útil indican su longitud en bytes y
+van seguidos de exactamente esos bytes (sin `\n` extra), así que admiten cualquier contenido.
+Salida (stdout): eventos de una línea; los que llevan bytes indican su longitud. Errores con `ERR`.
+Diagnóstico humano solo en stderr.
+
+| Comando | Respuesta | Efecto |
+|---|---|---|
+| `FEED <n>` + n bytes | `FED <tokens> <pos>` | Tokeniza (con tokens especiales) y los procesa a partir de la posición actual |
+| `GEN <max> <temp> <top_p> <seed> <nstop> <id1> … <idk>` | `TOK <id> <n>` + n bytes, por token; al final `END <razón> <tokens> <pos> <ms>` | Genera; `razón` = `eos` \| `stop` \| `limit` \| `ctx` \| `int`. `max` 0 = sin límite; `temp` 0 = greedy; `seed` 0 = reloj. Todos los tokens emitidos quedan en la caché al responder `END` |
+| `TRUNC <pos>` | `OK <pos>` | Descarta la caché desde `pos` (0 ≤ pos ≤ actual) |
+| `RESET` | `OK 0` | Igual a `TRUNC 0` |
+| `TOKENIZE <n>` + n bytes | `TOKS <k> <id1> … <idk>` | Cuenta/convierte sin tocar la caché |
+| `INFO` | `INFO pos=<p> ctx=<c> …` | Estado |
+| `QUIT` | (sale con 0) | |
+
+- `FEED` que no cabe en el contexto: `ERR CTX <necesarios> <libres>` y no procesa nada.
+- Bytes de un `TOK` pueden ser un pedazo de un carácter UTF-8; el agente los concatena.
+- **Interrupción:** `SIGINT` durante `GEN` termina tras el token en curso con `END int …`; durante
+  `FEED` deshace hasta la posición previa y responde `ERR INT`. Fuera de esos comandos se ignora.
+- **Tokens especiales:** al tokenizar, el texto de cada token de control o definido por el usuario
+  del modelo (`<|im_start|>`, `<|im_end|>`, `<think>`, `<tool_call>`, `<tool_response>`…, ids
+  151643–151668) se convierte en su id, igual que llama.cpp con `parse_special`.
+
+### 3.4 Caché KV en f16
+La caché pasa a f16 (conversión con F16C al guardar y al leer en la atención): 96 KiB por token,
+3 GiB con 32k. Aplica a todos los modos. Se revalidan el nivel 2 (forced estricto) y el nivel 3
+(regla de empate) y el determinismo con cualquier número de hilos.
+
+### 3.5 Pruebas
+Protocolo con el modelo sintético (eventos exactos, `TRUNC` + `FEED` reproduce la misma salida,
+`ERR CTX`, `SIGINT`), tokens especiales contra `llama-tokenize`, nivel 2/3 y benchmark tras f16.
+
+## 4. Sub-proyecto 2: el agente `chimp`
+
+### 4.1 Tecnología y ubicación
+- Carpeta `harness/` en el mismo repo. TypeScript + **Bun** (runtime y paquetes) + **OpenTUI**
+  (`@opentui/core` + `@opentui/react`). Corre en Linux/WSL (el motor es un ELF de Linux).
+- Comando `chimp` (desde `harness/`, con `bun link` o un script) que abre la TUI en el directorio
+  actual. Variables/config: `~/.config/chimp/config.json` (ruta del modelo, hilos, tema, permisos).
+
+### 4.2 Interfaz (que se vea espectacular)
+- **Arranque:** splash con el logo de chimp.asm en arte de bloques, barra de progreso de la precarga
+  del modelo (18.6 GB) y datos del motor (34 KB, hilos, contexto).
+- **Encabezado:** directorio de trabajo, modelo, medidor de contexto usado (barra con color según
+  ocupación), tok/s en vivo y modo (pensamiento sí/no).
+- **Transcripción con scroll:** mensajes con Markdown renderizado; bloques de código con resaltado;
+  bloques de pensamiento plegables y atenuados; tarjetas de herramienta con ícono, argumentos,
+  estado animado (girando / ✓ / ✗), duración y resultado plegable; ediciones mostradas como **diff**
+  con colores.
+- **Permisos:** diálogo modal para escribir/editar/ejecutar con vista previa (diff o comando):
+  permitir una vez, permitir siempre en esta sesión, negar.
+- **Entrada:** área de texto multilínea, historial, autocompletado de comandos `/` y de rutas `@`.
+- **Comandos:** `/help`, `/clear`, `/compact`, `/think`, `/no_think`, `/theme`, `/permissions`,
+  `/sessions`, `/resume`, `/exit`.
+- **Temas:** los cuatro del sitio (Tokyo Night por omisión, Dracula, Catppuccin Mocha, Gruvbox Dark).
+- **Pie:** atajos de teclado (Esc interrumpe, Ctrl+C dos veces sale, PgUp/PgDn, Ctrl+O expande).
+- Animaciones sutiles (cursor de streaming, spinners, transiciones de tarjetas); nada que estorbe.
+
+### 4.3 Ciclo del agente
+- Prompt de sistema en inglés, corto y preciso (rol, reglas de herramientas, estilo), con las
+  herramientas declaradas en el formato de Qwen3 (`<tools>…</tools>` en el mensaje de sistema).
+- Llamadas `<tool_call>{"name": …, "arguments": …}</tool_call>`; respuestas como mensaje de
+  herramienta (`<tool_response>…</tool_response>` en un turno de usuario, según la plantilla).
+- Varias llamadas por turno; se ejecutan en orden; el ciclo sigue hasta una respuesta sin llamadas.
+- Pensamiento activado por omisión con los valores recomendados por Qwen (0.6 / 0.95);
+  `/no_think` usa 0.7 / 0.8. El razonamiento de turnos anteriores se quita con `TRUNC` + `FEED` de
+  la respuesta limpia (como hace la plantilla oficial) para ahorrar contexto.
+- JSON inválido en una llamada: se reporta al modelo como error de herramienta y se reintenta.
+
+### 4.4 Herramientas
+`read_file` (rango de líneas, límite de tamaño, numeración), `write_file`, `edit_file` (reemplazo
+exacto y único, o `replace_all`), `list_dir`, `glob`, `grep` (usa `rg` si existe; si no, búsqueda
+propia), `bash` (con timeout y directorio, salida truncada). Salidas largas se recortan con aviso.
+
+### 4.5 Permisos
+Lectura libre dentro del directorio de trabajo; fuera, se pregunta. Escribir, editar y `bash`
+preguntan (con "siempre en esta sesión" por herramienta o por prefijo de comando). Lista de comandos
+de solo lectura permitidos (ls, cat, git status, git diff…). Nunca se ejecuta nada sin pasar por
+el diálogo o una regla explícita.
+
+### 4.6 Contexto y sesiones
+Medición con `TOKENIZE`; al pasar ~80 % del contexto se ofrece `/compact` (y se hace solo al 95 %):
+el modelo resume, se hace `RESET` y se alimenta sistema + resumen. Sesiones guardadas en
+`~/.local/share/chimp/sessions/` (JSON) para `/resume`.
+
+### 4.7 Pruebas
+Unitarias con un motor falso que habla el protocolo; integración contra el motor real con el modelo
+sintético (rápido); pruebas de la TUI con el renderer de prueba de OpenTUI si existe (si no,
+pruebas de componentes y capturas revisadas a mano); una sesión real con el modelo grande como
+prueba de humo pesada.
+
+## 5. Sub-proyectos 3 y 4 (resumen)
+- **3. Prefill por lotes:** procesar B tokens por pasada: GEMM en las proyecciones densas y
+  agrupación de tokens por experto en el MoE, atención causal por lotes. Meta: varias veces más
+  rápido al leer prompts largos. Se diseña con perfiles de sesiones reales del agente.
+- **4. Búsqueda web:** `web_search` (proveedor sin llave por omisión; con llave opcional) y
+  `web_fetch` (descarga y convierte a texto legible), con permisos y límites de tamaño.
+
+## 6. No incluye
+GPU, otros modelos, servidor HTTP/OpenAI-compatible, IDE, multiagente, ejecución remota.
