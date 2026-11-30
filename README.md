@@ -28,7 +28,7 @@ NumPy, comparación con llama.cpp, pruebas) son Python con `numpy` y `gguf`.
 
 - Linux x86-64 (se desarrolla en WSL2, Ubuntu 24.04) con un CPU con AVX2, FMA, F16C y POPCNT; si
   falta alguna, el motor avisa y sale con código 2.
-- Unos 20 GB de RAM libres: 18.6 GB del modelo (mapeado con `mmap`, vive en la page cache) más la
+- Unos 20 GB de RAM libres (unos 22 GB con `--serve` y 32k de contexto): 18.6 GB del modelo (mapeado con `mmap`, vive en la page cache) más la
   caché KV (f16, 96 KiB por token): 768 MiB con el contexto de 8,192 tokens y 3 GiB con los 32,768
   de `--serve`. En WSL, `memory=40GB` en `.wslconfig`.
 - `nasm` 2.16 y `ld` (binutils) para compilar.
@@ -437,6 +437,7 @@ tests/     test_kernels.asm (kernels) y tests/tools/ (pytest)
 tools/     conversor, referencia NumPy, comparación con llama.cpp, benchmarks (Python)
 docs/      spec y benchmarks
 site/      sitio web y documentación (GitHub Pages, HTML/CSS/JS a mano)
+harness/   chimp, el agente de programación sobre --serve (TypeScript + Bun + OpenTUI); en desarrollo
 ```
 
 ## Procedencia y licencia

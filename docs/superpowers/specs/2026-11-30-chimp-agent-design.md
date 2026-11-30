@@ -1,7 +1,7 @@
 # chimp — agente de programación sobre chimp.asm
 
 **Fecha:** 2026-11-30
-**Estado:** diseño aprobado (Rodrigo pidió avanzar sin más preguntas; decisiones tomadas por el controlador)
+**Estado:** diseño aprobado
 **Relacionado:** `2026-11-27-qwen3-moe-asm-design.md` (el motor), `2026-11-29-chimp-asm-site-design.md` (el sitio)
 
 ## 1. Objetivo
@@ -36,8 +36,8 @@ herramienta); el motor solo ofrece primitivas sobre su caché KV. Así el format
 ### 3.2 Arranque
 `build/asm-moe -m MODELO.asmbin --serve [-t N] [--ctx N]` valida, mapea y precarga el modelo y
 escribe una línea `READY ctx=<N> vocab=<V> threads=<T>`. Contexto por omisión en `--serve`: 32,768
-(el nativo de Qwen3-30B-A3B). `--serve` es incompatible con `-p`, `--chat`, `--raw`, `--bench` y
-`--dump`.
+(el nativo de Qwen3-30B-A3B). `--serve` solo se combina con `-t` y `--ctx`; cualquier otra opción (`-p`, `--chat`,
+`--raw`, `--bench`, `--dump`…) es un error de uso.
 
 ### 3.3 Protocolo
 Entrada: líneas ASCII terminadas en `\n`. Los comandos con carga útil indican su longitud en bytes y
