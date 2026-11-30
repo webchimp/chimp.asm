@@ -191,6 +191,12 @@ function snapshotFonts(sans, mono) {
   };
 }
 
+// Drops one inline property and, if nothing else is left, the empty style="" attribute too.
+const unstyle = (el, prop) => {
+  el.style.removeProperty(prop);
+  if (el.getAttribute("style") === "") { el.removeAttribute("style"); }
+};
+
 /* ---------- main ---------- */
 
 export async function start() {
@@ -223,7 +229,7 @@ export async function start() {
     cleanups.forEach((fn) => { try { fn(); } catch (e) { /* ignore */ } });
     try { vfx.destroy(); } catch (e) { /* ignore */ }
     fonts.detach();
-    stats.forEach((el) => { el.style.removeProperty("opacity"); });
+    stats.forEach((el) => { unstyle(el, "opacity"); });
   };
   const on = (target, type, fn, opts) => {
     target.addEventListener(type, fn, opts);
@@ -274,7 +280,7 @@ export async function start() {
       st.revealing--;
       vfx.remove(rv.el);
       fonts.detach(rv.el);
-      rv.el.style.removeProperty("opacity");
+      unstyle(rv.el, "opacity");
     };
     const afterRender = (now) => {
       reveals.forEach((rv) => { if (!rv.done && rv.start >= 0 && now - rv.start >= DUR) { finish(rv); } });
@@ -338,7 +344,7 @@ export async function start() {
     // CRT would make it glow); there the terminal still scrolls sideways, just without a bar.
     if (!finePointer.matches) {
       termBody.style.setProperty("scrollbar-width", "none");
-      cleanups.push(() => termBody.style.removeProperty("scrollbar-width"));
+      cleanups.push(() => unstyle(termBody, "scrollbar-width"));
     }
     // The typing caret blinks; frozen in a snapshot that lags the typing it would leave a glowing
     // ghost where it was, so the snapshot never shows it (the live caret still blinks).

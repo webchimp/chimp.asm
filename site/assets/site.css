@@ -455,3 +455,11 @@ h2:hover .anchor, h3:hover .anchor, .anchor:focus { opacity: 1; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
+@media print {
+  /* site.js writes the whole session out on beforeprint; never print a hidden line or the caret */
+  .term-body .ln.is-hidden { visibility: visible; }
+  .caret { display: none; }
+  /* a grid hero does not split across pages in Chrome: stack it so page 1 is not left blank */
+  .hero { display: block; padding-block: 2.5rem; }
+  .hero-term { margin-top: 2rem; }
+}

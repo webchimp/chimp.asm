@@ -34,3 +34,14 @@
      nodes appended at the end of the clone are harmless.
   3. The snapshot uses `window.devicePixelRatio` uncapped (there is no option for it), and an
      image that fails to decode never settles the `add`/`update` promise (no `onerror`).
+  4. To cancel margin collapsing, the snapshot (`bi()` in the minified build) walks down the
+     clone's `firstElementChild` chain setting `margin-top: 0` and its `lastElementChild` chain
+     setting `margin-bottom: 0`, stopping at the first element with padding, a border, an
+     `overflow`, or a `flex`/`grid`/`flow-root`/`inline-block` display. Since the snapshot
+     `<style>` is appended last, it is now the clone's `lastElementChild` and gets the
+     `margin-bottom: 0` instead of the real last child. That is harmless for the elements
+     effected today: `#hero-title` and the `.stat-value` numbers have no element children, `.term`
+     has a border and `overflow: hidden` (the walk stops on it), and in the header logo
+     (`.brand`, `inline-flex`, which the walk does not stop on) its only element child,
+     `.brand-mark`, has no bottom margin to reset. An element whose last child relies on that
+     reset would need the `<style>` moved elsewhere in the clone.

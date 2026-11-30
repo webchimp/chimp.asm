@@ -195,14 +195,29 @@
     caret.className = "caret";
     caret.setAttribute("aria-hidden", "true");
     let i = 0;
+    let finished = false;
+    // Printing (or saving as PDF) mid-animation would show a half-typed session: write it all out
+    // and stop the timers. The print CSS also hides the caret.
+    const finish = function () {
+      if (finished) { return; }
+      finished = true;
+      jobs.forEach(function (job) { reveal(job, job.total); job.ln.classList.remove("is-hidden"); });
+      caret.remove();
+    };
+    window.addEventListener("beforeprint", finish);
+    if (window.matchMedia) {
+      const printMq = window.matchMedia("print");
+      if (printMq.addEventListener) { printMq.addEventListener("change", function (e) { if (e.matches) { finish(); } }); }
+    }
     const next = function () {
-      if (i >= jobs.length) { return; }
+      if (finished || i >= jobs.length) { return; }
       const job = jobs[i++];
       job.ln.classList.remove("is-hidden");
       if (!job.typed) { setTimeout(next, 260); return; }
       job.typed.appendChild(caret);
       let k = 0;
       const step = function () {
+        if (finished) { return; }
         if (k < job.total) {
           reveal(job, ++k);
           setTimeout(step, 28 + Math.random() * 40);
