@@ -1,7 +1,7 @@
 // La aplicación: arranque o (encabezado, transcripción, estado, permiso/entrada, pie) y las teclas globales.
 import type { ScrollBoxRenderable } from "@opentui/core"
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
-import { useEffect, useMemo, useRef } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import type { PermissionAnswer } from "../permissions"
 import { Footer } from "./components/Footer"
 import { Header } from "./components/Header"
@@ -9,7 +9,7 @@ import { InputBar, type InputActions } from "./components/InputBar"
 import { ARM_MS, PermissionDialog, type PermissionDialogApi } from "./components/PermissionDialog"
 import { Splash } from "./components/Splash"
 import { StatusRow } from "./components/StatusRow"
-import { Transcript, useTranscriptWindow, WINDOW_ITEMS } from "./components/Transcript"
+import { Transcript, WINDOW_ITEMS } from "./components/Transcript"
 import { Ticker, TickDriver, UiContext, type InputShared } from "./context"
 import { useUiState, type UiStore } from "./state"
 import { syntaxStyleFor, THEMES } from "./theme"
@@ -38,18 +38,17 @@ export function App({
 }) {
   const s = useUiState(store)
   const renderer = useRenderer()
-  // la única suscripción al tamaño de la terminal: los componentes lo leen de UiCtx
-  const { width, height } = useTerminalDimensions()
+  const { width } = useTerminalDimensions()
   const theme = THEMES[s.theme]
   const syntax = useMemo(() => syntaxStyleFor(renderer, theme), [renderer, theme])
   const ticker = useMemo(() => new Ticker(), [])
   const input = useMemo<InputShared>(() => ({ listOpen: false }), [])
-  const ctx = useMemo(() => ({ theme, syntax, animate, ticker, input, width, height }), [theme, syntax, animate, ticker, input, width, height])
+  const ctx = useMemo(() => ({ theme, syntax, animate, ticker, input }), [theme, syntax, animate, ticker, input])
   const scrollRef = useRef<ScrollBoxRenderable>(null)
   const dialogRef = useRef<PermissionDialogApi>(null)
   const exitTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const exiting = useRef(false)
-  const win = useTranscriptWindow(s.items, scrollRef, windowItems)
+  const [limit, setLimit] = useState(windowItems)
 
   useEffect(
     () => () => {
@@ -86,8 +85,10 @@ export function App({
       // un Esc con la lista "/" o "@" abierta solo la cierra (InputBar); nunca interrumpe
       if (!k.defaultPrevented && !input.listOpen && st.status !== "idle") actions.interrupt()
     } else if (k.name === "pageup") {
-      // ya arriba del todo y con items fuera de la ventana: se dibujan otros tantos (la vista no se mueve)
-      if (!win.loadEarlier()) scrollRef.current?.scrollBy(-0.8, "viewport")
+      const sb = scrollRef.current
+      // ya arriba del todo y con items fuera de la ventana: se dibujan otros tantos
+      if (sb && sb.scrollTop <= 0 && st.items.length > limit) setLimit((l) => l + windowItems)
+      else sb?.scrollBy(-0.8, "viewport")
     } else if (k.name === "pagedown") scrollRef.current?.scrollBy(0.8, "viewport")
     else if (k.ctrl && k.name === "o") store.dispatch({ type: "toggle-expanded" })
   })
@@ -101,7 +102,7 @@ export function App({
         ) : (
           <>
             <Header s={s} />
-            <Transcript s={s} scrollRef={scrollRef} start={win.start} />
+            <Transcript s={s} scrollRef={scrollRef} limit={limit} />
             <box flexShrink={0} flexDirection="column" paddingLeft={1} paddingRight={1}>
               <StatusRow status={s.status} busySince={s.busySince} queued={s.queued.length} cacheValid={s.cacheValid} width={width} />
               {s.permission ? (

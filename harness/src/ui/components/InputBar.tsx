@@ -2,7 +2,7 @@
 // Los manejadores de useKeyboard corren antes que la textarea enfocada y preventDefault() le quita la tecla:
 // así ↑/↓/Tab/Enter/Esc sirven a la lista y al historial sin llegar al editor.
 import type { TextareaRenderable } from "@opentui/core"
-import { useKeyboard } from "@opentui/react"
+import { useKeyboard, useTerminalDimensions } from "@opentui/react"
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { matchCommands, parseCommand } from "../../app/commands"
 import { mentionQuery, replaceMention } from "../../app/mentions"
@@ -60,7 +60,8 @@ export const InputBar = memo(function InputBar({
   /** Texto devuelto por el agente (pregunta sin contestar): vuelve a la entrada, antes de lo que se esté escribiendo. */
   restore?: { seq: number; text: string } | null
 }) {
-  const { theme: t, input: shared, width } = useUi()
+  const { theme: t, input: shared } = useUi()
+  const { width } = useTerminalDimensions()
   const ref = useRef<TextareaRenderable>(null)
   const [text, setText] = useState("")
   /** Filas visuales según el propio editor (partición por palabras); se suma a la estimación por celdas. */
