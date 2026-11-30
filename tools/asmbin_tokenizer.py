@@ -284,3 +284,35 @@ def encode_qwen(tok_json_path: str, text) -> list:
     if isinstance(text, bytes):
         text = utf8_decode_llama(text)
     return [t for chunk in qwen_pretokenize(text) for t in encode_like_asm(tok_json_path, chunk)]
+
+
+def special_tokens(tok_json_path: str) -> dict:
+    """{bytes: id} of the special tokens that --serve parses in text (moe/special.asm): the
+    added tokens of tokenizer.json. In Qwen3 they are ids 151643-151668, the CONTROL and
+    USER_DEFINED tokens of the GGUF."""
+    with open(tok_json_path, "r", encoding="utf-8") as f:
+        tj = json.load(f)
+    return {at["content"].encode("utf-8"): at["id"] for at in tj.get("added_tokens", [])}
+
+
+def encode_special(tok_json_path: str, text) -> list:
+    """What tok_encode_special (moe/special.asm, FEED / TOKENIZE of --serve) returns, like
+    llama.cpp's tokenize with parse_special: every special token in the text becomes its id
+    (leftmost first, the longest one at a position), and each piece between them goes through
+    encode_qwen on its own. `text` may be bytes (invalid UTF-8 included)."""
+    data = text if isinstance(text, bytes) else text.encode("utf-8", "surrogatepass")
+    spec = special_tokens(tok_json_path)
+    out, i, start = [], 0, 0
+    while i < len(data):
+        best = max((s for s in spec if data.startswith(s, i)), key=len, default=None)
+        if best is None:
+            i += 1
+            continue
+        if start < i:
+            out += encode_qwen(tok_json_path, data[start:i])
+        out.append(spec[best])
+        i += len(best)
+        start = i
+    if start < len(data):
+        out += encode_qwen(tok_json_path, data[start:])
+    return out

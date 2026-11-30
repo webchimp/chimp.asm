@@ -117,3 +117,42 @@ def test_real_tokenizer_json_matches_gguf():
     from asmbin_tokenizer import load_tokenizer_json
     from export_gguf import verify_tokenizer
     verify_tokenizer(load_tokenizer_json(real_path("TOKJSON")), GGUFReader(real_path("GGUF")))
+
+
+# Texts with special tokens, as the agent writes them (FEED of --serve parses them)
+SPECIAL_TEXTS = [
+    "<|im_start|>system\nEres útil.<|im_end|>\n<|im_start|>user\nHola<|im_end|>\n<|im_start|>assistant\n",
+    "<think>\nPienso.\n</think>\n\nRespuesta",
+    '<tool_call>\n{"name": "read_file", "arguments": {"path": "a.txt"}}\n</tool_call>',
+    "<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n",
+    "texto<|endoftext|>más", "<|im_start<|im_end|>|>", "<think><think></think>", " <think> con espacios </think> ",
+    "<|fim_prefix|>def f():<|fim_suffix|>\n<|fim_middle|>", "<|vision_start|><|image_pad|><|vision_end|>",
+    "<|IM_START|> <im_start> <|im_start |> <|im_end|", "a<|im_end|>\n\n<|im_start|>",
+]
+
+
+@pytest.mark.parametrize("text", SPECIAL_TEXTS)
+def test_real_encode_special_matches_llama(text):
+    """encode_special (the oracle of FEED / TOKENIZE in --serve) = llama-tokenize with special tokens
+    parsed (no --no-parse-special): the 26 added tokens of tokenizer.json are exactly the ones
+    llama.cpp splits out."""
+    from asmbin_tokenizer import encode_special
+    TOKJSON = real_path("TOKJSON")
+    GGUF = real_path("GGUF")
+    LLAMA_BIN = real_path("LLAMA_BIN")
+    assert encode_special(TOKJSON, text) == llama_cpp.tokenize(LLAMA_BIN, GGUF, text, special=True)
+
+
+def test_real_special_tokens_are_the_gguf_control_and_user_defined():
+    """The ids special.asm takes ([min(eos_1, eos_2), vocab) with bytes) are the CONTROL (3) and
+    USER_DEFINED (4) tokens of the GGUF, and every other token of those types is outside the
+    vocabulary bytes (none)."""
+    from gguf import GGUFReader
+    from asmbin_tokenizer import special_tokens, token_byte_table
+    field = GGUFReader(real_path("GGUF")).fields["tokenizer.ggml.token_type"]
+    types = [int(field.parts[i][0]) for i in field.data]
+    gguf_special = [i for i, t in enumerate(types) if t in (3, 4)]
+    table = token_byte_table(real_path("TOKJSON"), len(types))
+    derived = [i for i in range(151643, len(types)) if table[i]]
+    assert gguf_special == derived == list(range(151643, 151669))
+    assert sorted(special_tokens(real_path("TOKJSON")).values()) == derived

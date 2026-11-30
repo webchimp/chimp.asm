@@ -108,3 +108,22 @@ def test_unicode_table_is_current():
     p = subprocess.run([sys.executable, os.path.join(REPO, "tools", "gen_unicode_ranges.py"), "--check"],
                        capture_output=True, text=True, timeout=120)
     assert p.returncode == 0, p.stderr
+
+
+def test_encode_special_on_the_synthetic_vocabulary(tmp_path):
+    """encode_special (oracle of FEED / TOKENIZE of --serve): the added tokens of tokenizer.json
+    (synthetic: 260-264) become their ids, leftmost and longest first; every piece between them
+    is encode_qwen on its own."""
+    import synth
+    from asmbin_tokenizer import encode_qwen, encode_special, special_tokens
+    tok = str(tmp_path / "tokenizer.json")
+    synth._tokenizer(tok, False)
+    assert special_tokens(tok) == {b"<|endoftext|>": 260, b"<|im_start|>": 261, b"<|im_end|>": 262,
+                                   b"<think>": 263, b"</think>": 264}
+    assert encode_special(tok, "<|im_start|>hello<think>") == [261, 259, 263]
+    assert encode_special(tok, b"he\xffllo</think>") == encode_qwen(tok, b"he\xffllo") + [264]
+    assert encode_special(tok, "<|im_start") == encode_qwen(tok, "<|im_start")
+    assert encode_special(tok, "a<|im_end|><|im_end|>b") == [97, 262, 262, 98]
+    assert encode_special(tok, "<<|im_end|>>") == [60, 262, 62]
+    assert encode_special(tok, "hello hell") == encode_qwen(tok, "hello hell") == [259, 32, 258]
+    assert encode_special(tok, "") == []
