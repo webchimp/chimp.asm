@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Atención GQA · chimp.asm</title>
-<meta name="description" content="Atención con 32 cabezas de consulta y 4 de clave/valor: QK-Norm, RoPE NeoX y el layout de la caché KV en f32 de chimp.asm.">
+<meta name="description" content="Atención con 32 cabezas de consulta y 4 de clave/valor: QK-Norm, RoPE NeoX y el layout de la caché KV en f16 de chimp.asm.">
 <link rel="canonical" href="https://webchimp.github.io/chimp.asm/es/docs/architecture/attention.html">
 <link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/architecture/attention.html">
 <link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/architecture/attention.html">
@@ -12,7 +12,7 @@
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="chimp.asm">
 <meta property="og:title" content="Atención GQA · chimp.asm">
-<meta property="og:description" content="Atención con 32 cabezas de consulta y 4 de clave/valor: QK-Norm, RoPE NeoX y el layout de la caché KV en f32 de chimp.asm.">
+<meta property="og:description" content="Atención con 32 cabezas de consulta y 4 de clave/valor: QK-Norm, RoPE NeoX y el layout de la caché KV en f16 de chimp.asm.">
 <meta property="og:url" content="https://webchimp.github.io/chimp.asm/es/docs/architecture/attention.html">
 <meta property="og:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta property="og:locale" content="es_MX">
@@ -105,7 +105,7 @@
         <div class="diagram-scroll">
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 642" role="img" aria-labelledby="gqa-title gqa-desc">
   <title id="gqa-title">Atención con consultas agrupadas: 32 cabezas, 4 de K/V</title>
-  <desc id="gqa-desc">Arriba, las 32 cabezas de consulta q0 a q31 en cuatro grupos de 8, dos grupos por fila, cada grupo de un color. Cada grupo de 8 consultas comparte una cabeza de clave y valor: q0 a q7 usan kv0, q8 a q15 usan kv1, q16 a q23 usan kv2 y q24 a q31 usan kv3, porque kv_h = h / 8. q tiene 32 × 128 = 4,096 valores; k y v, 4 × 128 = 512 cada uno. Abajo, la caché K de una capa en f32 con layout [kv_head][pos][head_dim]: cuatro tramos, dibujados de dos en dos, uno por kv_head, cada uno con las posiciones 0 a ctx−1; cada posición son 128 f32 contiguos (512 B) y de un kv_head al siguiente hay ctx · 128 · 4 B. La caché V tiene el mismo layout. El puntaje de la cabeza h con la posición t es q_h · k_t por 1/√128, con softmax sobre t = 0 … pos.</desc>
+  <desc id="gqa-desc">Arriba, las 32 cabezas de consulta q0 a q31 en cuatro grupos de 8, dos grupos por fila, cada grupo de un color. Cada grupo de 8 consultas comparte una cabeza de clave y valor: q0 a q7 usan kv0, q8 a q15 usan kv1, q16 a q23 usan kv2 y q24 a q31 usan kv3, porque kv_h = h / 8. q tiene 32 × 128 = 4,096 valores; k y v, 4 × 128 = 512 cada uno. Abajo, la caché K de una capa en f16 con layout [kv_head][pos][head_dim]: cuatro tramos, dibujados de dos en dos, uno por kv_head, cada uno con las posiciones 0 a ctx−1; cada posición son 128 f16 contiguos (256 B) y de un kv_head al siguiente hay ctx · 128 · 2 B. La caché V tiene el mismo layout. El puntaje de la cabeza h con la posición t es q_h · k_t por 1/√128, con softmax sobre t = 0 … pos.</desc>
   <style>
     .dg-box { fill: #0a0a0a; stroke: #6b6b6b; stroke-width: 1; }
     .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
@@ -175,7 +175,7 @@
   <text class="dg-n" x="462" y="285" text-anchor="middle">k 128 · v 128</text>
   <text class="dg-m" x="20" y="322">cabeza h → kv_h = h / 8 (gqa_ratio = 32 / 4)</text>
   <text class="dg-m" x="20" y="342">q: 32 × 128 = 4,096 valores · k y v: 4 × 128 = 512 cada uno</text>
-  <text class="dg-m" x="20" y="378">caché K de la capa l, f32 [kv_head][pos][head_dim]</text>
+  <text class="dg-m" x="20" y="378">caché K de la capa l, f16 [kv_head][pos][head_dim]</text>
   <text class="dg-m" x="20" y="396">(la caché V tiene el mismo layout)</text>
   <rect class="dg-acc-box" x="20" y="408" width="290" height="44" rx="8"/>
   <rect class="dg-ok-box" x="330" y="408" width="290" height="44" rx="8"/>
@@ -195,7 +195,7 @@
   <text class="dg-m dg-ok" x="475" y="470" text-anchor="middle">kv_head 1 · pos</text>
   <text class="dg-m dg-amb" x="165" y="546" text-anchor="middle">kv_head 2 · pos</text>
   <text class="dg-m dg-pur" x="475" y="546" text-anchor="middle">kv_head 3 · pos</text>
-  <text class="dg-m" x="20" y="578">cada posición: head_dim = 128 f32 contiguos = 512 B</text>
+  <text class="dg-m" x="20" y="578">cada posición: head_dim = 128 f16 contiguos = 256 B</text>
   <text class="dg-m" x="20" y="598">de un kv_head al siguiente: CTX3_KV_HEAD_STRIDE = ctx · 128 · 4 B</text>
   <text class="dg-m dg-amb" x="20" y="626">puntaje(h, t) = (q_h · k_t) · 1/√128, softmax sobre t = 0 … pos</text>
 </svg>
@@ -206,7 +206,7 @@
       <h2 id="qk-norm">QK-Norm<a class="anchor" href="#qk-norm" aria-label="Enlace a esta sección">#</a></h2>
       <p>Qwen3 normaliza cada cabeza de <code>q</code> y de <code>k</code> antes de RoPE: un RMSNorm sobre sus 128 valores con los pesos <code>attn_q_norm</code> o <code>attn_k_norm</code> (F32, 128 valores, los mismos para todas las cabezas de la capa) y ε = 1e-6, el mismo de los demás RMSNorm. <code>qk_norm_rope</code> lo hace en su lugar, sobre los buffers de <code>q</code> y <code>k</code>:</p>
       <figure class="code-block">
-        <figcaption>moe/attn.asm · qk_norm_rope (líneas 172-176)</figcaption>
+        <figcaption>moe/attn.asm · qk_norm_rope (líneas 263-267)</figcaption>
         <pre data-copy><code><span class="c">; void qk_norm_rope(const float *q_norm_w, const float *k_norm_w)</span>
 <span class="c">; rdi = attn_q_norm weights f32[head_dim], rsi = attn_k_norm weights f32[head_dim]</span>
 <span class="c">; In place on CTX_BUF_Q (n_heads heads) and CTX_BUF_K (n_kv_heads heads): RMSNorm of</span>
@@ -224,28 +224,28 @@
       </figure>
 
       <h2 id="kv-layout">Layout de la caché KV<a class="anchor" href="#kv-layout" aria-label="Enlace a esta sección">#</a></h2>
-      <p>La caché es f32, con layout <code>[capa][kv_head][pos][head_dim]</code>, en dos buffers del mismo tamaño: uno para K y otro para V. <code>kv_store</code> copia los <code>k</code> y <code>v</code> del token actual a su posición, cabeza por cabeza:</p>
+      <p>La caché es f16, con layout <code>[capa][kv_head][pos][head_dim]</code>, en dos buffers del mismo tamaño: uno para K y otro para V. <code>kv_store</code> convierte los <code>k</code> y <code>v</code> del token actual (calculados en f32) a f16 con <code>vcvtps2ph</code> de F16C, redondeando al par más cercano, y los escribe en su posición, cabeza por cabeza:</p>
       <figure class="code-block">
-        <figcaption>moe/attn.asm · kv_store (líneas 238-242)</figcaption>
+        <figcaption>moe/attn.asm · kv_store (líneas 329-333)</figcaption>
         <pre data-copy><code><span class="c">; void kv_store(uint64 layer, uint64 pos)</span>
-<span class="c">; Copies CTX_BUF_K / CTX_BUF_V (n_kv_heads x head_dim) to</span>
-<span class="c">; cache + layer * CTX3_KV_LAYER_STRIDE + kv_head * CTX3_KV_HEAD_STRIDE + pos * head_dim * 4.</span>
-<span class="c">; Requires head_dim to be a multiple of 8 (copies in 32-byte ymm steps); model3_init</span>
-<span class="c">; already enforces head_dim % 32 == 0.</span></code></pre>
+<span class="c">; Converts CTX_BUF_K / CTX_BUF_V (n_kv_heads x head_dim f32) to f16 (round to nearest</span>
+<span class="c">; even) at cache + layer * CTX3_KV_LAYER_STRIDE + kv_head * CTX3_KV_HEAD_STRIDE</span>
+<span class="c">; + pos * head_dim * 2. Requires head_dim to be a multiple of 8 (8 values per</span>
+<span class="c">; vcvtps2ph); model3_init already enforces head_dim % 32 == 0.</span></code></pre>
       </figure>
-      <p>Con <code>pos</code> como penúltimo índice, todas las posiciones de una cabeza quedan seguidas, a 512 bytes una de otra: la atención lee los <code>k</code> (y luego los <code>v</code>) de su cabeza en orden, sin saltos. Cada token ocupa 196,608 bytes de caché; el cálculo y los pasos <code>CTX3_KV_HEAD_STRIDE</code> y <code>CTX3_KV_LAYER_STRIDE</code> están en <a href="forward.html#kv-cache">El forward</a>.</p>
+      <p>Con <code>pos</code> como penúltimo índice, todas las posiciones de una cabeza quedan seguidas, a 256 bytes una de otra: la atención lee los <code>k</code> (y luego los <code>v</code>) de su cabeza en orden, sin saltos. Cada token ocupa 98,304 bytes de caché (96&nbsp;KiB); el cálculo y los pasos <code>CTX3_KV_HEAD_STRIDE</code> y <code>CTX3_KV_LAYER_STRIDE</code> están en <a href="forward.html#kv-cache">El forward</a>. La referencia NumPy redondea <code>k</code> y <code>v</code> a f16 en los mismos puntos, así que el <a href="../validation/levels.html#level-2">nivel 2</a> sigue siendo estricto.</p>
 
       <h2 id="attention-math">El cálculo<a class="anchor" href="#attention-math" aria-label="Enlace a esta sección">#</a></h2>
-      <p><code>gqa_attn_range</code> viene sin cambios de <code>shared/transformer.asm</code> de llm.asm (encabezado de <code>attn.asm</code>). Calcula las cabezas <code>[h0, h1)</code>; para cada cabeza <code>h</code>:</p>
+      <p><code>gqa_attn_range</code> viene de <code>shared/transformer.asm</code> de llm.asm (encabezado de <code>attn.asm</code>), con el único cambio de leer la caché en f16. Calcula las cabezas <code>[h0, h1)</code>; para cada cabeza <code>h</code>:</p>
       <ol>
         <li>Toma su cabeza de K/V, <code>kv_h = h / gqa_ratio</code>.</li>
-        <li>Para cada posición <code>t</code> de 0 a <code>pos</code>, el puntaje es <code>(q_h · k_t) · 1/√128</code>, con <code>dot_f32_avx2</code>. Los puntajes van a un buffer privado de la cabeza, así que dos hilos nunca escriben en el mismo lugar.</li>
+        <li>Para cada posición <code>t</code> de 0 a <code>pos</code>, el puntaje es <code>(q_h · k_t) · 1/√128</code>, con <code>dot_f32_f16</code>. Los puntajes van a un buffer privado de la cabeza, así que dos hilos nunca escriben en el mismo lugar.</li>
         <li>Aplica softmax a los <code>pos + 1</code> puntajes.</li>
-        <li>Pone en cero su tramo de <code>att</code> y le suma cada <code>v_t</code> multiplicado por su probabilidad, con <code>saxpy_f32_avx2</code>, de <code>t</code> = 0 a <code>pos</code>.</li>
+        <li>Pone en cero su tramo de <code>att</code> y le suma cada <code>v_t</code> multiplicado por su probabilidad, con <code>saxpy_f16</code>, de <code>t</code> = 0 a <code>pos</code>.</li>
       </ol>
       <p>No hace falta máscara causal: solo se leen las posiciones 0 a <code>pos</code>. La escala <code>1/√head_dim</code> y <code>gqa_ratio</code> se calculan una vez en <code>model3_alloc</code> y viajan juntas en <code>CTX3_ATT_PACK</code> (la proporción en los 32 bits altos y la escala f32 en los bajos).</p>
       <figure class="code-block">
-        <figcaption>moe/attn.asm · gqa_attn_range (líneas 72-78 y 86-111)</figcaption>
+        <figcaption>moe/attn.asm · gqa_attn_range (líneas 162-168 y 176-201)</figcaption>
         <pre data-copy><code>    <span class="c">; kv_h = h / gqa_ratio; r13 = layer_kv_base + kv_h * kv_head_stride</span>
     <span class="k">mov</span>     <span class="r">eax</span>, <span class="r">r12d</span>
     <span class="k">xor</span>     <span class="r">edx</span>, <span class="r">edx</span>
@@ -272,16 +272,16 @@
     <span class="k">mov</span>     <span class="r">rdi</span>, <span class="r">r14</span>
     <span class="k">mov</span>     <span class="r">rsi</span>, <span class="r">r15</span>
     <span class="k">mov</span>     <span class="r">rdx</span>, [<span class="r">rbx</span> + CTX_HEAD_DIM]
-    <span class="k">call</span>    <span class="f">dot_f32_avx2</span>
+    <span class="k">call</span>    <span class="f">dot_f32_f16</span>
     <span class="k">pop</span>     <span class="r">r11</span>
     <span class="k">pop</span>     <span class="r">rcx</span>
     <span class="k">vmulss</span>  <span class="r">xmm0</span>, <span class="r">xmm0</span>, [<span class="r">rsp</span> + <span class="n">16</span>]
     <span class="k">vmovss</span>  [<span class="r">r11</span> + <span class="r">rcx</span>*<span class="n">4</span>], <span class="r">xmm0</span>
-    <span class="k">add</span>     <span class="r">r15</span>, <span class="r">rbp</span>                    <span class="c">; contiguous +512B!</span>
+    <span class="k">add</span>     <span class="r">r15</span>, [<span class="r">rsp</span> + <span class="n">40</span>]             <span class="c">; contiguous +256B</span>
     <span class="k">inc</span>     <span class="r">rcx</span>
     <span class="k">jmp</span>     <span class="f">.sc_lp</span></code></pre>
       </figure>
-      <p>El cálculo es en f32 de principio a fin: la caché no se cuantiza y la atención no usa los kernels K-quant.</p>
+      <p>Solo la caché es f16: <code>q</code>, los puntajes, el softmax y <code>att</code> son f32. <code>dot_f32_f16</code> y <code>saxpy_f16</code> regresan cada <code>k</code> y <code>v</code> a f32 con <code>vcvtph2ps</code> al leerlos, con las mismas cuatro sumas parciales y el mismo orden que los kernels f32, así que cada cabeza sigue saliendo idéntica con cualquier número de hilos. La atención no usa los kernels K-quant.</p>
 
       <h2 id="parallelism">Atención en paralelo<a class="anchor" href="#parallelism" aria-label="Enlace a esta sección">#</a></h2>
       <p>La atención es el segundo trabajo de cada capa. <code>job_add_attn</code> agrega un solo segmento con las 32 cabezas como "filas", y el pool reparte ese rango igual que las filas de una matriz: con 8 hilos, cada uno calcula 4 cabezas completas.</p>

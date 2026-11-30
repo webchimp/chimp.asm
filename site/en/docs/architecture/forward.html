@@ -376,18 +376,18 @@
             <tr><td><code>CTX3_BUF_HQ</code></td><td><code>h</code> of each chosen expert, as Q8_K</td><td><code>n_used · expert_ff / 256 · 292 B</code></td></tr>
             <tr><td><code>CTX3_BUF_Y</code></td><td><code>yᵢ</code> of each chosen expert</td><td><code>n_used · dim · 4 B</code></td></tr>
             <tr><td><code>CTX3_BUF_JOB</code></td><td>One job descriptor</td><td><code>JOB_SIZE</code></td></tr>
-            <tr><td><code>CTX_BUF_K_CACHE</code>, <code>CTX_BUF_V_CACHE</code></td><td>The KV cache</td><td><code>n_layers · n_kv_heads · ctx · head_dim · 4 B</code> each</td></tr>
+            <tr><td><code>CTX_BUF_K_CACHE</code>, <code>CTX_BUF_V_CACHE</code></td><td>The KV cache (f16)</td><td><code>n_layers · n_kv_heads · ctx · head_dim · 2 B</code> each</td></tr>
           </tbody>
         </table>
       </div>
       <p>Only the cache and the attention scores grow with <code>ctx</code>; every other buffer depends on the model alone. If there is not enough memory for the arena of the requested context, the engine exits with code 5 and suggests a smaller <code>--ctx</code> (<a href="../guide/troubleshooting.html#memory">memory problems</a>).</p>
 
       <h2 id="kv-cache">The KV cache<a class="anchor" href="#kv-cache" aria-label="Link to this section">#</a></h2>
-      <p>The cache holds <code>k</code> and <code>v</code> for every layer and every position already processed, as f32, with layout <code>[layer][kv_head][pos][head_dim]</code>. K and V are two separate buffers with the same layout. <code>model3_alloc</code> computes the head and layer strides before reserving them:</p>
+      <p>The cache holds <code>k</code> and <code>v</code> for every layer and every position already processed, as f16, with layout <code>[layer][kv_head][pos][head_dim]</code>. K and V are two separate buffers with the same layout. <code>model3_alloc</code> computes the head and layer strides before reserving them:</p>
       <figure class="code-block">
         <figcaption>moe/model.asm · model3_alloc (lines 516-524)</figcaption>
         <pre data-copy><code>    <span class="k">mov</span>     <span class="r">rax</span>, [<span class="r">rbx</span> + CTX_HEAD_DIM]
-    <span class="k">shl</span>     <span class="r">rax</span>, <span class="n">2</span>
+    <span class="k">add</span>     <span class="r">rax</span>, <span class="r">rax</span>                    <span class="c">; f16 cache: 2 bytes per value</span>
     <span class="k">imul</span>    <span class="r">rax</span>, [<span class="r">rbx</span> + CTX_MAX_SEQ]
     <span class="k">mov</span>     [<span class="r">rbx</span> + CTX3_KV_HEAD_STRIDE], <span class="r">rax</span>
     <span class="k">imul</span>    <span class="r">rax</span>, [<span class="r">rbx</span> + CTX_N_KV_HEADS]
@@ -396,8 +396,8 @@
     <span class="k">ALLOC</span>   CTX_BUF_K_CACHE, <span class="r">rax</span>
     <span class="k">ALLOC</span>   CTX_BUF_V_CACHE, <span class="r">rax</span></code></pre>
       </figure>
-      <p><code>CTX3_KV_HEAD_STRIDE</code> (<code>ctx · head_dim · 4 B</code>) separates one <code>kv_head</code> from the next and <code>CTX3_KV_LAYER_STRIDE</code> (<code>n_kv_heads</code> times that) separates one layer from the next. Within a <code>kv_head</code>, positions are contiguous, 512 bytes each, so attention walks a head's <code>k</code> vectors in order (<a href="attention.html#kv-layout">cache layout</a>).</p>
-      <p>Each token takes 48 · 2 · 512 · 4 B = 196,608 bytes (48 layers; K and V; 4 heads of 128 values; f32): 1.5&nbsp;GiB with the default context of 8,192 tokens. <code>--ctx</code> changes that size (<a href="../guide/cli.html#options">options</a>).</p>
+      <p><code>CTX3_KV_HEAD_STRIDE</code> (<code>ctx · head_dim · 2 B</code>) separates one <code>kv_head</code> from the next and <code>CTX3_KV_LAYER_STRIDE</code> (<code>n_kv_heads</code> times that) separates one layer from the next. Within a <code>kv_head</code>, positions are contiguous, 256 bytes each, so attention walks a head's <code>k</code> vectors in order (<a href="attention.html#kv-layout">cache layout</a>).</p>
+      <p>Each token takes 48 · 2 · 512 · 2 B = 98,304 bytes (48 layers; K and V; 4 heads of 128 values; f16): 768&nbsp;MiB with the default context of 8,192 tokens and 3&nbsp;GiB with the 32,768 of <code>--serve</code>. <code>--ctx</code> changes that size (<a href="../guide/cli.html#options">options</a>).</p>
 
       <h2 id="memory-traffic">Memory read per token<a class="anchor" href="#memory-traffic" aria-label="Link to this section">#</a></h2>
       <p>Each token reads about 1.9&nbsp;GB of weights: ≈33&nbsp;MB per layer, because only the 8 chosen experts out of 128 are read, plus the 255&nbsp;MB of <code>output</code> when the logits are requested (engine spec, §5).</p>

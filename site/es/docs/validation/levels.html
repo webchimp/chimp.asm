@@ -188,7 +188,7 @@ LOGIT_MARGIN = <span class="n">1e-3</span>     <span class="c"># top1-top2 logit
         <table>
           <thead><tr><th scope="col">Modo</th><th scope="col">Criterio</th><th scope="col">Medido</th></tr></thead>
           <tbody>
-            <tr><td><em>forced</em></td><td>Coseno &gt; 0.9999; los mismos 8 expertos en cada capa</td><td>Coseno mínimo 0.99999969; los mismos 8 expertos en cada una de las 48 capas, con índices hasta el 127</td></tr>
+            <tr><td><em>forced</em></td><td>Coseno &gt; 0.9999; los mismos 8 expertos en cada capa</td><td>Coseno mínimo 0.99999932 con la caché KV en f16 (0.99999969 con la de f32); los mismos 8 expertos en cada una de las 48 capas, con índices hasta el 127</td></tr>
             <tr><td><em>free</em></td><td>Coseno de logits &gt; 0.9 y el mismo primer token</td><td>Coseno de logits de 0.98 con un motor correcto</td></tr>
           </tbody>
         </table>
@@ -250,6 +250,7 @@ LOGIT_MARGIN = <span class="n">1e-3</span>     <span class="c"># top1-top2 logit
         </table>
       </div>
       <div class="callout"><p><strong>0 fallas.</strong> 4 de los 5 prompts dan los mismos tokens; el de Python diverge en el primer token por un empate numérico: en asm-moe los dos candidatos quedan a 0.0074 logits uno del otro. La corrida con <code>--bench</code> de la misma sesión dio el mismo resultado.</p><p>Es un límite del nivel 3: como <code>judge</code> se detiene en el empate, ninguno de los tokens que se generaron después para el prompt de Python se comparó con llama.cpp.</p></div>
+      <p>Con la caché KV en f16 (30 de noviembre, <code>docs/benchmarks/llama-cpp-baseline.md</code>) la corrida da el mismo veredicto, 0 fallas: los mismos 4 prompts son idénticos (márgenes mínimos 1.0758, 0.1390, 0.8731 y 0.8380) y el de Python empata en el mismo token, ahora con márgenes 0.2072 y 0.7784, suma 0.9856 &lt; 1.0.</p>
       <p>¿Es el empate culpa de alguna configuración de llama.cpp? Se probó sobre ese prompt al escribir el plan. Con llama-server en <code>-ctk f32 -ctv f32 -fa off</code> (caché KV en f32 y sin flash attention), su margen baja de 0.78 a 0.31 y sigue eligiendo 39814. Con además <code>--no-repack -ub 1</code> (prefill token a token, como asm-moe) elige 8420, igual que asm-moe, y diverge después, en el token 3, con márgenes de 0.12 y 0.28. Los logits de dos motores correctos difieren ~0.1–0.4 porque el redondeo a Q8_K se amplifica en 48 capas, el mismo efecto que el modo free del nivel 2; de ahí la regla de empate con <code>--tie 1.0</code>. La velocidad que se midió en la misma sesión está en <a href="benchmarks.html#m5">Benchmarks</a>.</p>
 
       <h2 id="determinism">Determinismo<a class="anchor" href="#determinism" aria-label="Enlace a esta sección">#</a></h2>
@@ -275,10 +276,10 @@ LOGIT_MARGIN = <span class="n">1e-3</span>     <span class="c"># top1-top2 logit
         <pre data-copy><code><span class="p">$ </span><span class="k">source</span> tools/env.sh
 <span class="p">$ </span><span class="k">make</span>
 <span class="p">$ </span><span class="v">MOE_SKIP_HEAVY</span>=<span class="n">1</span> <span class="k">python</span> -m pytest -q tests/tools   <span class="c"># rápida: modelos sintéticos + chequeos ligeros del real</span>
-<span class="p">$ </span><span class="k">python</span> -m pytest -q tests/tools                    <span class="c"># además las 3 pesadas del modelo real (~5 min)</span>
+<span class="p">$ </span><span class="k">python</span> -m pytest -q tests/tools                    <span class="c"># además las 4 pesadas del modelo real (~6 min)</span>
 <span class="p">$ </span><span class="k">python</span> tools/compare.py --model <span class="v">$ASMBIN</span> --gguf <span class="v">$GGUF</span> -t <span class="n">8</span> --bench   <span class="c"># nivel 3 y benchmark</span></code></pre>
       </figure>
-      <p><code>MOE_SKIP_REAL=1</code> omite todo lo que usa el modelo real y <code>MOE_SKIP_HEAVY=1</code> solo las 3 pruebas pesadas (<code>test_real_level2</code>, <code>test_real_generates_paris</code> y <code>test_real_threads_bit_identical</code>, que pre-cargan los ~18.6&nbsp;GB del modelo). Si falta una variable de ruta como <code>$ASMBIN</code>, la prueba falla a propósito en vez de pasar en verde sin haber corrido; el detalle está en <a href="../guide/install.html#tests">Instalación</a>. El nivel 3 no es parte de pytest: <code>tools/compare.py</code> se corre a mano y necesita llama.cpp.</p>
+      <p><code>MOE_SKIP_REAL=1</code> omite todo lo que usa el modelo real y <code>MOE_SKIP_HEAVY=1</code> solo las 4 pruebas pesadas (<code>test_real_level2</code>, <code>test_real_generates_paris</code>, <code>test_real_threads_bit_identical</code> y <code>test_real_serve_tokens_and_generation</code>, que pre-cargan los ~18.6&nbsp;GB del modelo). Si falta una variable de ruta como <code>$ASMBIN</code>, la prueba falla a propósito en vez de pasar en verde sin haber corrido; el detalle está en <a href="../guide/install.html#tests">Instalación</a>. El nivel 3 no es parte de pytest: <code>tools/compare.py</code> se corre a mano y necesita llama.cpp.</p>
       <p>Qué revisa cada archivo de <code>tests/tools/</code>:</p>
       <div class="table-wrap">
         <table>
@@ -297,6 +298,8 @@ LOGIT_MARGIN = <span class="n">1e-3</span>     <span class="c"># top1-top2 logit
             <tr><td><code>test_real_model.py</code></td><td>Chequeos ligeros del modelo real: <code>--info</code>, <code>--tokenize</code> contra <code>llama-tokenize</code> y el oráculo de Python, y el tokenizador y la plantilla de chat contra el GGUF</td></tr>
             <tr><td><code>test_real_forward.py</code></td><td>Nivel 2 en el modelo real (pesada)</td></tr>
             <tr><td><code>test_real_threads.py</code></td><td>Determinismo en el modelo real con <code>-t 1</code>, <code>8</code> y <code>12</code> (pesada)</td></tr>
+            <tr><td><code>test_serve.py</code></td><td><code>--serve</code> en el modelo sintético: la gramática exacta de los eventos, <code>FEED</code> y <code>GEN</code> contra <code>-p</code>, <code>TRUNC</code> + <code>FEED</code> que reproduce los mismos tokens, tokens especiales, errores que no detienen al motor y <code>SIGINT</code></td></tr>
+            <tr><td><code>test_real_serve.py</code></td><td><code>--serve</code> en el modelo real: tokens especiales contra <code>llama-tokenize</code> y la plantilla de chat + <code>GEN</code> greedy contra <code>-p</code> (pesada)</td></tr>
             <tr><td><code>test_site.py</code></td><td>Este sitio: árbol bilingüe, enlaces, metadatos, HTML, diagramas, peso y codificación</td></tr>
           </tbody>
         </table>

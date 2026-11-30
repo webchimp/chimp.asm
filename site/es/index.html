@@ -3,16 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Un LLM de 30B en 34 KB de ensamblador · chimp.asm</title>
-<meta name="description" content="Motor de inferencia de Qwen3-30B-A3B (MoE) escrito en NASM x86-64 puro: un binario de 34 KB, sin libc ni dependencias, validado contra NumPy y llama.cpp.">
+<title>Un LLM de 30B en 38 KB de ensamblador · chimp.asm</title>
+<meta name="description" content="Motor de inferencia de Qwen3-30B-A3B (MoE) escrito en NASM x86-64 puro: un binario de 38 KB, sin libc ni dependencias, validado contra NumPy y llama.cpp.">
 <link rel="canonical" href="https://webchimp.github.io/chimp.asm/es/index.html">
 <link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/index.html">
 <link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/index.html">
 <link rel="alternate" hreflang="x-default" href="https://webchimp.github.io/chimp.asm/en/index.html">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="chimp.asm">
-<meta property="og:title" content="Un LLM de 30B en 34 KB de ensamblador · chimp.asm">
-<meta property="og:description" content="Motor de inferencia de Qwen3-30B-A3B (MoE) escrito en NASM x86-64 puro: un binario de 34 KB, sin libc ni dependencias, validado contra NumPy y llama.cpp.">
+<meta property="og:title" content="Un LLM de 30B en 38 KB de ensamblador · chimp.asm">
+<meta property="og:description" content="Motor de inferencia de Qwen3-30B-A3B (MoE) escrito en NASM x86-64 puro: un binario de 38 KB, sin libc ni dependencias, validado contra NumPy y llama.cpp.">
 <meta property="og:url" content="https://webchimp.github.io/chimp.asm/es/index.html">
 <meta property="og:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta property="og:locale" content="es_MX">
@@ -47,7 +47,7 @@
   <section class="container hero" aria-labelledby="hero-title">
     <div class="hero-copy">
       <p class="eyebrow">Qwen3-30B-A3B · NASM x86-64 · MIT</p>
-      <h1 id="hero-title">Un LLM de 30B en 34&nbsp;KB de ensamblador.</h1>
+      <h1 id="hero-title">Un LLM de 30B en 38&nbsp;KB de ensamblador.</h1>
       <p class="lead">Qwen3-30B-A3B, un modelo de mezcla de expertos, en NASM x86-64 puro: sin libc ni dependencias, en todos los núcleos del CPU. En la medición M4, más rápido que llama.cpp en la misma máquina: 13.09 contra 12.52 tok/s con 8 hilos.</p>
       <div class="cmd"><pre data-copy><code><span class="p">$ </span>git clone https://github.com/webchimp/chimp.asm.git</code></pre></div>
       <div class="hero-actions">
@@ -83,10 +83,10 @@
       <h2 id="stats">Cifras clave</h2>
       <p class="section-lead">Todo lo que corre al inferir es ensamblador; las herramientas fuera de línea (conversor, referencia NumPy, comparación con llama.cpp y pruebas) son Python.</p>
       <ul class="stats">
-        <li><span class="stat-value">34&nbsp;KB</span><span class="stat-label">binario ELF estático <code>build/asm-moe</code> (33,960 bytes)</span></li>
+        <li><span class="stat-value">38&nbsp;KB</span><span class="stat-label">binario ELF estático <code>build/asm-moe</code> (38,488 bytes)</span></li>
         <li><span class="stat-value">13.09</span><span class="stat-label">tok/s contra 12.52 de llama.cpp (M4, 8 hilos, tg64)</span></li>
         <li><span class="stat-value">0</span><span class="stat-label">dependencias en tiempo de ejecución: sin libc ni libm</span></li>
-        <li><span class="stat-value">48</span><span class="stat-label">capas validadas contra una referencia NumPy (coseno mínimo 0.99999969)</span></li>
+        <li><span class="stat-value">48</span><span class="stat-label">capas validadas contra una referencia NumPy (coseno mínimo 0.99999932)</span></li>
         <li><span class="stat-value">0</span><span class="stat-label">fallas en el nivel 3 contra llama.cpp con el mismo GGUF</span></li>
       </ul>
     </div>
@@ -111,7 +111,7 @@
         </table>
       </div>
       <div class="callout">
-        <p>Con 4 y 6 hilos la diferencia queda dentro del ruido. En la sesión de M5 (<code>compare.py --bench</code>, 8 hilos, 5 corridas) la máquina estaba más cargada y llama.cpp quedó adelante en la media, 11.98 ± 1.32 tok/s contra 11.14 ± 0.16 de asm-moe; en la mediana (11.48 contra 11.18) es casi un empate. Ninguna de las dos tablas permite decir que un motor sea más rápido que el otro en general, y las configuraciones no son iguales: llama.cpp usa caché KV en f16, flash attention y repack de pesos; asm-moe, caché KV en f32 y sin prefill por lotes.</p>
+        <p>Con 4 y 6 hilos la diferencia queda dentro del ruido. En la sesión de M5 (<code>compare.py --bench</code>, 8 hilos, 5 corridas) la máquina estaba más cargada y llama.cpp quedó adelante en la media, 11.98 ± 1.32 tok/s contra 11.14 ± 0.16 de asm-moe; en la mediana (11.48 contra 11.18) es casi un empate. Ninguna de las dos tablas permite decir que un motor sea más rápido que el otro en general, y las configuraciones no son iguales: llama.cpp usa caché KV en f16, flash attention y repack de pesos; asm-moe, caché KV en f32 en esas corridas (f16 desde el 30 de noviembre) y sin prefill por lotes.</p>
       </div>
       <p><a class="btn" href="docs/validation/benchmarks.html">Ver todos los benchmarks</a></p>
     </div>

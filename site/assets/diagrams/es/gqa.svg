@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 642" role="img" aria-labelledby="gqa-title gqa-desc">
   <title id="gqa-title">Atención con consultas agrupadas: 32 cabezas, 4 de K/V</title>
-  <desc id="gqa-desc">Arriba, las 32 cabezas de consulta q0 a q31 en cuatro grupos de 8, dos grupos por fila, cada grupo de un color. Cada grupo de 8 consultas comparte una cabeza de clave y valor: q0 a q7 usan kv0, q8 a q15 usan kv1, q16 a q23 usan kv2 y q24 a q31 usan kv3, porque kv_h = h / 8. q tiene 32 × 128 = 4,096 valores; k y v, 4 × 128 = 512 cada uno. Abajo, la caché K de una capa en f32 con layout [kv_head][pos][head_dim]: cuatro tramos, dibujados de dos en dos, uno por kv_head, cada uno con las posiciones 0 a ctx−1; cada posición son 128 f32 contiguos (512 B) y de un kv_head al siguiente hay ctx · 128 · 4 B. La caché V tiene el mismo layout. El puntaje de la cabeza h con la posición t es q_h · k_t por 1/√128, con softmax sobre t = 0 … pos.</desc>
+  <desc id="gqa-desc">Arriba, las 32 cabezas de consulta q0 a q31 en cuatro grupos de 8, dos grupos por fila, cada grupo de un color. Cada grupo de 8 consultas comparte una cabeza de clave y valor: q0 a q7 usan kv0, q8 a q15 usan kv1, q16 a q23 usan kv2 y q24 a q31 usan kv3, porque kv_h = h / 8. q tiene 32 × 128 = 4,096 valores; k y v, 4 × 128 = 512 cada uno. Abajo, la caché K de una capa en f16 con layout [kv_head][pos][head_dim]: cuatro tramos, dibujados de dos en dos, uno por kv_head, cada uno con las posiciones 0 a ctx−1; cada posición son 128 f16 contiguos (256 B) y de un kv_head al siguiente hay ctx · 128 · 2 B. La caché V tiene el mismo layout. El puntaje de la cabeza h con la posición t es q_h · k_t por 1/√128, con softmax sobre t = 0 … pos.</desc>
   <style>
     .dg-box { fill: #0a0a0a; stroke: #6b6b6b; stroke-width: 1; }
     .dg-acc-box { fill: #0a0a0a; stroke: #7aa2f7; stroke-width: 1.5; }
@@ -70,7 +70,7 @@
   <text class="dg-n" x="462" y="285" text-anchor="middle">k 128 · v 128</text>
   <text class="dg-m" x="20" y="322">cabeza h → kv_h = h / 8 (gqa_ratio = 32 / 4)</text>
   <text class="dg-m" x="20" y="342">q: 32 × 128 = 4,096 valores · k y v: 4 × 128 = 512 cada uno</text>
-  <text class="dg-m" x="20" y="378">caché K de la capa l, f32 [kv_head][pos][head_dim]</text>
+  <text class="dg-m" x="20" y="378">caché K de la capa l, f16 [kv_head][pos][head_dim]</text>
   <text class="dg-m" x="20" y="396">(la caché V tiene el mismo layout)</text>
   <rect class="dg-acc-box" x="20" y="408" width="290" height="44" rx="8"/>
   <rect class="dg-ok-box" x="330" y="408" width="290" height="44" rx="8"/>
@@ -90,7 +90,7 @@
   <text class="dg-m dg-ok" x="475" y="470" text-anchor="middle">kv_head 1 · pos</text>
   <text class="dg-m dg-amb" x="165" y="546" text-anchor="middle">kv_head 2 · pos</text>
   <text class="dg-m dg-pur" x="475" y="546" text-anchor="middle">kv_head 3 · pos</text>
-  <text class="dg-m" x="20" y="578">cada posición: head_dim = 128 f32 contiguos = 512 B</text>
+  <text class="dg-m" x="20" y="578">cada posición: head_dim = 128 f16 contiguos = 256 B</text>
   <text class="dg-m" x="20" y="598">de un kv_head al siguiente: CTX3_KV_HEAD_STRIDE = ctx · 128 · 4 B</text>
   <text class="dg-m dg-amb" x="20" y="626">puntaje(h, t) = (q_h · k_t) · 1/√128, softmax sobre t = 0 … pos</text>
 </svg>

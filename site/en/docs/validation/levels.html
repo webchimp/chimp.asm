@@ -188,7 +188,7 @@ LOGIT_MARGIN = <span class="n">1e-3</span>     <span class="c"># top1-top2 logit
         <table>
           <thead><tr><th scope="col">Mode</th><th scope="col">Criterion</th><th scope="col">Measured</th></tr></thead>
           <tbody>
-            <tr><td><em>forced</em></td><td>Cosine &gt; 0.9999; the same 8 experts in every layer</td><td>Minimum cosine 0.99999969; the same 8 experts in each of the 48 layers, with indices up to 127</td></tr>
+            <tr><td><em>forced</em></td><td>Cosine &gt; 0.9999; the same 8 experts in every layer</td><td>Minimum cosine 0.99999932 with the f16 KV cache (0.99999969 with the f32 one); the same 8 experts in each of the 48 layers, with indices up to 127</td></tr>
             <tr><td><em>free</em></td><td>Logits cosine &gt; 0.9 and the same first token</td><td>Logits cosine 0.98 with a correct engine</td></tr>
           </tbody>
         </table>
@@ -251,6 +251,7 @@ LOGIT_MARGIN = <span class="n">1e-3</span>     <span class="c"># top1-top2 logit
         </table>
       </div>
       <div class="callout"><p><strong>0 failures.</strong> 4 of the 5 prompts produce the same tokens; the Python one diverges at the first token because of a numerical tie: in asm-moe the two candidates are 0.0074 logits apart. The <code>--bench</code> run in the same session gave the same result.</p><p>This is a limit of level 3: since <code>judge</code> stops at the tie, none of the tokens generated for the Python prompt after it was checked against llama.cpp.</p></div>
+      <p>With the f16 KV cache (November 30, <code>docs/benchmarks/llama-cpp-baseline.md</code>) the run gives the same verdict, 0 failures: the same 4 prompts are identical (smallest margins 1.0758, 0.1390, 0.8731 and 0.8380) and the Python one ties at the same token, now with margins 0.2072 and 0.7784, sum 0.9856 &lt; 1.0.</p>
       <p>Is the tie caused by some llama.cpp setting? That prompt was tested while writing the plan. With llama-server on <code>-ctk f32 -ctv f32 -fa off</code> (f32 KV cache, no flash attention), its margin drops from 0.78 to 0.31 and it still picks 39814. Adding <code>--no-repack -ub 1</code> (token-by-token prefill, like asm-moe) makes it pick 8420, same as asm-moe, and diverge later, at token 3, with margins of 0.12 and 0.28. The logits of two correct engines differ by ~0.1–0.4 because Q8_K rounding is amplified over 48 layers, the same effect as level 2's free mode; hence the tie rule with <code>--tie 1.0</code>. The speed measured in the same session is in <a href="benchmarks.html#m5">Benchmarks</a>.</p>
 
       <h2 id="determinism">Determinism<a class="anchor" href="#determinism" aria-label="Link to this section">#</a></h2>
@@ -276,10 +277,10 @@ LOGIT_MARGIN = <span class="n">1e-3</span>     <span class="c"># top1-top2 logit
         <pre data-copy><code><span class="p">$ </span><span class="k">source</span> tools/env.sh
 <span class="p">$ </span><span class="k">make</span>
 <span class="p">$ </span><span class="v">MOE_SKIP_HEAVY</span>=<span class="n">1</span> <span class="k">python</span> -m pytest -q tests/tools   <span class="c"># fast: synthetic models + light checks of the real one</span>
-<span class="p">$ </span><span class="k">python</span> -m pytest -q tests/tools                    <span class="c"># plus the 3 heavy real-model tests (~5 min)</span>
+<span class="p">$ </span><span class="k">python</span> -m pytest -q tests/tools                    <span class="c"># plus the 4 heavy real-model tests (~6 min)</span>
 <span class="p">$ </span><span class="k">python</span> tools/compare.py --model <span class="v">$ASMBIN</span> --gguf <span class="v">$GGUF</span> -t <span class="n">8</span> --bench   <span class="c"># level 3 and benchmark</span></code></pre>
       </figure>
-      <p><code>MOE_SKIP_REAL=1</code> skips everything that uses the real model and <code>MOE_SKIP_HEAVY=1</code> only the 3 heavy tests (<code>test_real_level2</code>, <code>test_real_generates_paris</code> and <code>test_real_threads_bit_identical</code>, which preload the model's ~18.6&nbsp;GB). If a path variable such as <code>$ASMBIN</code> is missing, the test fails on purpose instead of passing green without having run; the details are in <a href="../guide/install.html#tests">Installation</a>. Level 3 is not part of pytest: <code>tools/compare.py</code> is run by hand and needs llama.cpp.</p>
+      <p><code>MOE_SKIP_REAL=1</code> skips everything that uses the real model and <code>MOE_SKIP_HEAVY=1</code> only the 4 heavy tests (<code>test_real_level2</code>, <code>test_real_generates_paris</code>, <code>test_real_threads_bit_identical</code> and <code>test_real_serve_tokens_and_generation</code>, which preload the model's ~18.6&nbsp;GB). If a path variable such as <code>$ASMBIN</code> is missing, the test fails on purpose instead of passing green without having run; the details are in <a href="../guide/install.html#tests">Installation</a>. Level 3 is not part of pytest: <code>tools/compare.py</code> is run by hand and needs llama.cpp.</p>
       <p>What each file in <code>tests/tools/</code> checks:</p>
       <div class="table-wrap">
         <table>
@@ -298,6 +299,8 @@ LOGIT_MARGIN = <span class="n">1e-3</span>     <span class="c"># top1-top2 logit
             <tr><td><code>test_real_model.py</code></td><td>Light checks of the real model: <code>--info</code>, <code>--tokenize</code> against <code>llama-tokenize</code> and the Python oracle, and the tokenizer and chat template against the GGUF</td></tr>
             <tr><td><code>test_real_forward.py</code></td><td>Level 2 on the real model (heavy)</td></tr>
             <tr><td><code>test_real_threads.py</code></td><td>Determinism on the real model with <code>-t 1</code>, <code>8</code> and <code>12</code> (heavy)</td></tr>
+            <tr><td><code>test_serve.py</code></td><td><code>--serve</code> on the synthetic model: the exact event grammar, <code>FEED</code> and <code>GEN</code> against <code>-p</code>, <code>TRUNC</code> + <code>FEED</code> reproducing the same tokens, special tokens, errors that do not stop the engine and <code>SIGINT</code></td></tr>
+            <tr><td><code>test_real_serve.py</code></td><td><code>--serve</code> on the real model: special tokens against <code>llama-tokenize</code> and the chat template + greedy <code>GEN</code> against <code>-p</code> (heavy)</td></tr>
             <tr><td><code>test_site.py</code></td><td>This site: bilingual tree, links, metadata, HTML, diagrams, weight and encoding</td></tr>
           </tbody>
         </table>

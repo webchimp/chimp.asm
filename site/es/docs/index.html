@@ -96,12 +96,12 @@
     </nav>
     <article class="prose">
       <h1>Documentación</h1>
-      <p class="lead">chimp.asm corre Qwen3-30B-A3B con un binario de ensamblador de 34&nbsp;KB. Esta página resume qué hace, cómo llegar a la primera respuesta y dónde está cada tema de la documentación.</p>
+      <p class="lead">chimp.asm corre Qwen3-30B-A3B con un binario de ensamblador de 38&nbsp;KB. Esta página resume qué hace, cómo llegar a la primera respuesta y dónde está cada tema de la documentación.</p>
 
       <h2 id="what-it-is">Qué es chimp.asm<a class="anchor" href="#what-it-is" aria-label="Enlace a esta sección">#</a></h2>
-      <p>Un motor de inferencia de <strong>Qwen3-30B-A3B</strong> (mezcla de expertos, cuantizado <strong>Q4_K_M</strong>) escrito 100&nbsp;% en ensamblador NASM x86-64: sin libc, sin libm y sin dependencias en tiempo de ejecución. Es un binario ELF estático, <code>build/asm-moe</code>, de 33,960 bytes (~34&nbsp;KB), que mapea el modelo, corre las 48 capas con sus 128 expertos (8 activos por token) en todos los núcleos y conversa por la terminal.</p>
+      <p>Un motor de inferencia de <strong>Qwen3-30B-A3B</strong> (mezcla de expertos, cuantizado <strong>Q4_K_M</strong>) escrito 100&nbsp;% en ensamblador NASM x86-64: sin libc, sin libm y sin dependencias en tiempo de ejecución. Es un binario ELF estático, <code>build/asm-moe</code>, de 38,488 bytes (~38&nbsp;KB), que mapea el modelo, corre las 48 capas con sus 128 expertos (8 activos por token) en todos los núcleos y conversa por la terminal.</p>
       <ul>
-        <li>Respuesta única (<code>-p</code>) y <a href="guide/chat.html">chat de varios turnos</a> (<code>--chat</code>) sobre una caché KV persistente.</li>
+        <li>Respuesta única (<code>-p</code>) y <a href="guide/chat.html">chat de varios turnos</a> (<code>--chat</code>) sobre una caché KV persistente, más un <a href="guide/cli.html#serve">modo para programas</a> (<code>--serve</code>), como el agente <code>chimp</code>.</li>
         <li>Modo de pensamiento de Qwen3 (<code>&lt;think&gt;…&lt;/think&gt;</code>), activado por omisión; se apaga con <code>--no-think</code> o, en el chat, con <code>/no_think</code>.</li>
         <li><a href="guide/sampling.html">Muestreo</a> con temperatura y top-p (por omisión, los valores que recomienda Qwen3 para cada modo) o greedy con <code>--temp 0</code>. La misma semilla da la misma salida byte a byte con cualquier número de hilos.</li>
         <li><a href="format/tokenizer.html">Tokenización</a> que coincide con la de llama.cpp en los textos probados (pre-tokenizador <code>qwen2</code> + BPE, UTF-8 inválido → U+FFFD) y la plantilla de chat de Qwen3 del GGUF.</li>
@@ -161,7 +161,7 @@
         <li>Solo corre Qwen3-30B-A3B y solo los tipos Q4_K, Q6_K y F32 de su Q4_K_M; ni otros modelos ni otras cuantizaciones (<a href="format/converter.html">el conversor</a> los rechaza).</li>
         <li>Solo Linux x86-64 (o WSL2) con AVX2 + FMA + F16C + POPCNT; sin GPU ni Windows nativo (<a href="guide/troubleshooting.html#cpu">CPU sin AVX2</a>, <a href="guide/install.html#wsl">WSL2</a>).</li>
         <li>Sin mensaje de sistema (<code>--system</code>) ni top-k; en el chat, un mensaje por línea (<a href="guide/chat.html#pipes">entrada redirigida</a>, <a href="guide/sampling.html#top-p">top-p</a>).</li>
-        <li>La caché KV es f32 (<a href="architecture/attention.html">atención GQA</a>).</li>
+        <li>En <code>-p</code> y <code>--chat</code>, Ctrl-C termina el programa completo; solo <code>--serve</code> atiende SIGINT (<a href="guide/cli.html#serve">modo para programas</a>).</li>
         <li>Sin huge pages: el modelo (18.6&nbsp;GB) tiene que caber en la RAM / page cache; si no cabe, cada token vuelve a leer pesos del disco (<a href="guide/troubleshooting.html#memory">memoria</a>).</li>
         <li>Contexto máximo de 1,048,576 tokens y hasta 64 hilos (<a href="guide/cli.html#validation-rules">reglas de validación</a>).</li>
         <li>Ctrl-C termina el programa completo: no hay manejador de SIGINT y en el chat se pierde la conversación (<a href="guide/troubleshooting.html#ctrl-c">Ctrl-C</a>).</li>

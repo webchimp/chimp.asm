@@ -96,12 +96,12 @@
     </nav>
     <article class="prose">
       <h1>Documentation</h1>
-      <p class="lead">chimp.asm runs Qwen3-30B-A3B from a 34&nbsp;KB assembly binary. This page covers what it does, how to get to a first answer and where each topic lives in the documentation.</p>
+      <p class="lead">chimp.asm runs Qwen3-30B-A3B from a 38&nbsp;KB assembly binary. This page covers what it does, how to get to a first answer and where each topic lives in the documentation.</p>
 
       <h2 id="what-it-is">What chimp.asm is<a class="anchor" href="#what-it-is" aria-label="Link to this section">#</a></h2>
-      <p>An inference engine for <strong>Qwen3-30B-A3B</strong> (a mixture-of-experts model, quantized to <strong>Q4_K_M</strong>) written entirely in x86-64 NASM assembly: no libc, no libm and no runtime dependencies. It is a static ELF binary, <code>build/asm-moe</code>, of 33,960 bytes (~34&nbsp;KB) that maps the model, runs its 48 layers and 128 experts (8 active per token) on every core and chats in the terminal.</p>
+      <p>An inference engine for <strong>Qwen3-30B-A3B</strong> (a mixture-of-experts model, quantized to <strong>Q4_K_M</strong>) written entirely in x86-64 NASM assembly: no libc, no libm and no runtime dependencies. It is a static ELF binary, <code>build/asm-moe</code>, of 38,488 bytes (~38&nbsp;KB) that maps the model, runs its 48 layers and 128 experts (8 active per token) on every core and chats in the terminal.</p>
       <ul>
-        <li>Single answers (<code>-p</code>) and <a href="guide/chat.html">multi-turn chat</a> (<code>--chat</code>) on a persistent KV cache.</li>
+        <li>Single answers (<code>-p</code>) and <a href="guide/chat.html">multi-turn chat</a> (<code>--chat</code>) on a persistent KV cache, plus a <a href="guide/cli.html#serve">machine mode</a> (<code>--serve</code>) for programs such as the <code>chimp</code> agent.</li>
         <li>Qwen3's thinking mode (<code>&lt;think&gt;…&lt;/think&gt;</code>), on by default; <code>--no-think</code> turns it off, and so does <code>/no_think</code> in the chat.</li>
         <li><a href="guide/sampling.html">Sampling</a> with temperature and top-p (by default, the values Qwen3 recommends for each mode) or greedy with <code>--temp 0</code>. The same seed gives byte-identical output with any number of threads.</li>
         <li><a href="format/tokenizer.html">Tokenization</a> that matches llama.cpp on the texts tested (the <code>qwen2</code> pre-tokenizer + BPE, invalid UTF-8 → U+FFFD) and the Qwen3 chat template from the GGUF.</li>
@@ -161,7 +161,7 @@
         <li>It only runs Qwen3-30B-A3B, and only the Q4_K, Q6_K and F32 types of its Q4_K_M; no other models and no other quantizations (<a href="format/converter.html">the converter</a> rejects them).</li>
         <li>Linux x86-64 (or WSL2) with AVX2 + FMA + F16C + POPCNT only; no GPU and no native Windows (<a href="guide/troubleshooting.html#cpu">CPU without AVX2</a>, <a href="guide/install.html#wsl">WSL2</a>).</li>
         <li>No system message (<code>--system</code>) and no top-k; in the chat, one message per line (<a href="guide/chat.html#pipes">piped input</a>, <a href="guide/sampling.html#top-p">top-p</a>).</li>
-        <li>The KV cache is f32 (<a href="architecture/attention.html">GQA attention</a>).</li>
+        <li>In <code>-p</code> and <code>--chat</code>, Ctrl-C ends the whole program; only <code>--serve</code> handles SIGINT (<a href="guide/cli.html#serve">machine mode</a>).</li>
         <li>No huge pages: the model (18.6&nbsp;GB) has to fit in RAM / the page cache; if it does not, every token reads weights from disk again (<a href="guide/troubleshooting.html#memory">memory</a>).</li>
         <li>A context of at most 1,048,576 tokens and up to 64 threads (<a href="guide/cli.html#validation-rules">validation rules</a>).</li>
         <li>Ctrl-C ends the whole program: there is no SIGINT handler, and in the chat the conversation is lost (<a href="guide/troubleshooting.html#ctrl-c">Ctrl-C</a>).</li>

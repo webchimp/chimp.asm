@@ -3,16 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>A 30B LLM in 34 KB of assembly · chimp.asm</title>
-<meta name="description" content="Qwen3-30B-A3B (MoE) inference engine written in pure x86-64 NASM: a 34 KB binary with no libc and no dependencies, validated against NumPy and llama.cpp.">
+<title>A 30B LLM in 38 KB of assembly · chimp.asm</title>
+<meta name="description" content="Qwen3-30B-A3B (MoE) inference engine written in pure x86-64 NASM: a 38 KB binary with no libc and no dependencies, validated against NumPy and llama.cpp.">
 <link rel="canonical" href="https://webchimp.github.io/chimp.asm/en/index.html">
 <link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/index.html">
 <link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/index.html">
 <link rel="alternate" hreflang="x-default" href="https://webchimp.github.io/chimp.asm/en/index.html">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="chimp.asm">
-<meta property="og:title" content="A 30B LLM in 34 KB of assembly · chimp.asm">
-<meta property="og:description" content="Qwen3-30B-A3B (MoE) inference engine written in pure x86-64 NASM: a 34 KB binary with no libc and no dependencies, validated against NumPy and llama.cpp.">
+<meta property="og:title" content="A 30B LLM in 38 KB of assembly · chimp.asm">
+<meta property="og:description" content="Qwen3-30B-A3B (MoE) inference engine written in pure x86-64 NASM: a 38 KB binary with no libc and no dependencies, validated against NumPy and llama.cpp.">
 <meta property="og:url" content="https://webchimp.github.io/chimp.asm/en/index.html">
 <meta property="og:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta property="og:locale" content="en_US">
@@ -47,7 +47,7 @@
   <section class="container hero" aria-labelledby="hero-title">
     <div class="hero-copy">
       <p class="eyebrow">Qwen3-30B-A3B · NASM x86-64 · MIT</p>
-      <h1 id="hero-title">A 30B LLM in 34&nbsp;KB of assembly.</h1>
+      <h1 id="hero-title">A 30B LLM in 38&nbsp;KB of assembly.</h1>
       <p class="lead">Qwen3-30B-A3B, a mixture-of-experts model, in pure x86-64 NASM: no libc, no dependencies, on every core of the CPU. In the M4 measurement, faster than llama.cpp on the same machine: 13.09 vs 12.52 tok/s with 8 threads.</p>
       <div class="cmd"><pre data-copy><code><span class="p">$ </span>git clone https://github.com/webchimp/chimp.asm.git</code></pre></div>
       <div class="hero-actions">
@@ -84,10 +84,10 @@
       <h2 id="stats">Key numbers</h2>
       <p class="section-lead">Everything that runs at inference time is assembly; the offline tools (converter, NumPy reference, llama.cpp comparison and tests) are Python.</p>
       <ul class="stats">
-        <li><span class="stat-value">34&nbsp;KB</span><span class="stat-label">static ELF binary <code>build/asm-moe</code> (33,960 bytes)</span></li>
+        <li><span class="stat-value">38&nbsp;KB</span><span class="stat-label">static ELF binary <code>build/asm-moe</code> (38,488 bytes)</span></li>
         <li><span class="stat-value">13.09</span><span class="stat-label">tok/s vs 12.52 for llama.cpp (M4, 8 threads, tg64)</span></li>
         <li><span class="stat-value">0</span><span class="stat-label">runtime dependencies: no libc, no libm</span></li>
-        <li><span class="stat-value">48</span><span class="stat-label">layers validated against a NumPy reference (minimum cosine 0.99999969)</span></li>
+        <li><span class="stat-value">48</span><span class="stat-label">layers validated against a NumPy reference (minimum cosine 0.99999932)</span></li>
         <li><span class="stat-value">0</span><span class="stat-label">failures at level 3 against llama.cpp with the same GGUF</span></li>
       </ul>
     </div>
@@ -112,7 +112,7 @@
         </table>
       </div>
       <div class="callout">
-        <p>With 4 and 6 threads the difference is within the noise. In the M5 session (<code>compare.py --bench</code>, 8 threads, 5 runs) the machine was busier and llama.cpp was ahead on the mean, 11.98 ± 1.32 tok/s against 11.14 ± 0.16 for asm-moe; on the median (11.48 vs 11.18) it was nearly a tie. Neither table shows that one engine is faster than the other in general, and the setups differ: llama.cpp uses an f16 KV cache, flash attention and weight repacking; asm-moe an f32 KV cache and no batched prefill.</p>
+        <p>With 4 and 6 threads the difference is within the noise. In the M5 session (<code>compare.py --bench</code>, 8 threads, 5 runs) the machine was busier and llama.cpp was ahead on the mean, 11.98 ± 1.32 tok/s against 11.14 ± 0.16 for asm-moe; on the median (11.48 vs 11.18) it was nearly a tie. Neither table shows that one engine is faster than the other in general, and the setups differ: llama.cpp uses an f16 KV cache, flash attention and weight repacking; asm-moe an f32 KV cache in those runs (f16 since November 30) and no batched prefill.</p>
       </div>
       <p><a class="btn" href="docs/validation/benchmarks.html">See all benchmarks</a></p>
     </div>

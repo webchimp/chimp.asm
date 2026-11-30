@@ -182,7 +182,7 @@ Mem:              39           2           1           0          35          36
         <table>
           <thead><tr><th scope="col">Setting</th><th scope="col">llama.cpp b12818</th><th scope="col">asm-moe</th></tr></thead>
           <tbody>
-            <tr><th scope="row">KV cache</th><td>f16</td><td>f32</td></tr>
+            <tr><th scope="row">KV cache</th><td>f16</td><td>f32 in these measurements; f16 since November 30 (no change in tg64)</td></tr>
             <tr><th scope="row">Flash attention</th><td><code>auto</code></td><td>—</td></tr>
             <tr><th scope="row">Q4_K weights</th><td>Repacked</td><td>The GGUF blocks, unchanged</td></tr>
             <tr><th scope="row">Prefill</th><td>Batched</td><td>One token at a time</td></tr>

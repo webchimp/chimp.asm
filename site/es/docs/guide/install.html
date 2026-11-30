@@ -106,7 +106,7 @@
           <tbody>
             <tr><td>Sistema</td><td>Linux x86-64. Se desarrolla en WSL2 con Ubuntu 24.04.</td></tr>
             <tr><td>CPU</td><td>Con AVX2, FMA, F16C y POPCNT. Si falta alguna, el motor avisa y sale con código 2 (<a href="troubleshooting.html#cpu">CPU sin AVX2</a>).</td></tr>
-            <tr><td>Memoria</td><td>Unos 20&nbsp;GB de RAM libres: 18.6&nbsp;GB del modelo (mapeado con <code>mmap</code>, vive en la page cache) más la caché KV, de 1.5&nbsp;GiB con el contexto de 8,192 tokens. En WSL, <code>memory=40GB</code> en <code>.wslconfig</code> (<a href="#wsl">WSL2</a>).</td></tr>
+            <tr><td>Memoria</td><td>Unos 20&nbsp;GB de RAM libres: 18.6&nbsp;GB del modelo (mapeado con <code>mmap</code>, vive en la page cache) más la caché KV (f16), de 768&nbsp;MiB con el contexto de 8,192 tokens y 3&nbsp;GiB con los 32,768 de <code>--serve</code>. En WSL, <code>memory=40GB</code> en <code>.wslconfig</code> (<a href="#wsl">WSL2</a>).</td></tr>
             <tr><td>Compilación</td><td><code>nasm</code> 2.16 y <code>ld</code> (binutils).</td></tr>
             <tr><td>Python</td><td>3.11 o más nuevo con <code>numpy</code>, <code>gguf==0.19.0</code> y <code>pytest</code> (<code>requirements.txt</code>), para convertir el modelo y correr las pruebas.</td></tr>
             <tr><td>llama.cpp</td><td>Opcional: b12818 precompilado para CPU, solo para el nivel 3 y el benchmark.</td></tr>
@@ -226,7 +226,7 @@
         <figcaption>bash</figcaption>
         <pre data-copy><code><span class="p">$ </span><span class="v">MOE_SKIP_REAL</span>=<span class="n">1</span> <span class="k">python</span> -m pytest -q tests/tools    <span class="c"># solo modelos sintéticos</span>
 <span class="p">$ </span><span class="v">MOE_SKIP_HEAVY</span>=<span class="n">1</span> <span class="k">python</span> -m pytest -q tests/tools   <span class="c"># más los chequeos ligeros del modelo real</span>
-<span class="p">$ </span><span class="k">python</span> -m pytest -q tests/tools                    <span class="c"># todo, con las 3 pesadas (~5 min)</span></code></pre>
+<span class="p">$ </span><span class="k">python</span> -m pytest -q tests/tools                    <span class="c"># todo, con las 4 pesadas (~6 min)</span></code></pre>
       </figure>
       <p>Las pruebas del modelo real leen sus rutas de variables de entorno (<code>$ASMBIN</code>, <code>$GGUF</code>, <code>$LLAMA_BIN</code>…) y se comportan así:</p>
       <div class="table-wrap">
@@ -234,7 +234,7 @@
           <thead><tr><th scope="col">Situación</th><th scope="col">Resultado</th></tr></thead>
           <tbody>
             <tr><td><code>MOE_SKIP_REAL=1</code></td><td>Se omite todo lo que usa el modelo real; sirve sin haberlo descargado.</td></tr>
-            <tr><td><code>MOE_SKIP_HEAVY=1</code></td><td>Se omiten solo las 3 pruebas pesadas (pre-carga de ~18.6&nbsp;GB y minutos de NumPy).</td></tr>
+            <tr><td><code>MOE_SKIP_HEAVY=1</code></td><td>Se omiten solo las 4 pruebas pesadas (pre-carga de ~18.6&nbsp;GB y minutos de NumPy).</td></tr>
             <tr><td>La variable está vacía o no existe</td><td>La prueba <strong>falla</strong>, a propósito, para que no pase en verde sin haber corrido: <code class="msg">falta la variable $X: corre 'source tools/env.sh' antes de pytest</code>.</td></tr>
             <tr><td>La variable apunta a un archivo que no existe</td><td>La prueba se salta.</td></tr>
           </tbody>

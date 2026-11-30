@@ -127,7 +127,7 @@
         <pre><code><span class="o">error: falló mmap (¿falta memoria? revisa .wslconfig): RUTA
 error: no hay memoria para el contexto pedido; prueba con un --ctx menor</span></code></pre>
       </figure>
-      <p><strong>Causa.</strong> El motor necesita unos 20&nbsp;GB libres: los 18.6&nbsp;GB del modelo, que viven en la page cache, más la caché KV, de 196,608 bytes por token (48 · 2 · 512 · 4 B), es decir, 1.5&nbsp;GiB con 8,192 tokens. El primer mensaje sale cuando no se puede mapear o pre-cargar el modelo; el segundo, cuando no se puede reservar la arena de las activaciones y la caché KV para el <code>--ctx</code> pedido.</p>
+      <p><strong>Causa.</strong> El motor necesita unos 20&nbsp;GB libres: los 18.6&nbsp;GB del modelo, que viven en la page cache, más la caché KV, de 98,304 bytes por token (48 · 2 · 512 · 2 B, en f16), es decir, 768&nbsp;MiB con 8,192 tokens y 3&nbsp;GiB con los 32,768 de <code>--serve</code>. El primer mensaje sale cuando no se puede mapear o pre-cargar el modelo; el segundo, cuando no se puede reservar la arena de las activaciones y la caché KV para el <code>--ctx</code> pedido.</p>
       <p><strong>Solución.</strong> Liberar memoria o bajar <code>--ctx</code>. En WSL, subir <code>memory=</code> en <code>.wslconfig</code> (así se midió: <code>memory=40GB</code>) y reiniciar con <code>wsl --shutdown</code> (<a href="install.html#wsl">WSL2</a>).</p>
       <div class="callout warn">
         <p>Si el modelo no cabe en la page cache no hay mensaje de error, pero cada token vuelve a leer pesos del disco y la generación se vuelve muy lenta. Con el modelo en <code>/mnt/c</code> o <code>/mnt/d</code>, <code>mmap</code> sobre esas rutas también es lento.</p>
@@ -148,7 +148,7 @@ aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
         <pre><code><span class="o">error: el prompt no cabe en el contexto; usa un --ctx mayor           </span><span class="c"># código 1</span>
 <span class="o">aviso: se llenó el contexto (N tokens); se detiene la generación      </span><span class="c"># código 0</span></code></pre>
       </figure>
-      <p>Con <code>-p</code>, el primero sale antes de generar nada si el prompt, ya con la plantilla, tiene más tokens que el contexto. El segundo sale cuando la respuesta llega al final del contexto: lo impreso hasta ahí se conserva. En los dos casos, la solución es un <code>--ctx</code> mayor (hasta 1,048,576; cada token cuesta 196,608 bytes de caché). En el chat, los avisos son otros y no cierran el programa: ver <a href="chat.html#full-context">Cuando se llena el contexto</a>.</p>
+      <p>Con <code>-p</code>, el primero sale antes de generar nada si el prompt, ya con la plantilla, tiene más tokens que el contexto. El segundo sale cuando la respuesta llega al final del contexto: lo impreso hasta ahí se conserva. En los dos casos, la solución es un <code>--ctx</code> mayor (hasta 1,048,576; cada token cuesta 98,304 bytes de caché). En el chat, los avisos son otros y no cierran el programa: ver <a href="chat.html#full-context">Cuando se llena el contexto</a>.</p>
 
       <h2 id="ctrl-c">Ctrl-C<a class="anchor" href="#ctrl-c" aria-label="Enlace a esta sección">#</a></h2>
       <p>No hay manejador de SIGINT: Ctrl-C termina el programa completo. En el chat no corta solo la respuesta en curso; se pierde la conversación. Para salir del chat, <code>/exit</code> o Ctrl-D; para que las respuestas no se alarguen, <code>-n N</code>.</p>

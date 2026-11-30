@@ -130,7 +130,7 @@
 error: no hay memoria para el contexto pedido; prueba con un --ctx menor</span></code></pre>
       </figure>
       <p>"mmap failed (out of memory? check .wslconfig): PATH" and "not enough memory for the requested context; try a smaller --ctx".</p>
-      <p><strong>Cause.</strong> The engine needs about 20&nbsp;GB free: the 18.6&nbsp;GB of the model, which live in the page cache, plus the KV cache at 196,608 bytes per token (48 · 2 · 512 · 4 B), that is, 1.5&nbsp;GiB for 8,192 tokens. The first message appears when the model cannot be mapped or pre-faulted; the second, when the arena for the activations and the KV cache cannot be allocated for the requested <code>--ctx</code>.</p>
+      <p><strong>Cause.</strong> The engine needs about 20&nbsp;GB free: the 18.6&nbsp;GB of the model, which live in the page cache, plus the KV cache at 98,304 bytes per token (48 · 2 · 512 · 2 B, f16), that is, 768&nbsp;MiB for 8,192 tokens and 3&nbsp;GiB for the 32,768 of <code>--serve</code>. The first message appears when the model cannot be mapped or pre-faulted; the second, when the arena for the activations and the KV cache cannot be allocated for the requested <code>--ctx</code>.</p>
       <p><strong>Fix.</strong> Free some memory or lower <code>--ctx</code>. On WSL, raise <code>memory=</code> in <code>.wslconfig</code> (the measurements used <code>memory=40GB</code>) and restart with <code>wsl --shutdown</code> (<a href="install.html#wsl">WSL2</a>).</p>
       <div class="callout warn">
         <p>If the model does not fit in the page cache there is no error message, but every token reads weights from disk again and generation becomes very slow. With the model on <code>/mnt/c</code> or <code>/mnt/d</code>, <code>mmap</code> over those paths is slow too.</p>
@@ -153,7 +153,7 @@ aviso: -t N pasa del máximo de 64 hilos; se usan 64 hilos</span></code></pre>
 <span class="o">aviso: se llenó el contexto (N tokens); se detiene la generación      </span><span class="c"># code 0</span></code></pre>
       </figure>
       <p>"The prompt does not fit in the context; use a larger --ctx" and "warning: the context is full (N tokens); stopping generation".</p>
-      <p>With <code>-p</code>, the first one appears before anything is generated, when the prompt, template included, has more tokens than the context. The second appears when the answer reaches the end of the context; what was printed so far stays. Either way, the fix is a larger <code>--ctx</code> (up to 1,048,576; each token costs 196,608 bytes of cache). In the chat the notices are different and do not end the program: see <a href="chat.html#full-context">When the context fills up</a>.</p>
+      <p>With <code>-p</code>, the first one appears before anything is generated, when the prompt, template included, has more tokens than the context. The second appears when the answer reaches the end of the context; what was printed so far stays. Either way, the fix is a larger <code>--ctx</code> (up to 1,048,576; each token costs 98,304 bytes of cache). In the chat the notices are different and do not end the program: see <a href="chat.html#full-context">When the context fills up</a>.</p>
 
       <h2 id="ctrl-c">Ctrl-C<a class="anchor" href="#ctrl-c" aria-label="Link to this section">#</a></h2>
       <p>There is no SIGINT handler: Ctrl-C ends the whole program. In the chat it does not just cut the current answer; the conversation is lost. To leave the chat, use <code>/exit</code> or Ctrl-D; to keep answers short, <code>-n N</code>.</p>
