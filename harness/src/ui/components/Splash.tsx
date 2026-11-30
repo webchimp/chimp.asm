@@ -1,43 +1,37 @@
 // Arranque: logo de chimp.asm en arte de bloques (degradado con los colores del tema), barra de la
-// precarga del modelo (18.6 GB) y datos del motor.
+// precarga del modelo (18.6 GB, rellena con el mismo degradado) y datos del motor.
 import { measureText, type ASCIIFontName } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/react"
 import { useFrame, useUi } from "../context"
 import type { UiState } from "../state"
-import type { Theme } from "../theme"
+import { mix, type Theme } from "../theme"
+
+export { mix }
 
 const BAR = 40
 const LOGO = "chimp.asm"
 
+function gb(bytes: number): string {
+  return (bytes / 1e9).toFixed(1)
+}
+
 /** Barra de progreso: con duración esperada (la de la última precarga) avanza hasta 99 %; sin ella,
- * un bloque que va y viene. */
-export function progressBar(elapsedMs: number, expectedMs: number, frame: number): { bar: string; label: string } {
+ * un bloque que va y viene. Con el tamaño del modelo, la etiqueta estima lo leído: "42% · ~7.8 / 18.6 GB". */
+export function progressBar(elapsedMs: number, expectedMs: number, frame: number, modelBytes = 0): { bar: string; label: string } {
   if (expectedMs > 0) {
     const p = Math.min(0.99, Math.max(0, elapsedMs / expectedMs))
     const filled = Math.round(p * BAR)
-    return { bar: "█".repeat(filled) + "░".repeat(BAR - filled), label: `${Math.round(p * 100)}%` }
+    const size = modelBytes > 0 ? ` · ~${gb(p * modelBytes)} / ${gb(modelBytes)} GB` : ""
+    return { bar: "█".repeat(filled) + "░".repeat(BAR - filled), label: `${Math.round(p * 100)}%${size}` }
   }
   const w = 8
   const span = BAR - w
   const x = Math.abs((((frame % (2 * span)) + 2 * span) % (2 * span)) - span)
-  return { bar: "░".repeat(span - x) + "█".repeat(w) + "░".repeat(x), label: "" }
+  return { bar: "░".repeat(span - x) + "█".repeat(w) + "░".repeat(x), label: modelBytes > 0 ? `${gb(modelBytes)} GB` : "" }
 }
 
-function hex(c: string): [number, number, number] {
-  const n = parseInt(c.slice(1), 16)
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
-}
-
-/** Color entre `a` y `b` (0 ≤ k ≤ 1). */
-export function mix(a: string, b: string, k: number): string {
-  const [r1, g1, b1] = hex(a)
-  const [r2, g2, b2] = hex(b)
-  const f = (x: number, y: number) => Math.round(x + (y - x) * k)
-  return "#" + [f(r1, r2), f(g1, g2), f(b1, b2)].map((v) => v.toString(16).padStart(2, "0")).join("")
-}
-
-/** Degradado acento → resaltado → ámbar a lo largo de las letras. */
-function gradient(t: Theme, n: number): string[] {
+/** Degradado acento → resaltado → ámbar en `n` pasos (las letras del logo y las celdas de la barra). */
+export function gradient(t: Theme, n: number): string[] {
   return Array.from({ length: n }, (_, i) => {
     const k = n > 1 ? i / (n - 1) : 0
     return k < 0.6 ? mix(t.accent, t.hl, k / 0.6) : mix(t.hl, t.warn, (k - 0.6) / 0.4)
@@ -73,12 +67,29 @@ function Logo({ t, width }: { t: Theme; width: number }) {
   )
 }
 
+/** La barra: cada celda llena con su color del degradado (el mismo del logo), las vacías en el color de los bordes. */
+function barSpans(t: Theme, bar: string) {
+  const colors = gradient(t, BAR)
+  const runs: { fg: string; text: string }[] = []
+  ;[...bar].forEach((ch, i) => {
+    const fg = ch === "█" ? colors[i]! : t.border
+    const last = runs.at(-1)
+    if (last && last.fg === fg) last.text += ch
+    else runs.push({ fg, text: ch })
+  })
+  return runs.map((r, i) => (
+    <span key={i} fg={r.fg}>
+      {r.text}
+    </span>
+  ))
+}
+
 export function Splash({ s, now }: { s: UiState; now?: number }) {
   const { theme: t } = useUi()
   const { width } = useTerminalDimensions()
   const frame = useFrame(s.phase === "loading", 15)
   const elapsed = Math.max(0, (now ?? Date.now()) - s.loading.startedAt)
-  const pb = progressBar(elapsed, s.loading.expectedMs, frame)
+  const pb = progressBar(elapsed, s.loading.expectedMs, frame, s.loading.modelBytes)
   const secs = (elapsed / 1000).toFixed(1)
   const exp = s.loading.expectedMs > 0 ? ` / ~${Math.round(s.loading.expectedMs / 1000)} s` : ""
   return (
@@ -112,15 +123,11 @@ export function Splash({ s, now }: { s: UiState; now?: number }) {
       ) : (
         <box flexDirection="column" alignItems="center">
           <text wrapMode="none">
-            {(pb.bar.match(/█+|░+/g) ?? []).map((run, i) => (
-              <span key={i} fg={run[0] === "█" ? t.accent : t.border}>
-                {run}
-              </span>
-            ))}
+            {barSpans(t, pb.bar)}
             <span fg={t.fg}>{pb.label ? ` ${pb.label}` : ""}</span>
           </text>
           <text fg={t.muted}>{`loading ${s.model} into memory · ${secs} s${exp}`}</text>
-          <text fg={t.border}>{s.loading.lines.at(-1) ?? " "}</text>
+          <text fg={t.muted}>{s.loading.lines.at(-1) ?? " "}</text>
         </box>
       )}
     </box>

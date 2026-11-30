@@ -27,9 +27,48 @@ export interface Theme {
   addBg: string
   removeBg: string
   selBg: string
+  /** Texto secundario más tenue que `muted` (nunca el atributo DIM): mix(muted, bg, .25), ≥ 3:1 sobre bg. */
+  faint: string
+  /** Fondo de los mensajes del usuario: el fondo con un toque del acento. */
+  userBg: string
 }
 
-export const THEMES: Record<ThemeName, Theme> = {
+function rgb(c: string): [number, number, number] {
+  const n = parseInt(c.slice(1), 16)
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+}
+
+/** Color entre `a` (k = 0) y `b` (k = 1), en hex "#rrggbb". */
+export function mix(a: string, b: string, k: number): string {
+  const x = rgb(a)
+  const y = rgb(b)
+  const kk = Math.min(1, Math.max(0, k))
+  return "#" + x.map((v, i) => Math.round(v + (y[i]! - v) * kk).toString(16).padStart(2, "0")).join("")
+}
+
+/** Luminancia relativa (WCAG 2). */
+function luminance(c: string): number {
+  const [r, g, b] = rgb(c).map((v) => {
+    const s = v / 255
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+  })
+  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!
+}
+
+/** Razón de contraste WCAG entre dos colores (1 a 21). */
+export function contrast(a: string, b: string): number {
+  const la = luminance(a)
+  const lb = luminance(b)
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+}
+
+type BaseTheme = Omit<Theme, "faint" | "userBg">
+
+function derive(t: BaseTheme): Theme {
+  return { ...t, faint: mix(t.muted, t.bg, 0.25), userBg: mix(t.bg, t.accent, 0.07) }
+}
+
+const BASE: Record<ThemeName, BaseTheme> = {
   "tokyo-night": {
     name: "tokyo-night",
     label: "Tokyo Night",
@@ -98,6 +137,13 @@ export const THEMES: Record<ThemeName, Theme> = {
     removeBg: "#3c1f1e",
     selBg: "#504945",
   },
+}
+
+export const THEMES: Record<ThemeName, Theme> = {
+  "tokyo-night": derive(BASE["tokyo-night"]),
+  dracula: derive(BASE.dracula),
+  "catppuccin-mocha": derive(BASE["catppuccin-mocha"]),
+  "gruvbox-dark": derive(BASE["gruvbox-dark"]),
 }
 
 /** Estilos por "scope" de Tree-sitter (código y Markdown) con los colores del tema. */

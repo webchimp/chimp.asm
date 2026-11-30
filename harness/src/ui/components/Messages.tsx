@@ -1,14 +1,20 @@
 // Mensajes de la transcripción: usuario, asistente (con pensamiento plegable) y avisos.
 // Cada uno va en memo: un item terminado conserva su objeto en el estado y no se vuelve a dibujar.
+// Sin el atributo DIM en ningún lado: el texto tenue usa theme.faint (contraste ≥ 3:1 en los cuatro temas).
 import { TextAttributes } from "@opentui/core"
+import { useTerminalDimensions } from "@opentui/react"
 import { memo } from "react"
-import { fmtK, fmtMs, useFrame, useSpinner, useUi } from "../context"
+import { fmtK, fmtMs, useSpinner, useUi } from "../context"
 import type { Item } from "../state"
+import { tailRows } from "../text"
 
 type Of<K extends Item["kind"]> = Extract<Item, { kind: K }>
 
 const ATTACHED = "\n\nAttached files:\n"
-const DIM_ITALIC = TextAttributes.ITALIC | TextAttributes.DIM
+/** Cursor fijo al final del texto en streaming (no parpadea: no redibuja nada por su cuenta). */
+export const STREAM_CURSOR = "▍"
+/** Filas visuales del razonamiento en vivo. */
+export const LIVE_THINK_ROWS = 3
 
 export const UserMessage = memo(function UserMessage({ item }: { item: Of<"user"> }) {
   const { theme: t } = useUi()
@@ -16,19 +22,14 @@ export const UserMessage = memo(function UserMessage({ item }: { item: Of<"user"
   const shown = cut >= 0 ? item.text.slice(0, cut) : item.text
   const files = cut >= 0 ? item.text.slice(cut).split("\n").filter((l) => l.startsWith("File: ")).length : 0
   return (
-    <box marginTop={1} flexDirection="column" border={["left"]} borderStyle="heavy" borderColor={t.accent} paddingLeft={1} backgroundColor={t.panel}>
+    <box marginTop={1} flexDirection="column" border={["left"]} borderStyle="heavy" borderColor={t.accent} paddingLeft={1} backgroundColor={t.userBg}>
       <text fg={t.fg} selectable>
         {shown}
       </text>
-      {files > 0 ? <text fg={t.muted}>{`⎘ ${files} file${files === 1 ? "" : "s"} attached`}</text> : null}
+      {files > 0 ? <text fg={t.hl}>{`⎘ ${files} file${files === 1 ? "" : "s"} attached`}</text> : null}
     </box>
   )
 })
-
-function lastLines(s: string, n: number): string {
-  const lines = s.split("\n").filter((l) => l.trim() !== "")
-  return lines.slice(-n).join("\n")
-}
 
 /** "thought for 3.1s · 214 tokens" (o las líneas, si no se sabe cuánto pensó: sesiones restauradas). */
 function thoughtLabel(item: Of<"assistant">): string {
@@ -40,18 +41,23 @@ function thoughtLabel(item: Of<"assistant">): string {
 
 function Thinking({ item, expanded }: { item: Of<"assistant">; expanded: boolean }) {
   const { theme: t } = useUi()
-  const spin = useSpinner(item.thinkingOpen && item.streaming)
-  if (item.thinkingOpen && item.streaming) {
+  const { width } = useTerminalDimensions()
+  const live = item.thinkingOpen && item.streaming
+  const spin = useSpinner(live)
+  if (live) {
+    // la cola del razonamiento en 3 filas visuales como máximo (una línea larga sin saltos no empuja la pantalla)
+    const cols = Math.max(10, width - 5)
+    const tail = expanded ? item.reasoning : tailRows(item.reasoning, cols, LIVE_THINK_ROWS)
     return (
       <box flexDirection="column">
         <text>
           <span fg={t.hl}>{`${spin} thinking…`}</span>
-          <span fg={t.muted}>{item.tokens > 0 ? `  ${fmtK(item.tokens)} tokens` : ""}</span>
+          <span fg={t.faint}>{item.tokens > 0 ? `  ${fmtK(item.tokens)} tokens` : ""}</span>
         </text>
-        {item.reasoning ? (
-          <box border={["left"]} borderColor={t.border} paddingLeft={1}>
-            <text fg={t.muted} attributes={DIM_ITALIC}>
-              {expanded ? item.reasoning : lastLines(item.reasoning, 3)}
+        {tail ? (
+          <box border={["left"]} borderColor={t.border} paddingLeft={1} maxHeight={expanded ? undefined : LIVE_THINK_ROWS} overflow="hidden">
+            <text fg={t.faint} attributes={TextAttributes.ITALIC} wrapMode={expanded ? "word" : "none"}>
+              {tail}
             </text>
           </box>
         ) : null}
@@ -61,10 +67,10 @@ function Thinking({ item, expanded }: { item: Of<"assistant">; expanded: boolean
   if (!item.reasoning.trim()) return null
   return (
     <box flexDirection="column">
-      <text fg={t.muted} attributes={expanded ? 0 : TextAttributes.DIM}>{`${expanded ? "▾" : "▸"} ${thoughtLabel(item)}${expanded ? "" : "  (ctrl+o)"}`}</text>
+      <text fg={t.faint}>{`${expanded ? "▾" : "▸"} ${thoughtLabel(item)}${expanded ? "" : "  (ctrl+o)"}`}</text>
       {expanded ? (
         <box border={["left"]} borderColor={t.border} paddingLeft={1}>
-          <text fg={t.muted} attributes={DIM_ITALIC}>
+          <text fg={t.muted} attributes={TextAttributes.ITALIC}>
             {item.reasoning}
           </text>
         </box>
@@ -73,33 +79,56 @@ function Thinking({ item, expanded }: { item: Of<"assistant">; expanded: boolean
   )
 }
 
-/** El cursor de streaming: un componente aparte para que su parpadeo no redibuje el Markdown. */
-function StreamCursor() {
-  const { theme: t } = useUi()
-  const on = useFrame(true, 2) % 2 === 0
-  return <text fg={t.accent}>{on ? "▍" : " "}</text>
-}
-
 function CallPending() {
   const { theme: t } = useUi()
   const spin = useSpinner(true)
-  return <text fg={t.muted}>{`${spin} preparing a tool call…`}</text>
+  return <text fg={t.muted} paddingLeft={2}>{`${spin} preparing a tool call…`}</text>
+}
+
+/** Lo que dibuja una respuesta; nada (null) si no tiene texto, razonamiento ni estado que mostrar (solo una llamada). */
+export function assistantVisible(item: Of<"assistant">): boolean {
+  if (item.streaming || item.interrupted || item.endReason === "limit" || item.endReason === "ctx") return true
+  return item.content.trim() !== "" || (item.think && item.reasoning.trim() !== "")
 }
 
 export const AssistantMessage = memo(function AssistantMessage({ item, expanded }: { item: Of<"assistant">; expanded: boolean }) {
   const { theme: t, syntax } = useUi()
-  const live = item.streaming && !item.thinkingOpen
+  if (!assistantVisible(item)) return null
+  const live = item.streaming && !item.thinkingOpen && !item.callOpen
+  const content = live ? item.content.replace(/\s+$/, "") + STREAM_CURSOR : item.content
+  const showContent = item.content.trim() !== "" || live
   return (
     <box flexDirection="column" marginTop={1}>
       {item.think ? <Thinking item={item} expanded={expanded} /> : null}
-      {item.content ? <markdown content={item.content} syntaxStyle={syntax} fg={t.fg} streaming={item.streaming} conceal /> : null}
-      {live && !item.callOpen ? <StreamCursor /> : null}
+      {showContent ? (
+        // "◆" en el acento antes de la primera línea; el texto queda alineado a 2 columnas, como las marcas de arriba
+        <box flexDirection="row">
+          <text fg={t.accent} flexShrink={0} wrapMode="none">
+            {"◆ "}
+          </text>
+          <box flexDirection="column" flexGrow={1} flexShrink={1}>
+            <markdown content={content} syntaxStyle={syntax} fg={t.fg} streaming={item.streaming} conceal />
+          </box>
+        </box>
+      ) : null}
       {item.streaming && item.callOpen ? <CallPending /> : null}
-      {item.interrupted ? <text fg={t.warn}>⏸ interrupted</text> : null}
-      {item.endReason === "limit" ? <text fg={t.warn}>⋯ token limit reached; the reply is cut</text> : null}
-      {item.endReason === "ctx" ? <text fg={t.warn}>⋯ context full; the reply is cut</text> : null}
+      {item.interrupted ? (
+        <text fg={t.warn} paddingLeft={2}>
+          ⏸ interrupted
+        </text>
+      ) : null}
+      {item.endReason === "limit" ? (
+        <text fg={t.warn} paddingLeft={2}>
+          ⋯ token limit reached; the reply is cut
+        </text>
+      ) : null}
+      {item.endReason === "ctx" ? (
+        <text fg={t.warn} paddingLeft={2}>
+          ⋯ context full; the reply is cut
+        </text>
+      ) : null}
       {!item.streaming && item.tokens > 0 && expanded ? (
-        <text fg={t.muted} attributes={TextAttributes.DIM}>{`${fmtK(item.tokens)} tokens · ${fmtMs(item.ms)}${item.ms > 0 ? ` · ${((1000 * item.tokens) / item.ms).toFixed(1)} tok/s` : ""}`}</text>
+        <text fg={t.faint} paddingLeft={2}>{`${fmtK(item.tokens)} tokens · ${fmtMs(item.ms)}${item.ms > 0 ? ` · ${((1000 * item.tokens) / item.ms).toFixed(1)} tok/s` : ""}`}</text>
       ) : null}
     </box>
   )

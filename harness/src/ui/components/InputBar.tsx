@@ -3,10 +3,12 @@
 // así ↑/↓/Tab/Enter/Esc sirven a la lista y al historial sin llegar al editor.
 import type { TextareaRenderable } from "@opentui/core"
 import { useKeyboard, useTerminalDimensions } from "@opentui/react"
-import { memo, useEffect, useRef, useState } from "react"
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { matchCommands, parseCommand } from "../../app/commands"
 import { mentionQuery, replaceMention } from "../../app/mentions"
 import { useUi } from "../context"
+import type { InputHistory } from "../history-store"
+import { cellWidth, visualRows } from "../text"
 
 export interface FileMatches {
   /** Las mejores rutas para la consulta (FileIndex.rank). */
@@ -18,6 +20,8 @@ export interface FileMatches {
 export interface InputActions {
   submit(text: string): void
   searchFiles(query: string): Promise<FileMatches>
+  /** Historial que sobrevive entre sesiones (HistoryFile); sin él, solo el de esta sesión. */
+  history?: InputHistory
 }
 
 export interface Suggestion {
@@ -38,24 +42,45 @@ export function suggestionsFor(text: string, ranked: string[]): { kind: "command
 const MAX_ROWS = 8
 const MAX_LIST = 10
 
+/** Fila visual (de toda la entrada, no solo de lo visible) donde está el cursor, y cuántas hay. */
+function cursorRows(ta: TextareaRenderable): { row: number; rows: number } {
+  return { row: ta.scrollY + ta.visualCursor.visualRow, rows: Math.max(1, ta.virtualLineCount) }
+}
+
 /** En memo: no se redibuja con cada token (sus props no cambian mientras el modelo escribe). */
 export const InputBar = memo(function InputBar({ actions, busy, disabled }: { actions: InputActions; busy: boolean; disabled: boolean }) {
-  const { theme: t } = useUi()
+  const { theme: t, input: shared } = useUi()
   const { width } = useTerminalDimensions()
   const ref = useRef<TextareaRenderable>(null)
   const [text, setText] = useState("")
+  /** Filas visuales según el propio editor (partición por palabras); se suma a la estimación por celdas. */
+  const [editorRows, setEditorRows] = useState(1)
   const [sel, setSel] = useState(0)
   const [dismissed, setDismissed] = useState(false)
   const [files, setFiles] = useState<(FileMatches & { query: string }) | null>(null)
-  const history = useRef<string[]>([])
+  const history = useRef<string[] | null>(null)
+  if (history.current === null) history.current = actions.history?.entries() ?? []
   const histIdx = useRef<number | null>(null)
+  /** Lo que se estaba escribiendo al entrar al historial; vuelve al bajar más allá de la entrada más nueva. */
+  const draft = useRef("")
   const query = mentionQuery(text)
   const sugg = dismissed ? { kind: null, items: [] as Suggestion[] } : suggestionsFor(text, query !== null ? (files?.paths ?? []) : [])
   const items = sugg.items.slice(0, MAX_LIST)
-  const open = items.length > 0
+  const open = items.length > 0 && !disabled
   const cur = Math.min(sel, Math.max(0, items.length - 1))
   const cmd = text.startsWith("/") ? parseCommand(text) : null
   const unknown = cmd && !cmd.known && !open ? cmd.name : null
+
+  // App lee esto antes de decidir si un Esc interrumpe (su manejador puede correr antes que el nuestro)
+  useLayoutEffect(() => {
+    shared.listOpen = open
+  }, [open, shared])
+  useEffect(
+    () => () => {
+      shared.listOpen = false
+    },
+    [shared],
+  )
 
   // Rutas para la consulta "@" actual; una respuesta vieja (consulta anterior) se descarta.
   useEffect(() => {
@@ -108,21 +133,27 @@ export const InputBar = memo(function InputBar({ actions, busy, disabled }: { ac
         complete()
         k.preventDefault()
       } else if (k.name === "escape") {
-        // solo cierra la lista: App ve defaultPrevented y no interrumpe al agente
+        // solo cierra la lista: App ve listOpen / defaultPrevented y no interrumpe al agente
         setDismissed(true)
         k.preventDefault()
       }
       return
     }
-    if (k.name === "up" && ta.logicalCursor.row === 0 && history.current.length) {
-      const i = histIdx.current === null ? history.current.length - 1 : Math.max(0, histIdx.current - 1)
+    if (k.ctrl || k.meta || k.shift || (k.name !== "up" && k.name !== "down")) return
+    // ↑/↓ mueven el cursor dentro de un texto de varias filas (partidas o con saltos); el historial solo cambia
+    // desde la primera / última fila VISUAL
+    const { row, rows } = cursorRows(ta)
+    const hist = history.current!
+    if (k.name === "up" && row === 0 && hist.length) {
+      if (histIdx.current === null) draft.current = ta.plainText
+      const i = histIdx.current === null ? hist.length - 1 : Math.max(0, histIdx.current - 1)
       histIdx.current = i
-      setValue(history.current[i]!)
+      setValue(hist[i]!)
       k.preventDefault()
-    } else if (k.name === "down" && histIdx.current !== null && ta.logicalCursor.row === ta.lineCount - 1) {
+    } else if (k.name === "down" && histIdx.current !== null && row >= rows - 1) {
       const i = histIdx.current + 1
-      histIdx.current = i >= history.current.length ? null : i
-      setValue(histIdx.current === null ? "" : history.current[i]!)
+      histIdx.current = i >= hist.length ? null : i
+      setValue(histIdx.current === null ? draft.current : hist[i]!)
       k.preventDefault()
     }
   })
@@ -135,17 +166,20 @@ export const InputBar = memo(function InputBar({ actions, busy, disabled }: { ac
     if (open && sugg.kind === "command" && !items.some((x) => x.value === value.trim())) value = items[cur]!.value
     if (!value.trim()) return
     actions.submit(value)
-    if (history.current.at(-1) !== value) history.current.push(value)
+    const hist = history.current!
+    if (hist.at(-1) !== value) hist.push(value)
+    actions.history?.add(value)
     histIdx.current = null
+    draft.current = ""
     setValue("")
     setSel(0)
     setDismissed(false)
   }
 
-  // filas del editor: líneas lógicas más las que se parten por el ancho (aproximado), de 1 a 8
+  // filas del editor: por celdas de la terminal (CJK = 2), no por .length; de 1 a 8
   const cols = Math.max(10, width - 8)
-  const rows = Math.min(MAX_ROWS, Math.max(1, text.split("\n").reduce((n, l) => n + Math.max(1, Math.ceil(l.length / cols)), 0)))
-  const labelWidth = Math.max(0, ...items.map((s) => s.label.length))
+  const rows = Math.min(MAX_ROWS, Math.max(1, visualRows(text, cols), text ? editorRows : 1))
+  const labelWidth = Math.max(0, ...items.map((s) => cellWidth(s.label)))
   const accent = busy ? t.hl : t.accent
   return (
     <box flexDirection="column" flexShrink={0}>
@@ -154,16 +188,16 @@ export const InputBar = memo(function InputBar({ actions, busy, disabled }: { ac
           {items.map((s, i) => (
             <box key={s.value} flexDirection="row" gap={2} backgroundColor={i === cur ? t.selBg : t.panel}>
               <text fg={i === cur ? t.accent : t.fg} wrapMode="none" flexShrink={0}>
-                {(i === cur ? "❯ " : "  ") + s.label.padEnd(labelWidth)}
+                {(i === cur ? "❯ " : "  ") + s.label + " ".repeat(Math.max(0, labelWidth - cellWidth(s.label)))}
               </text>
               {s.detail ? (
-                <text fg={t.muted} wrapMode="none" truncate flexShrink={1}>
+                <text fg={i === cur ? t.fg : t.muted} wrapMode="none" truncate flexShrink={1}>
                   {s.detail}
                 </text>
               ) : null}
             </box>
           ))}
-          <text fg={t.muted} wrapMode="none" truncate>
+          <text fg={t.faint} wrapMode="none" truncate>
             {sugg.kind === "command"
               ? "↑↓ choose · tab complete · enter run · esc close"
               : `↑↓ choose · tab/enter insert · esc close${files?.partial ? " · (partial list)" : ""}`}
@@ -176,7 +210,7 @@ export const InputBar = memo(function InputBar({ actions, busy, disabled }: { ac
         </text>
       ) : null}
       <box border borderStyle="rounded" borderColor={disabled ? t.border : accent} paddingLeft={1} paddingRight={1} height={rows + 2} flexDirection="row">
-        <text fg={accent} flexShrink={0}>
+        <text fg={t.ok} flexShrink={0}>
           {"› "}
         </text>
         <textarea
@@ -184,12 +218,12 @@ export const InputBar = memo(function InputBar({ actions, busy, disabled }: { ac
           flexGrow={1}
           focused={!disabled}
           placeholder={busy ? "Type to queue a message · Esc interrupts" : "Ask chimp anything · / for commands · @ to attach a file"}
-          placeholderColor={t.muted}
+          placeholderColor={t.faint}
           textColor={t.fg}
           backgroundColor={t.bg}
           focusedBackgroundColor={t.bg}
           focusedTextColor={t.fg}
-          cursorColor={t.accent}
+          cursorColor={t.fg}
           wrapMode="word"
           keyBindings={[
             { name: "return", action: "submit" },
@@ -198,7 +232,9 @@ export const InputBar = memo(function InputBar({ actions, busy, disabled }: { ac
             { name: "j", ctrl: true, action: "newline" },
           ]}
           onContentChange={() => {
-            setText(ref.current?.plainText ?? "")
+            const ta = ref.current
+            setText(ta?.plainText ?? "")
+            setEditorRows(ta ? Math.max(1, ta.virtualLineCount) : 1)
             setDismissed(false)
             setSel(0)
           }}

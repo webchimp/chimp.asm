@@ -54,7 +54,8 @@ export type Item =
 
 export interface UiState {
   phase: "loading" | "ready" | "failed"
-  loading: { startedAt: number; expectedMs: number; engine: string; lines: string[]; error: string }
+  /** `modelBytes`: tamaño del archivo del modelo (0 si no se sabe); el splash estima cuánto lleva leído. */
+  loading: { startedAt: number; expectedMs: number; engine: string; modelBytes: number; lines: string[]; error: string }
   cwd: string
   model: string
   items: Item[]
@@ -98,11 +99,13 @@ export function initialState(o: {
   expectedLoadMs: number
   /** Datos del motor para el arranque, p. ej. "engine 34 KB · 8 threads · ctx 32,768". */
   engine?: string
+  /** Tamaño del modelo en bytes (p. ej. statSync(modelPath).size), para "42% · ~7.8 / 18.6 GB". */
+  modelBytes?: number
   now?: number
 }): UiState {
   return {
     phase: "loading",
-    loading: { startedAt: o.now ?? Date.now(), expectedMs: o.expectedLoadMs, engine: o.engine ?? "", lines: [], error: "" },
+    loading: { startedAt: o.now ?? Date.now(), expectedMs: o.expectedLoadMs, engine: o.engine ?? "", modelBytes: o.modelBytes ?? 0, lines: [], error: "" },
     cwd: o.cwd,
     model: o.model,
     items: [],

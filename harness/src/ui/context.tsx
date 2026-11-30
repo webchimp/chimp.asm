@@ -61,12 +61,23 @@ export class Ticker {
   }
 }
 
+/**
+ * Estado de la entrada que App necesita leer en su manejador de teclas. Un objeto mutable (no estado de React):
+ * los manejadores de useKeyboard corren en orden de registro, y si App se montó antes (arrancó en el splash) el suyo
+ * corre ANTES que el de InputBar; preventDefault no alcanza, App tiene que saber si la lista está abierta.
+ */
+export interface InputShared {
+  /** La lista de "/" o "@" está abierta: Esc solo la cierra. */
+  listOpen: boolean
+}
+
 export interface UiCtx {
   theme: Theme
   syntax: SyntaxStyle
   /** false en las pruebas: sin relojes de animación. */
   animate: boolean
   ticker: Ticker
+  input: InputShared
 }
 
 export const UiContext = createContext<UiCtx | null>(null)
@@ -128,4 +139,12 @@ export function fmtMs(ms: number): string {
   if (secs < 3600) return `${Math.floor(secs / 60)}m${secs % 60}s`
   const mins = Math.round(v / 60000)
   return `${Math.floor(mins / 60)}h${mins % 60}m`
+}
+
+/** Tiempo de un turno en segundos enteros (no parpadea con décimas): 0 → "0s", 12345 → "12s", 75000 → "1m15s". */
+export function fmtElapsed(ms: number): string {
+  const s = Math.floor(finite(ms) / 1000)
+  if (s < 60) return `${s}s`
+  if (s < 3600) return `${Math.floor(s / 60)}m${s % 60}s`
+  return `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}m`
 }

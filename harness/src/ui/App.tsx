@@ -1,15 +1,16 @@
-// La aplicación: arranque o (encabezado, transcripción, permiso/entrada, pie) y las teclas globales.
+// La aplicación: arranque o (encabezado, transcripción, estado, permiso/entrada, pie) y las teclas globales.
 import type { ScrollBoxRenderable } from "@opentui/core"
-import { useKeyboard, useRenderer } from "@opentui/react"
-import { useEffect, useMemo, useRef } from "react"
+import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import type { PermissionAnswer } from "../permissions"
 import { Footer } from "./components/Footer"
 import { Header } from "./components/Header"
 import { InputBar, type InputActions } from "./components/InputBar"
-import { PermissionDialog } from "./components/PermissionDialog"
+import { ARM_MS, PermissionDialog, type PermissionDialogApi } from "./components/PermissionDialog"
 import { Splash } from "./components/Splash"
-import { Transcript } from "./components/Transcript"
-import { Ticker, TickDriver, UiContext } from "./context"
+import { StatusRow } from "./components/StatusRow"
+import { Transcript, WINDOW_ITEMS } from "./components/Transcript"
+import { Ticker, TickDriver, UiContext, type InputShared } from "./context"
 import { useUiState, type UiStore } from "./state"
 import { syntaxStyleFor, THEMES } from "./theme"
 
@@ -20,15 +21,34 @@ export interface AppActions extends InputActions {
   exit(): Promise<void>
 }
 
-export function App({ store, actions, animate = true }: { store: UiStore; actions: AppActions; animate?: boolean }) {
+export function App({
+  store,
+  actions,
+  animate = true,
+  permissionArmMs = ARM_MS,
+  windowItems = WINDOW_ITEMS,
+}: {
+  store: UiStore
+  actions: AppActions
+  animate?: boolean
+  /** Cuánto tarda el diálogo de permiso en aceptar y/a/n/Enter (las pruebas lo bajan a 0). */
+  permissionArmMs?: number
+  /** Items de la transcripción que se dibujan de entrada. */
+  windowItems?: number
+}) {
   const s = useUiState(store)
   const renderer = useRenderer()
+  const { width } = useTerminalDimensions()
   const theme = THEMES[s.theme]
   const syntax = useMemo(() => syntaxStyleFor(renderer, theme), [renderer, theme])
   const ticker = useMemo(() => new Ticker(), [])
-  const ctx = useMemo(() => ({ theme, syntax, animate, ticker }), [theme, syntax, animate, ticker])
+  const input = useMemo<InputShared>(() => ({ listOpen: false }), [])
+  const ctx = useMemo(() => ({ theme, syntax, animate, ticker, input }), [theme, syntax, animate, ticker, input])
   const scrollRef = useRef<ScrollBoxRenderable>(null)
+  const dialogRef = useRef<PermissionDialogApi>(null)
   const exitTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const exiting = useRef(false)
+  const [limit, setLimit] = useState(windowItems)
 
   useEffect(
     () => () => {
@@ -40,7 +60,10 @@ export function App({ store, actions, animate = true }: { store: UiStore; action
   useKeyboard((k) => {
     const st = store.getState()
     if (k.ctrl && k.name === "c") {
+      // una sola salida aunque lleguen más Ctrl+C mientras se cierra
+      if (exiting.current) return
       if (st.exitArmed || st.phase !== "ready") {
+        exiting.current = true
         void actions.exit()
         return
       }
@@ -49,12 +72,24 @@ export function App({ store, actions, animate = true }: { store: UiStore; action
       exitTimer.current = setTimeout(() => store.dispatch({ type: "exit-armed", on: false }), 2000)
       return
     }
-    if (st.phase !== "ready" || st.permission) return
-    // un Esc que ya usó la entrada (cerrar la lista de sugerencias) no interrumpe
+    if (st.phase !== "ready") return
+    if (st.permission) {
+      // con el permiso abierto, PgUp/PgDn mueven su vista previa (el resto de las teclas son del diálogo)
+      if (k.name === "pageup" || k.name === "pagedown") {
+        dialogRef.current?.page(k.name === "pageup" ? -1 : 1)
+        k.preventDefault()
+      }
+      return
+    }
     if (k.name === "escape") {
-      if (!k.defaultPrevented && st.status !== "idle") actions.interrupt()
-    } else if (k.name === "pageup") scrollRef.current?.scrollBy(-0.8, "viewport")
-    else if (k.name === "pagedown") scrollRef.current?.scrollBy(0.8, "viewport")
+      // un Esc con la lista "/" o "@" abierta solo la cierra (InputBar); nunca interrumpe
+      if (!k.defaultPrevented && !input.listOpen && st.status !== "idle") actions.interrupt()
+    } else if (k.name === "pageup") {
+      const sb = scrollRef.current
+      // ya arriba del todo y con items fuera de la ventana: se dibujan otros tantos
+      if (sb && sb.scrollTop <= 0 && st.items.length > limit) setLimit((l) => l + windowItems)
+      else sb?.scrollBy(-0.8, "viewport")
+    } else if (k.name === "pagedown") scrollRef.current?.scrollBy(0.8, "viewport")
     else if (k.ctrl && k.name === "o") store.dispatch({ type: "toggle-expanded" })
   })
 
@@ -67,9 +102,12 @@ export function App({ store, actions, animate = true }: { store: UiStore; action
         ) : (
           <>
             <Header s={s} />
-            <Transcript s={s} scrollRef={scrollRef} />
+            <Transcript s={s} scrollRef={scrollRef} limit={limit} />
             <box flexShrink={0} flexDirection="column" paddingLeft={1} paddingRight={1}>
-              {s.permission ? <PermissionDialog key={s.permission.id} req={s.permission} onAnswer={(a) => actions.answerPermission(a)} /> : null}
+              <StatusRow status={s.status} busySince={s.busySince} queued={s.queued.length} cacheValid={s.cacheValid} width={width} />
+              {s.permission ? (
+                <PermissionDialog key={s.permission.id} req={s.permission} onAnswer={(a) => actions.answerPermission(a)} apiRef={dialogRef} armMs={permissionArmMs} />
+              ) : null}
               {/* oculta (no desmontada) mientras hay un permiso: conserva lo escrito y el historial */}
               <box visible={s.permission === null} flexShrink={0} flexDirection="column">
                 <InputBar actions={actions} busy={s.status !== "idle"} disabled={s.permission !== null} />
