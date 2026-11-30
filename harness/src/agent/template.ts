@@ -15,6 +15,8 @@
 //   modelo sintético no tiene <tool_call>, <tool_response>…) va sin marcar: con marcador, el 0x00 entraría a
 //   la caché como un byte común. `wire = true` marca todos los de Qwen3 (pruebas, motor falso).
 import { pyJson } from "./pyjson"
+import type { MarkedParts, Msg, ToolCallRecord, ToolResultStatus } from "../core/conversation"
+export type { MarkedParts, Msg, ToolCallRecord, ToolResultStatus }
 
 /** El marcador de MFEED/MTOKENIZE: un especial solo es su id justo después de este byte. */
 export const MARK = "\0"
@@ -73,41 +75,6 @@ export interface ToolSpec {
     required?: string[]
   }
 }
-
-export interface ToolCallRecord {
-  name: string
-  arguments: Record<string, unknown> | string
-  /** El texto exacto de "arguments" tal como lo emitió el modelo (ParsedCall.rawArguments). Si está,
-   * se re-renderiza tal cual (así el historial coincide byte por byte con lo generado); si no, pyJson. */
-  rawArguments?: string
-  /** Una llamada que no se pudo leer: se vuelve a escribir tal cual la escribió el modelo. */
-  invalidRaw?: string
-  /** Forma para el motor de rawArguments / invalidRaw cuando el modelo generó ids especiales dentro (con
-   * MARK antes de cada uno). Solo vale si plainText(marcado) es igual a la forma llana; si no, se ignora. */
-  rawArgumentsMarked?: string
-  invalidRawMarked?: string
-}
-
-/** Resultado de una llamada: "skipped" = no corrió por Esc; "denied" = el usuario o la política la negó. */
-export type ToolResultStatus = "ok" | "error" | "denied" | "skipped"
-
-/** Forma para el motor de partes de un mensaje de asistente cuyo texto trae ids especiales que generó el
- * modelo (MARK antes de cada uno). Solo vale si plainText(marcado) es igual a la forma llana y cada marcador
- * va antes de un especial del modelo cargado (marksValid); si no, se usa la llana sin marcar.
- * Frontera de confianza: estas formas solo las crea el agente con lo que generó el modelo. Las que vienen
- * de un archivo de sesión no se pueden comprobar (una forma falsa pero coherente con la llana inyectaría
- * especiales de verdad), así que Agent.restore() las descarta: ver sanitizeMsg en agent.ts. */
-export interface MarkedParts {
-  content?: string
-  reasoning?: string
-}
-
-export type Msg =
-  | { role: "system"; content: string }
-  | { role: "user"; content: string }
-  | { role: "assistant"; content: string; reasoning?: string; toolCalls?: ToolCallRecord[]; marked?: MarkedParts }
-  /** `status`: cómo terminó la llamada (para el historial de sesiones); la plantilla lo ignora. */
-  | { role: "tool"; content: string; name?: string; status?: ToolResultStatus }
 
 /**
  * La forma pedida: `false` = llana; `true` = para el motor con todos los especiales de Qwen3 marcados; un

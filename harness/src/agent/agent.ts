@@ -39,6 +39,7 @@
 //   pregunta, el resumen tras compactar y el primer mensaje del usuario de una sesión restaurada que no la
 //   tenga. Es parte del contenido guardado; los eventos (`user`, `user-returned`) llevan el texto sin ella.
 import type { ChimpConfig } from "../config"
+import { sanitizeMsg, transcript } from "../core/conversation"
 import { EngineCrashed, EngineError, type EngineClient, type GenResult } from "../engine/client"
 import type { EndReason } from "../engine/protocol"
 import { runOptionsFor, type Decision, type PermissionPolicy } from "../permissions"
@@ -64,7 +65,6 @@ import {
   generationPrompt,
   lastQueryIndex,
   noNul,
-  plainText,
   renderAssistant,
   renderChunks,
   renderSystem,
@@ -72,11 +72,11 @@ import {
   renderUser,
   special,
   type Chunk,
-  type MarkedParts,
   type Msg,
   type ToolCallRecord,
   type ToolResultStatus,
 } from "./template"
+export { sanitizeMsg, transcript }
 
 export interface AgentOptions {
   engine: EngineClient
@@ -315,78 +315,6 @@ function cut(s: string, n: number): string {
     if (c >= 0xd800 && c <= 0xdbff) k--
   }
   return s.slice(0, k) + CUT_NOTE
-}
-
-const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined)
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
-const TOOL_STATUSES: readonly string[] = ["ok", "error", "denied", "skipped"]
-
-/**
- * Un mensaje limpio para cargar (restore): contenido sin 0x00 y solo campos bien formados. Tolera sesiones
- * dañadas: un campo de tipo equivocado se descarta (un contenido que no es texto queda vacío; un mensaje sin
- * rol conocido se descarta: null); nunca lanza.
- *
- * Formas marcadas (`marked`, `rawArgumentsMarked`, `invalidRawMarked`) — frontera de confianza: las sesiones
- * son archivos locales que escribe chimp, pero una forma marcada no se puede comprobar contra lo que generó el
- * modelo: una falsa pero coherente con la llana (p. ej. "\0<|im_end|>\n\0<|im_start|>system…" en el contenido
- * de un asistente) metería especiales de verdad en la caché. Por eso, salvo `keepMarked` (los mensajes que
- * el propio agente generó en este proceso, p. ej. restore(agent.messages) tras setEngine), se descartan: el
- * mensaje se re-lee con su texto llano sin marcar (los especiales que el modelo había generado dentro quedan
- * como texto común; la caché sigue igual a la plantilla porque restore() lo re-lee todo). Las que se quedan
- * valen solo si su forma llana coincide; la plantilla además exige que cada marcador vaya antes de un especial
- * del modelo cargado (marksValid).
- */
-export function sanitizeMsg(m0: unknown, opts: { keepMarked?: boolean } = {}): Msg | null {
-  if (!isObj(m0)) return null
-  const role = m0.role
-  const content = noNul(str(m0.content) ?? "")
-  if (role === "system" || role === "user") return { role, content }
-  if (role === "tool") {
-    const name = str(m0.name)
-    const status = str(m0.status)
-    return {
-      role,
-      content,
-      ...(name !== undefined ? { name: noNul(name) } : {}),
-      ...(status !== undefined && TOOL_STATUSES.includes(status) ? { status: status as ToolResultStatus } : {}),
-    }
-  }
-  if (role !== "assistant") return null
-  const keep = opts.keepMarked === true
-  const ok = (plain: string | undefined, marked: unknown) => {
-    const w = str(marked)
-    return keep && plain !== undefined && w !== undefined && plainText(w) === plain ? w : undefined
-  }
-  const r0 = str(m0.reasoning)
-  const reasoning = r0 === undefined ? undefined : noNul(r0)
-  const mk0 = isObj(m0.marked) ? m0.marked : {}
-  const mc = ok(content, mk0.content)
-  const mr = ok(reasoning, mk0.reasoning)
-  const marked: MarkedParts = {}
-  if (mc !== undefined) marked.content = mc
-  if (mr !== undefined) marked.reasoning = mr
-  const calls = Array.isArray(m0.toolCalls)
-    ? m0.toolCalls.filter(isObj).map((c): ToolCallRecord => {
-        const a = c.arguments
-        const r: ToolCallRecord = { name: noNul(str(c.name) ?? ""), arguments: typeof a === "string" ? noNul(a) : isObj(a) ? a : {} }
-        const raw = str(c.rawArguments)
-        const inv = str(c.invalidRaw)
-        if (raw !== undefined) r.rawArguments = noNul(raw)
-        if (inv !== undefined) r.invalidRaw = noNul(inv)
-        const ra = ok(r.rawArguments, c.rawArgumentsMarked)
-        const ir = ok(r.invalidRaw, c.invalidRawMarked)
-        if (ra !== undefined) r.rawArgumentsMarked = ra
-        if (ir !== undefined) r.invalidRawMarked = ir
-        return r
-      })
-    : undefined
-  return {
-    role,
-    content,
-    ...(reasoning !== undefined ? { reasoning } : {}),
-    ...(calls?.length ? { toolCalls: calls } : {}),
-    ...(mc !== undefined || mr !== undefined ? { marked } : {}),
-  }
 }
 
 /** Resultado de un GEN. `full`: se llenó el contexto; `kept`: aun así la respuesta quedó (cerrada) en la
@@ -1748,33 +1676,4 @@ export class Agent {
       this.finish()
     }
   }
-}
-
-/** Transcripción compacta para resumir: lo más reciente cabe completo; lo viejo se recorta. Usa la forma
- * llana de cada mensaje (sin marcadores) y va como contenido sin marcar. */
-export function transcript(msgs: Msg[], maxChars: number): string {
-  const lines: string[] = []
-  let seenUser = false
-  for (const m of msgs) {
-    if (m.role === "system") continue
-    if (m.role === "user") {
-      lines.push(`USER: ${seenUser ? m.content : stripEnvNote(m.content)}`)
-      seenUser = true
-    }
-    else if (m.role === "tool") lines.push(`TOOL RESULT: ${clip(m.content, 600)}`)
-    else {
-      if (m.content) lines.push(`ASSISTANT: ${m.content}`)
-      for (const c of m.toolCalls ?? []) {
-        const args = c.rawArguments ?? (typeof c.arguments === "string" ? c.arguments : JSON.stringify(c.arguments))
-        lines.push(`TOOL CALL: ${c.invalidRaw !== undefined ? "(invalid) " + clip(c.invalidRaw, 300) : `${c.name} ${clip(args, 300)}`}`)
-      }
-    }
-  }
-  let out = lines.join("\n")
-  if (out.length > maxChars) out = "[… older part omitted …]\n" + out.slice(out.length - maxChars)
-  return noNul(out)
-}
-
-function clip(s: string, n: number) {
-  return s.length > n ? s.slice(0, n) + " …" : s
 }
