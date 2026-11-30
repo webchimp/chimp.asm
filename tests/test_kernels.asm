@@ -28,6 +28,9 @@ extern sys_clock_ns
 extern sample_logits
 extern rng_seed
 extern pretok_end
+extern f16_store_row
+extern dot_f32_f16
+extern saxpy_f16
 extern g_ctx
 
 %define IN_MAX  (96 * 1024 * 1024)
@@ -109,6 +112,8 @@ _start:
     je      .op_sample
     cmp     eax, 11
     je      .op_pretok
+    cmp     eax, 12
+    je      .op_f16
     mov     edi, 1
     call    sys_exit_group
 
@@ -399,6 +404,35 @@ _start:
     jmp     .pt_lp
 .pt_done:
     lea     rdx, [r12 * 4]
+    jmp     .write
+
+; op 12: f16 kernels of the KV cache. K = n (multiple of 32). Payload: f32 a[n],
+; f32 x[n], f32 alpha. Output: u16 x16[n] (f16_store_row of x), f32 dot_f32_f16(a, x16),
+; f32 y[n] = a + alpha * x16 (saxpy_f16).
+.op_f16:
+    lea     rdi, [rel outbuf]
+    lea     rsi, [rbx + r13 * 4]
+    mov     rdx, r13
+    call    f16_store_row
+    mov     rdi, rbx
+    lea     rsi, [rel outbuf]
+    mov     rdx, r13
+    call    dot_f32_f16
+    lea     rax, [rel outbuf]
+    lea     rbp, [rax + r13 * 2]        ; dot slot (4-aligned: n % 32 == 0)
+    vmovss  [rbp], xmm0
+    lea     rdi, [rbp + 4]
+    mov     rsi, rbx
+    lea     rcx, [r13 * 4]
+    rep movsb                           ; y = a
+    lea     rdi, [rbp + 4]
+    lea     rsi, [rel outbuf]
+    mov     rdx, r13
+    lea     rax, [rbx + r13 * 8]
+    vmovss  xmm0, [rax]                 ; alpha
+    call    saxpy_f16
+    imul    rdx, r13, 6
+    add     rdx, 4
     jmp     .write
 
 .write:

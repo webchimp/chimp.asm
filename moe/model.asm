@@ -440,7 +440,7 @@ model3_init:
 ; int64 model3_alloc(uint64 ctx)
 ; rdi = context length in tokens (0 = max_seq_len of the header). Call after a
 ; successful model3_init. Sets CTX_MAX_SEQ, maps one anonymous arena with every
-; activation buffer and the KV cache (f32 [layer][kv_head][pos][head_dim]), fills
+; activation buffer and the KV cache (f16 [layer][kv_head][pos][head_dim]), fills
 ; the CTX_BUF_* / CTX3_BUF_* pointers, the strides, CTX3_ATT_PACK and the RoPE
 ; inverse frequencies, and sets CTX3_DUMP_FD = -1. CTX_BUF_PROBS gets 2 * vocab
 ; floats (probabilities + candidate scratch of sample_logits). Returns 0 or ERR_MMAP.
@@ -514,7 +514,7 @@ model3_alloc:
     ALLOC   CTX3_BUF_Y, rax
     ALLOC   CTX3_BUF_JOB, JOB_SIZE
     mov     rax, [rbx + CTX_HEAD_DIM]
-    shl     rax, 2
+    add     rax, rax                    ; f16 cache: 2 bytes per value
     imul    rax, [rbx + CTX_MAX_SEQ]
     mov     [rbx + CTX3_KV_HEAD_STRIDE], rax
     imul    rax, [rbx + CTX_N_KV_HEADS]

@@ -60,6 +60,14 @@ def test_topk_ties_lowest_index():
     assert list(idx) == [0, 2, 1] and margin == np.inf
 
 
+def test_kv16_rounds_like_the_cache():
+    """kv16 = f32 -> f16 (round to nearest even) -> float64, as kv_store / the attention read."""
+    x = np.array([1.0 + 2.0 ** -11, 1.0 + 3 * 2.0 ** -11, 1e-8, 65504.0, 1 / 3])
+    got = R.kv16(x)
+    assert got.dtype == np.float64
+    assert got.tolist() == [1.0, 1.0 + 2.0 ** -9, 0.0, 65504.0, float(np.float16(1 / 3))]
+
+
 def naive_forward(m, tokens):
     """Token-by-token forward with an explicit KV cache; independent of the batched code."""
     d = m.d
@@ -76,8 +84,8 @@ def naive_forward(m, tokens):
             xq = R.q8k(R.rmsnorm(x, W("attn_norm"), eps))
             q = R.rmsnorm((W("attn_q") @ xq).reshape(H, hd), W("attn_q_norm"), eps)
             kk = R.rmsnorm((W("attn_k") @ xq).reshape(KV, hd), W("attn_k_norm"), eps)
-            kc[l].append(R.rope(kk, pos, theta))
-            vc[l].append((W("attn_v") @ xq).reshape(KV, hd))
+            kc[l].append(R.kv16(R.rope(kk, pos, theta)))
+            vc[l].append(R.kv16((W("attn_v") @ xq).reshape(KV, hd)))
             q = R.rope(q, pos, theta)
             Ks, Vs = np.stack(kc[l]), np.stack(vc[l])
             att = np.concatenate([R.softmax(Ks[:, h // (H // KV)] @ q[h] / np.sqrt(hd)) @ Vs[:, h // (H // KV)]

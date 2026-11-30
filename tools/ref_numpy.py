@@ -3,8 +3,8 @@
 
 Weights are read from the GGUF (gguf.GGUFReader + gguf.quants.dequantize), never from the
 .asmbin, so loader and offset bugs in the engine show up as mismatches. Activations go
-through Q8_K at the same points as the engine (bit-exact quantize_row_q8_K_ref); everything
-else runs in float64.
+through Q8_K at the same points as the engine (bit-exact quantize_row_q8_K_ref) and k / v
+through f16 like the KV cache (kv16); everything else runs in float64.
 
 Two modes are computed in one pass over the layers:
   forced - every layer starts from the engine's own input taken from the dump (teacher
@@ -48,6 +48,12 @@ def q8k(x):
 
 def q8k_rows(X):
     return np.stack([q8k(r) for r in X])
+
+
+def kv16(x):
+    """The f16 KV cache (kv_store): k (after QK-Norm and RoPE) and v are computed in f32 and
+    stored as f16, round to nearest even; attention reads them back exactly."""
+    return np.asarray(x, dtype=np.float32).astype(np.float16).astype(np.float64)
 
 
 def rmsnorm(x, w, eps):
@@ -147,10 +153,10 @@ def attn_block(L, d, X):
     xq = q8k_rows(rmsnorm(X, L.w("attn_norm"), eps))
     q = rmsnorm((xq @ L.w("attn_q").T).reshape(T, H, hd), L.w("attn_q_norm"), eps)
     k = rmsnorm((xq @ L.w("attn_k").T).reshape(T, KV, hd), L.w("attn_k_norm"), eps)
-    v = (xq @ L.w("attn_v").T).reshape(T, KV, hd)
+    v = kv16((xq @ L.w("attn_v").T).reshape(T, KV, hd))
     for t in range(T):
         q[t] = rope(q[t], t, d["rope_theta"])
-        k[t] = rope(k[t], t, d["rope_theta"])
+        k[t] = kv16(rope(k[t], t, d["rope_theta"]))
     g = H // KV
     att = np.empty((T, H, hd))
     for t in range(T):

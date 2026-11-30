@@ -268,3 +268,40 @@ def test_job_pool_matches_serial(threads):
 def test_pool_size(n, expect):
     out = run_op(OP_POOL, n, 0, 0, b"")
     assert struct.unpack("<Q", out)[0] == expect
+
+
+OP_F16 = 12
+
+
+def run_f16(a, x, alpha):
+    """op 12 -> (x16 as float16[n], dot as float32, y = a + alpha * x16 as float32[n])."""
+    n = a.size
+    out = run_op(OP_F16, 0, n, 1, a.astype(np.float32).tobytes() + x.astype(np.float32).tobytes()
+                 + np.float32(alpha).tobytes())
+    assert len(out) == 6 * n + 4
+    return (np.frombuffer(out[:2 * n], dtype=np.float16), np.frombuffer(out[2 * n:2 * n + 4], np.float32)[0],
+            np.frombuffer(out[2 * n + 4:], dtype=np.float32))
+
+
+@pytest.mark.parametrize("n", [32, 128, 256])
+def test_f16_cache_kernels(n):
+    """f16_store_row = numpy astype(float16) bit for bit (round to nearest even, subnormals,
+    underflow); dot_f32_f16 and saxpy_f16 read the f16 values back exactly."""
+    rng = np.random.default_rng(1200 + n)
+    a = rng.normal(0, 1, size=n).astype(np.float32)
+    x = (rng.normal(0, 1, size=n) * rng.uniform(0.01, 30)).astype(np.float32)
+    x[:4] = [-1e-6, 3e-8, 0.0, 1.0 + 2.0 ** -11]           # subnormal, underflow, zero, tie -> 1.0
+    x16, dot, y = run_f16(a, x, -0.37)
+    assert x16.tobytes() == x.astype(np.float16).tobytes() and x16[3] == 1.0
+    xs = x16.astype(np.float64)
+    ref, scale = a.astype(np.float64) @ xs, np.abs(a).astype(np.float64) @ np.abs(xs)
+    assert abs(dot - ref) <= 1e-6 * scale
+    np.testing.assert_allclose(y, a + np.float32(-0.37) * xs, rtol=1e-6, atol=1e-6)
+
+
+def test_f16_store_overflow_is_inf():
+    x = np.full(32, 70000.0, dtype=np.float32)
+    x[1::2] = -70000.0
+    x16, _, _ = run_f16(np.zeros(32, np.float32), x, 1.0)
+    with np.errstate(over="ignore"):
+        assert x16.tobytes() == x.astype(np.float16).tobytes() and np.all(np.isinf(x16))

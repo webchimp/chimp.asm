@@ -151,7 +151,7 @@
 %define CTX3_BUF_Y          (CTX_SIZE + 144)    ; f32[n_used][dim] expert outputs
 %define CTX3_BUF_JOB        (CTX_SIZE + 152)    ; one job descriptor (JOB_SIZE)
 %define CTX3_HQ_STRIDE      (CTX_SIZE + 168)    ; bytes per expert in CTX3_BUF_HQ
-%define CTX3_KV_HEAD_STRIDE (CTX_SIZE + 176)    ; max_seq * head_dim * 4
+%define CTX3_KV_HEAD_STRIDE (CTX_SIZE + 176)    ; max_seq * head_dim * 2 (f16 cache)
 %define CTX3_KV_LAYER_STRIDE (CTX_SIZE + 184)   ; n_kv_heads * CTX3_KV_HEAD_STRIDE
 %define CTX3_DUMP_FD        (CTX_SIZE + 192)    ; --dump file descriptor, -1 = off
 
