@@ -1107,6 +1107,9 @@ describe("fix round 2", () => {
     expect(sneaky[0]).toBe("$ echo ok␛[2K␍rm -rf ~")
     // U+202E (de derecha a izquierda) por código: nada invisible en el fuente
     expect(showControls("a" + String.fromCharCode(0x202e) + "b\x7f")).toBe("a�b␡")
+    // Otros invisibles: ALM, formato obsoleto, guion suave, rellenos de Hangul, selectores de variación, tags.
+    for (const cp of [0x061c, 0x206a, 0x00ad, 0x034f, 0x180e, 0x115f, 0x3164, 0xffa0, 0x2800, 0x2028, 0xfe0f, 0xe0041])
+      expect(showControls("a" + String.fromCodePoint(cp) + "b")).toBe("a�b")
     expect(wrapSegments([{ text: "名".repeat(5), fg: "#000000" }], 4).map((r) => r[0]!.text)).toEqual(["名名", "名名", "名"])
   })
 

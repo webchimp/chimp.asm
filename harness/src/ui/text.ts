@@ -132,7 +132,18 @@ export function wrapSegments(segs: Seg[], cols: number, cont: Seg[] = []): Seg[]
 }
 
 /** Bidi y otros invisibles que reordenan u ocultan texto en algunas terminales. */
-const INVISIBLE = new RegExp("[" + [[0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x2064], [0x2066, 0x2069], [0xfeff, 0xfeff]].map(([a, b]) => `${String.fromCharCode(a!)}-${String.fromCharCode(b!)}`).join("") + "]", "g")
+const INVISIBLE = new RegExp(
+  "[" +
+    [
+      [0x00ad, 0x00ad], [0x034f, 0x034f], [0x061c, 0x061c], [0x115f, 0x1160], [0x180e, 0x180e],
+      [0x200b, 0x200f], [0x2028, 0x202e], [0x2060, 0x206f], [0x2800, 0x2800], [0x3164, 0x3164],
+      [0xfe00, 0xfe0f], [0xfeff, 0xfeff], [0xffa0, 0xffa0], [0xe0000, 0xe007f],
+    ]
+      .map(([a, b]) => `${String.fromCodePoint(a!)}-${String.fromCodePoint(b!)}`)
+      .join("") +
+    "]",
+  "gu",
+)
 
 /**
  * Los caracteres de control a la vista: C0 (menos el tabulador y el salto de línea), DEL y C1 pasan a sus símbolos
