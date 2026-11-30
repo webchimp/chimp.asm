@@ -88,9 +88,15 @@
       ta.style.position = "fixed";
       ta.style.opacity = "0";
       document.body.appendChild(ta);
-      ta.select();
-      const ok = document.execCommand("copy");
-      ta.remove();
+      let ok = false;
+      try {
+        ta.select();
+        ok = document.execCommand("copy");
+      } catch (e) {
+        ok = false;
+      } finally {
+        ta.remove();
+      }
       if (ok) { resolve(); } else { reject(new Error("copy")); }
     });
   }
@@ -99,15 +105,18 @@
     btn.type = "button";
     btn.className = "copy-btn";
     btn.textContent = t.copy;
+    let timer = 0;
+    const announce = function (msg) {
+      btn.textContent = msg;
+      live.textContent = "";
+      window.setTimeout(function () { live.textContent = msg; }, 50);
+      window.clearTimeout(timer);
+      timer = window.setTimeout(function () { btn.textContent = t.copy; }, 1600);
+    };
     btn.addEventListener("click", function () {
-      writeClipboard(copyText(pre)).then(function () {
-        btn.textContent = t.copied;
-        live.textContent = t.copied;
-      }, function () {
-        btn.textContent = t.copyFail;
-        live.textContent = t.copyFail;
-      });
-      setTimeout(function () { btn.textContent = t.copy; }, 1600);
+      let p;
+      try { p = writeClipboard(copyText(pre)); } catch (e) { p = Promise.reject(e); }
+      p.then(function () { announce(t.copied); }, function () { announce(t.copyFail); });
     });
     pre.parentNode.appendChild(btn);
   });
@@ -129,6 +138,9 @@
     document.addEventListener("keydown", function (ev) {
       if (ev.key === "Escape" && docsNav.classList.contains("is-open")) { setOpen(false); menuBtn.focus(); }
     });
+    const narrow = window.matchMedia("(max-width: 54rem)");
+    const onResize = function () { if (!narrow.matches) { setOpen(false); } };
+    if (narrow.addEventListener) { narrow.addEventListener("change", onResize); } else { narrow.addListener(onResize); }
   }
 
   // ---- language switch: same page, same section ----
@@ -160,11 +172,25 @@
     const lines = Array.prototype.slice.call(typing.querySelectorAll(".ln"));
     const jobs = lines.map(function (ln) {
       const typed = ln.querySelector("[data-type]");
-      const full = typed ? typed.textContent : "";
-      if (typed) { typed.textContent = ""; }
+      const nodes = [];
+      if (typed) {
+        const walker = document.createTreeWalker(typed, NodeFilter.SHOW_TEXT);
+        let n;
+        while ((n = walker.nextNode())) { nodes.push({ node: n, full: n.data }); }
+      }
+      const total = nodes.reduce(function (sum, x) { return sum + x.full.length; }, 0);
+      nodes.forEach(function (x) { x.node.data = ""; });
       ln.classList.add("is-hidden");
-      return { ln: ln, typed: typed, full: full };
+      return { ln: ln, typed: typed, nodes: nodes, total: total };
     });
+    const reveal = function (job, count) {
+      let left = count;
+      job.nodes.forEach(function (x) {
+        const take = Math.max(0, Math.min(left, x.full.length));
+        x.node.data = x.full.slice(0, take);
+        left -= take;
+      });
+    };
     const caret = document.createElement("span");
     caret.className = "caret";
     caret.setAttribute("aria-hidden", "true");
@@ -177,13 +203,12 @@
       job.typed.appendChild(caret);
       let k = 0;
       const step = function () {
-        if (k < job.full.length) {
-          caret.before(job.full.charAt(k++));
+        if (k < job.total) {
+          reveal(job, ++k);
           setTimeout(step, 28 + Math.random() * 40);
         } else {
           setTimeout(function () {
-            job.typed.textContent = job.full;
-            if (i < jobs.length) { next(); } else { job.typed.appendChild(caret); }
+            if (i < jobs.length) { caret.remove(); next(); }
           }, 420);
         }
       };
@@ -241,21 +266,66 @@
     });
     return loading;
   }
-  function escapeHtml(s) {
-    return s.replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;" }[c]; });
-  }
-  function snippet(rec, terms) {
-    const text = rec.text.trim();
-    const pos = fold(text).indexOf(terms[0]);
-    const start = Math.max(0, pos - 40);
-    let s = (start > 0 ? "…" : "") + text.slice(start, start + 140) + (text.length > start + 140 ? "…" : "");
-    s = escapeHtml(s);
-    terms.forEach(function (term) {
-      if (!term) { return; }
-      const re = new RegExp("(" + term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + ")", "ig");
-      s = s.replace(re, "<mark>$1</mark>");
+  // <highlight>
+  // Folds text (NFD, no combining marks, lower case) and maps every folded character back to the
+  // [start, end) range of the original text, so matches can be marked on the raw text.
+  function foldMap(text) {
+    let f = "";
+    const from = [];
+    const to = [];
+    let pos = 0;
+    Array.from(text).forEach(function (ch) {
+      const g = fold(ch);
+      for (let k = 0; k < g.length; k++) { from.push(pos); to.push(pos + ch.length); }
+      f += g;
+      pos += ch.length;
     });
-    return s;
+    return { f: f, from: from, to: to };
+  }
+  function escapeRe(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  // Splits raw text into [{ text, mark }] segments with one combined pattern, so marks never nest.
+  function highlightParts(text, terms) {
+    const list = terms.filter(Boolean).sort(function (a, b) { return b.length - a.length; });
+    if (!list.length) { return [{ text: text, mark: false }]; }
+    const m = foldMap(text);
+    const re = new RegExp(list.map(escapeRe).join("|"), "g");
+    const parts = [];
+    let last = 0;
+    let hit;
+    while ((hit = re.exec(m.f)) !== null) {
+      if (!hit[0].length) { re.lastIndex++; continue; }
+      const a = m.from[hit.index];
+      const b = m.to[hit.index + hit[0].length - 1];
+      if (a < last) { continue; }
+      if (a > last) { parts.push({ text: text.slice(last, a), mark: false }); }
+      parts.push({ text: text.slice(a, b), mark: true });
+      last = b;
+    }
+    if (last < text.length) { parts.push({ text: text.slice(last), mark: false }); }
+    return parts;
+  }
+  // </highlight>
+  function appendHighlighted(el, text, terms) {
+    highlightParts(text, terms).forEach(function (p) {
+      if (p.mark) {
+        const mk = document.createElement("mark");
+        mk.textContent = p.text;
+        el.appendChild(mk);
+      } else {
+        el.appendChild(document.createTextNode(p.text));
+      }
+    });
+  }
+  function fillSnippet(el, rec, terms) {
+    const text = rec.text.trim();
+    const m = foldMap(text);
+    const hit = m.f.indexOf(terms[0]);
+    const start = hit < 0 ? 0 : Math.max(0, m.from[hit] - 40);
+    el.appendChild(document.createTextNode(start > 0 ? "…" : ""));
+    appendHighlighted(el, text.slice(start, start + 140), terms);
+    el.appendChild(document.createTextNode(text.length > start + 140 ? "…" : ""));
   }
   function render() {
     const terms = fold(input.value.trim()).split(/\s+/).filter(Boolean);
@@ -278,8 +348,18 @@
       li.setAttribute("role", "option");
       li.setAttribute("aria-selected", "false");
       const title = h.r.head ? h.r.page + " › " + h.r.head : h.r.page;
-      li.innerHTML = "<a href=\"" + escapeHtml(h.r.url) + "\" tabindex=\"-1\"><span class=\"r-title\">" +
-        escapeHtml(title) + "</span><span class=\"r-snip\">" + snippet(h.r, terms) + "</span></a>";
+      const a = document.createElement("a");
+      a.href = h.r.url;
+      a.tabIndex = -1;
+      const tt = document.createElement("span");
+      tt.className = "r-title";
+      tt.textContent = title;
+      const sn = document.createElement("span");
+      sn.className = "r-snip";
+      fillSnippet(sn, h.r, terms);
+      a.appendChild(tt);
+      a.appendChild(sn);
+      li.appendChild(a);
       list.appendChild(li);
     });
     if (hits.length) { move(0); }
@@ -308,10 +388,12 @@
     if (ev.key === "ArrowDown") { ev.preventDefault(); move(selected + 1); }
     else if (ev.key === "ArrowUp") { ev.preventDefault(); move(selected - 1); }
     else if (ev.key === "Enter") {
+      ev.preventDefault();
       const a = list.querySelector("[aria-selected=true] a");
-      if (a) { ev.preventDefault(); dialog.close(); location.href = a.href; }
+      if (a) { dialog.close(); location.href = a.href; }
     }
   });
+  dialog.querySelector("form").addEventListener("submit", function (ev) { ev.preventDefault(); });
   list.addEventListener("click", function (ev) { if (ev.target.closest("a")) { dialog.close(); } });
   dialog.addEventListener("click", function (ev) { if (ev.target === dialog) { dialog.close(); } });
   document.addEventListener("keydown", function (ev) {

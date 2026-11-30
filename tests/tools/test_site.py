@@ -429,3 +429,97 @@ def test_text_encoding():
         if chr(0xC3) in data.decode("utf-8"):
             bad.append(f"{p}: mojibake (U+00C3)")
     assert not bad, "\n".join(bad)
+
+
+# Etiquetas que el sitio puede usar (HTML y SVG en minúsculas). Una etiqueta fuera de la lista casi
+# siempre es texto sin escapar, como `<think>` escrito sin &lt; &gt;.
+KNOWN_TAGS = set("""a abbr article aside b blockquote body br button caption circle code col colgroup dd defs details
+dialog div dl dt ellipse em figcaption figure footer form g h1 h2 h3 h4 h5 h6 head header hr html i input kbd li line
+link main mark marker meta nav ol p path polygon polyline pre rect script section small span strong style sub summary
+sup svg table tbody td text textpath tfoot th thead title tr tspan u ul use""".split())
+
+
+class TextAudit(HTMLParser):
+    """Busca etiquetas desconocidas, `<` literal en el texto y la información del botón de búsqueda."""
+
+    def __init__(self, text):
+        super().__init__(convert_charrefs=True)
+        self.unknown, self.lt_in_text = [], []
+        self.search_btn = None      # {"aria-label": ..., "text": ...}
+        self._in_btn = False
+        self._skip = 0
+        self.feed(text)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag not in KNOWN_TAGS:
+            self.unknown.append(tag)
+        if tag in ("script", "style"):
+            self._skip += 1
+        if tag == "button" and "data-search-open" in a:
+            self.search_btn = {"aria-label": (a.get("aria-label") or "").strip(), "text": ""}
+            self._in_btn = True
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self._skip -= 1
+        if tag == "button":
+            self._in_btn = False
+
+    def handle_data(self, data):
+        if self._skip:
+            return
+        if "<" in data:
+            self.lt_in_text.append(data.strip()[:60])
+        if self._in_btn:
+            self.search_btn["text"] += data
+
+
+def _markup_free(text):
+    """El HTML sin comentarios, scripts, estilos ni etiquetas, para buscar `&` sueltos."""
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    text = re.sub(r"<(script|style)\b.*?</\1>", "", text, flags=re.S)
+    return re.sub(r"<[^>]*>", "", text)
+
+
+def test_text_is_escaped():
+    """Un `&` o un `<` escritos tal cual en el texto rompen la página: deben ir como &amp; y &lt;."""
+    bad = []
+    for path in html_pages():
+        text = path.read_text(encoding="utf-8")
+        audit = TextAudit(text)
+        bad += [f"{rel(path)}: etiqueta desconocida <{t}> (¿texto sin escapar?)" for t in sorted(set(audit.unknown))]
+        bad += [f"{rel(path)}: '<' sin escapar en el texto: {s!r}" for s in audit.lt_in_text]
+        for m in re.finditer(r"&(?!(?:[A-Za-z][A-Za-z0-9]*|#[0-9]+|#[xX][0-9A-Fa-f]+);)", _markup_free(text)):
+            around = _markup_free(text)[max(0, m.start() - 20):m.end() + 20].replace("\n", " ")
+            bad.append(f"{rel(path)}: '&' sin escapar en el texto: ...{around}...")
+    assert not bad, "\n".join(bad)
+
+
+def test_search_button_has_accessible_name():
+    """El botón de búsqueda debe tener nombre accesible también cuando la etiqueta se oculta en móvil."""
+    bad = []
+    for path in html_pages():
+        btn = TextAudit(path.read_text(encoding="utf-8")).search_btn
+        if btn is None:
+            if path.parent != SITE and path.name != "404.html":
+                bad.append(f"{rel(path)}: falta el botón [data-search-open]")
+        elif not (btn["aria-label"] or btn["text"].strip()):
+            bad.append(f"{rel(path)}: el botón de búsqueda no tiene nombre accesible")
+    assert not bad, "\n".join(bad)
+
+
+def test_saved_theme_is_applied_before_paint():
+    """Cada página aplica el tema guardado con un script en línea del <head> (sin parpadeo)."""
+    snippets = set()
+    for path in html_pages():
+        text = path.read_text(encoding="utf-8")
+        if '<script src="' not in text:
+            continue
+        head = text.split("</head>")[0]
+        m = re.search(r"<script>(try\{var t=localStorage.*?)</script>", head)
+        assert m, f"{rel(path)}: falta el script del tema guardado en <head>"
+        assert head.index(m.group(0)) < head.index('<script src="'), f"{rel(path)}: el script del tema va antes de site.js"
+        snippets.add(m.group(1))
+    assert len(snippets) == 1, "el script del tema guardado debe ser idéntico en todas las páginas"

@@ -295,7 +295,7 @@ a { color: inherit; }
 .prose h3 { margin: 2rem 0 .75rem; color: var(--fg); font-size: 1.1875rem; letter-spacing: -.015em; }
 .prose p, .prose ul, .prose ol { margin: 0 0 1.125rem; }
 .prose li + li { margin-top: .375rem; }
-.prose a { color: var(--fg); text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 3px; }
+.prose a { color: var(--fg); text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 3px; }
 .prose a:hover { text-decoration-color: var(--fg); }
 .prose strong { color: var(--fg); font-weight: 600; }
 :not(pre) > code {
@@ -373,6 +373,7 @@ h2:hover .anchor, h3:hover .anchor, .anchor:focus { opacity: 1; }
 }
 .search-dialog::backdrop { background: rgba(0, 0, 0, .6); }
 .search-form { display: flex; align-items: center; gap: .5rem; padding: .5rem .75rem; border-bottom: 1px solid var(--border); }
+.search-form:focus-within { outline: 2px solid var(--ring); outline-offset: -2px; border-radius: var(--radius) var(--radius) 0 0; }
 .search-form input {
   flex: 1; min-width: 0; height: 2.5rem; border: 0; outline: 0; background: transparent;
   color: var(--fg); font: inherit; font-size: 1rem;
@@ -416,7 +417,10 @@ h2:hover .anchor, h3:hover .anchor, .anchor:focus { opacity: 1; }
   }
   .docs-nav:target, .docs-nav.is-open { display: block; }
   .search-btn { min-width: 0; }
-  .search-btn .search-label { display: none; }
+  .search-btn .search-label {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+  }
 }
 @media (max-width: 40rem) {
   .header-inner { gap: .75rem; padding: 0 1rem; }
@@ -429,6 +433,12 @@ h2:hover .anchor, h3:hover .anchor, .anchor:focus { opacity: 1; }
   .pager { grid-template-columns: minmax(0, 1fr); }
   .pager .next { grid-column: 1; }
   .term-body { min-height: 0; font-size: .75rem; }
+}
+@media (max-width: 22rem) {
+  .header-inner { gap: .25rem; padding: 0 .75rem; }
+  .header-actions { gap: 0; }
+  .icon-btn, .lang-switch { min-width: 2rem; padding: 0 .25rem; }
+  .search-btn { gap: 0; padding: 0 .5rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
