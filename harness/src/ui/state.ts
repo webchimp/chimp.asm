@@ -1,0 +1,256 @@
+// Estado de la TUI: un reductor puro (fácil de probar) y un store para useSyncExternalStore.
+import { useSyncExternalStore } from "react"
+import type { AgentEvent, AgentStatus, PermissionRequest } from "../agent/events"
+import { parseAssistant } from "../agent/parse"
+import type { ThemeName } from "../config"
+import type { EndReason } from "../engine/protocol"
+import type { Preview } from "../tools/types"
+
+/** "skipped": la llamada no corrió porque el usuario interrumpió con Esc (distinto de un error). */
+export type ToolStatus = "pending" | "asking" | "running" | "ok" | "error" | "denied" | "skipped"
+
+export type Item =
+  | { kind: "user"; id: string; text: string }
+  | {
+      kind: "assistant"
+      id: string
+      think: boolean
+      raw: string
+      reasoning: string
+      thinkingOpen: boolean
+      content: string
+      callOpen: boolean
+      streaming: boolean
+      interrupted: boolean
+      tokens: number
+      ms: number
+      /** Por qué terminó la generación ("limit", "ctx"…); solo al terminar. */
+      endReason?: EndReason
+    }
+  | {
+      kind: "tool"
+      id: string
+      name: string
+      icon: string
+      summary: string
+      status: ToolStatus
+      startedAt: number
+      /** Lo que tardó la herramienta (sin contar la espera del permiso, si el agente la manda aparte). */
+      durationMs: number
+      /** Lo que se esperó la respuesta del permiso, si el agente la manda. */
+      waitMs?: number
+      output: string
+      display?: Preview
+    }
+  | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string }
+  | { kind: "compacted"; id: string; before: number; after: number; summary: string }
+
+export interface UiState {
+  phase: "loading" | "ready" | "failed"
+  loading: { startedAt: number; expectedMs: number; engine: string; lines: string[]; error: string }
+  cwd: string
+  model: string
+  items: Item[]
+  status: AgentStatus
+  pos: number
+  ctx: number
+  tokPerSec: number
+  think: boolean
+  theme: ThemeName
+  /** La petición abierta (con su `note`, p. ej. "(line endings CRLF→LF)"), o null. */
+  permission: PermissionRequest | null
+  expanded: boolean
+  exitArmed: boolean
+  queued: string[]
+}
+
+export type UiAction =
+  | AgentEvent
+  | { type: "loading-line"; line: string }
+  | { type: "ready"; ctx: number }
+  | { type: "failed"; error: string }
+  | { type: "permission"; request: PermissionRequest | null }
+  | { type: "set-theme"; theme: ThemeName }
+  | { type: "set-think"; think: boolean }
+  | { type: "toggle-expanded" }
+  | { type: "exit-armed"; on: boolean }
+  | { type: "clear-items" }
+  | { type: "info"; level: "info" | "warn" | "error"; text: string }
+  | { type: "queue"; queued: string[] }
+  | { type: "set-items"; items: Item[] }
+
+export function initialState(o: {
+  cwd: string
+  model: string
+  theme: ThemeName
+  think: boolean
+  expectedLoadMs: number
+  /** Datos del motor para el arranque, p. ej. "engine 34 KB · 8 threads · ctx 32,768". */
+  engine?: string
+  now?: number
+}): UiState {
+  return {
+    phase: "loading",
+    loading: { startedAt: o.now ?? Date.now(), expectedMs: o.expectedLoadMs, engine: o.engine ?? "", lines: [], error: "" },
+    cwd: o.cwd,
+    model: o.model,
+    items: [],
+    status: "idle",
+    pos: 0,
+    ctx: 0,
+    tokPerSec: 0,
+    think: o.think,
+    theme: o.theme,
+    permission: null,
+    expanded: false,
+    exitArmed: false,
+    queued: [],
+  }
+}
+
+let noticeSeq = 0
+
+function updateItem(items: Item[], id: string, f: (it: Item) => Item): Item[] {
+  const i = items.findIndex((x) => x.id === id)
+  if (i < 0) return items
+  const copy = items.slice()
+  copy[i] = f(items[i]!)
+  return copy
+}
+
+const THINK_OPEN = "<think>"
+const THINK_CLOSE = "</think>"
+
+/** El texto parcial de un turno: en modo razonamiento, todo lo anterior a `</think>` es razonamiento
+ * (la plantilla de generación permite que el modelo no escriba el `<think>`). */
+function streamingView(raw: string, think: boolean): { reasoning: string; thinkingOpen: boolean; content: string; callOpen: boolean } {
+  if (think && !raw.includes(THINK_CLOSE)) {
+    const t = raw.trimStart()
+    const body = t.startsWith(THINK_OPEN) ? t.slice(THINK_OPEN.length) : t
+    return { reasoning: body.replace(/^\n+/, ""), thinkingOpen: true, content: "", callOpen: false }
+  }
+  const p = parseAssistant(raw, think)
+  return { reasoning: p.reasoning, thinkingOpen: p.thinkingOpen, content: p.content, callOpen: p.callOpen }
+}
+
+/** Campos de `tool-end` que el agente puede agregar (llamada saltada con Esc, espera del permiso). */
+type ToolEndExtra = { skipped?: boolean; status?: string; waitMs?: number }
+
+export function reduce(s: UiState, a: UiAction): UiState {
+  switch (a.type) {
+    case "loading-line":
+      return { ...s, loading: { ...s.loading, lines: [...s.loading.lines, a.line].slice(-6) } }
+    case "ready":
+      return { ...s, phase: "ready", ctx: a.ctx }
+    case "failed":
+      return { ...s, phase: "failed", loading: { ...s.loading, error: a.error } }
+    case "status":
+      return { ...s, status: a.status }
+    case "user":
+      return { ...s, items: [...s.items, { kind: "user", id: a.id, text: a.text }] }
+    case "assistant-start":
+      return {
+        ...s,
+        items: [
+          ...s.items,
+          { kind: "assistant", id: a.id, think: a.think, raw: "", reasoning: "", thinkingOpen: a.think, content: "", callOpen: false, streaming: true, interrupted: false, tokens: 0, ms: 0 },
+        ],
+      }
+    case "assistant-delta":
+      return {
+        ...s,
+        tokPerSec: a.tokPerSec,
+        items: updateItem(s.items, a.id, (it) => (it.kind === "assistant" ? { ...it, raw: a.raw, ...streamingView(a.raw, it.think), tokens: a.tokens } : it)),
+      }
+    case "assistant-end":
+      return {
+        ...s,
+        tokPerSec: a.ms > 0 && a.tokens > 0 ? (1000 * a.tokens) / a.ms : s.tokPerSec,
+        items: updateItem(s.items, a.id, (it) =>
+          it.kind === "assistant"
+            ? {
+                ...it,
+                reasoning: a.parsed.reasoning,
+                thinkingOpen: false,
+                content: a.parsed.content,
+                callOpen: false,
+                streaming: false,
+                interrupted: a.reason === "int",
+                tokens: a.tokens,
+                ms: a.ms,
+                endReason: a.reason,
+              }
+            : it,
+        ),
+      }
+    case "tool-start":
+      return {
+        ...s,
+        items: [...s.items, { kind: "tool", id: a.id, name: a.name, icon: a.icon, summary: a.summary, status: "pending", startedAt: Date.now(), durationMs: 0, output: "" }],
+      }
+    case "tool-status":
+      return { ...s, items: updateItem(s.items, a.id, (it) => (it.kind === "tool" ? { ...it, status: a.status as ToolStatus } : it)) }
+    case "tool-end": {
+      const x = a as typeof a & ToolEndExtra
+      const status: ToolStatus = x.skipped || x.status === "skipped" ? "skipped" : a.denied ? "denied" : a.ok ? "ok" : "error"
+      return {
+        ...s,
+        items: updateItem(s.items, a.id, (it) =>
+          it.kind === "tool"
+            ? { ...it, status, output: a.output, display: a.display, durationMs: a.durationMs, ...(typeof x.waitMs === "number" ? { waitMs: x.waitMs } : {}) }
+            : it,
+        ),
+      }
+    }
+    case "context":
+      return { ...s, pos: a.pos, ctx: a.ctx }
+    case "notice":
+    case "info":
+      return { ...s, items: [...s.items, { kind: "notice", id: `n${++noticeSeq}`, level: a.level, text: a.text }] }
+    case "compacted":
+      return { ...s, items: [...s.items, { kind: "compacted", id: `c${++noticeSeq}`, before: a.before, after: a.after, summary: a.summary }] }
+    case "turn-end":
+      return s
+    case "permission":
+      return { ...s, permission: a.request }
+    case "set-theme":
+      return { ...s, theme: a.theme }
+    case "set-think":
+      return { ...s, think: a.think }
+    case "toggle-expanded":
+      return { ...s, expanded: !s.expanded }
+    case "exit-armed":
+      return { ...s, exitArmed: a.on }
+    case "clear-items":
+      return { ...s, items: [] }
+    case "queue":
+      return { ...s, queued: a.queued }
+    case "set-items":
+      return { ...s, items: a.items }
+    default:
+      // Eventos que esta versión no conoce (el agente puede agregar más): se ignoran sin romper.
+      return s
+  }
+}
+
+export class UiStore {
+  private listeners = new Set<() => void>()
+  constructor(private state: UiState) {}
+  getState = (): UiState => this.state
+  subscribe = (l: () => void): (() => void) => {
+    this.listeners.add(l)
+    return () => {
+      this.listeners.delete(l)
+    }
+  }
+  dispatch = (a: UiAction): void => {
+    const next = reduce(this.state, a)
+    if (next === this.state) return
+    this.state = next
+    for (const l of this.listeners) l()
+  }
+}
+
+export function useUiState(store: UiStore): UiState {
+  return useSyncExternalStore(store.subscribe, store.getState, store.getState)
+}
