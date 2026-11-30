@@ -1,0 +1,173 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/index.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/index.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/index.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/docs/index.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/index.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/index.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/docs/guide/install.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/install.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/install.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/docs/guide/cli.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/cli.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/cli.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/docs/guide/chat.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/chat.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/chat.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/docs/guide/sampling.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/sampling.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/sampling.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/docs/guide/troubleshooting.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/troubleshooting.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/troubleshooting.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/docs/architecture/forward.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/architecture/forward.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/architecture/forward.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/docs/architecture/moe.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/architecture/moe.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/architecture/moe.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/docs/architecture/attention.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/architecture/attention.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/architecture/attention.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/docs/architecture/threads.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/architecture/threads.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/architecture/threads.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/docs/architecture/kernels.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/architecture/kernels.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/architecture/kernels.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/docs/format/asmbin.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/format/asmbin.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/format/asmbin.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/docs/format/converter.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/format/converter.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/format/converter.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/docs/format/tokenizer.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/format/tokenizer.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/format/tokenizer.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/docs/validation/levels.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/validation/levels.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/validation/levels.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/en/docs/validation/benchmarks.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/validation/benchmarks.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/validation/benchmarks.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/index.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/index.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/index.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/docs/index.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/index.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/index.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/docs/guide/install.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/install.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/install.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/docs/guide/cli.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/cli.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/cli.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/docs/guide/chat.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/chat.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/chat.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/docs/guide/sampling.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/sampling.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/sampling.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/docs/guide/troubleshooting.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/troubleshooting.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/troubleshooting.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/docs/architecture/forward.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/architecture/forward.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/architecture/forward.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/docs/architecture/moe.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/architecture/moe.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/architecture/moe.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/docs/architecture/attention.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/architecture/attention.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/architecture/attention.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/docs/architecture/threads.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/architecture/threads.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/architecture/threads.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/docs/architecture/kernels.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/architecture/kernels.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/architecture/kernels.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/docs/format/asmbin.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/format/asmbin.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/format/asmbin.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/docs/format/converter.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/format/converter.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/format/converter.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/docs/format/tokenizer.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/format/tokenizer.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/format/tokenizer.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/docs/validation/levels.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/validation/levels.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/validation/levels.html"/>
+  </url>
+  <url>
+    <loc>https://webchimp.github.io/chimp.asm/es/docs/validation/benchmarks.html</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/validation/benchmarks.html"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/validation/benchmarks.html"/>
+  </url>
+</urlset>

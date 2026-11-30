@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>chimp.asm og image source</title>
+<!-- Source of site/assets/og.png (1200x630), with the site's fonts. Regenerate from the repo root (Git Bash):
+     "/c/Program Files/Google/Chrome/Application/chrome.exe" --headless=new --disable-gpu --hide-scrollbars \
+       --force-device-scale-factor=1 --window-size=1200,630 \
+       --screenshot="$(cygpath -w "$PWD/site/assets/og.png")" "file:///$(cygpath -m "$PWD/tools/og/og.html")" -->
+<style>
+  @font-face { font-family: "Geist"; src: url("../../site/assets/fonts/Geist-Variable.woff2") format("woff2"); font-weight: 100 900; }
+  @font-face { font-family: "Geist Mono"; src: url("../../site/assets/fonts/GeistMono-Variable.woff2") format("woff2"); font-weight: 100 900; }
+  html, body { margin: 0; width: 1200px; height: 630px; overflow: hidden; background: #0a0a0a; color: #fafafa; }
+  body { box-sizing: border-box; padding: 72px 80px; font-family: "Geist", sans-serif; }
+  .brand { display: flex; align-items: center; gap: 16px; font-size: 30px; font-weight: 700; letter-spacing: -.01em; }
+  .mark { display: grid; place-items: center; width: 52px; height: 52px; border: 2px solid #404040; border-radius: 12px;
+          font-family: "Geist Mono", monospace; font-size: 22px; font-weight: 600; }
+  h1 { margin: 64px 0 20px; font-size: 84px; line-height: 1.02; letter-spacing: -.045em; font-weight: 700; }
+  p { margin: 0; font-size: 30px; color: #a1a1a1; }
+  .term { position: absolute; left: 80px; right: 80px; bottom: 64px; padding: 18px 24px; border: 1px solid #262626; border-radius: 14px;
+          background: #1a1b26; font-family: "Geist Mono", monospace; font-size: 24px; color: #c0caf5; }
+  .term b { color: #9ece6a; font-weight: 500; }
+  .term i { color: #8089b3; font-style: normal; float: right; }
+</style>
+</head>
+<body>
+  <div class="brand"><span class="mark">&gt;_</span>chimp.asm</div>
+  <h1>A 30B LLM in 34 KB<br>of assembly.</h1>
+  <p>Qwen3-30B-A3B MoE in pure x86-64 NASM. No libc, no dependencies.</p>
+  <div class="term"><b>$</b> build/asm-moe -m "$ASMBIN" --chat <i>webchimp.github.io/chimp.asm</i></div>
+</body>
+</html>

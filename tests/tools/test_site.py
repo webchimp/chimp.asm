@@ -2,6 +2,7 @@
 HTML bien formado, diagramas, peso y codificación. Solo biblioteca estándar, sin red ni modelo:
 corre con el Python de Windows (python -m pytest -q tests/tools/test_site.py) y en la suite de WSL."""
 import gzip
+import hashlib
 import re
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
@@ -305,6 +306,7 @@ def test_head_metadata():
             assert page.meta.get("og:image") == BASE + "assets/og.png", f"{where}: og:image"
             assert page.meta.get("og:locale") == LOCALES[lang], f"{where}: og:locale"
             assert page.meta.get("twitter:card") == "summary_large_image", f"{where}: twitter:card"
+            assert page.meta.get("twitter:image") == BASE + "assets/og.png", f"{where}: twitter:image"
             assert page.lang_switch, f"{where}: falta el enlace data-lang-switch"
             assert resolve(path, page.lang_switch) == (SITE / other / page_name).resolve(), \
                 f"{where}: el cambio de idioma no lleva a la misma página"
@@ -433,8 +435,11 @@ def transferred(path):
 def test_weight_budget():
     assets = SITE / "assets"
     for lang in LANGS:
+        # lo que la portada descarga antes del evento load; fx.js carga los efectos (fx-effects.js y
+        # vendor/vfx.js) después, y esos cuentan en el total del sitio
         home = [SITE / lang / "index.html", assets / "site.css", assets / "site.js", assets / "favicon.svg",
                 assets / "fonts" / "Geist-Variable.woff2", assets / "fonts" / "GeistMono-Variable.woff2"]
+        home += [assets / "fx.js"] if (assets / "fx.js").is_file() else []
         size = sum(transferred(p) for p in home)
         assert size < HOME_BUDGET, f"portada {lang}: {size} bytes transferidos (máximo {HOME_BUDGET})"
     total = sum(transferred(p) for p in site_files())
@@ -561,3 +566,59 @@ def test_saved_theme_is_applied_before_paint():
     themes_js = re.findall(r'"([a-z-]+)"', re.search(r"const THEMES = \[([^\]]*)\]", js).group(1))
     themes_inline = re.findall(r'"([a-z-]+)"', re.search(r"if\(\[([^\]]*)\]", snippets.pop()).group(1))
     assert themes_inline == themes_js, f"temas del script en línea {themes_inline} != THEMES de site.js {themes_js}"
+
+
+# URL que pueden aparecer en los scripts de efectos sin que se descargue nada: espacios de nombres
+# XML y el crédito de un shader de VFX-JS (un comentario GLSL dentro de una cadena de vfx.js).
+FX_URL_OK = {"http://www.w3.org/2000/svg", "http://www.w3.org/1999/xhtml",
+             "https://www.interactiveshaderformat.com/sketches/234"}
+
+
+def test_effects_scope_and_vendor():
+    """Los efectos WebGL son solo de la portada, no traen nada de otro sitio y vendor/vfx.js es el
+    archivo descrito en vendor/README.md (mismo SHA-256)."""
+    assets = SITE / "assets"
+    bad = []
+    fx = (assets / "fx.js").resolve()
+    users = []
+    for path in html_pages():
+        targets = {resolve(path, ref) for tag, attr, ref, _ in parse(path).refs if tag == "script" and attr == "src"}
+        if fx in targets:
+            users.append(rel(path))
+        for name in ("fx-effects.js", "vendor/vfx.js"):
+            if (assets / name).resolve() in targets:
+                bad.append(f"{rel(path)}: carga {name} directamente (solo lo carga fx.js)")
+    if users != ["en/index.html", "es/index.html"]:
+        bad.append(f"fx.js debe cargarse solo en en/index.html y es/index.html, no en {users}")
+    for p in sorted(assets.glob("fx*.js")) + sorted((assets / "vendor").glob("*.js")):
+        for url in re.findall(r"https?://[^\s\"'`)<>]+", p.read_text(encoding="utf-8")):
+            if url not in FX_URL_OK:
+                bad.append(f"{rel(p)}: URL externa {url}")
+    readme = (assets / "vendor" / "README.md").read_text(encoding="utf-8")
+    m = re.search(r"Result:.*?SHA-256 `([0-9a-f]{64})`", readme, re.S)
+    digest = hashlib.sha256((assets / "vendor" / "vfx.js").read_bytes()).hexdigest()
+    if not m or m.group(1) != digest:
+        bad.append(f"vendor/vfx.js: SHA-256 {digest} no coincide con el de vendor/README.md")
+    assert not bad, "\n".join(bad)
+
+
+def test_all_pages_written():
+    assert sorted(REQUIRED_IDS) == sorted(PAGES), "cada página de PAGES necesita su entrada en REQUIRED_IDS"
+    stubs = [rel(p) for p in html_pages() if parse(p).stub]
+    assert not stubs, f"páginas con data-stub: {stubs}"
+
+
+def test_sitemap_and_share_image():
+    ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9", "x": "http://www.w3.org/1999/xhtml"}
+    urls = ET.parse(SITE / "sitemap.xml").getroot().findall("s:url", ns)
+    locs = [u.find("s:loc", ns).text for u in urls]
+    assert locs == [BASE + f"{lang}/{p}" for lang in LANGS for p in PAGES], "sitemap.xml: <loc> en el orden de LANGS x PAGES"
+    for u, loc in zip(urls, locs):
+        page = loc[len(BASE) + 3:]
+        alts = {link.get("hreflang"): link.get("href") for link in u.findall("x:link", ns)}
+        assert alts == {"en": BASE + "en/" + page, "es": BASE + "es/" + page}, f"sitemap.xml: alternativas de {loc}"
+    robots = (SITE / "robots.txt").read_text(encoding="utf-8")
+    assert "Sitemap: " + BASE + "sitemap.xml" in robots.splitlines(), "robots.txt debe apuntar a sitemap.xml"
+    png = (SITE / "assets" / "og.png").read_bytes()
+    assert png[:8] == b"\x89PNG\r\n\x1a\n", "og.png no es PNG"
+    assert png[16:24] == (1200).to_bytes(4, "big") + (630).to_bytes(4, "big"), "og.png debe medir 1200x630"
