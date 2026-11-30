@@ -124,6 +124,15 @@ class Serve:
         self.send(b"TOKENIZE %d\n" % len(data) + data)
         return self.answer()
 
+    def mfeed(self, data: bytes):
+        """FEED with marked special tokens: only "\\x00" + a special token's text is that token."""
+        self.send(b"MFEED %d\n" % len(data) + data)
+        return self.answer()
+
+    def mtokenize(self, data: bytes):
+        self.send(b"MTOKENIZE %d\n" % len(data) + data)
+        return self.answer()
+
     def trunc(self, pos):
         self.send(b"TRUNC %d\n" % pos)
         return self.answer()

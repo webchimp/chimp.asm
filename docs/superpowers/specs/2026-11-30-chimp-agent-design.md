@@ -52,6 +52,8 @@ Diagnóstico humano solo en stderr.
 | `TRUNC <pos>` | `OK <pos>` | Descarta la caché desde `pos` (0 ≤ pos ≤ actual) |
 | `RESET` | `OK 0` | Igual a `TRUNC 0` |
 | `TOKENIZE <n>` + n bytes | `TOKS <k> <id1> … <idk>` | Cuenta/convierte sin tocar la caché |
+| `MFEED <n>` + n bytes | Como `FEED` | Como `FEED`, pero con especiales marcados: el texto de un especial solo es su id justo después de un byte `0x00` (que se consume) |
+| `MTOKENIZE <n>` + n bytes | Como `TOKENIZE` | Como `TOKENIZE`, con especiales marcados |
 | `INFO` | `INFO pos=<p> ctx=<c> …` | Estado |
 | `QUIT` | (sale con 0) | |
 
@@ -60,10 +62,25 @@ Diagnóstico humano solo en stderr.
 - **Interrupción:** `SIGINT` durante `GEN` termina tras el token en curso con `END int …`; durante
   `FEED` deshace hasta la posición previa y responde `ERR INT`. Fuera de esos comandos se ignora,
   con una excepción fijada al implementar: durante la tokenización de `FEED` y `TOKENIZE` también
-  responde `ERR INT` (ver 3.3.1).
+  responde `ERR INT` (ver 3.3.1). `MFEED` / `MTOKENIZE` igual que `FEED` / `TOKENIZE`.
 - **Tokens especiales:** al tokenizar, el texto de cada token de control o definido por el usuario
   del modelo (`<|im_start|>`, `<|im_end|>`, `<think>`, `<tool_call>`, `<tool_response>`…, ids
   151643–151668) se convierte en su id, igual que llama.cpp con `parse_special`.
+- **Especiales marcados (`MFEED`, `MTOKENIZE`):** contra la inyección de estructura (un archivo o
+  la salida de un comando que contenga `<|im_end|>\n<|im_start|>system\n…`). Misma gramática,
+  límites, respuestas, errores, SIGINT y efecto en la caché que `FEED` / `TOKENIZE`; la única
+  diferencia es que el texto de un especial se convierte en su id **solo** si va justo después de
+  un byte `0x00`, que se consume y nunca se tokeniza (tras el marcador gana el especial más
+  largo). Sin marcador, el texto de un especial es texto común (pre-tokenizador + BPE). Coincide
+  con `llama-tokenize` sin `parse_special` para los 20 de control; los 6 definidos por el usuario
+  (`<think>`, `<tool_call>`, `<tool_response>` y sus cierres) llama.cpp los junta aun así, y
+  `MFEED` no. Un `0x00` que no va seguido de un especial es un byte
+  común (el agente no lo manda; el resultado es determinista). El texto entre especiales marcados
+  se parte en fragmentos igual que en `FEED`, así que si todos los especiales van marcados (y el
+  contenido no trae otros), `MFEED` da los mismos ids que `FEED` del texto sin los `0x00`. `n`
+  incluye los bytes de los marcadores. El agente marca los especiales de la estructura y manda
+  sin marcar todo el contenido (archivos, salidas de comandos, mensajes). Oráculo:
+  `encode_marked` de `tools/asmbin_tokenizer.py`.
 
 ### 3.3.1 Detalles fijados al implementar
 - Las palabras de un comando van separadas por un espacio, sin espacios al principio ni al final;

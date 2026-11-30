@@ -3,6 +3,10 @@
 ; tokenize with parse_special = true: the bytes of every control or user-defined token
 ; of the vocabulary become its id, and the text between them goes through tok_encode
 ; (moe/pretok.asm), so no pre-tokenizer chunk or BPE merge crosses a special token.
+; Marked mode (MFEED and MTOKENIZE): a special token's bytes become its id only right
+; after a 0x00 byte, which is consumed with it; anywhere else they are ordinary text, and
+; so is a 0x00 that no special token follows. The agent marks the structural ones, so a
+; file that contains "<|im_end|>" cannot inject a control token.
 ; The .asmbin has no token types. In Qwen vocabularies the special tokens are the
 ; added ones, from <|endoftext|> (CTX_EOS_2) to the end: special_init takes every id
 ; in [min(CTX_EOS_1, CTX_EOS_2), vocab) that has bytes (the [PAD...] ids have none).
@@ -143,11 +147,14 @@ encode_range:
     ret
 
 ; ----------------------------------------------------------------------------
-; uint64 tok_encode_special(const uint8 *text, uint64 len, uint32 *out, uint64 max)
-; rdi = text, rsi = len, rdx = out, rcx = max -> rax = tokens written. Special tokens
-; (special_init) become their ids; the pieces between them go through tok_encode.
-; max >= 3 * len always suffices (tok_encode's rule; a special token takes one slot
-; for its >= 1 bytes). Stops early only when out is full.
+; uint64 tok_encode_special(const uint8 *text, uint64 len, uint32 *out, uint64 max,
+;                           uint64 marked)
+; rdi = text, rsi = len, rdx = out, rcx = max, r8 = marked -> rax = tokens written.
+; Special tokens (special_init) become their ids; the pieces between them go through
+; tok_encode. marked = 0: every occurrence counts. marked = 1: only "\0" + a special
+; token counts (the 0x00 is dropped); any other 0x00 is text. max >= 3 * len always
+; suffices (tok_encode's rule; a special token takes one slot for its >= 1 bytes).
+; Stops early only when out is full.
 ; ----------------------------------------------------------------------------
 tok_encode_special:
     push    rbx
@@ -156,21 +163,38 @@ tok_encode_special:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 24                     ; 48 + 24 + 8 (ret) = 80: aligned
+    sub     rsp, 40                     ; 48 + 40 + 8 (ret) = 96: aligned
     mov     r12, rdi                    ; text
     mov     r13, rsi                    ; len
     mov     r14, rdx                    ; out
     mov     r15, rcx                    ; max
+    mov     [rsp + 24], r8              ; marked
     xor     ebx, ebx                    ; scan position
     xor     ebp, ebp                    ; tokens written
     mov     qword [rsp], 0              ; start of the current text piece
 .scan:
     cmp     rbx, r13
     jae     .last
+    cmp     qword [rsp + 24], 0
+    jne     .marked
     mov     rdi, rbx
     call    match_special
     test    rax, rax
     jns     .special
+    inc     rbx
+    jmp     .scan
+.marked:
+    cmp     byte [r12 + rbx], 0
+    jne     .text
+    lea     rdi, [rbx + 1]
+    cmp     rdi, r13
+    jae     .text                       ; a 0x00 at the end: text
+    call    match_special
+    test    rax, rax
+    js      .text
+    inc     rdx                         ; the marker goes with the special token
+    jmp     .special
+.text:
     inc     rbx
     jmp     .scan
 .special:
@@ -193,7 +217,7 @@ tok_encode_special:
     call    encode_range
 .done:
     mov     rax, rbp
-    add     rsp, 24
+    add     rsp, 40
     pop     r15
     pop     r14
     pop     r13

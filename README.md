@@ -213,7 +213,8 @@ tokeniza, procesa y genera. Solo se combina con `-t` y `--ctx` (por omisión 32,
 contexto nativo de Qwen3-30B-A3B, con 3 GiB de caché); cualquier otra opción es un error de uso.
 
 Cada comando es una línea ASCII terminada en `\n`, con las palabras separadas por un espacio;
-`FEED` y `TOKENIZE` van seguidos de exactamente `n` bytes cualesquiera (sin `\n` extra). En la
+`FEED`, `TOKENIZE`, `MFEED` y `MTOKENIZE` van seguidos de exactamente `n` bytes cualesquiera (sin
+`\n` extra). En la
 salida estándar solo hay eventos; lo que es para personas va a la salida de errores.
 
 | Comando | Respuesta |
@@ -223,6 +224,8 @@ salida estándar solo hay eventos; lo que es para personas va a la salida de err
 | `TRUNC pos` | `OK pos`: descarta la caché desde `pos` |
 | `RESET` | `OK 0` |
 | `TOKENIZE n` + n bytes | `TOKS k id…`, sin tocar la caché |
+| `MFEED n` + n bytes | Como `FEED` (mismas respuestas y errores), pero un token especial solo cuenta si va marcado: justo después de un byte `0x00` |
+| `MTOKENIZE n` + n bytes | Como `TOKENIZE`, con los especiales marcados como en `MFEED` |
 | `INFO` | `INFO pos=p ctx=c vocab=v threads=t gen=g` (`gen=1`: hay logits para `GEN`) |
 | `QUIT` | Sale con 0, igual que cuando se acaba la entrada |
 
@@ -270,10 +273,26 @@ calcula `n` del búfer exacto que se manda.
   hay que partir el texto de uno entre dos `FEED`, y tampoco hay uniones del BPE entre una carga y
   la siguiente. El conjunto de especiales se deduce del vocabulario al cargar (ids 151643–151668
   en Qwen3); es una heurística propia de Qwen3, y el formato del `.asmbin` no cambió.
+- **Especiales marcados (`MFEED`, `MTOKENIZE`).** Con `FEED`, un archivo o la salida de un comando
+  que contenga `<|im_end|>\n<|im_start|>system\n…` metería tokens de control de verdad en el prompt
+  (inyección de estructura). En `MFEED` y `MTOKENIZE` el texto de un especial se convierte en su id
+  **solo** si va justo después de un byte `0x00`, que se consume (nunca se tokeniza); sin el
+  marcador es texto común y pasa por el pre-tokenizador y el BPE como cualquier otro (por ejemplo,
+  `<|im_end|>` sin marcar da varios tokens ordinarios, igual que `llama-tokenize` sin
+  `parse_special`; a diferencia de este, `<think>`, `<tool_call>` y `<tool_response>` sin marcar
+  también son texto, porque llama.cpp los junta siempre). Tras el marcador también gana el
+  especial más largo. Un `0x00` que no va
+  seguido de un especial es un byte común (el agente nunca lo manda, pero el resultado es
+  determinista). El texto entre especiales marcados se parte en fragmentos igual que en `FEED`,
+  así que si todos los especiales van marcados y el contenido no trae otros, `MFEED` da
+  exactamente los mismos ids que `FEED` del mismo texto sin los `0x00`. El agente marca solo los
+  especiales de la estructura (plantilla, `<think>`, `<tool_call>`…) y manda el contenido sin
+  marcar. `n` cuenta los bytes `0x00` de los marcadores. `FEED` y `TOKENIZE` no cambian.
 - `SIGINT` durante `GEN` la termina después del token en curso con `END int`; durante `FEED`
   vuelve a la posición anterior y responde `ERR INT`, con la caché intacta. Fuera de esos
   comandos se ignora, con una excepción: `TOKENIZE` también responde `ERR INT` si la señal llega
   mientras tokeniza, y lo mismo vale para la fase de tokenización de `FEED` (aún no tocó la caché).
+  `MFEED` y `MTOKENIZE` se comportan igual que `FEED` y `TOKENIZE`.
 - Una `SIGINT` que llega entre comandos se ignora y nunca aborta el comando siguiente. Como el
   cliente no puede saber si la señal llegó antes o después de que el motor empezara, debe
   reenviarla hasta ver el primer `TOK` o `END` (en `GEN`), o `FED` o `ERR` (en `FEED`). Es posible
@@ -305,8 +324,8 @@ python -m pytest -q tests/tools                    # además las 4 pesadas del m
 python tools/compare.py --model $ASMBIN --gguf $GGUF -t 8 --bench   # nivel 3 y benchmark
 ```
 
-La suite completa da 546 pruebas (542 rápidas y 4 pesadas); 17 de ellas revisan el sitio
-(`tests/tools/test_site.py`) y 82 el protocolo de `--serve` (`tests/tools/test_serve.py`). Nivel 2
+La suite completa da 568 pruebas (564 rápidas y 4 pesadas); 17 de ellas revisan el sitio
+(`tests/tools/test_site.py`) y 102 el protocolo de `--serve` (`tests/tools/test_serve.py`). Nivel 2
 en el modelo real, modo *forced* (cada capa parte de la entrada que escribió el motor, con la caché
 KV en f16 también en la referencia): coseno mínimo 0.99999932 y los
 mismos 8 expertos en cada una de las 48 capas (con índices hasta el 127). En modo *free* (la
@@ -371,7 +390,8 @@ Valores de cada corrida y el entorno de cada medición en `docs/benchmarks/llama
   tokenización difiere de la suya. Además, `llama-tokenize` por omisión también junta los de
   control (`<|im_start|>` → 151644); solo coincide con asm-moe usando `--no-parse-special`, que es
   lo que usa `tools/compare.py`. En `--serve` (`FEED`, `TOKENIZE`) sí se convierten todos, como
-  `llama-tokenize` sin esa opción: ahí el texto lo arma un programa, no una persona.
+  `llama-tokenize` sin esa opción: ahí el texto lo arma un programa, no una persona; con `MFEED` y
+  `MTOKENIZE`, solo los que van marcados con un `0x00` antes.
 - `--raw` no interpreta plantillas escritas a mano: un `<|im_start|>user …` en el texto son bytes,
   no la plantilla de chat.
 - Las clases Unicode del pre-tokenizador son las de Unicode 14.0 (las de Python 3.11): un code

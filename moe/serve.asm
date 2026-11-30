@@ -2,14 +2,17 @@
 ; serve.asm — machine mode (--serve): a line protocol on stdin / stdout over the KV
 ; cache, for programs such as the chimp agent (agent spec, section 3).
 ; Commands: one ASCII line each, ending in "\n" (a final "\r" is dropped); words are
-; separated by one space, with none at the start or the end. FEED and TOKENIZE are
-; followed by exactly n payload bytes (any bytes, no extra "\n").
+; separated by one space, with none at the start or the end. FEED, TOKENIZE, MFEED and
+; MTOKENIZE are followed by exactly n payload bytes (any bytes, no extra "\n").
 ;   FEED <n>              -> FED <tokens> <pos> | ERR CTX <need> <free> | ERR INT
 ;   GEN <max> <temp> <top_p> <seed> <nstop> <id1> ... <idk>
 ;                         -> TOK <id> <n> + n bytes, one per token, then
 ;                            END <eos|stop|limit|ctx|int> <tokens> <pos> <ms>
 ;   TRUNC <pos> -> OK <pos>          RESET -> OK 0
 ;   TOKENIZE <n> -> TOKS <k> <id1> ... <idk> | ERR INT
+;   MFEED <n>, MTOKENIZE <n> -> as FEED and TOKENIZE, but a special token's text is the
+;                            token only right after a 0x00 marker, which is dropped
+;                            (tok_encode_special, marked mode)
 ;   INFO -> INFO pos=<p> ctx=<c> vocab=<v> threads=<t> gen=<0|1>
 ;   QUIT -> exit 0 (also at the end of stdin)
 ; Errors, one line: ERR CMD (unknown or malformed line, or longer than LINE_MAX),
@@ -646,7 +649,8 @@ cmd_info:
     pop     rbx
     ret
 
-; FEED <n> (rdi = 1) and TOKENIZE <n> (rdi = 0)
+; FEED <n> (rdi = 1), TOKENIZE <n> (rdi = 0), MFEED <n> (rdi = 3) and MTOKENIZE <n>
+; (rdi = 2): bit 0 = feed the ids, bit 1 = marked special tokens
 cmd_text:
     push    rbx
     push    r12
@@ -674,11 +678,13 @@ cmd_text:
     mov     rsi, r12
     lea     rdx, [rel ids]
     mov     ecx, MAX_SERVE_IDS
+    mov     r8, r15
+    shr     r8, 1                       ; marked
     call    tok_encode_special
     mov     r13, rax                    ; tokens
     cmp     byte [rel serve_int], 0
     jne     .int                        ; SIGINT while tokenizing: the ids are partial
-    test    r15, r15
+    test    r15, 1
     jz      .toks
     test    r13, r13
     jz      .fed                        ; empty text: nothing to process
@@ -957,6 +963,8 @@ sig_ign:      dq SIG_IGN, 0, 0, 0
 cmd_tab:
     dq k_feed,     cmd_text,  1
     dq k_tokenize, cmd_text,  0
+    dq k_mfeed,    cmd_text,  3
+    dq k_mtokenize, cmd_text, 2
     dq k_gen,      cmd_gen,   0
     dq k_trunc,    cmd_trunc, 0
     dq k_reset,    cmd_reset, 0
@@ -974,6 +982,8 @@ f_ten:        dd 10.0
 f_one:        dd 1.0
 k_feed:       db "FEED", 0
 k_tokenize:   db "TOKENIZE", 0
+k_mfeed:      db "MFEED", 0
+k_mtokenize:  db "MTOKENIZE", 0
 k_gen:        db "GEN", 0
 k_trunc:      db "TRUNC", 0
 k_reset:      db "RESET", 0

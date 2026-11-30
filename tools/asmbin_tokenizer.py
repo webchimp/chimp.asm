@@ -316,3 +316,31 @@ def encode_special(tok_json_path: str, text) -> list:
     if start < len(data):
         out += encode_qwen(tok_json_path, data[start:])
     return out
+
+
+def encode_marked(tok_json_path: str, data: bytes) -> list:
+    """What tok_encode_special in marked mode (moe/special.asm, MFEED / MTOKENIZE of --serve)
+    returns: a special token's text becomes its id only when a single 0x00 byte comes right before
+    it; that 0x00 is consumed. The longest special token after the marker wins. A special token's
+    text without the marker, and a 0x00 not followed by one, are ordinary text. The text between
+    marked special tokens goes through encode_qwen piece by piece, as in encode_special, so with
+    every special token marked (and no other special text) the ids are those of encode_special
+    of the text without the markers."""
+    spec = special_tokens(tok_json_path)
+    out, i, start, n = [], 0, 0, len(data)
+    while i < n:
+        if data[i] != 0:
+            i += 1
+            continue
+        best = max((s for s in spec if data.startswith(s, i + 1)), key=len, default=None)
+        if best is None:
+            i += 1
+            continue
+        if start < i:
+            out += encode_qwen(tok_json_path, data[start:i])
+        out.append(spec[best])
+        i += 1 + len(best)
+        start = i
+    if start < n:
+        out += encode_qwen(tok_json_path, data[start:])
+    return out
