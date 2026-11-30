@@ -96,8 +96,212 @@
     </nav>
     <article class="prose">
       <h1>Validation levels</h1>
-      <p class="lead">Content in progress.</p>
-      <p data-stub>This page is written in its section's content task.</p>
+      <p class="lead">chimp.asm is checked for correctness on three levels: the kernels against gguf-py, every layer of the forward pass against a NumPy reference, and the full output, token by token, against llama.cpp running the same GGUF.</p>
+
+      <h2 id="overview">The three levels<a class="anchor" href="#overview" aria-label="Link to this section">#</a></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Level</th><th scope="col">What it compares</th><th scope="col">Where</th></tr></thead>
+          <tbody>
+            <tr><td><a href="#level-1">1</a></td><td>Q8_K / Q4_K / Q6_K kernels against <code>gguf.quants</code> and a NumPy replica of llama.cpp (error &lt; 1e-5, Q8_K byte for byte)</td><td><code>tests/test_kernels.asm</code>, <code>tests/tools/test_kernels.py</code></td></tr>
+            <tr><td><a href="#level-2">2</a></td><td>Every layer (attention, router, MoE) and the logits against a float64 NumPy forward pass that reads the weights from the GGUF, across all 48 layers</td><td><code>tools/ref_numpy.py</code>, <code>tests/tools/test_real_forward.py</code></td></tr>
+            <tr><td><a href="#level-3">3</a></td><td>Tokenization (raw and with the chat template) and 32 greedy tokens from 5 prompts against llama.cpp with the same GGUF</td><td><code>tools/compare.py</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Each level covers what the previous one cannot see. The first checks the arithmetic of the kernels in isolation; the second checks that the engine loads the right weights and that every layer computes the right thing, and it points at the exact layer where something breaks; the third compares the end result with another engine, tokenizer and chat template included. On top of that, a separate set of tests requires the output not to depend on the thread count (<a href="#determinism">determinism</a>).</p>
+
+      <h2 id="level-1">Level 1: kernels<a class="anchor" href="#level-1" aria-label="Link to this section">#</a></h2>
+      <p>The <code>build/test_kernels</code> binary (built from <code>tests/test_kernels.asm</code> with <code>make test-kernels</code>) links the same kernels as the engine and exposes them as operations: it reads the operation, the type, K, the row count and the data from standard input, and writes the result. <code>tests/tools/test_kernels.py</code> feeds it Q4_K and Q6_K blocks, both random and real, plus f32 input vectors, and computes the reference independently:</p>
+      <ul>
+        <li>the weights are dequantized with <code>gguf.quants.dequantize</code> and the dot products are accumulated in float64;</li>
+        <li>the activation goes through <code>quantize_q8_k_ref</code> (<code>tools/kquants_ref.py</code>), a bit-exact float32 NumPy replica of llama.cpp's <code>quantize_row_q8_K_ref</code>.</li>
+      </ul>
+      <figure class="code-block">
+        <figcaption>tests/tools/test_kernels.py · ref_matmul and assert_close (lines 29-37)</figcaption>
+        <pre data-copy><code><span class="k">def</span> <span class="f">ref_matmul</span>(w_bytes, qtype, k, nrows, x):
+    W = dequantize(np.frombuffer(w_bytes, np.uint8).reshape(nrows, -<span class="n">1</span>), qtype).astype(np.float64)
+    xq = dequant_q8_k(quantize_q8_k_ref(x), k)
+    <span class="k">return</span> W @ xq, np.abs(W) @ np.abs(xq)
+
+
+<span class="k">def</span> <span class="f">assert_close</span>(out, ref, scale, tol=<span class="n">1e-5</span>):
+    err = np.abs(out.astype(np.float64) - ref)
+    <span class="k">assert</span> np.all(err &lt;= tol * scale + <span class="n">1e-30</span>), <span class="s">f"max rel err {np.max(err / (scale + 1e-30)):.3e}"</span></code></pre>
+      </figure>
+      <p>The error is measured relative to each row's <code>Σ|w|·|x|</code>, the natural scale of a sum with mixed signs. The criteria:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">What</th><th scope="col">Criterion</th></tr></thead>
+          <tbody>
+            <tr><td>Q4_K × Q8_K and Q6_K × Q8_K dot products</td><td>Relative error &lt; 1e-5</td></tr>
+            <tr><td>Dequantizing one Q4_K row (the embedding's)</td><td>Error &lt; 1e-6 of the row's maximum</td></tr>
+            <tr><td>Quantizing to Q8_K</td><td>Byte for byte identical to the replica</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p><code>test_real_gguf_rows</code> takes 16 rows from real tensors in the GGUF: <code>blk.0.attn_q</code>, <code>blk.0.attn_output</code>, <code>output</code> and <code>token_embd</code>, plus one <code>attn_v</code> and one <code>ffn_down_exps</code> of each type (Q4_K and Q6_K). The other tests use random rows with K from 256 to 4096 and edge cases: all-zero blocks, a negative maximum, sign ties, a negative <code>d</code>, K = 0 and an unknown type (which must give NaN). The same binary also exposes the top-k router, the thread pool, the sampler and the pre-tokenizer, each with its own tests. The block formats are described in <a href="../architecture/kernels.html#block-formats">AVX2 kernels</a>.</p>
+
+      <h2 id="level-2">Level 2: layer by layer<a class="anchor" href="#level-2" aria-label="Link to this section">#</a></h2>
+      <p><code>--dump FILE</code> makes the engine write, for every token and every layer, <code>x</code> after attention, the 8 indices and weights the router picked and <code>x</code> after the MoE block, plus the logits of the tokens that compute them (format in <code>tools/moe_dump.py</code>; see <a href="../guide/cli.html#bench-and-dump">--bench and --dump</a>).</p>
+      <p><code>tools/ref_numpy.py</code> recomputes the same forward pass on its own. It reads the weights from the <strong>GGUF</strong>, never from the <code>.asmbin</code>, so a converter bug or a wrong offset in the loader shows up as a mismatch. It quantizes the activations to Q8_K at the same points as the engine (bit-exact with <code>quantize_row_q8_K_ref</code>) and does everything else in float64, dequantizing only the tensors and experts that are actually used. It computes two modes in a single pass over the layers:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Mode</th><th scope="col">Where each layer starts from</th><th scope="col">What it is for</th></tr></thead>
+          <tbody>
+            <tr><td><em>forced</em></td><td>The input the engine wrote to the dump</td><td>A mismatch points at the exact layer that is wrong; it is the strict criterion on the real model</td></tr>
+            <tr><td><em>free</em></td><td>The reference's own state, from the embeddings on</td><td>Shows how far the two forward passes drift apart over the 48 layers</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The thresholds sit at the top of <code>ref_numpy.py</code>:</p>
+      <figure class="code-block">
+        <figcaption>tools/ref_numpy.py · thresholds (lines 35-38)</figcaption>
+        <pre data-copy><code>COS_MIN = <span class="n">0.9999</span>        <span class="c"># spec 10, level 2</span>
+SEL_MARGIN = <span class="n">1e-4</span>       <span class="c"># 8th-9th probability margin below which a different choice is a warning</span>
+W_TOL = <span class="n">1e-4</span>            <span class="c"># router weights, absolute</span>
+LOGIT_MARGIN = <span class="n">1e-3</span>     <span class="c"># top1-top2 logit margin below which a different argmax is a warning</span></code></pre>
+      </figure>
+      <p>The criterion in forced mode:</p>
+      <ul>
+        <li>cosine &gt; 0.9999 between engine and reference for <code>x</code> after attention, <code>x</code> after the MoE block and the logits;</li>
+        <li>the same 8 experts in every layer, with weights that differ by less than 1e-4 (absolute);</li>
+        <li>if the margin between the router's 8th and 9th probability is below 1e-4, a different choice counts as a warning rather than a failure (with a margin that small, rounding decides); the same goes for a different logits argmax when the top two are less than 1e-3 apart.</li>
+      </ul>
+      <p>In free mode, rounding every activation to Q8_K makes the two forward passes drift slowly apart over the 48 layers, so on the real model the only requirements are a logits cosine &gt; 0.9 and the same first generated token; a correct engine measured 0.98 (engine spec, §10). On the synthetic test model (<code>tests/tools/test_forward.py</code>), which has only a few layers, the full criterion applies in both modes.</p>
+      <p>On the real model this is <code>test_real_level2</code>: 16 forward passes of the prompt <code>The capital of France is</code>, with <code>-t 1</code> and <code>--raw</code>, across all 48 layers:</p>
+      <figure class="code-block">
+        <figcaption>tests/tools/test_real_forward.py · test_real_level2 (lines 39-47)</figcaption>
+        <pre data-copy><code>    ref = R.forward(R.Model(GGUF), [r[<span class="s">"token"</span>] <span class="k">for</span> r <span class="k">in</span> recs], engine=d)
+    fails, warns, stats = R.compare(d, ref)                 <span class="c"># strict: forced, layer by layer</span>
+    print(stats)
+    print(<span class="s">"\n"</span>.join(warns))
+    <span class="k">assert</span> fails == [], <span class="s">"\n"</span>.join(fails[:<span class="n">20</span>])
+    <span class="k">assert</span> stats[<span class="s">"forced"</span>][<span class="s">"max_expert"</span>] &gt; <span class="n">100</span>              <span class="c"># addressing of high experts</span>
+    <span class="c"># free-running drifts (Q8_K rounding amplified over 48 layers) but must stay close</span>
+    <span class="k">assert</span> stats[<span class="s">"free"</span>][<span class="s">"cos_logits"</span>] &gt; <span class="n">0.9</span>
+    <span class="k">assert</span> int(np.argmax(ref[<span class="s">"free"</span>][<span class="s">"logits"</span>][P - <span class="n">1</span>])) == int(np.argmax(recs[P - <span class="n">1</span>][<span class="s">"logits"</span>]))</code></pre>
+      </figure>
+      <p>The test also requires the engine to have used some expert above 100, so that addressing the high experts is covered. The result recorded in the README:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Mode</th><th scope="col">Result on the real model</th></tr></thead>
+          <tbody>
+            <tr><td><em>forced</em></td><td>Minimum cosine 0.99999969; the same 8 experts in each of the 48 layers, with indices up to 127</td></tr>
+            <tr><td><em>free</em></td><td>Logits cosine &gt; 0.9 and the same first token (0.98 measured with a correct engine)</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>How the router picks experts and breaks ties is covered in <a href="../architecture/moe.html#top-k">MoE and router</a>.</p>
+
+      <h2 id="level-3">Level 3: against llama.cpp<a class="anchor" href="#level-3" aria-label="Link to this section">#</a></h2>
+      <p><code>tools/compare.py</code> runs asm-moe and llama.cpp b12818 (prebuilt CPU binaries) on the same GGUF, with 5 fixed prompts and the chat template: 3 without thinking and 2 with it.</p>
+      <figure class="code-block">
+        <figcaption>tools/compare.py · PROMPTS (lines 33-39)</figcaption>
+        <pre data-copy><code>PROMPTS = [  <span class="c"># (texto, pensamiento)</span>
+    (<span class="s">"Explain how a CPU cache works in 3 concise sentences."</span>, <span class="k">False</span>),
+    (<span class="s">"Escribe un haiku sobre el mar."</span>, <span class="k">False</span>),
+    (<span class="s">"Write a Python function that checks whether a number is prime."</span>, <span class="k">False</span>),
+    (<span class="s">"What is 17 * 23?"</span>, <span class="k">True</span>),
+    (<span class="s">"¿Cuál es la capital de Australia y por qué no es Sídney?"</span>, <span class="k">True</span>),
+]</code></pre>
+      </figure>
+      <p>The comment reads "(text, thinking)". For each prompt:</p>
+      <ol>
+        <li><strong>Raw tokenization:</strong> <code>asm-moe --tokenize</code> of the text against <code>llama-tokenize</code> <code>--no-parse-special</code>.</li>
+        <li><strong>Templated tokenization:</strong> the ids <code>-p</code> builds with the chat template (read from its <code>--dump</code>) against <code>llama-tokenize</code> of the same templated prompt, this time parsing special tokens.</li>
+        <li><strong>Greedy generation of 32 tokens:</strong> asm-moe with <code>-p</code> and <code>--temp 0</code> (<code>-p</code> samples by default); llama-server generates from the same ids, with sampling pinned to top-k 1 and no penalties, and returns the two most likely candidates at each step.</li>
+      </ol>
+      <p>The two sequences must be identical up to 32 tokens or up to EOS. The two engines' floating-point sums are not bit-identical, so there is exactly one exception: the first divergence is accepted as a numerical tie, with a warning, if each engine's token is the other's second choice and the two margins (top logit minus second logit; llama.cpp's comes from its log-probabilities) add up to less than <code>--tie</code>, 1.0 by default:</p>
+      <figure class="code-block">
+        <figcaption>tools/compare.py · judge (lines 105-112)</figcaption>
+        <pre data-copy><code>    <span class="k">for</span> k <span class="k">in</span> range(min(len(ours), len(theirs))):
+        <span class="k">if</span> ours[k] != theirs[k]:
+            swing = margins[k] + their_margins[k]
+            <span class="c"># …</span>
+            <span class="k">if</span> theirs[k] == top2[k] <span class="k">and</span> ours[k] == their_top2[k] <span class="k">and</span> swing &lt; tie:
+                <span class="k">return</span> <span class="s">"aviso"</span>, detail + <span class="s">f" (empate: cada uno es el top-2 del otro, {swing:.4f} &lt; {tie})"</span>
+            <span class="k">return</span> <span class="s">"FALLA"</span>, detail</code></pre>
+      </figure>
+      <p>The verdicts are printed in Spanish: <code>igual</code> (identical), <code>aviso</code> (warning) and <code>FALLA</code> (failure); <code class="msg">empate: cada uno es el top-2 del otro</code> means "tie: each is the other's top-2". These are the results of the M5 run (2026-11-28, <code>-t 8 -n 32</code>), taken from the baseline (<code>llama-cpp-baseline.md</code>, in <code>docs/benchmarks/</code>). Tokenization matches everywhere:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Prompt</th><th scope="col">Thinking</th><th scope="col" class="num">Raw tokens</th><th scope="col" class="num">With template</th><th scope="col">Result</th></tr></thead>
+          <tbody>
+            <tr><td>Explain how a CPU cache works in 3 concise sentences.</td><td>no</td><td class="num">13</td><td class="num">25</td><td><code>igual</code></td></tr>
+            <tr><td>Escribe un haiku sobre el mar.</td><td>no</td><td class="num">9</td><td class="num">21</td><td><code>igual</code></td></tr>
+            <tr><td>Write a Python function that checks whether a number is prime.</td><td>no</td><td class="num">12</td><td class="num">24</td><td><code>igual</code></td></tr>
+            <tr><td>What is 17 * 23?</td><td>yes</td><td class="num">10</td><td class="num">18</td><td><code>igual</code></td></tr>
+            <tr><td>¿Cuál es la capital de Australia y por qué no es Sídney?</td><td>yes</td><td class="num">17</td><td class="num">25</td><td><code>igual</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>And generation:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Prompt</th><th scope="col">Result</th><th scope="col">Detail</th></tr></thead>
+          <tbody>
+            <tr><td>Explain how a CPU cache works…</td><td><code>igual</code></td><td>32 identical tokens, smallest margin 0.6610</td></tr>
+            <tr><td>Escribe un haiku sobre el mar.</td><td><code>igual</code></td><td>30 identical tokens (both end on EOS at token 30), smallest margin 0.1554</td></tr>
+            <tr><td>Write a Python function…</td><td><code>aviso</code></td><td>Differ at token 0: asm 8420, llama 39814; margins 0.0074 and 0.7784, sum 0.7858 &lt; 1.0 (tie)</td></tr>
+            <tr><td>What is 17 * 23?</td><td><code>igual</code></td><td>32 identical tokens, smallest margin 0.9599</td></tr>
+            <tr><td>¿Cuál es la capital de Australia…?</td><td><code>igual</code></td><td>32 identical tokens, smallest margin 0.8974</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout"><p><strong>0 failures.</strong> 4 of the 5 prompts produce the same tokens; the Python one diverges at the first token because of a numerical tie: in asm-moe the two candidates are 0.0074 logits apart. The <code>--bench</code> run in the same session gave the same result.</p></div>
+      <p>Is the tie caused by some llama.cpp setting? That prompt was tested while writing the plan. With llama-server on <code>-ctk f32 -ctv f32 -fa off</code> (f32 KV cache, no flash attention), its margin drops from 0.78 to 0.31 and it still picks 39814. Adding <code>--no-repack -ub 1</code> (token-by-token prefill, like asm-moe) makes it pick 8420, same as asm-moe, and diverge later, at token 3, with margins of 0.12 and 0.28. The logits of two correct engines differ by ~0.1–0.4 because Q8_K rounding is amplified over 48 layers, the same effect as level 2's free mode; hence the tie rule with <code>--tie 1.0</code>. The speed measured in the same session is in <a href="benchmarks.html#m5">Benchmarks</a>.</p>
+
+      <h2 id="determinism">Determinism<a class="anchor" href="#determinism" aria-label="Link to this section">#</a></h2>
+      <p>With the same seed and any thread count, the output is byte for byte identical (engine spec, §10). Each row is computed by a single thread, with the same kernel and in the same order, and sampling runs on the main thread (<a href="../architecture/threads.html#determinism">Deterministic threads</a>). Several tests check it:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Test</th><th scope="col">What it compares</th></tr></thead>
+          <tbody>
+            <tr><td><code>test_real_threads.py</code> · <code>test_real_threads_bit_identical</code></td><td>Real model, <code>Hola, ¿cómo estás?</code> with <code>-t 1</code>, <code>8</code> and <code>12</code>: the same text and a byte-identical <code>--dump</code> (heavy)</td></tr>
+            <tr><td><code>test_forward.py</code> · <code>test_threads_bit_identical</code></td><td>Synthetic model, <code>-t 2</code>, <code>3</code>, <code>5</code>, <code>8</code> and <code>12</code> against <code>-t 1</code>: same output and an identical dump</td></tr>
+            <tr><td><code>test_cli.py</code> · <code>test_sampling_same_seed_any_threads</code></td><td>Sampling with temperature 0.9, top-p 0.95 and seed 7 with <code>-t 1</code>, <code>2</code>, <code>5</code> and <code>12</code>: a single output; another seed and greedy give different ones</td></tr>
+            <tr><td><code>test_sample.py</code></td><td><code>sample_logits</code> against an exact Python replica of temperature + top-p with the same xorshift64* stream: every draw must match; the same seed repeats and another one changes</td></tr>
+            <tr><td><code>test_kernels.py</code> · <code>test_job_pool_matches_serial</code></td><td>The pool with 1, 2, 3, 8, 13 and 64 threads produces the same bytes as running serially</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The seed and the sampling modes are covered in <a href="../guide/sampling.html#determinism">Sampling</a>.</p>
+
+      <h2 id="running-tests">Running the tests<a class="anchor" href="#running-tests" aria-label="Link to this section">#</a></h2>
+      <p>The README commands, with the venv active:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">source</span> tools/env.sh
+<span class="p">$ </span><span class="k">make</span>
+<span class="p">$ </span><span class="v">MOE_SKIP_HEAVY</span>=<span class="n">1</span> <span class="k">python</span> -m pytest -q tests/tools   <span class="c"># fast: synthetic models + light checks of the real one</span>
+<span class="p">$ </span><span class="k">python</span> -m pytest -q tests/tools                    <span class="c"># plus the 3 heavy real-model tests (~5 min)</span>
+<span class="p">$ </span><span class="k">python</span> tools/compare.py --model <span class="v">$ASMBIN</span> --gguf <span class="v">$GGUF</span> -t <span class="n">8</span> --bench   <span class="c"># level 3 and benchmark</span></code></pre>
+      </figure>
+      <p><code>MOE_SKIP_REAL=1</code> skips everything that uses the real model and <code>MOE_SKIP_HEAVY=1</code> only the 3 heavy tests (<code>test_real_level2</code>, <code>test_real_generates_paris</code> and <code>test_real_threads_bit_identical</code>, which preload the model's ~18.6&nbsp;GB). If a path variable such as <code>$ASMBIN</code> is missing, the test fails on purpose instead of passing green without having run; the details are in <a href="../guide/install.html#tests">Installation</a>. Level 3 is not part of pytest: <code>tools/compare.py</code> is run by hand and needs llama.cpp.</p>
+      <p>What each file in <code>tests/tools/</code> checks:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">File</th><th scope="col">What it checks</th></tr></thead>
+          <tbody>
+            <tr><td><code>test_kernels.py</code></td><td>Level 1: Q8_K, Q4_K, Q6_K, F32, the top-k router and the thread pool in <code>build/test_kernels</code></td></tr>
+            <tr><td><code>test_sample.py</code></td><td><code>sample_logits</code>: greedy and an exact Python replica of temperature + top-p</td></tr>
+            <tr><td><code>test_pretok.py</code></td><td>The qwen2 pre-tokenizer in <code>moe/pretok.asm</code> against <code>qwen_pretokenize</code>, and that <code>moe/unicode_ranges.inc</code> is up to date</td></tr>
+            <tr><td><code>test_export_gguf.py</code></td><td>The converter: header, tensors copied unchanged, tokenizer and rejected inputs</td></tr>
+            <tr><td><code>test_loader.py</code></td><td>The loader: <code>--info</code>, <code>--tokenize</code>, magic, version, truncated or tampered files</td></tr>
+            <tr><td><code>test_ref_numpy.py</code></td><td>The NumPy reference itself: blocks, forced and free modes, comparison and margin warnings</td></tr>
+            <tr><td><code>test_forward.py</code></td><td>Level 2 on the synthetic model and the <code>-p</code> option</td></tr>
+            <tr><td><code>test_cli.py</code></td><td><code>-p</code> with the chat template, sampling from the command line and argument validation</td></tr>
+            <tr><td><code>test_chat.py</code></td><td><code>--chat</code>: turns over one KV cache, <code>/clear</code>, <code>/think</code>, <code>/no_think</code>, <code>/exit</code>, EOF, a full context and long lines</td></tr>
+            <tr><td><code>test_compare.py</code></td><td>The <code>tools/compare.py</code> criterion on made-up sequences, and <code>tools/llama_cpp.py</code> against a stand-in llama-server</td></tr>
+            <tr><td><code>test_real_model.py</code></td><td>Light checks of the real model: <code>--info</code>, <code>--tokenize</code> against <code>llama-tokenize</code> and the Python oracle, and the tokenizer and chat template against the GGUF</td></tr>
+            <tr><td><code>test_real_forward.py</code></td><td>Level 2 on the real model (heavy)</td></tr>
+            <tr><td><code>test_real_threads.py</code></td><td>Determinism on the real model with <code>-t 1</code>, <code>8</code> and <code>12</code> (heavy)</td></tr>
+            <tr><td><code>test_site.py</code></td><td>This site: bilingual tree, links, metadata, HTML, diagrams, weight and encoding</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Besides those, <code>conftest.py</code> resolves the real-model paths, <code>synth.py</code> builds the synthetic models and <code>fake_llama_server.py</code> stands in for llama-server in <code>test_compare.py</code>.</p>
     </article>
     <nav class="pager" aria-label="Previous and next">
       <a class="prev" rel="prev" href="../format/tokenizer.html"><span>Previous</span>Tokenizer</a>
@@ -108,6 +312,12 @@
   <aside class="toc" aria-label="On this page">
     <p class="toc-title">On this page</p>
     <ul>
+      <li><a href="#overview">The three levels</a></li>
+      <li><a href="#level-1">Level 1: kernels</a></li>
+      <li><a href="#level-2">Level 2: layer by layer</a></li>
+      <li><a href="#level-3">Level 3: against llama.cpp</a></li>
+      <li><a href="#determinism">Determinism</a></li>
+      <li><a href="#running-tests">Running the tests</a></li>
     </ul>
   </aside>
 </div>

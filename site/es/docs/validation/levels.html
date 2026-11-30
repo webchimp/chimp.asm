@@ -96,8 +96,211 @@
     </nav>
     <article class="prose">
       <h1>Niveles de validación</h1>
-      <p class="lead">Contenido en preparación.</p>
-      <p data-stub>Esta página se escribe en la tarea de contenido de su sección.</p>
+      <p class="lead">La exactitud de chimp.asm se comprueba en tres niveles: los kernels contra gguf-py, cada capa del forward contra una referencia en NumPy y la salida completa, token por token, contra llama.cpp con el mismo GGUF.</p>
+
+      <h2 id="overview">Los tres niveles<a class="anchor" href="#overview" aria-label="Enlace a esta sección">#</a></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Nivel</th><th scope="col">Qué compara</th><th scope="col">Dónde</th></tr></thead>
+          <tbody>
+            <tr><td><a href="#level-1">1</a></td><td>Kernels Q8_K / Q4_K / Q6_K contra <code>gguf.quants</code> y una réplica NumPy de llama.cpp (error &lt; 1e-5, Q8_K byte a byte)</td><td><code>tests/test_kernels.asm</code>, <code>tests/tools/test_kernels.py</code></td></tr>
+            <tr><td><a href="#level-2">2</a></td><td>Cada capa (atención, enrutador, MoE) y los logits contra un forward NumPy en float64 que lee los pesos del GGUF, en las 48 capas</td><td><code>tools/ref_numpy.py</code>, <code>tests/tools/test_real_forward.py</code></td></tr>
+            <tr><td><a href="#level-3">3</a></td><td>La tokenización (cruda y con plantilla) y 32 tokens greedy de 5 prompts contra llama.cpp con el mismo GGUF</td><td><code>tools/compare.py</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Cada nivel cubre lo que el anterior no ve. El primero revisa la aritmética de los kernels aislados; el segundo, que el motor cargue los pesos correctos y que cada capa haga la cuenta bien, y señala la capa exacta donde algo falla; el tercero compara el resultado final con otro motor, incluidos el tokenizador y la plantilla de chat. Además, una prueba aparte exige que la salida no dependa del número de hilos (<a href="#determinism">determinismo</a>).</p>
+
+      <h2 id="level-1">Nivel 1: kernels<a class="anchor" href="#level-1" aria-label="Enlace a esta sección">#</a></h2>
+      <p>El binario <code>build/test_kernels</code> (de <code>tests/test_kernels.asm</code>, <code>make test-kernels</code>) enlaza los mismos kernels que el motor y los expone como operaciones: lee por la entrada estándar la operación, el tipo, K, el número de filas y los datos, y escribe el resultado. <code>tests/tools/test_kernels.py</code> le pasa bloques Q4_K y Q6_K, aleatorios y reales, y vectores f32 de entrada, y calcula la referencia por su lado:</p>
+      <ul>
+        <li>los pesos se descomprimen con <code>gguf.quants.dequantize</code> y los productos punto se acumulan en float64;</li>
+        <li>la activación pasa por <code>quantize_q8_k_ref</code> (<code>tools/kquants_ref.py</code>), una réplica NumPy en float32, bit a bit, de <code>quantize_row_q8_K_ref</code> de llama.cpp.</li>
+      </ul>
+      <figure class="code-block">
+        <figcaption>tests/tools/test_kernels.py · ref_matmul y assert_close (líneas 29-37)</figcaption>
+        <pre data-copy><code><span class="k">def</span> <span class="f">ref_matmul</span>(w_bytes, qtype, k, nrows, x):
+    W = dequantize(np.frombuffer(w_bytes, np.uint8).reshape(nrows, -<span class="n">1</span>), qtype).astype(np.float64)
+    xq = dequant_q8_k(quantize_q8_k_ref(x), k)
+    <span class="k">return</span> W @ xq, np.abs(W) @ np.abs(xq)
+
+
+<span class="k">def</span> <span class="f">assert_close</span>(out, ref, scale, tol=<span class="n">1e-5</span>):
+    err = np.abs(out.astype(np.float64) - ref)
+    <span class="k">assert</span> np.all(err &lt;= tol * scale + <span class="n">1e-30</span>), <span class="s">f"max rel err {np.max(err / (scale + 1e-30)):.3e}"</span></code></pre>
+      </figure>
+      <p>El error se mide relativo a <code>Σ|w|·|x|</code> de cada fila, la escala natural de una suma con signos mezclados. Los criterios:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Qué</th><th scope="col">Criterio</th></tr></thead>
+          <tbody>
+            <tr><td>Producto punto Q4_K × Q8_K y Q6_K × Q8_K</td><td>Error relativo &lt; 1e-5</td></tr>
+            <tr><td>Dequantización de una fila Q4_K (la del embedding)</td><td>Error &lt; 1e-6 del máximo de la fila</td></tr>
+            <tr><td>Cuantización a Q8_K</td><td>Idéntica byte a byte a la réplica</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p><code>test_real_gguf_rows</code> toma 16 filas de tensores reales del GGUF: <code>blk.0.attn_q</code>, <code>blk.0.attn_output</code>, <code>output</code> y <code>token_embd</code>, más un <code>attn_v</code> y un <code>ffn_down_exps</code> de cada tipo (Q4_K y Q6_K). Las demás pruebas usan filas aleatorias con K de 256 a 4096 y casos borde: bloques en cero, el máximo negativo, empates de signo, <code>d</code> negativa, K = 0 y un tipo desconocido (que debe dar NaN). El mismo binario expone el enrutador top-k, el pool de hilos, el muestreo y el pre-tokenizador, que tienen sus propias pruebas. Los formatos de bloque están en <a href="../architecture/kernels.html#block-formats">Kernels AVX2</a>.</p>
+
+      <h2 id="level-2">Nivel 2: capa por capa<a class="anchor" href="#level-2" aria-label="Enlace a esta sección">#</a></h2>
+      <p><code>--dump ARCHIVO</code> hace que el motor escriba, por cada token y cada capa, <code>x</code> después de la atención, los 8 índices y pesos que eligió el enrutador y <code>x</code> después del MoE, más los logits de los tokens que los calculan (formato en <code>tools/moe_dump.py</code>; ver <a href="../guide/cli.html#bench-and-dump">--bench y --dump</a>).</p>
+      <p><code>tools/ref_numpy.py</code> recalcula el mismo forward por su cuenta. Lee los pesos del <strong>GGUF</strong>, nunca del <code>.asmbin</code>, así que un error del conversor o de offsets en el cargador aparece como diferencia. Cuantiza las activaciones a Q8_K en los mismos puntos que el motor (bit a bit igual que <code>quantize_row_q8_K_ref</code>) y hace todo lo demás en float64, descomprimiendo solo los tensores y expertos que se usan. Calcula dos modos en una sola pasada por las capas:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Modo</th><th scope="col">De dónde parte cada capa</th><th scope="col">Para qué sirve</th></tr></thead>
+          <tbody>
+            <tr><td><em>forced</em></td><td>De la entrada que escribió el motor en el dump</td><td>Una diferencia señala la capa exacta que está mal; es el criterio estricto en el modelo real</td></tr>
+            <tr><td><em>free</em></td><td>De la propia referencia, desde los embeddings</td><td>Mide cuánto se separan los dos forwards a lo largo de las 48 capas</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Los umbrales están al principio de <code>ref_numpy.py</code>:</p>
+      <figure class="code-block">
+        <figcaption>tools/ref_numpy.py · umbrales (líneas 35-38)</figcaption>
+        <pre data-copy><code>COS_MIN = <span class="n">0.9999</span>        <span class="c"># spec 10, level 2</span>
+SEL_MARGIN = <span class="n">1e-4</span>       <span class="c"># 8th-9th probability margin below which a different choice is a warning</span>
+W_TOL = <span class="n">1e-4</span>            <span class="c"># router weights, absolute</span>
+LOGIT_MARGIN = <span class="n">1e-3</span>     <span class="c"># top1-top2 logit margin below which a different argmax is a warning</span></code></pre>
+      </figure>
+      <p>El criterio, en modo forced:</p>
+      <ul>
+        <li>coseno &gt; 0.9999 entre motor y referencia en <code>x</code> después de la atención, en <code>x</code> después del MoE y en los logits;</li>
+        <li>los mismos 8 expertos en cada capa, y sus pesos con una diferencia absoluta &lt; 1e-4;</li>
+        <li>si el margen entre la 8.ª y la 9.ª probabilidad del enrutador es &lt; 1e-4, una selección distinta cuenta como aviso y no como falla (con un margen así, el redondeo decide); lo mismo con un argmax distinto de los logits cuando el margen entre los dos primeros es &lt; 1e-3.</li>
+      </ul>
+      <p>En modo free, el redondeo a Q8_K de cada activación hace que los dos forwards se separen poco a poco a lo largo de las 48 capas, así que en el modelo real solo se exige coseno de logits &gt; 0.9 y el mismo primer token generado; con un motor correcto se midió 0.98 (spec del motor, §10). En el modelo sintético de las pruebas (<code>tests/tools/test_forward.py</code>), que tiene pocas capas, se exige el criterio completo en los dos modos.</p>
+      <p>En el modelo real lo corre <code>test_real_level2</code>: 16 forwards del prompt <code>The capital of France is</code>, con <code>-t 1</code> y <code>--raw</code>, en las 48 capas:</p>
+      <figure class="code-block">
+        <figcaption>tests/tools/test_real_forward.py · test_real_level2 (líneas 39-47)</figcaption>
+        <pre data-copy><code>    ref = R.forward(R.Model(GGUF), [r[<span class="s">"token"</span>] <span class="k">for</span> r <span class="k">in</span> recs], engine=d)
+    fails, warns, stats = R.compare(d, ref)                 <span class="c"># strict: forced, layer by layer</span>
+    print(stats)
+    print(<span class="s">"\n"</span>.join(warns))
+    <span class="k">assert</span> fails == [], <span class="s">"\n"</span>.join(fails[:<span class="n">20</span>])
+    <span class="k">assert</span> stats[<span class="s">"forced"</span>][<span class="s">"max_expert"</span>] &gt; <span class="n">100</span>              <span class="c"># addressing of high experts</span>
+    <span class="c"># free-running drifts (Q8_K rounding amplified over 48 layers) but must stay close</span>
+    <span class="k">assert</span> stats[<span class="s">"free"</span>][<span class="s">"cos_logits"</span>] &gt; <span class="n">0.9</span>
+    <span class="k">assert</span> int(np.argmax(ref[<span class="s">"free"</span>][<span class="s">"logits"</span>][P - <span class="n">1</span>])) == int(np.argmax(recs[P - <span class="n">1</span>][<span class="s">"logits"</span>]))</code></pre>
+      </figure>
+      <p>La prueba también exige que el motor haya usado algún experto por arriba del 100, para que el direccionamiento de los expertos altos quede cubierto. El resultado registrado en el README:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Modo</th><th scope="col">Resultado en el modelo real</th></tr></thead>
+          <tbody>
+            <tr><td><em>forced</em></td><td>Coseno mínimo 0.99999969; los mismos 8 expertos en cada una de las 48 capas, con índices hasta el 127</td></tr>
+            <tr><td><em>free</em></td><td>Coseno de logits &gt; 0.9 y el mismo primer token (se midió 0.98 con un motor correcto)</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Cómo elige el enrutador y cómo se desempata está en <a href="../architecture/moe.html#top-k">MoE y enrutador</a>.</p>
+
+      <h2 id="level-3">Nivel 3: contra llama.cpp<a class="anchor" href="#level-3" aria-label="Enlace a esta sección">#</a></h2>
+      <p><code>tools/compare.py</code> corre asm-moe y llama.cpp b12818 (binarios precompilados de CPU) sobre el mismo GGUF, con 5 prompts fijos y la plantilla de chat: 3 sin pensamiento y 2 con él.</p>
+      <figure class="code-block">
+        <figcaption>tools/compare.py · PROMPTS (líneas 33-39)</figcaption>
+        <pre data-copy><code>PROMPTS = [  <span class="c"># (texto, pensamiento)</span>
+    (<span class="s">"Explain how a CPU cache works in 3 concise sentences."</span>, <span class="k">False</span>),
+    (<span class="s">"Escribe un haiku sobre el mar."</span>, <span class="k">False</span>),
+    (<span class="s">"Write a Python function that checks whether a number is prime."</span>, <span class="k">False</span>),
+    (<span class="s">"What is 17 * 23?"</span>, <span class="k">True</span>),
+    (<span class="s">"¿Cuál es la capital de Australia y por qué no es Sídney?"</span>, <span class="k">True</span>),
+]</code></pre>
+      </figure>
+      <ol>
+        <li><strong>Tokenización cruda:</strong> <code>asm-moe --tokenize</code> de cada texto contra <code>llama-tokenize</code> <code>--no-parse-special</code>.</li>
+        <li><strong>Tokenización con plantilla:</strong> los ids que arma <code>-p</code> con la plantilla de chat (leídos de su <code>--dump</code>) contra <code>llama-tokenize</code> del mismo prompt con la plantilla, esta vez interpretando los tokens especiales.</li>
+        <li><strong>Generación greedy de 32 tokens:</strong> asm-moe con <code>-p</code> y <code>--temp 0</code> (<code>-p</code> muestrea por omisión); llama-server genera a partir de los mismos ids, con el muestreo fijo en top-k 1 y sin penalizaciones, y devuelve las dos opciones más probables de cada paso.</li>
+      </ol>
+      <p>Las dos secuencias deben ser idénticas hasta 32 tokens o hasta EOS. Las sumas en punto flotante de los dos motores no son bit a bit iguales, así que hay una sola excepción: la primera divergencia se tolera como empate numérico, con aviso, si el token de cada motor es el segundo del otro y la suma de los dos márgenes (logit del primero menos logit del segundo; el de llama.cpp sale de sus log-probabilidades) es menor que <code>--tie</code>, 1.0 por omisión:</p>
+      <figure class="code-block">
+        <figcaption>tools/compare.py · judge (líneas 105-112)</figcaption>
+        <pre data-copy><code>    <span class="k">for</span> k <span class="k">in</span> range(min(len(ours), len(theirs))):
+        <span class="k">if</span> ours[k] != theirs[k]:
+            swing = margins[k] + their_margins[k]
+            <span class="c"># …</span>
+            <span class="k">if</span> theirs[k] == top2[k] <span class="k">and</span> ours[k] == their_top2[k] <span class="k">and</span> swing &lt; tie:
+                <span class="k">return</span> <span class="s">"aviso"</span>, detail + <span class="s">f" (empate: cada uno es el top-2 del otro, {swing:.4f} &lt; {tie})"</span>
+            <span class="k">return</span> <span class="s">"FALLA"</span>, detail</code></pre>
+      </figure>
+      <p>Este es el resultado de la medición M5 (2026-11-28, <code>-t 8 -n 32</code>), tomado del baseline (<code>llama-cpp-baseline.md</code>, en <code>docs/benchmarks/</code>). La tokenización coincide en todo:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Prompt</th><th scope="col">Pensamiento</th><th scope="col" class="num">Tokens crudos</th><th scope="col" class="num">Con plantilla</th><th scope="col">Resultado</th></tr></thead>
+          <tbody>
+            <tr><td>Explain how a CPU cache works in 3 concise sentences.</td><td>no</td><td class="num">13</td><td class="num">25</td><td>igual</td></tr>
+            <tr><td>Escribe un haiku sobre el mar.</td><td>no</td><td class="num">9</td><td class="num">21</td><td>igual</td></tr>
+            <tr><td>Write a Python function that checks whether a number is prime.</td><td>no</td><td class="num">12</td><td class="num">24</td><td>igual</td></tr>
+            <tr><td>What is 17 * 23?</td><td>sí</td><td class="num">10</td><td class="num">18</td><td>igual</td></tr>
+            <tr><td>¿Cuál es la capital de Australia y por qué no es Sídney?</td><td>sí</td><td class="num">17</td><td class="num">25</td><td>igual</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Y la generación:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Prompt</th><th scope="col">Resultado</th><th scope="col">Detalle</th></tr></thead>
+          <tbody>
+            <tr><td>Explain how a CPU cache works…</td><td>igual</td><td>32 tokens idénticos, margen mínimo 0.6610</td></tr>
+            <tr><td>Escribe un haiku sobre el mar.</td><td>igual</td><td>30 tokens idénticos (los dos terminan en EOS en el token 30), margen mínimo 0.1554</td></tr>
+            <tr><td>Write a Python function…</td><td>aviso</td><td>Difieren en el token 0: asm 8420, llama 39814; márgenes 0.0074 y 0.7784, suma 0.7858 &lt; 1.0 (empate)</td></tr>
+            <tr><td>What is 17 * 23?</td><td>igual</td><td>32 tokens idénticos, margen mínimo 0.9599</td></tr>
+            <tr><td>¿Cuál es la capital de Australia…?</td><td>igual</td><td>32 tokens idénticos, margen mínimo 0.8974</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout"><p><strong>0 fallas.</strong> 4 de los 5 prompts dan los mismos tokens; el de Python diverge en el primer token por un empate numérico: en asm-moe los dos candidatos quedan a 0.0074 logits uno del otro. La corrida con <code>--bench</code> de la misma sesión dio el mismo resultado.</p></div>
+      <p>¿Es el empate culpa de alguna configuración de llama.cpp? Se probó sobre ese prompt al escribir el plan. Con llama-server en <code>-ctk f32 -ctv f32 -fa off</code> (caché KV en f32 y sin flash attention), su margen baja de 0.78 a 0.31 y sigue eligiendo 39814. Con además <code>--no-repack -ub 1</code> (prefill token a token, como asm-moe) elige 8420, igual que asm-moe, y diverge después, en el token 3, con márgenes de 0.12 y 0.28. Los logits de dos motores correctos difieren ~0.1–0.4 porque el redondeo a Q8_K se amplifica en 48 capas, el mismo efecto que el modo free del nivel 2; de ahí la regla de empate con <code>--tie 1.0</code>. La velocidad que se midió en la misma sesión está en <a href="benchmarks.html#m5">Benchmarks</a>.</p>
+
+      <h2 id="determinism">Determinismo<a class="anchor" href="#determinism" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Con la misma semilla y cualquier número de hilos, la salida es idéntica byte a byte (spec del motor, §10). Cada fila la calcula un solo hilo, con el mismo kernel y en el mismo orden, y el muestreo corre en el hilo principal (<a href="../architecture/threads.html#determinism">Hilos deterministas</a>). Varias pruebas lo comprueban:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Prueba</th><th scope="col">Qué compara</th></tr></thead>
+          <tbody>
+            <tr><td><code>test_real_threads.py</code> · <code>test_real_threads_bit_identical</code></td><td>Modelo real, <code>Hola, ¿cómo estás?</code> con <code>-t 1</code>, <code>8</code> y <code>12</code>: el mismo texto y un <code>--dump</code> idéntico byte a byte (pesada)</td></tr>
+            <tr><td><code>test_forward.py</code> · <code>test_threads_bit_identical</code></td><td>Modelo sintético, <code>-t 2</code>, <code>3</code>, <code>5</code>, <code>8</code> y <code>12</code> contra <code>-t 1</code>: misma salida y dump idéntico</td></tr>
+            <tr><td><code>test_cli.py</code> · <code>test_sampling_same_seed_any_threads</code></td><td>Muestreo con temperatura 0.9, top-p 0.95 y semilla 7 con <code>-t 1</code>, <code>2</code>, <code>5</code> y <code>12</code>: una sola salida; otra semilla y greedy dan salidas distintas</td></tr>
+            <tr><td><code>test_sample.py</code></td><td><code>sample_logits</code> contra una réplica exacta en Python de temperatura + top-p con el mismo flujo xorshift64*: cada sorteo debe coincidir; la misma semilla repite y otra cambia</td></tr>
+            <tr><td><code>test_kernels.py</code> · <code>test_job_pool_matches_serial</code></td><td>El pool con 1, 2, 3, 8, 13 y 64 hilos da los mismos bytes que la ejecución en serie</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>La semilla y los modos de muestreo están en <a href="../guide/sampling.html#determinism">Muestreo</a>.</p>
+
+      <h2 id="running-tests">Correr las pruebas<a class="anchor" href="#running-tests" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Los comandos del README, con el venv activo:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">source</span> tools/env.sh
+<span class="p">$ </span><span class="k">make</span>
+<span class="p">$ </span><span class="v">MOE_SKIP_HEAVY</span>=<span class="n">1</span> <span class="k">python</span> -m pytest -q tests/tools   <span class="c"># rápida: modelos sintéticos + chequeos ligeros del real</span>
+<span class="p">$ </span><span class="k">python</span> -m pytest -q tests/tools                    <span class="c"># además las 3 pesadas del modelo real (~5 min)</span>
+<span class="p">$ </span><span class="k">python</span> tools/compare.py --model <span class="v">$ASMBIN</span> --gguf <span class="v">$GGUF</span> -t <span class="n">8</span> --bench   <span class="c"># nivel 3 y benchmark</span></code></pre>
+      </figure>
+      <p><code>MOE_SKIP_REAL=1</code> omite todo lo que usa el modelo real y <code>MOE_SKIP_HEAVY=1</code> solo las 3 pruebas pesadas (<code>test_real_level2</code>, <code>test_real_generates_paris</code> y <code>test_real_threads_bit_identical</code>, que pre-cargan los ~18.6&nbsp;GB del modelo). Si falta una variable de ruta como <code>$ASMBIN</code>, la prueba falla a propósito en vez de pasar en verde sin haber corrido; el detalle está en <a href="../guide/install.html#tests">Instalación</a>. El nivel 3 no es parte de pytest: <code>tools/compare.py</code> se corre a mano y necesita llama.cpp.</p>
+      <p>Qué revisa cada archivo de <code>tests/tools/</code>:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Archivo</th><th scope="col">Qué revisa</th></tr></thead>
+          <tbody>
+            <tr><td><code>test_kernels.py</code></td><td>Nivel 1: Q8_K, Q4_K, Q6_K, F32, el enrutador top-k y el pool de hilos de <code>build/test_kernels</code></td></tr>
+            <tr><td><code>test_sample.py</code></td><td><code>sample_logits</code>: greedy y una réplica exacta en Python de temperatura + top-p</td></tr>
+            <tr><td><code>test_pretok.py</code></td><td>El pre-tokenizador qwen2 de <code>moe/pretok.asm</code> contra <code>qwen_pretokenize</code>, y que <code>moe/unicode_ranges.inc</code> esté al día</td></tr>
+            <tr><td><code>test_export_gguf.py</code></td><td>El conversor: encabezado, tensores copiados sin cambios, tokenizador y archivos rechazados</td></tr>
+            <tr><td><code>test_loader.py</code></td><td>El cargador: <code>--info</code>, <code>--tokenize</code>, magic, versión, archivos truncados o manipulados</td></tr>
+            <tr><td><code>test_ref_numpy.py</code></td><td>La referencia NumPy misma: bloques, modos forced y free, comparación y avisos por margen</td></tr>
+            <tr><td><code>test_forward.py</code></td><td>Nivel 2 en el modelo sintético y la opción <code>-p</code></td></tr>
+            <tr><td><code>test_cli.py</code></td><td><code>-p</code> con la plantilla de chat, muestreo desde la línea de comandos y validación de argumentos</td></tr>
+            <tr><td><code>test_chat.py</code></td><td><code>--chat</code>: turnos sobre una caché KV, <code>/clear</code>, <code>/think</code>, <code>/no_think</code>, <code>/exit</code>, EOF, contexto lleno y líneas largas</td></tr>
+            <tr><td><code>test_compare.py</code></td><td>El criterio de <code>tools/compare.py</code> sobre secuencias inventadas y <code>tools/llama_cpp.py</code> contra un llama-server simulado</td></tr>
+            <tr><td><code>test_real_model.py</code></td><td>Chequeos ligeros del modelo real: <code>--info</code>, <code>--tokenize</code> contra <code>llama-tokenize</code> y el oráculo de Python, y el tokenizador y la plantilla de chat contra el GGUF</td></tr>
+            <tr><td><code>test_real_forward.py</code></td><td>Nivel 2 en el modelo real (pesada)</td></tr>
+            <tr><td><code>test_real_threads.py</code></td><td>Determinismo en el modelo real con <code>-t 1</code>, <code>8</code> y <code>12</code> (pesada)</td></tr>
+            <tr><td><code>test_site.py</code></td><td>Este sitio: árbol bilingüe, enlaces, metadatos, HTML, diagramas, peso y codificación</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Además, <code>conftest.py</code> resuelve las rutas del modelo real, <code>synth.py</code> genera los modelos sintéticos y <code>fake_llama_server.py</code> hace de llama-server en las pruebas de <code>test_compare.py</code>.</p>
     </article>
     <nav class="pager" aria-label="Anterior y siguiente">
       <a class="prev" rel="prev" href="../format/tokenizer.html"><span>Anterior</span>Tokenizador</a>
@@ -108,6 +311,12 @@
   <aside class="toc" aria-label="En esta página">
     <p class="toc-title">En esta página</p>
     <ul>
+      <li><a href="#overview">Los tres niveles</a></li>
+      <li><a href="#level-1">Nivel 1: kernels</a></li>
+      <li><a href="#level-2">Nivel 2: capa por capa</a></li>
+      <li><a href="#level-3">Nivel 3: contra llama.cpp</a></li>
+      <li><a href="#determinism">Determinismo</a></li>
+      <li><a href="#running-tests">Correr las pruebas</a></li>
     </ul>
   </aside>
 </div>

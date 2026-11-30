@@ -96,8 +96,138 @@
     </nav>
     <article class="prose">
       <h1>Benchmarks</h1>
-      <p class="lead">Content in progress.</p>
-      <p data-stub>This page is written in its section's content task.</p>
+      <p class="lead">Generation speed of asm-moe against llama.cpp b12818 on the same machine, with the same GGUF and the same thread counts. There are two measurement sessions, M4 and M5, and they do not agree: both are here, with the value of every run.</p>
+
+      <h2 id="setup">Machine and what is measured<a class="anchor" href="#setup" aria-label="Link to this section">#</a></h2>
+      <div class="table-wrap">
+        <table>
+          <tbody>
+            <tr><th scope="row">CPU</th><td>AMD Ryzen 7 5700G (8 cores / 16 threads)</td></tr>
+            <tr><th scope="row">System</th><td>WSL2; for M4 and M5, with 40 GB and 12 CPUs (<code>memory=40GB</code> and <code>processors=12</code> in <code>.wslconfig</code>)</td></tr>
+            <tr><th scope="row">llama.cpp</th><td><code>1.1.0-dev (build 12818, commit a38695013)</code>, prebuilt <code>llama-b12818-bin-ubuntu-x64</code> binary, CPU only</td></tr>
+            <tr><th scope="row">Model</th><td><code>Qwen3-30B-A3B-Q4_K_M.gguf</code> (unsloth), 18,556,686,912 bytes; asm-moe uses the <code>.asmbin</code> converted from that same file</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The tables measure <strong>tg64</strong>: 64 generated tokens, prefill excluded. For llama.cpp that is <code>llama-bench -p 0 -n 64</code>; for asm-moe, the <code>bench:</code> line of <code>--bench</code> (<a href="../guide/cli.html#bench-and-dump">--bench and --dump</a>), which <code>tools/bench_moe.py</code> requests with the prompt <code>Hola</code>, <code>--raw --temp 0</code> and without stopping at EOS. Both engines use the same thread count in each row.</p>
+      <p>Prefill is left out on purpose: llama.cpp processes the prompt in batches and asm-moe one token at a time, so the first token takes longer in asm-moe. These tables say nothing about that part.</p>
+
+      <h2 id="m4">M4: 4 to 12 threads<a class="anchor" href="#m4" aria-label="Link to this section">#</a></h2>
+      <p>Session of 2026-11-28. asm-moe was measured with the tree of 5354de5. The environment, captured before measuring:</p>
+      <figure class="code-block">
+        <figcaption>nproc and free -g</figcaption>
+        <pre><code><span class="o">12
+               total        used        free      shared  buff/cache   available
+Mem:              39           2           1           0          35          36</span></code></pre>
+      </figure>
+      <p>The commands, one after the other:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">timeout</span> <span class="n">3600</span> <span class="v">"$LLAMA_BIN/llama-bench"</span> -m <span class="v">"$GGUF"</span> -p <span class="n">0</span> -n <span class="n">64</span> -t <span class="n">4,6,8,12</span> -r <span class="n">3</span> -o md | <span class="k">tee</span> /tmp/llama-bench-40g.md
+<span class="p">$ </span><span class="k">timeout</span> <span class="n">3600</span> <span class="k">python</span> tools/bench_moe.py --model <span class="v">"$ASMBIN"</span> -t <span class="n">4,6,8,12</span> -r <span class="n">3</span> -n <span class="n">64</span> | <span class="k">tee</span> /tmp/asm-moe-bench.md</code></pre>
+      </figure>
+      <p>Results in tok/s (tg64), mean ± standard deviation of 3 runs:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col" class="num">Threads</th><th scope="col" class="num">llama.cpp b12818</th><th scope="col" class="num">asm-moe</th></tr></thead>
+          <tbody>
+            <tr><td class="num">4</td><td class="num">9.11 ± 2.35</td><td class="num">10.43 ± 4.47</td></tr>
+            <tr><td class="num">6</td><td class="num">12.28 ± 0.32</td><td class="num">12.70 ± 0.43</td></tr>
+            <tr><td class="num">8</td><td class="num">12.52 ± 0.20</td><td class="num"><strong>13.09 ± 0.04</strong></td></tr>
+            <tr><td class="num">12</td><td class="num">8.97 ± 0.54</td><td class="num">9.83 ± 0.25</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>In that session asm-moe came out ahead with 8 and 12 threads. Each engine's best figure is at 8 threads: 12.52 tok/s for llama.cpp and 13.09 for asm-moe, 4.6 % more. With 4 and 6 threads the difference is within measurement noise (at 4 threads the deviations are ±2.35 and ±4.47).</p>
+      <p>This is where the default <code>-t</code> of 8 comes from: it has the best and the most stable mean of the four, and it matches llama.cpp's best row and the 8 physical cores of the 5700G. The plan had a literal tie rule (if the best mean differs from a smaller <code>t</code>'s by less than the largest deviation, take the smaller one) that would have picked 4 threads, but only because of that row's huge deviation (±4.47), not because 4 threads is just as fast; so it was dropped (<a href="../architecture/threads.html#thread-count">How many threads</a>).</p>
+
+      <h2 id="kernels">Single-thread kernels<a class="anchor" href="#kernels" aria-label="Link to this section">#</a></h2>
+      <p><code>tools/bench_kernels.py</code> measures both dot products with operation 9 of <code>build/test_kernels</code>: one thread, K = 2048, 64 rows that fit in cache, 3000 repetitions and the best of 3 attempts. Since the rows are already in cache, it measures compute, not memory reads.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Kernel</th><th scope="col" class="num">GB/s of weights</th><th scope="col" class="num">Gweights/s</th></tr></thead>
+          <tbody>
+            <tr><td>Q4_K × Q8_K</td><td class="num">11.87</td><td class="num">21.10</td></tr>
+            <tr><td>Q6_K × Q8_K</td><td class="num">19.48</td><td class="num">23.75</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Gweights/s is billions of weights per second (the script prints it in Spanish, as <code>Gpesos/s</code>). The plan called for optimizing <code>Q6K_SCALE_PAIR</code>, the scale macro of the Q6_K kernel, if M4's best mean came in under 12 tok/s or if Q6_K turned out to be the slow kernel per weight. Neither happened: the best mean was 13.09 and Q6_K processes more weights per second than Q4_K (23.75 versus 21.10), so it is not a bottleneck and was left as it is (<a href="../architecture/kernels.html#throughput">AVX2 kernels</a>).</p>
+
+      <h2 id="m5">M5: the level 3 session<a class="anchor" href="#m5" aria-label="Link to this section">#</a></h2>
+      <p>Also on 2026-11-28, with the machine busier. <code>tools/compare.py --bench</code> measures both engines with <code>-t 8</code> after <a href="levels.html#level-3">level 3</a>. The commands, one at a time and with nothing heavier running in parallel:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">timeout</span> <span class="n">5400</span> <span class="k">python</span> tools/compare.py --model <span class="v">"$ASMBIN"</span> --gguf <span class="v">"$GGUF"</span> -t <span class="n">8</span> -n <span class="n">32</span> | <span class="k">tee</span> /tmp/nivel3.txt
+<span class="p">$ </span><span class="k">timeout</span> <span class="n">5400</span> <span class="k">python</span> tools/compare.py --model <span class="v">"$ASMBIN"</span> --gguf <span class="v">"$GGUF"</span> -t <span class="n">8</span> -n <span class="n">32</span> --bench -r <span class="n">5</span> | <span class="k">tee</span> /tmp/nivel3-bench.txt</code></pre>
+      </figure>
+      <p>The two files, 18.6 GB each, do not fit together in the 40 GB page cache, so each engine is warmed up with two uncounted 64-token runs before its 5 measured ones. Results in tok/s (tg64, 8 threads):</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Engine</th><th scope="col" class="num">Run 1</th><th scope="col" class="num">2</th><th scope="col" class="num">3</th><th scope="col" class="num">4</th><th scope="col" class="num">5</th><th scope="col" class="num">Mean ± std. dev.</th><th scope="col" class="num">Median</th></tr></thead>
+          <tbody>
+            <tr><td>llama.cpp b12818</td><td class="num">11.39</td><td class="num">11.57</td><td class="num">11.15</td><td class="num">14.33</td><td class="num">11.48</td><td class="num"><strong>11.98 ± 1.32</strong></td><td class="num">11.48</td></tr>
+            <tr><td>asm-moe</td><td class="num">11.18</td><td class="num">10.99</td><td class="num">11.30</td><td class="num">10.94</td><td class="num">11.27</td><td class="num">11.14 ± 0.16</td><td class="num">11.18</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p><strong>In this session llama.cpp came out ahead on the mean</strong>, 11.98 versus 11.14 tok/s. Its variance is high: one run at 14.33 pulls the mean up; on the median (11.48 versus 11.18) it is close to a tie.</p>
+      <p>Did asm-moe get slower than in M4? The same session included an A/B test with <code>-t 8</code> and 5 alternating runs of each binary: the M4 binary (88bd750) averaged 10.98 tok/s and the current one 11.20, so there is no regression. The absolute numbers below M4's 13.09 come from machine load (other sessions), not from the code.</p>
+      <div class="callout"><p>Measurements vary from one day to the next, so what can be compared is each table on its own: in M4 asm-moe came out ahead with 8 and 12 threads, and in M5 llama.cpp came out ahead on the mean. Neither one supports saying that one engine is faster than the other in general.</p></div>
+
+      <h2 id="differences">The configurations differ<a class="anchor" href="#differences" aria-label="Link to this section">#</a></h2>
+      <p>llama.cpp runs with its defaults and asm-moe with its own, and they are not the same:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Setting</th><th scope="col">llama.cpp b12818</th><th scope="col">asm-moe</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">KV cache</th><td>f16</td><td>f32</td></tr>
+            <tr><th scope="row">Flash attention</th><td><code>auto</code></td><td>—</td></tr>
+            <tr><th scope="row">Q4_K weights</th><td>Repacked</td><td>The GGUF blocks, unchanged</td></tr>
+            <tr><th scope="row">Prefill</th><td>Batched</td><td>One token at a time</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The tables make no attempt to match them: each engine is measured with its default configuration. How llama.cpp's logits change when its configuration is moved closer to asm-moe's (<code>-ctk f32 -ctv f32 -fa off</code>, <code>--no-repack -ub 1</code>) is covered in <a href="levels.html#level-3">level 3</a>; asm-moe's KV cache, in <a href="../architecture/attention.html#kv-layout">GQA attention</a>.</p>
+
+      <h2 id="history">The first baseline<a class="anchor" href="#history" aria-label="Link to this section">#</a></h2>
+      <p>Before M4, on 2026-11-27, llama.cpp was measured with <code>memory=48GB</code> and 16 CPUs in WSL:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">llama-bench</span> -p <span class="n">0</span> -n <span class="n">64</span> -t <span class="n">4,8,16</span> -r <span class="n">3</span> -o md</code></pre>
+      </figure>
+      <p>Results in tok/s (tg64):</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col" class="num">Threads</th><th scope="col" class="num">llama.cpp b12818</th></tr></thead>
+          <tbody>
+            <tr><td class="num">4</td><td class="num">11.37 ± 0.34</td></tr>
+            <tr><td class="num">8</td><td class="num">9.72 ± 1.36</td></tr>
+            <tr><td class="num">16</td><td class="num">2.86 ± 0.83</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Scaling came out inverted: 4 threads was best, 8 was slower and 16 dropped to 2.86, with a lot of noise. The 5700G has 8 physical cores; with 16 threads the SMT siblings compete for the same floating-point units and caches, on top of the WSL2 scheduler. The machine was in normal desktop use.</p>
+      <p>M4 was measured with 40 GB and 12 CPUs, and llama.cpp was measured again in that environment (the <a href="#m4">M4</a> table). There the best figure changed: it became 12.52 at 8 threads, while 4 threads fell to 9.11 (with a high deviation, ±2.35) and 12 threads dropped to 8.97. That is why every comparison uses numbers from a single session only.</p>
+
+      <h2 id="reproduce">Reproducing it<a class="anchor" href="#reproduce" aria-label="Link to this section">#</a></h2>
+      <p>To measure on another machine, with the model converted and llama.cpp installed (<a href="../guide/install.html#llama-cpp">Installation</a>):</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">source</span> tools/env.sh
+<span class="p">$ </span><span class="k">nproc</span>; <span class="k">free</span> -g                     <span class="c"># write these down with the results</span>
+<span class="p">$ </span><span class="k">timeout</span> <span class="n">3600</span> <span class="v">"$LLAMA_BIN/llama-bench"</span> -m <span class="v">"$GGUF"</span> -p <span class="n">0</span> -n <span class="n">64</span> -t <span class="n">4,6,8,12</span> -r <span class="n">3</span> -o md
+<span class="p">$ </span><span class="k">timeout</span> <span class="n">3600</span> <span class="k">python</span> tools/bench_moe.py --model <span class="v">"$ASMBIN"</span> -t <span class="n">4,6,8,12</span> -r <span class="n">3</span> -n <span class="n">64</span>
+<span class="p">$ </span><span class="k">timeout</span> <span class="n">5400</span> <span class="k">python</span> tools/compare.py --model <span class="v">"$ASMBIN"</span> --gguf <span class="v">"$GGUF"</span> -t <span class="n">8</span> -n <span class="n">32</span> --bench -r <span class="n">5</span></code></pre>
+      </figure>
+      <ul>
+        <li><code>tools/bench_moe.py</code> takes <code>-t</code> (comma-separated thread counts, <code>4,6,8,12</code> by default), <code>-r</code> (runs per thread count, 3) and <code>-n</code> (generation forward passes per run, 64). It warms the page cache with a short run before measuring, prints a markdown table with mean ± standard deviation, and sends each run's value and <code>bench:</code> line to stderr.</li>
+        <li><code>tools/compare.py --bench</code> runs level 3 and then measures both engines with the same thread count, each one warmed up with two uncounted runs, and prints every run's value.</li>
+        <li>Measure each engine warm: the model has to be in the page cache, and the two files together (~18.6 GB each) may not fit.</li>
+        <li>Nothing heavy in parallel: no other test session and no other model loaded.</li>
+        <li>With more threads than CPUs, asm-moe warns and uses the ones available (<a href="../guide/troubleshooting.html#threads">Troubleshooting</a>).</li>
+      </ul>
+      <div class="callout warn"><p>Numbers vary from day to day with machine load. What can be compared is each table on its own, measured in a single session; figures from different sessions should not be mixed.</p></div>
     </article>
     <nav class="pager" aria-label="Previous and next">
       <a class="prev" rel="prev" href="../validation/levels.html"><span>Previous</span>Levels 1–3</a>
@@ -107,6 +237,13 @@
   <aside class="toc" aria-label="On this page">
     <p class="toc-title">On this page</p>
     <ul>
+      <li><a href="#setup">Machine and what is measured</a></li>
+      <li><a href="#m4">M4: 4 to 12 threads</a></li>
+      <li><a href="#kernels">Single-thread kernels</a></li>
+      <li><a href="#m5">M5: the level 3 session</a></li>
+      <li><a href="#differences">The configurations differ</a></li>
+      <li><a href="#history">The first baseline</a></li>
+      <li><a href="#reproduce">Reproducing it</a></li>
     </ul>
   </aside>
 </div>

@@ -63,6 +63,8 @@ REQUIRED_IDS = {
     "docs/format/converter.html": ["usage", "checks", "tokenizer-check", "layout", "atomic-write", "other-tools"],
     "docs/format/tokenizer.html": ["pipeline", "utf8", "pretokenizer", "unicode-classes", "bpe", "special-tokens",
                                    "limits"],
+    "docs/validation/levels.html": ["overview", "level-1", "level-2", "level-3", "determinism", "running-tests"],
+    "docs/validation/benchmarks.html": ["setup", "m4", "kernels", "m5", "differences", "history", "reproduce"],
 }
 
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}

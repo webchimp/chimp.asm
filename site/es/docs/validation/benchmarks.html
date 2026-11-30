@@ -96,8 +96,138 @@
     </nav>
     <article class="prose">
       <h1>Benchmarks</h1>
-      <p class="lead">Contenido en preparación.</p>
-      <p data-stub>Esta página se escribe en la tarea de contenido de su sección.</p>
+      <p class="lead">Velocidad de generación de asm-moe contra llama.cpp b12818 en la misma máquina, con el mismo GGUF y los mismos hilos. Hay dos sesiones de medición, M4 y M5, y no dan el mismo resultado: aquí están las dos, con los valores de cada corrida.</p>
+
+      <h2 id="setup">Máquina y qué se mide<a class="anchor" href="#setup" aria-label="Enlace a esta sección">#</a></h2>
+      <div class="table-wrap">
+        <table>
+          <tbody>
+            <tr><th scope="row">CPU</th><td>AMD Ryzen 7 5700G (8 núcleos / 16 hilos)</td></tr>
+            <tr><th scope="row">Sistema</th><td>WSL2; en M4 y M5, con 40 GB y 12 CPUs (<code>memory=40GB</code> y <code>processors=12</code> en <code>.wslconfig</code>)</td></tr>
+            <tr><th scope="row">llama.cpp</th><td><code>1.1.0-dev (build 12818, commit a38695013)</code>, binario precompilado <code>llama-b12818-bin-ubuntu-x64</code>, solo CPU</td></tr>
+            <tr><th scope="row">Modelo</th><td><code>Qwen3-30B-A3B-Q4_K_M.gguf</code> (unsloth), 18,556,686,912 bytes; asm-moe usa el <code>.asmbin</code> convertido de ese mismo archivo</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Las tablas miden <strong>tg64</strong>: 64 tokens generados, sin contar el prefill. En llama.cpp es <code>llama-bench -p 0 -n 64</code>; en asm-moe, la línea <code>bench:</code> de <code>--bench</code> (<a href="../guide/cli.html#bench-and-dump">--bench y --dump</a>), que <code>tools/bench_moe.py</code> pide con el prompt <code>Hola</code>, <code>--raw --temp 0</code> y sin detenerse en EOS. Los dos motores corren con el mismo número de hilos en cada fila.</p>
+      <p>El prefill queda fuera a propósito: llama.cpp procesa el prompt por lotes y asm-moe token por token, así que el primer token tarda más en asm-moe. Estas tablas no dicen nada de esa parte.</p>
+
+      <h2 id="m4">M4: de 4 a 12 hilos<a class="anchor" href="#m4" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Sesión del 2026-11-28. asm-moe se midió con el árbol de 5354de5. El entorno, tomado antes de medir:</p>
+      <figure class="code-block">
+        <figcaption>nproc y free -g</figcaption>
+        <pre><code><span class="o">12
+               total        used        free      shared  buff/cache   available
+Mem:              39           2           1           0          35          36</span></code></pre>
+      </figure>
+      <p>Los comandos, uno detrás del otro:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">timeout</span> <span class="n">3600</span> <span class="v">"$LLAMA_BIN/llama-bench"</span> -m <span class="v">"$GGUF"</span> -p <span class="n">0</span> -n <span class="n">64</span> -t <span class="n">4,6,8,12</span> -r <span class="n">3</span> -o md | <span class="k">tee</span> /tmp/llama-bench-40g.md
+<span class="p">$ </span><span class="k">timeout</span> <span class="n">3600</span> <span class="k">python</span> tools/bench_moe.py --model <span class="v">"$ASMBIN"</span> -t <span class="n">4,6,8,12</span> -r <span class="n">3</span> -n <span class="n">64</span> | <span class="k">tee</span> /tmp/asm-moe-bench.md</code></pre>
+      </figure>
+      <p>Resultado en tok/s (tg64), media ± desviación estándar de 3 corridas:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col" class="num">Hilos</th><th scope="col" class="num">llama.cpp b12818</th><th scope="col" class="num">asm-moe</th></tr></thead>
+          <tbody>
+            <tr><td class="num">4</td><td class="num">9.11 ± 2.35</td><td class="num">10.43 ± 4.47</td></tr>
+            <tr><td class="num">6</td><td class="num">12.28 ± 0.32</td><td class="num">12.70 ± 0.43</td></tr>
+            <tr><td class="num">8</td><td class="num">12.52 ± 0.20</td><td class="num"><strong>13.09 ± 0.04</strong></td></tr>
+            <tr><td class="num">12</td><td class="num">8.97 ± 0.54</td><td class="num">9.83 ± 0.25</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>En esa sesión asm-moe quedó adelante con 8 y 12 hilos. La mejor cifra de cada motor es la de 8 hilos: 12.52 tok/s en llama.cpp y 13.09 en asm-moe, un 4.6 % más. Con 4 y 6 hilos la diferencia queda dentro del ruido de la medición (con 4 hilos, las desviaciones son de ±2.35 y ±4.47).</p>
+      <p>De aquí sale el valor por omisión de <code>-t</code>, 8: tiene la mejor media y la más estable de las cuatro, coincide con la mejor fila de llama.cpp y con los 8 núcleos físicos del 5700G. El plan tenía una regla de empate literal (si la mejor media difiere de la de un <code>t</code> menor en menos que la mayor desviación, se toma el menor) que habría elegido 4 hilos, pero solo por la desviación enorme de esa fila (±4.47), no porque 4 hilos sea igual de rápido; por eso se descartó (<a href="../architecture/threads.html#thread-count">Cuántos hilos</a>).</p>
+
+      <h2 id="kernels">Kernels en un hilo<a class="anchor" href="#kernels" aria-label="Enlace a esta sección">#</a></h2>
+      <p><code>tools/bench_kernels.py</code> mide los dos productos punto con la operación 9 de <code>build/test_kernels</code>: un hilo, K = 2048, 64 filas que caben en caché, 3000 repeticiones y el mejor de 3 intentos. Como las filas ya están en caché, mide el cálculo y no la lectura de memoria.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Kernel</th><th scope="col" class="num">GB/s de pesos</th><th scope="col" class="num">Gpesos/s</th></tr></thead>
+          <tbody>
+            <tr><td>Q4_K × Q8_K</td><td class="num">11.87</td><td class="num">21.10</td></tr>
+            <tr><td>Q6_K × Q8_K</td><td class="num">19.48</td><td class="num">23.75</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Gpesos/s son miles de millones de pesos por segundo. El plan pedía optimizar <code>Q6K_SCALE_PAIR</code>, la macro de escalas del kernel Q6_K, si la mejor media de M4 quedaba por debajo de 12 tok/s o si Q6_K resultaba el kernel lento por peso. No pasó ninguna de las dos: la mejor media fue 13.09 y Q6_K procesa más pesos por segundo que Q4_K (23.75 contra 21.10), así que no es cuello de botella y se quedó como está (<a href="../architecture/kernels.html#throughput">Kernels AVX2</a>).</p>
+
+      <h2 id="m5">M5: la misma sesión que el nivel 3<a class="anchor" href="#m5" aria-label="Enlace a esta sección">#</a></h2>
+      <p>También el 2026-11-28, con la máquina más ocupada. <code>tools/compare.py --bench</code> mide los dos motores con <code>-t 8</code> después del <a href="levels.html#level-3">nivel 3</a>. Los comandos, uno a la vez y sin nada más pesado en paralelo:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">timeout</span> <span class="n">5400</span> <span class="k">python</span> tools/compare.py --model <span class="v">"$ASMBIN"</span> --gguf <span class="v">"$GGUF"</span> -t <span class="n">8</span> -n <span class="n">32</span> | <span class="k">tee</span> /tmp/nivel3.txt
+<span class="p">$ </span><span class="k">timeout</span> <span class="n">5400</span> <span class="k">python</span> tools/compare.py --model <span class="v">"$ASMBIN"</span> --gguf <span class="v">"$GGUF"</span> -t <span class="n">8</span> -n <span class="n">32</span> --bench -r <span class="n">5</span> | <span class="k">tee</span> /tmp/nivel3-bench.txt</code></pre>
+      </figure>
+      <p>Los dos archivos, de 18.6 GB cada uno, no caben juntos en la page cache de 40 GB, así que cada motor se calienta con dos corridas de 64 tokens que no se cuentan antes de medir sus 5. Resultado en tok/s (tg64, 8 hilos):</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Motor</th><th scope="col" class="num">Corrida 1</th><th scope="col" class="num">2</th><th scope="col" class="num">3</th><th scope="col" class="num">4</th><th scope="col" class="num">5</th><th scope="col" class="num">Media ± desv. est.</th><th scope="col" class="num">Mediana</th></tr></thead>
+          <tbody>
+            <tr><td>llama.cpp b12818</td><td class="num">11.39</td><td class="num">11.57</td><td class="num">11.15</td><td class="num">14.33</td><td class="num">11.48</td><td class="num"><strong>11.98 ± 1.32</strong></td><td class="num">11.48</td></tr>
+            <tr><td>asm-moe</td><td class="num">11.18</td><td class="num">10.99</td><td class="num">11.30</td><td class="num">10.94</td><td class="num">11.27</td><td class="num">11.14 ± 0.16</td><td class="num">11.18</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p><strong>En esta sesión llama.cpp quedó adelante en la media</strong>, 11.98 contra 11.14 tok/s. Su varianza es alta: una corrida a 14.33 sube la media; en la mediana (11.48 contra 11.18) es casi un empate.</p>
+      <p>¿Bajó asm-moe respecto a M4? En la misma sesión se hizo una prueba A/B con <code>-t 8</code> y 5 corridas alternadas de cada binario: el binario de M4 (88bd750) promedió 10.98 tok/s y el actual 11.20, así que no hay regresión. Los números absolutos más bajos que los 13.09 de M4 son la carga de la máquina (otras sesiones), no el código.</p>
+      <div class="callout"><p>La medición varía de un día a otro, así que lo comparable es cada tabla por separado: en M4 asm-moe quedó adelante con 8 y 12 hilos, y en M5 llama.cpp quedó adelante en la media. Ninguna de las dos permite decir que un motor sea más rápido que el otro en general.</p></div>
+
+      <h2 id="differences">Las configuraciones no son iguales<a class="anchor" href="#differences" aria-label="Enlace a esta sección">#</a></h2>
+      <p>llama.cpp corre con sus valores por omisión y asm-moe con los suyos, que no son los mismos:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Configuración</th><th scope="col">llama.cpp b12818</th><th scope="col">asm-moe</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Caché KV</th><td>f16</td><td>f32</td></tr>
+            <tr><th scope="row">Flash attention</th><td><code>auto</code></td><td>—</td></tr>
+            <tr><th scope="row">Pesos Q4_K</th><td>Con repack</td><td>Los bloques del GGUF, sin cambios</td></tr>
+            <tr><th scope="row">Prefill</th><td>Por lotes</td><td>Token por token</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Las tablas no intentan igualarlas: miden cada motor con su configuración por omisión. Cómo cambian los logits de llama.cpp al acercar su configuración a la de asm-moe (<code>-ctk f32 -ctv f32 -fa off</code>, <code>--no-repack -ub 1</code>) está en el <a href="levels.html#level-3">nivel 3</a>; la caché KV de asm-moe, en <a href="../architecture/attention.html#kv-layout">Atención GQA</a>.</p>
+
+      <h2 id="history">La primera línea base<a class="anchor" href="#history" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Antes de M4, el 2026-11-27, llama.cpp se midió con <code>memory=48GB</code> y 16 CPUs en WSL:</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">llama-bench</span> -p <span class="n">0</span> -n <span class="n">64</span> -t <span class="n">4,8,16</span> -r <span class="n">3</span> -o md</code></pre>
+      </figure>
+      <p>Resultado en tok/s (tg64):</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col" class="num">Hilos</th><th scope="col" class="num">llama.cpp b12818</th></tr></thead>
+          <tbody>
+            <tr><td class="num">4</td><td class="num">11.37 ± 0.34</td></tr>
+            <tr><td class="num">8</td><td class="num">9.72 ± 1.36</td></tr>
+            <tr><td class="num">16</td><td class="num">2.86 ± 0.83</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>El escalado salió invertido: lo mejor fue 4 hilos, con 8 bajó y con 16 cayó a 2.86, con mucho ruido. El 5700G tiene 8 núcleos físicos; con 16 hilos, los hermanos SMT compiten por las mismas unidades de punto flotante y las mismas cachés, a lo que se suma el scheduler de WSL2. La máquina estaba en uso normal de escritorio.</p>
+      <p>M4 se midió con 40 GB y 12 CPUs, y llama.cpp se volvió a medir en ese entorno (la tabla de <a href="#m4">M4</a>). Ahí la mejor cifra cambió: pasó a ser 12.52 con 8 hilos, mientras que 4 hilos bajó a 9.11 (con desviación alta, ±2.35) y 12 hilos cayó a 8.97. Por eso cada comparación usa solo números de la misma sesión.</p>
+
+      <h2 id="reproduce">Cómo reproducirlo<a class="anchor" href="#reproduce" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Para medir en otra máquina, con el modelo convertido y llama.cpp instalado (<a href="../guide/install.html#llama-cpp">Instalación</a>):</p>
+      <figure class="code-block">
+        <figcaption>bash</figcaption>
+        <pre data-copy><code><span class="p">$ </span><span class="k">source</span> tools/env.sh
+<span class="p">$ </span><span class="k">nproc</span>; <span class="k">free</span> -g                     <span class="c"># anotarlos junto con los resultados</span>
+<span class="p">$ </span><span class="k">timeout</span> <span class="n">3600</span> <span class="v">"$LLAMA_BIN/llama-bench"</span> -m <span class="v">"$GGUF"</span> -p <span class="n">0</span> -n <span class="n">64</span> -t <span class="n">4,6,8,12</span> -r <span class="n">3</span> -o md
+<span class="p">$ </span><span class="k">timeout</span> <span class="n">3600</span> <span class="k">python</span> tools/bench_moe.py --model <span class="v">"$ASMBIN"</span> -t <span class="n">4,6,8,12</span> -r <span class="n">3</span> -n <span class="n">64</span>
+<span class="p">$ </span><span class="k">timeout</span> <span class="n">5400</span> <span class="k">python</span> tools/compare.py --model <span class="v">"$ASMBIN"</span> --gguf <span class="v">"$GGUF"</span> -t <span class="n">8</span> -n <span class="n">32</span> --bench -r <span class="n">5</span></code></pre>
+      </figure>
+      <ul>
+        <li><code>tools/bench_moe.py</code> acepta <code>-t</code> (hilos separados por comas, <code>4,6,8,12</code> por omisión), <code>-r</code> (corridas por número de hilos, 3) y <code>-n</code> (forwards de generación por corrida, 64). Calienta la page cache con una corrida corta antes de medir, imprime una tabla markdown con la media ± desviación estándar y manda a stderr el valor y la línea <code>bench:</code> de cada corrida.</li>
+        <li><code>tools/compare.py --bench</code> corre el nivel 3 y luego mide los dos motores con los mismos hilos, cada uno calentado con dos corridas que no se cuentan, y escribe los valores de cada corrida.</li>
+        <li>Cada motor debe medirse ya caliente: el modelo tiene que estar en la page cache, y los dos archivos juntos (~18.6 GB cada uno) pueden no caber.</li>
+        <li>Nada pesado en paralelo: ni otra sesión de pruebas ni otro modelo cargado.</li>
+        <li>Con más hilos que CPUs, asm-moe avisa y usa los que hay (<a href="../guide/troubleshooting.html#threads">Problemas comunes</a>).</li>
+      </ul>
+      <div class="callout warn"><p>Los números varían de un día a otro con la carga de la máquina. Lo comparable es cada tabla por separado, medida en la misma sesión; las cifras de sesiones distintas no se mezclan.</p></div>
     </article>
     <nav class="pager" aria-label="Anterior y siguiente">
       <a class="prev" rel="prev" href="../validation/levels.html"><span>Anterior</span>Niveles 1–3</a>
@@ -107,6 +237,13 @@
   <aside class="toc" aria-label="En esta página">
     <p class="toc-title">En esta página</p>
     <ul>
+      <li><a href="#setup">Máquina y qué se mide</a></li>
+      <li><a href="#m4">M4: de 4 a 12 hilos</a></li>
+      <li><a href="#kernels">Kernels en un hilo</a></li>
+      <li><a href="#m5">M5: la misma sesión que el nivel 3</a></li>
+      <li><a href="#differences">Las configuraciones no son iguales</a></li>
+      <li><a href="#history">La primera línea base</a></li>
+      <li><a href="#reproduce">Cómo reproducirlo</a></li>
     </ul>
   </aside>
 </div>
