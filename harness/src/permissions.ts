@@ -1414,8 +1414,26 @@ export interface PolicyOptions {
 /** Resultado intermedio: un git de solo lectura que falta verificar (gitRepoTrusted). */
 type Pending = { kind: "git"; dir: string; rule: string; env: GitEnv }
 
+/** Herramientas que una regla de skill puede nombrar sola (allowed-tools traducidas o skills.allow). */
+const SKILL_TOOL_RULES = new Set(["read_file", "write_file", "edit_file", "glob", "grep", "list_dir"])
+
+/**
+ * ¿Una regla de turno (allowed-tools de una skill personal) es aceptable? Solo herramientas de archivos y prefijos `bash:`
+ * analizables; nunca "bash" (todo), `bash=`, web_fetch ni web_search. Defensa extra: translateAllowedTools ya las filtra.
+ */
+function turnRuleOk(r: string): boolean {
+  if (SKILL_TOOL_RULES.has(r)) return true
+  if (!r.startsWith("bash:")) return false
+  const p = parseCommand(r.slice(5).trim())
+  return p !== null && !p.glob && !p.tilde
+}
+
 export class PermissionPolicy {
   readonly sessionRules = new Set<string>()
+  /** allowed-tools de las skills personales cargadas en el turno en curso (Task 37): valen hasta que el turno termina. */
+  private turnRules = new Set<string>()
+  /** skills.allow de las skills activas (de la configuración del usuario), por skill. */
+  private skillRules = new Map<string, string[]>()
   private protectedDirs: string[]
   private readRoots: () => string[]
   constructor(
@@ -1451,9 +1469,12 @@ export class PermissionPolicy {
   private evaluate(tool: Tool, args: Args): Decision | Pending {
     const name = tool.spec.name
     for (const r of this.cfg.deny) if (r === name) return { kind: "deny", reason: `denied by rule "${r}" in config.json` }
-    const rules = [...this.cfg.allow.map((r) => [r, "config"] as const), ...[...this.sessionRules].map((r) => [r, "session"] as const)]
     const paths = tool.paths(args, this.cwd)
     const inCwd = paths.every((p) => isInside(p, this.cwd))
+    // las reglas de skills (allowed-tools de este turno y skills.allow) valen como las de sesión, y solo dentro del directorio
+    // de trabajo. Nunca saltan una guardia: el modo plan, los archivos sensibles y egress van después, en el ToolRunner.
+    const skillScoped: [string, string][] = inCwd ? this.skillRuleEntries() : []
+    const rules: [string, string][] = [...this.cfg.allow.map((r): [string, string] => [r, "config"]), ...[...this.sessionRules].map((r): [string, string] => [r, "session"]), ...skillScoped]
     if (name === "bash") {
       const cmd = String(args.command ?? "")
       const d = bashDeny(this.cfg.deny, cmd)
@@ -1493,7 +1514,10 @@ export class PermissionPolicy {
       if (this.protectedWrite(paths)) return { kind: "ask", rule: name }
       for (const r of this.cfg.allow) if (r === name) return { kind: "allow", reason: `rule "${r}" (config)` }
       // "siempre en esta sesión" para escribir solo vale dentro del directorio de trabajo y sin "..".
-      if (inCwd && !hasDotDot(rawPath)) for (const r of this.sessionRules) if (r === name) return { kind: "allow", reason: `rule "${r}" (session)` }
+      if (inCwd && !hasDotDot(rawPath)) {
+        for (const r of this.sessionRules) if (r === name) return { kind: "allow", reason: `rule "${r}" (session)` }
+        for (const [r, src] of skillScoped) if (r === name) return { kind: "allow", reason: `rule "${r}" (${src})` }
+      }
       return { kind: "ask", rule: name }
     }
     for (const [r, src] of rules) if (r === name) return { kind: "allow", reason: `rule "${r}" (${src})` }
@@ -1542,11 +1566,44 @@ export class PermissionPolicy {
     this.sessionRules.add(rule)
   }
 
+  /** Las allowed-tools de una skill personal cargada en este turno (solo las aceptables: turnRuleOk). */
+  addTurnRules(rules: string[]): void {
+    for (const r of rules) if (turnRuleOk(r)) this.turnRules.add(r)
+  }
+  /** Fin del turno (o empieza otra operación): las allowed-tools dejan de valer. */
+  clearTurnRules(): void {
+    this.turnRules.clear()
+  }
+  /** Las de `skills.allow` de una skill (de la configuración del usuario) mientras esté activa; null las quita. */
+  setSkillRules(name: string, rules: string[] | null): void {
+    if (rules && rules.length > 0) this.skillRules.set(name, [...rules])
+    else this.skillRules.delete(name)
+  }
+  /** Las reglas de turno vigentes (para /permissions y las pruebas). */
+  get activeTurnRules(): string[] {
+    return [...this.turnRules]
+  }
+  /** Las reglas de skills.allow vigentes, por skill. */
+  get activeSkillRules(): Record<string, string[]> {
+    return Object.fromEntries(this.skillRules)
+  }
+
+  private skillRuleEntries(): [string, string][] {
+    return [
+      ...[...this.turnRules].map((r): [string, string] => [r, "skill (this turn)"]),
+      ...[...this.skillRules].flatMap(([n, rs]) => rs.map((r): [string, string] => [r, `skills.allow of ${n}`])),
+    ]
+  }
+
   describe(): string[] {
+    const skillAllow = [...this.skillRules].map(([n, rs]) => `${n}: ${rs.join(", ")}`)
     return [
       `config allow: ${this.cfg.allow.join(", ") || "(none)"}`,
       `config deny: ${this.cfg.deny.join(", ") || "(none)"}`,
       `session: ${[...this.sessionRules].join(", ") || "(none)"}`,
+      // solo con reglas de skills activas (así no cambia la lista de siempre)
+      ...(this.turnRules.size > 0 ? [`skill allowed-tools (this turn only): ${[...this.turnRules].join(", ")}`] : []),
+      ...(skillAllow.length > 0 ? [`skills.allow (active skills): ${skillAllow.join("; ")}`] : []),
       `always allowed: reads inside ${this.cwd}; read-only commands (${Object.keys(READ_ONLY).join(", ")}, find) with listed options only, when PATH has only absolute entries and the program is found outside the working directory; they run with a minimal environment (PATH outside the working directory, HOME, USER, LOGNAME, locale; no LD_*, BASH_ENV, GIT_*, XDG_*, RIPGREP_CONFIG_PATH…) and a ${AUTO_ALLOW_TIMEOUT_MS / 1000} s timeout`,
       "commands allowed by a rule or approved by you keep your full environment",
       `read-only git (${Object.keys(GIT_READ_ONLY).join("/")}) only when the repository's top level is the working directory itself (not a parent), with a plain .git directory (no symlinks, FIFOs or devices inside, no worktree/submodules/alternates) and a trusted local config; otherwise it asks`,

@@ -1,7 +1,7 @@
 import { expect } from "bun:test"
 import { readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { Agent, feedCutOk, splitForTokenize, type PrefixStore } from "../src/agent/agent"
+import { Agent, feedCutOk, splitForTokenize, type AgentOptions, type PrefixStore } from "../src/agent/agent"
 import { CheckpointRecorder, type Snapshots } from "../src/control/checkpoints"
 import { TreeSnapshotter } from "../src/control/snapshot-git"
 import { SnapshotStore } from "../src/control/snapshots"
@@ -10,13 +10,20 @@ import type { AgentEvent, PermissionReply, PermissionRequest } from "../src/agen
 import { SPECIAL_TEXTS, renderConversation, type Wire } from "../src/agent/template"
 import { defaultConfig, type ChimpConfig } from "../src/config"
 import { EngineClient, EngineError } from "../src/engine/client"
+import type { ToolGuard } from "../src/core/tool-runner"
 import { PermissionPolicy } from "../src/permissions"
-import { ToolRegistry } from "../src/tools/registry"
+import { discoverSkills, type Skill, type SkillRoot } from "../src/skills/discover"
+import { skillPrepare } from "../src/skills/prepare"
+import { ALL_TOOLS, ToolRegistry } from "../src/tools/registry"
+import { makeSkillTool } from "../src/tools/skill"
 import type { Tool } from "../src/tools/types"
 import { fakeCommand, startFake, tempDir, type ScriptItem } from "./helpers"
 
 export interface AgentRig {
   agent: Agent
+  policy: PermissionPolicy
+  /** Las skills cargadas (skillPrepare `active`), con la opción `skills`. */
+  skillsActive: Set<string>
   engine: EngineClient
   events: AgentEvent[]
   asks: PermissionRequest[]
@@ -105,9 +112,21 @@ export async function makeAgent(o: {
   prefixCache?: PrefixStore
   /** Respaldos de /undo (almacén y git aparte en temporales fuera de la carpeta de trabajo). */
   snapshots?: true | { maxFileBytes: number }
+  /** Skills (Task 37): las de esas raíces, o con "project" las de `<dir>/.claude/skills`; registra la herramienta skill (con
+   * skillPrepare, como el controlador) y sus carpetas como raíces de solo lectura. */
+  skills?: SkillRoot[] | "project"
+  /** Corre antes de descubrir las skills, con la carpeta de trabajo. */
+  setup?: (dir: string) => void
+  /** Lo que contesta confirmHeavy (una skill pesada con el motor local); sin él, "load". */
+  heavyAnswer?: "load" | "cloud" | "cancel" | (() => "load" | "cloud" | "cancel")
+  /** Guardias de más (AgentOptions.guards), con la carpeta de trabajo. */
+  guards?: (dir: string) => ToolGuard[]
+  /** Más opciones del agente (ruteo, nube, nivel), con la carpeta de trabajo. */
+  agentOptions?: (dir: string) => Partial<AgentOptions>
 }): Promise<AgentRig> {
   const dir = tempDir()
   writeFileSync(join(dir, "README.md"), "# demo\nhello\n")
+  o.setup?.(dir)
   const log = join(tempDir(), "engine.log")
   writeFileSync(log, "")
   const fo = {
@@ -128,7 +147,33 @@ export async function makeAgent(o: {
   const wireFeeds: string[] = []
   recordFeeds(engine, feeds, wireFeeds)
   const config = { ...defaultConfig({ HOME: dir }), ...o.config }
-  const tools = new ToolRegistry(o.tools)
+  // skills (Task 37): descubiertas antes de crear la política (sus carpetas son raíces de solo lectura)
+  let skills: Skill[] = []
+  if (o.skills) {
+    const roots: SkillRoot[] =
+      o.skills === "project" ? [{ dir: join(dir, ".claude", "skills"), scope: "project", source: "<project>/.claude/skills", within: realpathSync(dir) }] : o.skills
+    skills = discoverSkills(roots, { disabled: config.skills.disabled }).skills
+  }
+  const policy = o.policy ? o.policy(config, dir) : new PermissionPolicy(config.permissions, dir, { protectedDirs: [join(dir, ".config", "chimp")], readRoots: () => skills.map((s) => s.dir) })
+  const skillsActive = new Set<string>()
+  let agentRef: Agent | null = null
+  const skillTool = o.skills
+    ? makeSkillTool({
+        skills: () => skills,
+        projectDir: dir,
+        sessionId: () => "test-session",
+        loaded: new Set<string>(),
+        prepare: skillPrepare({
+          policy,
+          localMaxTokens: config.skills.localMaxTokens,
+          allow: config.skills.allow,
+          localActive: () => agentRef?.session.id === "local",
+          requestCloud: () => agentRef?.requestCloud(),
+          active: skillsActive,
+        }),
+      })
+    : null
+  const tools = new ToolRegistry(skillTool ? [...(o.tools ?? ALL_TOOLS), skillTool] : o.tools)
   const events: AgentEvent[] = []
   const asks: PermissionRequest[] = []
   const signals: AbortSignal[] = []
@@ -143,7 +188,7 @@ export async function makeAgent(o: {
   const agent = new Agent({
     engine,
     tools,
-    policy: o.policy ? o.policy(config, dir) : new PermissionPolicy(config.permissions, dir, { protectedDirs: [join(dir, ".config", "chimp")] }),
+    policy,
     config,
     cwd: dir,
     system: o.system ?? "You are chimp.",
@@ -156,10 +201,16 @@ export async function makeAgent(o: {
     emit: (e) => events.push(e),
     prefixCache: o.prefixCache,
     ...(snapshots ? { snapshots } : {}),
+    ...(o.guards ? { guards: o.guards(dir) } : {}),
+    confirmHeavy: async () => (typeof o.heavyAnswer === "function" ? o.heavyAnswer() : (o.heavyAnswer ?? "load")),
+    ...(o.agentOptions ? o.agentOptions(dir) : {}),
   })
+  agentRef = agent
   await agent.init()
   return {
     agent,
+    policy,
+    skillsActive,
     snapshots,
     engine,
     events,

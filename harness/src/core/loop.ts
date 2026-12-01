@@ -70,6 +70,9 @@ export interface AgentOptions {
    * `{ ref }` = ese modelo solo en ese turno ("local" = el motor local); null = la clasificación de siempre. No se usa
    * con un pin de /model (el pin manda) ni con el nivel local. */
   modeRoute?: (mode: Mode) => { class: TaskClass } | { ref: string } | null
+  /** Una skill pesada con el motor local (spec §10.7, Task 37): cargarla, pasar la tarea a la nube o cancelar. Sin él, se
+   * cancela. `signal` se aborta con Esc (la UI debe quitar el diálogo). */
+  confirmHeavy?: (skill: string, tokens: number, signal: AbortSignal) => Promise<"load" | "cloud" | "cancel">
 }
 
 /** La sesión de la nube vista desde el núcleo (providers/cloud.ts). */
@@ -158,6 +161,7 @@ export class Agent {
       // el tope de la sesión activa (nube: el de la ventana libre del modelo de la siguiente petición, spec §9); el
       // local sigue con config.toolOutputMaxChars
       maxOutputChars: () => self.active.toolOutputChars?.() ?? o.config.toolOutputMaxChars,
+      ...(o.confirmHeavy ? { confirmHeavy: o.confirmHeavy } : {}),
     })
     for (const g of o.guards ?? []) this.runner.guards.push(g)
     if (o.snapshots) {
@@ -519,6 +523,9 @@ export class Agent {
     this.abort = new AbortController()
     this.turn.pendingResults = undefined
     this.turn.compactReplaced = false
+    // las allowed-tools de una skill valen solo en su turno: ninguna operación empieza con las de otro
+    this.o.policy.clearTurnRules()
+    this.cloudRequested = false
   }
 
   /** Cierre común de una operación ocupada. */
@@ -586,6 +593,9 @@ export class Agent {
       this.safeEmit({ type: "turn-end", reason })
       return reason
     } finally {
+      // fin del turno por cualquier camino (terminado, error, Esc, caída del motor): las allowed-tools de sus skills se van
+      this.o.policy.clearTurnRules()
+      this.cloudRequested = false
       this.releaseModePin()
       this.closeCheckpoint(t)
       this.turn.question = undefined
@@ -634,6 +644,11 @@ export class Agent {
     let cuts = 0
     for (let step = 0; step < this.o.config.maxToolSteps; step++) {
       this.checkInterrupt()
+      // una skill pesada pidió pasar la tarea a la nube (Agent.requestCloud): el siguiente paso lo atiende la nube
+      if (this.cloudRequested) {
+        this.cloudRequested = false
+        if (s === this.local) s = this.delegateToCloud() ?? s
+      }
       const g = await s.generateStep()
       if (g.kind === "delegate") {
         // el ruteo cayó al motor local (cargado): este paso y los siguientes del turno los atiende la sesión local
@@ -710,6 +725,32 @@ export class Agent {
     const now = qi >= 0 ? this.messages[qi] : undefined
     if (now !== undefined && now !== t.msg && now.role === "user") t.msg = now
     return true
+  }
+
+  /** Pedido de una skill pesada (Task 37): el siguiente paso del turno en curso lo atiende la nube, si el nivel lo permite. */
+  private cloudRequested = false
+  requestCloud(): void {
+    if (this.busy) this.cloudRequested = true
+  }
+
+  /**
+   * La nube toma el turno a la mitad (Agent.requestCloud, el "delegate" de la Task 29 al revés): solo si el nivel no es
+   * local, hay ruteo con algún modelo de la nube y el pin no es "local". La sesión de la nube lee la conversación compartida
+   * (no guarda estado propio); la local se pone al día sola la próxima vez que se use. null (con un aviso) si no se puede.
+   */
+  private delegateToCloud(): ProviderSession | null {
+    const router = this.o.router
+    const cloud = this.cloudSession()
+    const level = this.o.level?.() ?? "local"
+    if (level === "local" || !router || !cloud || !router.hasCloud() || router.pin === "local") {
+      const why = level === "local" ? "the privacy level is local" : router?.pin === "local" ? "the model is pinned to local (/model auto)" : "no cloud model is available"
+      this.notice("warn", `The task stays on the local engine: ${why}.`)
+      return null
+    }
+    this.active = cloud
+    router.startTask("heavy")
+    this.notice("info", "A cloud model continues this task (the skill is large for the local engine).")
+    return cloud
   }
 
   /** Un turno que lanzó: las llamadas sin respuesta se contestan (con su estado real si ya corrieron). */

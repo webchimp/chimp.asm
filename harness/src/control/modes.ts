@@ -56,6 +56,8 @@ function planDirOf(base: string): string | null {
 
 export class PlanModeGuard implements ToolGuard {
   readonly name = "plan-mode"
+  /** Los comandos `!` de skills y comandos también pasan por aquí (Task 37): en plan, solo los de solo lectura. */
+  readonly exec = true
   constructor(private o: { mode: () => Mode; cwd: string; project: string }) {}
 
   /** ¿Escribir en `p` deja el archivo dentro de una carpeta de planes? */

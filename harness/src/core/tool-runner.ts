@@ -24,9 +24,13 @@ import type { ChimpConfig } from "../config"
 import { runOptionsFor, type Decision, type PermissionPolicy } from "../permissions"
 import { childScrubNames } from "../secrets"
 import type { CallResult, RunCall } from "../providers/types"
+import { bash } from "../tools/bash"
 import type { ToolRegistry } from "../tools/registry"
 import type { Args, Preview, Tool, ToolContext, ToolOutput } from "../tools/types"
-import { displayPath, validateArgs } from "../tools/util"
+import { displayPath, truncateMiddle, validateArgs } from "../tools/util"
+
+/** Tope de la salida de cada comando `!` de una skill (va dentro del cuerpo de la skill). */
+const BANG_OUTPUT_CHARS = 8000
 
 /** Resultado de una llamada que no corrió por Esc. */
 export const SKIPPED_NOTE = "Error: interrupted by the user before this call ran."
@@ -55,6 +59,8 @@ export interface ToolRunnerHost {
   readonly signal: AbortSignal
   /** Tope de la salida de cada herramienta para la siguiente petición (local: config.toolOutputMaxChars). */
   maxOutputChars(): number
+  /** Una skill pesada con el motor local (spec §10.7): el diálogo de opciones del controlador. Sin él, se cancela. */
+  confirmHeavy?: (skill: string, tokens: number, signal: AbortSignal) => Promise<"load" | "cloud" | "cancel">
 }
 
 export interface GuardCall {
@@ -85,6 +91,8 @@ export type GuardBefore = { kind: "abort"; output: string } | { kind: "deny"; ou
  */
 export interface ToolGuard {
   readonly name: string
+  /** La guardia también revisa (con `check`, como una llamada de bash) los comandos `!` de skills y comandos (Task 37). */
+  readonly exec?: boolean
   check?(c: GuardCall, d: Decision): Promise<GuardCheck | void>
   beforeRun?(c: GuardCall): Promise<GuardBefore | void>
   /** Campos extra del contexto con el que corre esta llamada (p. ej. `skipSensitive`). */
@@ -140,12 +148,96 @@ export class ToolRunner {
   }
 
   toolCtx(): ToolContext {
+    const heavy = this.h.confirmHeavy
     return {
       cwd: this.h.cwd,
       signal: this.h.signal,
       maxOutputChars: this.h.maxOutputChars(),
       bashTimeoutMs: this.h.config.bashTimeoutMs,
       childEnvDeny: childScrubNames(this.h.config.providers ?? {}),
+      exec: (cmd) => this.execBash(cmd),
+      ...(heavy ? { confirmHeavy: (skill: string, tokens: number) => this.confirmHeavy(heavy, skill, tokens) } : {}),
+    }
+  }
+
+  /** El diálogo de una skill pesada; un Esc (la señal) o un diálogo que falla cuentan como cancelar. */
+  private confirmHeavy(
+    heavy: NonNullable<ToolRunnerHost["confirmHeavy"]>,
+    skill: string,
+    tokens: number,
+  ): Promise<"load" | "cloud" | "cancel"> {
+    const signal = this.h.signal
+    if (signal.aborted || this.h.interrupted) return Promise.resolve("cancel")
+    return new Promise((resolve) => {
+      const onAbort = () => resolve("cancel")
+      signal.addEventListener("abort", onAbort, { once: true })
+      const done = (a: "load" | "cloud" | "cancel") => {
+        signal.removeEventListener("abort", onAbort)
+        resolve(signal.aborted ? "cancel" : a)
+      }
+      Promise.resolve()
+        .then(() => heavy(skill, tokens, signal))
+        .then(
+          (a) => done(a === "load" || a === "cloud" ? a : "cancel"),
+          () => done("cancel"),
+        )
+    })
+  }
+
+  /**
+   * Un bash pedido por una skill o un comando (`!`): misma política, mismo diálogo, mismo entorno (el de lista blanca de un
+   * comando auto-permitido; sin llaves) y las mismas guardias que revisan bash antes del permiso (`exec`: el modo plan). Nunca
+   * corre sin pasar por `policy.decide()`; "esta sesión" en el diálogo guarda la misma regla que en una llamada del modelo.
+   */
+  private async execBash(command: string): Promise<{ kind: "ok" | "error"; output: string } | { kind: "denied"; reason: string }> {
+    const tool = this.h.tools.get("bash") ?? bash
+    const args = { command }
+    if (this.h.interrupted) return { kind: "denied", reason: "interrupted by the user" }
+    let d: Decision
+    try {
+      d = await this.h.policy.decide(tool, args)
+    } catch (e) {
+      return { kind: "denied", reason: errMsg(e) }
+    }
+    let upgraded: Decision | undefined
+    let shownRule: string | undefined
+    let note = "requested by a skill or command"
+    const gc: GuardCall = { id: this.h.id("t"), tool, name: "bash", args, index: 0 }
+    for (const g of this.guards) {
+      if (!g.exec || !g.check) continue
+      const v = await g.check(gc, d)
+      if (!v) continue
+      if (v.kind === "deny" || v.kind === "skip") return { kind: "denied", reason: v.output.replace(/^Error:\s*/, "").replace(/\.$/, "") }
+      if (v.kind === "ask") {
+        const rule = guardRule(v.rule)
+        if (d.kind === "allow" && !this.h.policy.sessionRules.has(rule)) {
+          upgraded = d
+          d = { kind: "ask", rule }
+          shownRule = v.rule
+        }
+        note = `${note}\n${v.note}`
+      }
+      if (v.kind === "note") note = `${note}\n${v.note}`
+    }
+    if (d.kind === "deny") return { kind: "denied", reason: d.reason }
+    if (d.kind === "ask") {
+      this.status("asking")
+      let a: PermissionReply | null
+      try {
+        a = await this.askUser({ id: gc.id, tool: "bash", icon: tool.icon, summary: command.split("\n")[0]!, preview: { kind: "command", command, cwd: this.h.cwd }, note, rule: shownRule ?? d.rule })
+      } finally {
+        this.status("tool")
+      }
+      if (a === null || this.h.interrupted) return { kind: "denied", reason: "interrupted by the user" }
+      if (a !== "once" && a !== "session") return { kind: "denied", reason: a === "deny" ? "the user denied it" : "the dialog was closed without an answer" }
+      if (a === "session") this.h.policy.remember(d.rule)
+    }
+    const ctx: ToolContext = { cwd: this.h.cwd, signal: this.h.signal, maxOutputChars: Math.min(BANG_OUTPUT_CHARS, this.h.maxOutputChars()), bashTimeoutMs: this.h.config.bashTimeoutMs, childEnvDeny: childScrubNames(this.h.config.providers ?? {}) }
+    try {
+      const r = await tool.run(args, ctx, runOptionsFor(upgraded ?? d))
+      return { kind: r.ok ? "ok" : "error", output: truncateMiddle(noNul(r.output), ctx.maxOutputChars) }
+    } catch (e) {
+      return { kind: "error", output: `Error: ${errMsg(e)}` }
     }
   }
 

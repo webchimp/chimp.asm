@@ -20,7 +20,7 @@ import { Agent, type PrefixStore } from "../agent/agent"
 import type { AgentEvent, PermissionReply, PermissionRequest } from "../agent/events"
 import { envNote, LOCAL_PREAMBLE_MAX_CHARS, systemPrompt } from "../agent/prompt"
 import { renderSystem } from "../agent/template"
-import { dataDir, THEME_NAMES, type ChimpConfig, type ThemeName } from "../config"
+import { dataDir, THEME_NAMES, validRule, type ChimpConfig, type ThemeName } from "../config"
 import {
   CheckpointRecorder,
   checkpointShas,
@@ -62,7 +62,9 @@ export function localDate(d = new Date()): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
 }
 import { discoverSkills, skillRoots, type Skill } from "../skills/discover"
+import { translateAllowedTools } from "../skills/commands"
 import { CLOUD_LISTING_TOKENS, fitLocalSkills, skillsListing } from "../skills/listing"
+import { skillPrepare } from "../skills/prepare"
 import { ALL_TOOLS, ToolRegistry } from "../tools/registry"
 import { makeSkillTool } from "../tools/skill"
 import type { Tool } from "../tools/types"
@@ -261,6 +263,8 @@ export class Controller implements AppActions {
   private cloudSkillsText = ""
   /** Huellas de los cuerpos de skills ya entregados en esta conversación (se vacía con /clear, /resume y al compactar). */
   private skillsLoaded = new Set<string>()
+  /** Las skills cargadas en esta conversación (Task 37): sus skills.allow valen mientras estén aquí (/clear y /resume las quitan). */
+  private skillsActive = new Set<string>()
   private sessionId = newSessionId()
   private createdAt = new Date().toISOString()
   /** La petición de permiso abierta: contestarla (una sola vez) cierra el diálogo. */
@@ -570,6 +574,7 @@ export class Controller implements AppActions {
       envNote: () => envNote(env, this.cloudActive() ? this.cloudMemoryText() : (this.memory?.text ?? "")),
       ask: (r, signal) => this.ask(r, signal),
       emit: (e) => this.onAgentEvent(e),
+      confirmHeavy: (skill, tokens, signal) => this.confirmHeavy(skill, tokens, signal),
       prefixCache: this.o.prefixCache,
       ...(snapshots ? { snapshots } : {}),
       // la carpeta de planes del modo plan: la de la raíz del proyecto (y la de la carpeta de trabajo)
@@ -699,14 +704,24 @@ export class Controller implements AppActions {
     }
     const guarded = [home ?? homedir(), this.o.memoryConfigDir, data].filter((d): d is string => typeof d === "string" && d !== "")
     this.skillReadRoots = found.skills.map((s) => s.dir).filter((d) => d !== "/" && !guarded.some((g) => isInside(g, d)))
+    this.warnSkillPermissions(found.skills)
     if (!found.skills.some((s) => s.modelInvocable)) return
     const localMax = cfg.localMaxTokens
     const tool = makeSkillTool({
-      // con el motor local, las pesadas no se cargan (no caben bien en su contexto)
-      skills: () => (this.cloudActive() ? this.skills : this.skills.filter((s) => s.estimatedTokens <= localMax)),
+      // con el motor local, las pesadas no van en la lista; cargar una pregunta antes (confirmHeavy)
+      skills: () => this.skills,
       projectDir: project,
       sessionId: () => this.sessionId,
       loaded: this.skillsLoaded,
+      // `!` por permisos, allowed-tools (personales, solo el turno), skills.allow (solo de la configuración del usuario)
+      prepare: skillPrepare({
+        policy: this.policy,
+        localMaxTokens: localMax,
+        allow: cfg.allow,
+        localActive: () => this.agent?.session.id === "local",
+        requestCloud: () => this.agent?.requestCloud(),
+        active: this.skillsActive,
+      }),
     })
     const registry = (local: boolean) =>
       new ToolRegistry([...this.baseTools, tool], { variant: "short", cloudOnly: local ? this.baseCloudOnly : [...this.baseCloudOnly, "skill"] })
@@ -719,10 +734,55 @@ export class Controller implements AppActions {
     this.localSkillsText = fit.listing.text
     this.cloudSkillsText = skillsListing(this.skills, { budgetTokens: CLOUD_LISTING_TOKENS, local: false, localMaxTokens: localMax }).text
     const { heavy, omitted } = fit.listing
-    if (heavy.length > 0) this.info(`Skills larger than ${localMax} tokens are used only with cloud models: ${heavy.join(", ")}.`)
+    if (heavy.length > 0) this.info(`Skills larger than ${localMax} tokens are not listed for the local engine (loading one there asks first): ${heavy.join(", ")}.`)
     const light = this.skills.filter((s) => s.modelInvocable && !heavy.includes(s.name)).length
     if (!fit.withTool && light > 0) this.info("The skills list does not fit in the local engine's prompt: skills are used only with cloud models.")
     else if (omitted.length > 0) this.info(`The local engine's skills list has no room for: ${omitted.join(", ")} (cloud models see them).`)
+  }
+
+  /**
+   * Avisos de permisos de las skills (Task 37, spec §10.5), una vez al arrancar: las allowed-tools de una skill del proyecto
+   * no aprueban nada (un repositorio ajeno no puede pre-aprobar comandos); las de `Bash` de una personal que no se traducen
+   * (equivaldrían a permitir cualquier comando); y las reglas inválidas de skills.allow.
+   */
+  private warnSkillPermissions(skills: Skill[]): void {
+    for (const s of skills) {
+      if (s.allowedTools.length === 0) continue
+      if (s.scope !== "personal") {
+        this.info(`Skills: the allowed-tools of the project skill ${s.name} are ignored (a repository cannot pre-approve tools; skills.allow in ~/.config/chimp/config.json can).`, "warn")
+        continue
+      }
+      translateAllowedTools(s.allowedTools, s.dir, (entry, why) => {
+        if (/^Bash\b/.test(entry.trim())) this.info(`Skills: ${s.name}: allowed-tools "${entry}" is ignored (${why}); it will ask as usual.`, "warn")
+      })
+    }
+    for (const [name, rules] of Object.entries(this.o.config.skills.allow)) {
+      const bad = rules.filter((r) => !validRule(r))
+      if (bad.length > 0) this.info(`Skills: skills.allow of ${name} has invalid rules that are ignored: ${bad.join(", ")}.`, "warn")
+    }
+  }
+
+  /** Las skills de la conversación anterior ya no están en esta (/clear, /resume): sus skills.allow dejan de valer. */
+  private forgetActiveSkills(): void {
+    for (const n of this.skillsActive) this.policy.setSkillRules(n, null)
+    this.skillsActive.clear()
+  }
+
+  /**
+   * Una skill pesada con el motor local (spec §10.7): cargarla, pasar la tarea a la nube (solo si el nivel no es local y hay
+   * un modelo de la nube) o cancelar. Esc o chimp saliendo: cancelar.
+   */
+  private async confirmHeavy(skill: string, tokens: number, signal?: AbortSignal): Promise<"load" | "cloud" | "cancel"> {
+    const cloudOk = this.level !== "local" && this.router?.hasCloud() === true && this.router.pin !== "local"
+    const k = await this.choose(
+      {
+        title: `Load the skill ${skill}?`,
+        lines: [`It costs about ${tokens} tokens (about ${Math.ceil(tokens / 7 / 60)} min of reading on the local engine).`],
+        options: [{ key: "l", label: "load it" }, ...(cloudOk ? [{ key: "c", label: "move this task to the cloud" }] : []), { key: "x", label: "cancel", highlight: true }],
+      },
+      signal,
+    )
+    return k === "l" ? "load" : k === "c" && cloudOk ? "cloud" : "cancel"
   }
 
   /** El nivel de privacidad vigente ("local" hasta que se resuelve). */
@@ -809,12 +869,24 @@ export class Controller implements AppActions {
    * Abre un diálogo de opciones y espera la tecla (null = Esc o chimp saliendo). Con otro diálogo abierto, este espera en
    * la cola (en orden de llegada) y se muestra cuando aquel se contesta: un diálogo nunca cancela a otro.
    */
-  choose(req: Omit<ChoiceRequest, "id">): Promise<string | null> {
-    if (this.exiting) return Promise.resolve(null)
+  choose(req: Omit<ChoiceRequest, "id">, signal?: AbortSignal): Promise<string | null> {
+    if (this.exiting || signal?.aborted) return Promise.resolve(null)
     return new Promise((resolve) => {
       const id = `choice-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
       this.choices.push({ id, req: { ...req, id }, resolve })
       if (this.choices.length === 1) this.store.dispatch({ type: "choice", request: this.choices[0]!.req })
+      // `signal` (p. ej. el Esc del turno): el diálogo se quita sin respuesta (abierto o en la cola)
+      signal?.addEventListener(
+        "abort",
+        () => {
+          const i = this.choices.findIndex((c) => c.id === id)
+          if (i < 0) return
+          this.choices.splice(i, 1)
+          if (i === 0) this.store.dispatch({ type: "choice", request: this.choices[0]?.req ?? null })
+          resolve(null)
+        },
+        { once: true },
+      )
     })
   }
 
@@ -1502,7 +1574,7 @@ export class Controller implements AppActions {
         privacy: this.level,
         pin: this.router?.pin ?? null,
         mode: agent.mode,
-        activeSkills: [],
+        activeSkills: [...this.skillsActive].sort(),
         checkpoints: checkpointsFor(agent.checkpoints, agent.messages),
       })
     } catch (e) {
@@ -1590,6 +1662,7 @@ export class Controller implements AppActions {
           }
           this.newSession()
           this.skillsLoaded.clear()
+          this.forgetActiveSkills()
           this.files.invalidate()
           this.store.dispatch({ type: "clear-items" })
         })
@@ -1964,6 +2037,7 @@ export class Controller implements AppActions {
     this.sawCompacted = false
     // otra conversación: las skills de la anterior ya no están en ella
     this.skillsLoaded.clear()
+    this.forgetActiveSkills()
     try {
       agent.think = s.think
       this.store.dispatch({ type: "set-think", think: s.think })

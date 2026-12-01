@@ -9,6 +9,10 @@ export interface ToolContext {
   childEnvDeny?: string[]
   /** grep sobre una carpeta salta los archivos de nombre sensible (control/sensitive.ts): la sesión activa es la nube. */
   skipSensitive?: boolean
+  /** Corre un comando por el flujo de permisos de bash (para los `!` de skills y comandos). */
+  exec?: (command: string) => Promise<{ kind: "ok" | "error"; output: string } | { kind: "denied"; reason: string }>
+  /** Una skill pesada con el motor local: cargarla, pasar la tarea a la nube o cancelar (spec §10.7). */
+  confirmHeavy?: (skill: string, tokens: number) => Promise<"load" | "cloud" | "cancel">
 }
 
 /** Lo que se muestra en el diálogo de permisos y en la tarjeta de la herramienta. */
