@@ -1,0 +1,318 @@
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import { createEgress, EgressDenied, MAX_REDIRECTS, redactHeaders, type EgressContext } from "../src/net/egress"
+import { checkPublicUrl, isLoopbackHost, isPrivateAddress, parseIPv4, parseIPv6 } from "../src/net/url-safety"
+
+const calls: { url: string; body?: string; headers: Record<string, string>; method?: string; redirect?: string }[] = []
+const fakeFetch = (async (url: string | URL, init?: RequestInit) => {
+  calls.push({ url: String(url), body: init?.body as string | undefined, headers: Object.fromEntries(new Headers(init?.headers)) })
+  return new Response("ok")
+}) as typeof fetch
+afterEach(() => {
+  calls.length = 0
+})
+
+const ctx = (o: Partial<EgressContext> & { lvl?: "local" | "no-train" | "any" } = {}): EgressContext => ({
+  level: () => o.lvl ?? "any",
+  consent: o.consent ?? (async () => true),
+  secretValues: o.secretValues ?? (() => []),
+  webInLocal: o.webInLocal ?? false,
+  resolve: o.resolve ?? (async () => ["93.184.216.34"]),
+  fetchImpl: fakeFetch,
+  log: o.log,
+})
+const or = { id: "openrouter", host: "openrouter.ai", dataPolicy: "trains" as const }
+const denied = async (p: Promise<unknown>) => {
+  try {
+    await p
+  } catch (e) {
+    expect(e).toBeInstanceOf(EgressDenied)
+    return (e as EgressDenied).reason
+  }
+  throw new Error("not denied")
+}
+
+describe("egress", () => {
+  test("llm: the host must be the provider's; https only; no credentials in the URL", async () => {
+    const eg = createEgress(ctx())
+    await eg({ url: "https://openrouter.ai/api/v1/chat/completions", init: { method: "POST", body: "{}" }, provider: or }, "llm")
+    expect(calls.length).toBe(1)
+    expect(await denied(eg({ url: "https://evil.example/v1", provider: or }, "llm"))).toContain("host")
+    expect(await denied(eg({ url: "http://openrouter.ai/x", provider: { ...or } }, "llm"))).toContain("https")
+    expect(await denied(eg({ url: "https://u:p@openrouter.ai/x", provider: or }, "llm"))).toContain("credentials")
+    expect(calls.length).toBe(1)
+  })
+
+  test("privacy and consent decide before the connection", async () => {
+    expect(await denied(createEgress(ctx({ lvl: "local" }))({ url: "https://openrouter.ai/x", provider: or }, "llm"))).toContain("local")
+    expect(await denied(createEgress(ctx({ lvl: "no-train" }))({ url: "https://openrouter.ai/x", provider: or }, "llm"))).toContain("no-train")
+    expect(await denied(createEgress(ctx({ consent: async () => false }))({ url: "https://openrouter.ai/x", provider: or }, "llm"))).toContain("consent")
+    expect(await denied(createEgress(ctx({ lvl: "local" }))({ url: "https://openrouter.ai/api/v1/models", provider: or }, "catalog"))).toContain("local")
+    expect(calls.length).toBe(0)
+  })
+
+  test("secrets in llm bodies are redacted; the log never has the Authorization value", async () => {
+    const lines: string[] = []
+    const key = "sk-or-v1-" + "a1".repeat(32)
+    const eg = createEgress(ctx({ secretValues: () => [key], log: (l) => lines.push(l) }))
+    await eg({ url: "https://openrouter.ai/x", init: { method: "POST", body: JSON.stringify({ messages: [{ content: `my key is ${key} and nvapi-${"b".repeat(40)}` }] }), headers: { Authorization: `Bearer ${key}` } }, provider: or }, "llm")
+    expect(calls[0]!.body).not.toContain(key)
+    expect(calls[0]!.body).toContain("[REDACTED:loaded-key]")
+    expect(calls[0]!.body).toContain("[REDACTED:nvidia]")
+    expect(calls[0]!.headers.authorization).toBe(`Bearer ${key}`)
+    expect(lines.join("\n")).not.toContain(key)
+    expect(lines.join("\n")).toContain("[REDACTED]")
+  })
+
+  test("web: never in local (unless web.inLocal); private and metadata addresses are refused", async () => {
+    expect(await denied(createEgress(ctx({ lvl: "local" }))({ url: "https://example.com/" }, "web_fetch"))).toContain("local")
+    await createEgress(ctx({ lvl: "local", webInLocal: true }))({ url: "https://example.com/" }, "web_fetch")
+    expect(await denied(createEgress(ctx({ resolve: async () => ["10.0.0.5"] }))({ url: "https://intranet.example/" }, "link_check"))).toContain("private")
+    expect(await denied(createEgress(ctx())({ url: "http://169.254.169.254/latest/meta-data" }, "web_fetch"))).toContain("private")
+    expect(await denied(createEgress(ctx())({ url: "http://localhost:8000/" }, "web_fetch"))).toContain("localhost")
+    await createEgress(ctx())({ url: "http://localhost:8000/", allowLoopback: true }, "web_fetch")
+    expect(calls.length).toBe(2)
+  })
+
+  test("private address table", () => {
+    for (const ip of ["10.1.2.3", "127.0.0.1", "169.254.169.254", "172.16.0.1", "192.168.1.1", "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1", "224.0.0.1"]) expect([ip, isPrivateAddress(ip)]).toEqual([ip, true])
+    for (const ip of ["93.184.216.34", "8.8.8.8", "2606:4700::1111", "172.32.0.1"]) expect([ip, isPrivateAddress(ip)]).toEqual([ip, false])
+  })
+
+  test("the real global fetch is only reached through egress", async () => {
+    const spy = spyOn(globalThis, "fetch").mockImplementation((async () => new Response("x")) as never)
+    const eg = createEgress({ ...ctx(), fetchImpl: undefined })
+    await eg({ url: "https://openrouter.ai/x", provider: or }, "llm")
+    expect(spy).toHaveBeenCalledTimes(1)
+    spy.mockRestore()
+  })
+})
+
+/** Un fetch falso con guion: cada llamada se anota y la respuesta sale de `route`. */
+function scripted(route: (url: URL, init: RequestInit | undefined, n: number) => Response) {
+  return (async (url: string | URL, init?: RequestInit) => {
+    const u = new URL(String(url))
+    calls.push({ url: u.toString(), body: init?.body as string | undefined, headers: Object.fromEntries(new Headers(init?.headers)), method: init?.method, redirect: init?.redirect })
+    return route(u, init, calls.length)
+  }) as typeof fetch
+}
+const redirect = (to: string, status = 302) => new Response(null, { status, headers: { location: to } })
+
+describe("egress: addresses in every form (SSRF)", () => {
+  test("more private, reserved and embedded addresses; public ones with an embedded public IPv4 pass", () => {
+    const priv = [
+      "0x7f.1", "2130706433", "0177.0.0.1", "127.1", "0x0a000001", "10.0.0.1.", "[::1]", "::", "0:0:0:0:0:0:0:1", "::ffff:7f00:1", "::ffff:169.254.169.254",
+      "::ffff:0:10.0.0.1", "64:ff9b::a00:1", "64:ff9b::192.168.0.1", "64:ff9b:1::1", "2002:a00:1::", "2002:7f00:1::1", "2001:0:4136:e378::1", "2001:db8::1",
+      "3fff::1", "fe80::1%eth0", "fec0::1", "fc00::1", "ff02::1", "100::1", "::10.0.0.1", "255.255.255.255", "240.0.0.1", "198.18.0.1", "192.0.2.1",
+      "198.51.100.7", "203.0.113.5", "192.0.0.8", "192.88.99.1", "100.127.255.255", "not-an-ip", "",
+    ]
+    for (const ip of priv) expect([ip, isPrivateAddress(ip)]).toEqual([ip, true])
+    for (const ip of ["1.1.1.1", "::ffff:8.8.8.8", "64:ff9b::808:808", "2002:808:808::1", "2a00:1450:4001::1", "100.128.0.1", "172.15.255.255", "192.0.3.1", "[2606:4700::1111]"])
+      expect([ip, isPrivateAddress(ip)]).toEqual([ip, false])
+  })
+
+  test("the parsers: inet_aton forms of IPv4, IPv6 with :: and a dotted tail; garbage is null", () => {
+    expect(parseIPv4("127.1")).toEqual([127, 0, 0, 1])
+    expect(parseIPv4("0x7f.0.0.1")).toEqual([127, 0, 0, 1])
+    expect(parseIPv4("017700000001")).toEqual([127, 0, 0, 1])
+    expect(parseIPv4("3232235777")).toEqual([192, 168, 1, 1])
+    for (const s of ["256.0.0.1", "1.2.3.4.5", "08.0.0.1", "4294967296", "example.com", "1..2", "0x1g"]) expect([s, parseIPv4(s)]).toEqual([s, null])
+    expect(parseIPv6("::ffff:1.2.3.4")).toEqual([0, 0, 0, 0, 0, 0xffff, 0x102, 0x304])
+    expect(parseIPv6("[FE80::1%25eth0]")).toEqual([0xfe80, 0, 0, 0, 0, 0, 0, 1])
+    for (const s of ["1::2::3", "1:2:3:4:5:6:7:8:9", "12345::", "1.2.3.4::", "::1.2.3", "1:2:3:4:5:6:7:8::"]) expect([s, parseIPv6(s)]).toEqual([s, null])
+    expect(isLoopbackHost("LOCALHOST.")).toBe(true)
+    expect(isLoopbackHost("dev.localhost")).toBe(true)
+    expect(isLoopbackHost("0x7f.1")).toBe(true)
+    expect(isLoopbackHost("[::ffff:127.0.0.2]")).toBe(true)
+    expect(isLoopbackHost("localhost.example.com")).toBe(false)
+    expect(isLoopbackHost("0.0.0.0")).toBe(false)
+  })
+
+  test("URLs with decimal, octal and hex hosts, trailing dots and metadata names are refused before fetch", async () => {
+    const eg = createEgress(ctx())
+    for (const u of ["http://2130706433/", "http://0x7f.1/", "http://0177.0.0.1:8080/", "http://localhost./", "http://[::1]/", "http://[::ffff:127.0.0.1]/"])
+      expect([u, await denied(eg({ url: u }, "web_fetch"))]).toEqual([u, expect.stringContaining("localhost")])
+    for (const u of ["http://[::ffff:169.254.169.254]/", "http://[64:ff9b::a9fe:a9fe]/", "http://[2002:a9fe:a9fe::]/", "http://0.0.0.0/", "http://0/", "http://[::]/", "http://[fe80::1]/"])
+      expect([u, await denied(eg({ url: u, allowLoopback: true }, "web_fetch"))]).toEqual([u, expect.stringContaining("private")])
+    for (const u of ["http://metadata.google.internal/computeMetadata/v1/", "http://METADATA.google.internal./", "http://metadata.goog/"])
+      expect([u, await denied(eg({ url: u }, "web_fetch"))]).toEqual([u, expect.stringContaining("metadata")])
+    expect(calls.length).toBe(0)
+  })
+
+  test("every resolved address must be public; a name that does not resolve is refused", async () => {
+    expect(await denied(createEgress(ctx({ resolve: async () => ["93.184.216.34", "::ffff:10.0.0.1"] }))({ url: "https://mixed.example/" }, "web_fetch"))).toContain("private")
+    expect(await denied(createEgress(ctx({ resolve: async () => ["fd12::1"] }))({ url: "https://v6.example/" }, "web_fetch"))).toContain("private")
+    expect(await denied(createEgress(ctx({ resolve: async () => { throw new Error("ENOTFOUND") } }))({ url: "https://nope.example/" }, "link_check"))).toContain("cannot resolve")
+    expect(await denied(createEgress(ctx({ resolve: async () => [] }))({ url: "https://empty.example/" }, "link_check"))).toContain("cannot resolve")
+    // *.localhost con permiso: lo resuelve el sistema; solo pasa si todas sus direcciones son loopback
+    expect(await denied(createEgress(ctx())({ url: "http://evil.localhost/", allowLoopback: true }, "web_fetch"))).toContain("this machine")
+    await createEgress(ctx({ resolve: async () => ["127.0.0.1", "::1"] }))({ url: "http://app.localhost:3000/", allowLoopback: true }, "web_fetch")
+    expect(calls.length).toBe(1)
+    await checkPublicUrl(new URL("https://example.com/"), { resolve: async () => ["2606:4700::1111"] })
+  })
+
+  test("only http(s) for the web; llm over plain http only to localhost or a loopback literal", async () => {
+    const eg = createEgress(ctx())
+    for (const u of ["ftp://example.com/x", "file:///etc/passwd", "data:text/plain,hi", "ws://example.com/"]) expect(await denied(eg({ url: u }, "web_fetch"))).toContain("https")
+    expect(await denied(eg({ url: "not a url" }, "web_fetch"))).toContain("invalid")
+    await eg({ url: "http://example.com/" }, "link_check")
+    const ollama = { id: "ollama", host: "localhost:11434", dataPolicy: "local" as const }
+    await eg({ url: "http://localhost:11434/v1/chat/completions", init: { method: "POST", body: "{}" }, provider: ollama }, "llm")
+    await eg({ url: "http://127.0.0.1:11434/v1/models", provider: { ...ollama, host: "127.0.0.1:11434" } }, "catalog")
+    expect(await denied(eg({ url: "http://dev.localhost:11434/v1/models", provider: { ...ollama, host: "dev.localhost:11434" } }, "catalog"))).toContain("https")
+    expect(await denied(eg({ url: "https://openrouter.ai/x" }, "llm"))).toContain("provider")
+    expect(await denied(eg({ url: "https://openrouter.ai/x", provider: or }, "nope" as never))).toContain("purpose")
+    expect(calls.length).toBe(3)
+  })
+
+  test("Bun-only fetch options that bypass the checks are refused (unix socket, proxy, tls)", async () => {
+    const eg = createEgress(ctx())
+    for (const [k, v] of [["unix", "/var/run/docker.sock"], ["proxy", "http://10.0.0.1:3128"], ["tls", { rejectUnauthorized: false }]] as const) {
+      expect(await denied(eg({ url: "https://example.com/", init: { [k]: v } as RequestInit }, "web_fetch"))).toContain(k)
+      expect(await denied(eg({ url: "https://openrouter.ai/x", init: { [k]: v } as RequestInit, provider: or }, "llm"))).toContain(k)
+    }
+    expect(calls.length).toBe(0)
+  })
+
+  test("a web request never carries a loaded key; llm bodies must be text; the response is returned untouched", async () => {
+    const key = "nvapi-" + "c3".repeat(30)
+    const eg = createEgress(ctx({ secretValues: () => [key] }))
+    expect(await denied(eg({ url: `https://example.com/?q=${key}` }, "web_fetch"))).toContain("key")
+    expect(await denied(eg({ url: "https://example.com/", init: { headers: { "x-thing": key } } }, "link_check"))).toContain("key")
+    expect(await denied(eg({ url: "https://openrouter.ai/x", init: { method: "POST", body: new TextEncoder().encode(key) }, provider: or }, "llm"))).toContain("text")
+    expect(calls.length).toBe(0)
+    const body = `{"choices":[{"message":{"content":"the key ${key} is in the file"}}]}`
+    const res = new Response(body)
+    const same = createEgress({ ...ctx({ secretValues: () => [key] }), fetchImpl: (async () => res) as unknown as typeof fetch })
+    const got = await same({ url: "https://openrouter.ai/x", init: { method: "POST", body: "{}" }, provider: or }, "llm")
+    expect(got).toBe(res)
+    expect(await got.text()).toBe(body)
+  })
+})
+
+describe("egress: redirects and logs", () => {
+  test("llm and catalog never follow redirects; web hops are manual", async () => {
+    const eg = createEgress({ ...ctx(), fetchImpl: scripted(() => new Response("ok")) })
+    await eg({ url: "https://openrouter.ai/x", provider: or }, "llm")
+    await eg({ url: "https://openrouter.ai/api/v1/models", provider: or }, "catalog")
+    await eg({ url: "https://example.com/" }, "web_fetch")
+    expect(calls.map((c) => c.redirect)).toEqual(["error", "error", "manual"])
+  })
+
+  test("each hop is revalidated: a redirect to a private address or to localhost (from a public site) is refused", async () => {
+    const hosts: Record<string, string[]> = { "public.example": ["93.184.216.34"], "inside.example": ["10.0.0.7"] }
+    const resolve = async (h: string) => hosts[h] ?? ["93.184.216.34"]
+    const route = (u: URL) => {
+      if (u.pathname === "/to-private") return redirect("http://inside.example/admin")
+      if (u.pathname === "/to-meta") return redirect("http://169.254.169.254/latest/meta-data/", 301)
+      if (u.pathname === "/to-local") return redirect("http://127.0.0.1:9000/")
+      if (u.pathname === "/to-ftp") return redirect("ftp://public.example/x")
+      if (u.pathname === "/to-creds") return redirect("https://user:pw@public.example/")
+      if (u.pathname === "/bad") return redirect("http://[zz/")
+      return new Response("final")
+    }
+    const eg = createEgress({ ...ctx({ resolve }), fetchImpl: scripted(route) })
+    expect(await denied(eg({ url: "https://public.example/to-private" }, "web_fetch"))).toContain("private")
+    expect(await denied(eg({ url: "https://public.example/to-meta" }, "link_check"))).toContain("private")
+    // allowLoopback lo da el permiso de localhost, pero la cadena empezó en un sitio público
+    expect(await denied(eg({ url: "https://public.example/to-local", allowLoopback: true }, "web_fetch"))).toContain("localhost")
+    expect(await denied(eg({ url: "https://public.example/to-ftp" }, "web_fetch"))).toContain("https")
+    expect(await denied(eg({ url: "https://public.example/to-creds" }, "web_fetch"))).toContain("credentials")
+    expect(await denied(eg({ url: "https://public.example/bad" }, "web_fetch"))).toContain("location")
+    expect(calls.length).toBe(6)
+    // la respuesta final llega a quien llama (nunca el 3xx)
+    const ok = await createEgress({ ...ctx({ resolve }), fetchImpl: scripted((u) => (u.pathname === "/a" ? redirect("/b", 308) : new Response("final"))) })({ url: "https://public.example/a" }, "web_fetch")
+    expect([ok.status, await ok.text()]).toEqual([200, "final"])
+  })
+
+  test(`at most ${MAX_REDIRECTS} redirects`, async () => {
+    const eg = createEgress({ ...ctx(), fetchImpl: scripted((u) => redirect(`/r${Number(u.pathname.slice(2) || 0) + 1}`)) })
+    expect(await denied(eg({ url: "https://example.com/r0" }, "web_fetch"))).toContain("too many redirects")
+    expect(calls.length).toBe(MAX_REDIRECTS + 1)
+    calls.length = 0
+    const five = createEgress({ ...ctx(), fetchImpl: scripted((u) => (u.pathname === `/r${MAX_REDIRECTS}` ? new Response("done") : redirect(`/r${Number(u.pathname.slice(2)) + 1}`))) })
+    expect(await (await five({ url: "https://example.com/r0" }, "web_fetch")).text()).toBe("done")
+  })
+
+  test("sensitive headers never go to another origin; 303 and POST-301/302 become a GET without a body", async () => {
+    const route = (u: URL) => {
+      if (u.host === "a.example" && u.pathname === "/same") return redirect("/next", 307)
+      if (u.host === "a.example" && u.pathname === "/cross") return redirect("https://b.example/landing", 307)
+      if (u.pathname === "/see-other") return redirect("https://a.example/done", 303)
+      if (u.pathname === "/post-302") return redirect("https://a.example/done", 302)
+      return new Response("ok")
+    }
+    const eg = createEgress({ ...ctx(), fetchImpl: scripted(route) })
+    const headers = { authorization: "Bearer t0ken-for-the-test-1234", cookie: "s=1", "x-api-key": "k", "user-agent": "chimp" }
+    await eg({ url: "https://a.example/same", init: { headers } }, "web_fetch")
+    expect(calls[1]!.headers).toEqual(headers)
+    calls.length = 0
+    await eg({ url: "https://a.example/cross", init: { headers } }, "web_fetch")
+    expect(calls[0]!.headers.authorization).toBeDefined()
+    expect(calls[1]!.url).toBe("https://b.example/landing")
+    expect(calls[1]!.headers).toEqual({ "user-agent": "chimp" })
+    calls.length = 0
+    await eg({ url: "https://a.example/see-other", init: { method: "PUT", body: "x", headers: { "content-type": "text/plain" } } }, "web_fetch")
+    expect([calls[1]!.method, calls[1]!.body ?? null, calls[1]!.headers["content-type"]]).toEqual(["GET", null, undefined])
+    calls.length = 0
+    await eg({ url: "https://a.example/post-302", init: { method: "POST", body: "x" } }, "web_fetch")
+    expect([calls[1]!.method, calls[1]!.body ?? null]).toEqual(["GET", null])
+    calls.length = 0
+    await eg({ url: "https://a.example/same", init: { method: "POST", body: "x" } }, "web_fetch")
+    expect([calls[1]!.method, calls[1]!.body]).toEqual(["POST", "x"])
+  })
+
+  test("logs and fetch errors never carry a key (URL ?key=, Authorization, x-goog-api-key, the loaded value)", async () => {
+    const key = "AIza" + "Sy0123456789abcdefghijklmnopqrstuvw"
+    const lines: string[] = []
+    const gemini = { id: "gemini", host: "generativelanguage.googleapis.com", dataPolicy: "no-train" as const }
+    const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${key}&pageSize=50`
+    class NetError extends TypeError {}
+    const failing = (async (u: string | URL) => {
+      const e = new NetError(`Unable to connect. Is the computer able to access the url? ${String(u)}`)
+      Object.assign(e, { path: String(u), code: "ConnectionRefused" })
+      throw e
+    }) as unknown as typeof fetch
+    const eg = createEgress({ ...ctx({ secretValues: () => [key], log: (l) => lines.push(l) }), fetchImpl: failing })
+    let err: unknown
+    try {
+      await eg({ url, init: { headers: { "x-goog-api-key": key } }, provider: gemini }, "catalog")
+    } catch (e) {
+      err = e
+    }
+    expect(err).toBeInstanceOf(NetError)
+    const e = err as NetError & { path: string; code: string }
+    for (const s of [e.message, e.path, String(e.stack), lines.join("\n")]) expect(s).not.toContain(key)
+    expect(e.message).toContain("pageSize=50")
+    expect(e.code).toBe("ConnectionRefused")
+    expect(lines.join("\n")).toContain("key=[REDACTED]")
+    expect(lines.join("\n")).toContain('"x-goog-api-key":"[REDACTED]"')
+    expect(redactHeaders({ Authorization: "Bearer x", Accept: "a" })).toEqual({ authorization: "[REDACTED]", accept: "a" })
+    // un AbortError sigue siéndolo
+    const aborting = (async () => {
+      throw new DOMException("The operation was aborted.", "AbortError")
+    }) as unknown as typeof fetch
+    const ab = await createEgress({ ...ctx(), fetchImpl: aborting })({ url: "https://example.com/" }, "web_fetch").catch((x: unknown) => x)
+    expect((ab as Error).name).toBe("AbortError")
+  })
+
+  test("Bun's real fetch with redirect manual: a loopback chain is followed; a hop to a private address is refused", async () => {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname
+        if (p === "/r") return new Response(null, { status: 302, headers: { location: "/ok" } })
+        if (p === "/p") return new Response(null, { status: 302, headers: { location: "http://private.test/x" } })
+        return new Response("ok from " + p)
+      },
+    })
+    try {
+      const eg = createEgress({ ...ctx({ resolve: async () => ["10.9.9.9"] }), fetchImpl: undefined })
+      const res = await eg({ url: `http://127.0.0.1:${server.port}/r`, allowLoopback: true }, "web_fetch")
+      expect([res.status, await res.text()]).toEqual([200, "ok from /ok"])
+      expect(await denied(eg({ url: `http://127.0.0.1:${server.port}/p`, allowLoopback: true }, "web_fetch"))).toContain("private")
+    } finally {
+      server.stop(true)
+    }
+  })
+})
