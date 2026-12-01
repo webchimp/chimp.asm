@@ -1,0 +1,86 @@
+import { describe, expect, test } from "bun:test"
+import { readFileSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { ConfigError, defaultConfig, loadConfig, saveConfigPatch } from "../src/config"
+import { defaultSections, looksLikeSecretKey } from "../src/config-sections"
+import { tempDir } from "./helpers"
+
+const load = (o: unknown) => {
+  const dir = tempDir()
+  const p = join(dir, "config.json")
+  writeFileSync(p, JSON.stringify(o))
+  return loadConfig(p, { HOME: dir })
+}
+
+describe("config sections", () => {
+  test("defaults are the spec values", () => {
+    const d = defaultSections()
+    expect(d.privacy).toEqual({ default: "ask", projects: {} })
+    expect(d.routing).toMatchObject({ pin: null, maxAttempts: 6, maxWaitMs: 60000, cloudCompactAtTokens: 96000 })
+    expect(d.engine).toEqual({ start: "auto" })
+    expect(d.hooks.builtin).toEqual({ linkCheck: true, impeccable: "auto", verify: "auto", format: false })
+    expect(d.memory).toEqual({ localMaxTokens: 1000, cloudMaxBytes: 32768, followImports: false })
+    expect(d.snapshots).toEqual({ enabled: true, maxFileMB: 10, maxTreeFiles: 20000, maxTreeMB: 200, keepTurns: 50, keepDays: 14, maxStoreMB: 1024 })
+    expect(d.loopDetect).toEqual({ warnAt: 3, askAt: 5 })
+    expect(d.providers.cloudflare).toEqual({ enabled: false })
+    expect(defaultConfig({ HOME: "/h" }).modes).toEqual({ plan: { class: "heavy" }, build: { class: "auto" } })
+  })
+
+  test("a partial section merges over the defaults", () => {
+    const c = load({ memory: { followImports: true }, privacy: { projects: { "/mnt/d/Work/**": "local" } }, providers: { cloudflare: { enabled: true, accountId: "abc" } } })
+    expect(c.memory).toEqual({ localMaxTokens: 1000, cloudMaxBytes: 32768, followImports: true })
+    expect(c.privacy).toEqual({ default: "ask", projects: { "/mnt/d/Work/**": "local" } })
+    expect(c.providers.cloudflare).toEqual({ enabled: true, accountId: "abc" })
+    expect(c.providers.openrouter).toEqual({ enabled: true })
+    // la configuración de Rodrigo: todo a la nube sin preguntar por proyecto
+    expect(load({ privacy: { default: "any" } }).privacy).toEqual({ default: "any", projects: {} })
+  })
+
+  test("custom providers need kind, baseUrl, keyEnv, dataPolicy and models", () => {
+    const ok = load({ providers: { "mi-gateway": { kind: "openai-compatible", baseUrl: "https://gw.example/v1", keyEnv: "MI_GATEWAY_KEY", dataPolicy: "no-train", models: ["m"] } } })
+    expect(ok.providers["mi-gateway"]!.dataPolicy).toBe("no-train")
+    expect(() => load({ providers: { "mi-gateway": { kind: "openai-compatible", baseUrl: "https://gw/v1", keyEnv: "K", models: ["m"] } } })).toThrow("dataPolicy")
+    expect(() => load({ providers: { x: { kind: "openai-compatible", baseUrl: "http://gw.example/v1", keyEnv: "K", dataPolicy: "trains", models: ["m"] } } })).toThrow("https")
+    expect(() => load({ providers: { x: { kind: "openai-compatible", baseUrl: "https://gw/v1", keyEnv: "CLOUDFLARE_API_TOKEN", dataPolicy: "trains", models: ["m"] } } })).toThrow("CLOUDFLARE_API_TOKEN")
+    expect(() => load({ providers: { nvidia: { baseUrl: "https://x" } } })).toThrow("unknown key")
+  })
+
+  test("wrong types, unknown keys and bad values fail", () => {
+    expect(() => load({ memory: { followImports: "yes" } })).toThrow(ConfigError)
+    expect(() => load({ routing: { maxAttempts: 0 } })).toThrow("maxAttempts")
+    expect(() => load({ loopDetect: { warnAt: 5, askAt: 4 } })).toThrow("askAt")
+    expect(() => load({ hooks: { PostToolUse: [{ matcher: "(", hooks: [{ type: "command", command: "x" }] }] } })).toThrow("matcher")
+    expect(() => load({ hooks: { PostToolUse: [{ hooks: [{ type: "command", command: "x", timeout: 500 }] }] } })).toThrow("timeout")
+    expect(() => load({ privacy: { projects: { "relative/path": "any" } } })).toThrow("absolute")
+    expect(() => load({ skills: { extraDirs: ["skills"] } })).toThrow("absolute")
+    expect(() => load({ engine: { start: "sometimes" } })).toThrow("engine.start")
+    expect(() => load({ modes: { plan: { model: "" } } })).toThrow("modes.plan")
+  })
+
+  test("anything that looks like a key is refused with where to put it, at any depth", () => {
+    for (const bad of [{ apiKey: "x" }, { providers: { openrouter: { apiKey: "sk-or-x" } } }, { providers: { groq: { token: "x" } } }, { routing: { secret: "x" } }]) {
+      let msg = ""
+      try {
+        load(bad)
+      } catch (e) {
+        msg = (e as Error).message
+      }
+      expect(msg).toContain("looks like an API key")
+      expect(msg).toContain("chimp --set-key")
+      expect(msg).not.toContain("sk-or-x")
+    }
+    expect(looksLikeSecretKey("keyEnv")).toBe(false)
+    expect(looksLikeSecretKey("localMaxTokens")).toBe(false)
+    expect(looksLikeSecretKey("OPENROUTER_API_KEY")).toBe(true)
+    expect(looksLikeSecretKey("clientSecret")).toBe(true)
+  })
+
+  test("saveConfigPatch merges nested objects and keeps the rest", () => {
+    const dir = tempDir()
+    const p = join(dir, "config.json")
+    writeFileSync(p, JSON.stringify({ theme: "dracula", privacy: { default: "local", projects: { "/a": "any" } } }))
+    saveConfigPatch({ privacy: { projects: { "/b": "no-train" } } } as never, p)
+    const back = JSON.parse(readFileSync(p, "utf8"))
+    expect(back).toEqual({ theme: "dracula", privacy: { default: "local", projects: { "/a": "any", "/b": "no-train" } } })
+  })
+})

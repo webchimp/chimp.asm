@@ -2,13 +2,16 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, resolve } from "node:path"
+import { ConfigError } from "./config-error"
+import { applySection, defaultSections, looksLikeSecretKey, SECTION_NAMES, secretKeyError, type Sections } from "./config-sections"
 import { ALL_TOOLS } from "./tools/registry"
 import { writeAtomic } from "./tools/util"
 
 export const THEME_NAMES = ["tokyo-night", "dracula", "catppuccin-mocha", "gruvbox-dark"] as const
 export type ThemeName = (typeof THEME_NAMES)[number]
 
-export interface ChimpConfig {
+/** Los campos de siempre más las secciones del sub-proyecto 5 (config-sections.ts). */
+export interface ChimpConfig extends Sections {
   /** Ruta del binario asm-moe (por omisión build/asm-moe del repo). */
   enginePath: string
   /** Modelo .asmbin (por omisión $ASMBIN o ~/models/qwen3-30b-a3b/qwen3-30b-a3b-q4km.asmbin). */
@@ -71,6 +74,7 @@ export function defaultConfig(env: Record<string, string | undefined> = process.
     prefixCacheMaxMB: 2048,
     history: true,
     permissions: { allow: [], deny: [] },
+    ...defaultSections(),
   }
 }
 
@@ -96,7 +100,7 @@ export function cacheDir(env: Record<string, string | undefined> = process.env):
   return join(base, "chimp", "prefix")
 }
 
-export class ConfigError extends Error {}
+export { ConfigError } from "./config-error"
 
 /** Rango de cada número de la configuración (enteros finitos). */
 const NUMBER_RANGES: Record<string, [number, number]> = {
@@ -233,7 +237,11 @@ function ruleList(x: unknown, path: string, key: string): string[] {
 function applyConfig(cfg: ChimpConfig, o: Record<string, unknown>, path: string): ChimpConfig {
   const target = cfg as unknown as Record<string, unknown>
   for (const k of Object.keys(o)) {
-    if (FORBIDDEN_KEYS.has(k) || !Object.hasOwn(cfg, k)) throw new ConfigError(`${path}: unknown key "${k}"`)
+    if ((SECTION_NAMES as readonly string[]).includes(k)) {
+      applySection(cfg, k as (typeof SECTION_NAMES)[number], o[k], path)
+      continue
+    }
+    if (FORBIDDEN_KEYS.has(k) || !Object.hasOwn(cfg, k)) throw looksLikeSecretKey(k) ? secretKeyError(path, k) : new ConfigError(`${path}: unknown key "${k}"`)
     const v = o[k]
     if (k === "permissions") {
       if (typeof v !== "object" || v === null || Array.isArray(v))
@@ -278,10 +286,21 @@ export function loadConfig(path = configPath(), env: Record<string, string | und
 
 const isPlainObject = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x)
 
+/** Mezcla objetos en profundidad; listas y valores simples se reemplazan. */
+function deepMerge(a: Record<string, unknown>, b: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...a }
+  for (const k of Object.keys(b)) {
+    if (FORBIDDEN_KEYS.has(k)) throw new ConfigError(`unknown key "${k}"`)
+    out[k] = isPlainObject(a[k]) && isPlainObject(b[k]) ? deepMerge(a[k] as Record<string, unknown>, b[k] as Record<string, unknown>) : b[k]
+  }
+  return out
+}
+
 /**
  * Guarda solo las claves dadas, conservando el resto del archivo. `permissions` se fusiona por lista: las
  * reglas de `allow`/`deny` del parche se AGREGAN a las que ya hay (sin duplicados); nunca se quita una regla
- * (para eso se edita el archivo). Si el archivo actual no es JSON válido (o el resultado no sería una
+ * (para eso se edita el archivo). Las demás claves con objetos (las secciones) se mezclan en profundidad con lo que
+ * ya hay; las listas y los valores simples se reemplazan. Si el archivo actual no es JSON válido (o el resultado no sería una
  * configuración válida) lanza ConfigError y no lo toca. Escribe con un temporal en la misma carpeta y
  * rename, conservando los permisos del archivo.
  */
@@ -304,7 +323,7 @@ export function saveConfigPatch(patch: Partial<ChimpConfig>, path = configPath()
       next[k] = merged
       continue
     }
-    next[k] = v
+    next[k] = isPlainObject(v) && isPlainObject(cur[k]) ? deepMerge(cur[k] as Record<string, unknown>, v) : v
   }
   applyConfig(defaultConfig({ HOME: "/" }), next, path)
   // M2: un fallo al escribir (EACCES, EROFS, ENOSPC, o el ToolError de writeAtomic) también es ConfigError.
