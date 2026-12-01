@@ -175,6 +175,27 @@ for (const theme of THEME_NAMES) {
   await r.close()
 }
 
+// 4c. La paleta con comandos propios (Task 39): "⌘ cmd" (los del proyecto con "(project)") junto a "✦ skill"; un comando
+// tapado por una skill aparece como /cmd:<nombre>
+{
+  const dir = tempDir()
+  writeFileSync(join(dir, "README.md"), "# demo\nhello\n")
+  makeSkill(join(dir, ".claude", "skills"), "review", { frontmatter: 'name: review\ndescription: "Review a pull request: correctness first, then the tests and the naming."\nargument-hint: "[pr number]"' })
+  const cmds = join(dir, ".claude", "commands")
+  mkdirSync(join(cmds, "git"), { recursive: true })
+  writeFileSync(join(cmds, "review.md"), "---\ndescription: The team's review checklist.\n---\nReview $ARGUMENTS\n")
+  writeFileSync(join(cmds, "release.md"), '---\ndescription: Draft the release from the commits since the last tag.\nargument-hint: "[version]"\n---\nRelease $1\n')
+  const win = tempDir()
+  mkdirSync(join(win, "commands"), { recursive: true })
+  writeFileSync(join(win, "commands", "refactor.md"), "---\ndescription: Refactor without changing behavior; tests first.\n---\nRefactor $ARGUMENTS\n")
+  const base = { extraDirs: [join(win, "skills")], disabled: [], localMaxTokens: 1500, allow: {} }
+  const r = await startUi({ responses: [], dir, ...SIZE, config: { skills: base } as never })
+  await r.type("/re")
+  await r.until((f) => f.includes("/cmd:review") && f.includes("/refactor"), "commands palette")
+  await save("05d-palette-commands", r.t)
+  await r.close()
+}
+
 // 5. Diálogo del nivel de privacidad (privacy.default "ask", proyecto sin nivel): sobre el arranque, local resaltado
 {
   const r = await startUi({ responses: [], ...SIZE, interactive: true, config: { privacy: { default: "ask", projects: {} } } as never })

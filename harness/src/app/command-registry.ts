@@ -77,7 +77,7 @@ export class CommandRegistry {
       name,
       ...(c.argumentHint ? { args: c.argumentHint } : {}),
       help: oneLine(c.description ?? c.file),
-      tag: c.scope === "project" ? "command (project)" : "command",
+      tag: c.scope === "project" ? "cmd (project)" : "cmd",
     })
     if (p.startsWith("skill:")) {
       for (const s of skills) if (`skill:${s.name}`.startsWith(p)) out.push(skillItem(s, `skill:${s.name}`))

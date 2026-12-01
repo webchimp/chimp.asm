@@ -89,6 +89,12 @@ export interface SendOptions {
    * devuelve. Un error termina el turno sin mandar nada (con el aviso).
    */
   expand?: (ctx: ToolContext) => Promise<{ ok: true; text: string } | { ok: false; error: string }>
+  /** El modo de este turno (un comando propio con `agent:`, Task 39); por omisión el de `mode`. */
+  mode?: Mode
+  /** El modelo de este turno (un comando propio con `model:`, Task 39; "local" = el motor local), ya validado contra el
+   * nivel: va como pin solo en este turno (al terminar vuelve el que había). Se ignora con el nivel local, con el pin
+   * "local" de /model o sin modelos de la nube. */
+  pin?: string
 }
 
 /** La sesión de la nube vista desde el núcleo (providers/cloud.ts). */
@@ -152,6 +158,8 @@ export class Agent {
   private planSince = 0
   /** El pin que puso el modelo del modo para el turno en curso (se quita al terminarlo), o null. */
   private modePin: string | null = null
+  /** El pin que había antes del de este turno (el de un comando propio puede tapar el de /model): vuelve al terminar. */
+  private modePinPrev: string | null = null
 
   constructor(private o: AgentOptions) {
     this.think = o.config.think
@@ -323,14 +331,23 @@ export class Agent {
    * mensaje (largo, @adjuntos, skill —`/nombre`, Task 38: siempre heavy— y la petición fast estimada: sistema, herramientas
    * cortas, historial, mensaje y el max_tokens de fast, con el Estimator de la Task 30). Sin ruteo no hace nada.
    */
-  private routeTask(text: string, mentions: boolean, skill = false): void {
+  private routeTask(text: string, mentions: boolean, skill = false, pin?: string): void {
     const router = this.o.router
     const cloud = this.cloudSession()
     if (!router || !cloud) return
     const level = this.o.level?.() ?? "local"
     // sin ningún proveedor de la nube con llave no se pasa por el ruteo (ni un aviso de fallback en cada mensaje)
-    if (level === "local" || router.pin === "local" || !router.hasCloud()) {
+    if (level === "local" || router.pin === "local" || !router.hasCloud() || pin === "local") {
       this.active = this.local
+      router.startTask("heavy")
+      return
+    }
+    if (pin !== undefined) {
+      // el modelo de un comando propio (Task 39): pin solo en este turno; al terminar vuelve el de antes (releaseModePin)
+      this.active = cloud
+      this.modePinPrev = router.pin
+      router.pin = pin
+      this.modePin = pin
       router.startTask("heavy")
       return
     }
@@ -593,11 +610,11 @@ export class Agent {
     const t: TurnQuestion = { text, added: false }
     this.turn.question = t
     // el modo de este turno: cambiarlo mientras corre vale desde el siguiente mensaje
-    this.turnMode = this.mode
+    this.turnMode = opts.mode ?? this.mode
     try {
       let reason: TurnEndReason
       try {
-        this.routeTask(text, opts.mentions ?? /(^|\s)@[\w./~-]/.test(text), opts.expand !== undefined)
+        this.routeTask(text, opts.mentions ?? /(^|\s)@[\w./~-]/.test(text), opts.expand !== undefined, opts.pin)
         const sent = opts.expand ? await this.expandTurn(opts.expand) : text
         reason = sent === null ? "error" : await this.runTurn(noNul(sent), t, noNul(text))
       } catch (e) {
@@ -628,8 +645,9 @@ export class Agent {
   /** Quita el pin que puso el modelo del modo para el turno (si nadie lo cambió mientras). */
   private releaseModePin(): void {
     const router = this.o.router
-    if (this.modePin !== null && router && router.pin === this.modePin) router.pin = null
+    if (this.modePin !== null && router && router.pin === this.modePin) router.pin = this.modePinPrev
     this.modePin = null
+    this.modePinPrev = null
   }
 
   /**

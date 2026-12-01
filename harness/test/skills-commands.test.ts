@@ -71,11 +71,11 @@ describe("skills as / commands", () => {
     expect(reg.resolve("deploy")).toMatchObject({ kind: "custom" })
     expect(reg.resolve("quiet")).toBeNull()
     // /redo también empieza con "re" (llegó después de escribir el plan)
-    expect(reg.palette("re").map((p) => [p.name, p.tag])).toEqual([["resume", undefined], ["redo", undefined], ["review", "skill"], ["cmd:review", "command"]])
+    expect(reg.palette("re").map((p) => [p.name, p.tag])).toEqual([["resume", undefined], ["redo", undefined], ["review", "skill"], ["cmd:review", "cmd"]])
     // la skill tapada por un comando de chimp se ofrece como skill:<nombre>; con el prefijo "skill:" solo skills
     expect(reg.palette("he").map((p) => p.name)).toEqual(["help", "skill:help"])
     expect(reg.palette("skill:").map((p) => p.name)).toEqual(["skill:help", "skill:review"])
-    expect(reg.palette("de")).toEqual([{ name: "deploy", help: "/c/deploy.md", tag: "command (project)" }])
+    expect(reg.palette("de")).toEqual([{ name: "deploy", help: "/c/deploy.md", tag: "cmd (project)" }])
   })
 
   test("/impeccable args sends the skill with its base directory and the arguments", () => {

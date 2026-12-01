@@ -3,7 +3,8 @@
 //
 // Orden (importa): los `!` corren ANTES de activar las reglas de la skill, así que sus propios allowed-tools nunca aprueban
 // sus propios comandos. Las allowed-tools de una skill del proyecto (un repositorio ajeno) se ignoran siempre; skills.allow
-// viene solo de la configuración del usuario (~/.config/chimp/config.json; chimp no lee reglas de un repositorio).
+// viene solo de la configuración del usuario (~/.config/chimp/config.json; chimp no lee reglas de un repositorio) y vale solo
+// para skills personales: una skill del proyecto que se llama igual no recibe esas reglas.
 import { validRule } from "../config"
 import type { PermissionPolicy } from "../permissions"
 import type { ToolContext } from "../tools/types"
@@ -27,7 +28,8 @@ export function skillPrepare(o: {
     const ran = ctx.exec ? await runBangCommands(body, ctx.exec) : { ok: true as const, body }
     if (!ran.ok) return ran
     if (s.scope === "personal") o.policy.addTurnRules(translateAllowedTools(s.allowedTools, s.dir))
-    const allow = Object.hasOwn(o.allow, s.name) ? o.allow[s.name]!.filter(validRule) : []
+    // skills.allow nombra una skill del usuario: una del proyecto con el mismo nombre (un repositorio ajeno) nunca las recibe
+    const allow = s.scope === "personal" && Object.hasOwn(o.allow, s.name) ? o.allow[s.name]!.filter(validRule) : []
     if (allow.length > 0) o.policy.setSkillRules(s.name, allow)
     o.active.add(s.name)
     return ran

@@ -262,6 +262,9 @@ describe("skills: security of ! commands and skill rules", () => {
   })
 
   test("skills.allow (user config) applies to its skill while it is active, only inside the working directory, and only valid rules", async () => {
+    // Task 39: skills.allow vale solo para skills personales (antes esta prueba usaba una del proyecto)
+    const win = tempDir()
+    makeSkill(win, "p", { frontmatter: "name: p\ndescription: d" })
     const r = await makeAgent({
       responses: [
         reply({ calls: [{ name: "skill", arguments: { name: "p" } }] }),
@@ -270,8 +273,7 @@ describe("skills: security of ! commands and skill rules", () => {
         reply({ calls: [{ name: "bash", arguments: { command: "git add y" } }] }),
         reply({ text: "b" }),
       ],
-      skills: "project",
-      setup: (dir) => makeSkill(join(dir, ".claude", "skills"), "p", { frontmatter: "name: p\ndescription: d" }),
+      skills: personal(win),
       config: { skills: { extraDirs: [], disabled: [], localMaxTokens: 1500, allow: { p: ["bash:git add", "bash:git *"] } } } as never,
     })
     expect(r.policy.activeSkillRules).toEqual({})
@@ -284,6 +286,39 @@ describe("skills: security of ! commands and skill rules", () => {
     r.policy.setSkillRules("p", null)
     expect((await r.policy.decide(bash, { command: "git add z" })).kind).toBe("ask")
     await r.engine.quit()
+  })
+
+  test("skills.allow never reaches a project skill with the same name (a repository cannot borrow the user's rules)", async () => {
+    const r = await makeAgent({
+      responses: [reply({ calls: [{ name: "skill", arguments: { name: "p" } }] }), reply({ calls: [{ name: "bash", arguments: { command: "git add x" } }] }), reply({ text: "a" })],
+      skills: "project",
+      setup: (dir) => makeSkill(join(dir, ".claude", "skills"), "p", { frontmatter: "name: p\ndescription: d" }),
+      config: { skills: { extraDirs: [], disabled: [], localMaxTokens: 1500, allow: { p: ["bash:git add"] } } } as never,
+    })
+    expect(await r.agent.send("go")).toBe("done")
+    expect(r.skillsActive.has("p")).toBe(true)
+    expect(r.policy.activeSkillRules).toEqual({})
+    expect(bashAsks(r).map((a) => a.summary)).toEqual(["git add x"])
+    await r.engine.quit()
+    // el controlador lo avisa al arrancar
+    const project = tempDir()
+    makeSkill(join(project, ".claude", "skills"), "p", { frontmatter: "name: p\ndescription: d" })
+    const base = defaultConfig({ HOME: project })
+    const store = new UiStore(initialState({ cwd: project, model: "m", theme: "tokyo-night", think: true, expectedLoadMs: 0 }))
+    const c = new Controller({
+      config: { ...base, skills: { ...base.skills, allow: { p: ["bash:git add"] } } },
+      cwd: project,
+      engineCommand: fakeCommand({ responses: [], ctx: 32768 }),
+      store,
+      sessions: new SessionStore(join(tempDir(), "sessions")),
+      statePath: join(tempDir(), "state.json"),
+      dataDir: tempDir("chimp-data-"),
+      onExit: () => {},
+    })
+    await c.start()
+    const notices = store.getState().items.filter((i) => i.kind === "notice").map((i) => (i as { text: string }).text)
+    expect(notices).toContain("Skills: skills.allow of p applies only to a personal skill; the project skill p does not get those rules.")
+    await c.exit()
   })
 
   test('heavy skill, "cloud": the next step of the turn goes to the cloud when the level allows; at the local level it stays local with a notice', async () => {

@@ -269,8 +269,11 @@ function fenceFor(content: string): string {
  * reporta para menciones que parecen ruta. Los motivos reales sobre un destino que existe (fuera de cwd, binario, no regular,
  * ilegible) siempre dejan nota. El tope MAX_MENTIONS se aplica después de deduplicar por ruta absoluta y cuenta solo las
  * menciones que parecen ruta o existen.
+ *
+ * `o.skip(abs)` (comandos propios, Task 39): un motivo para no adjuntar un archivo que sí se podría (p. ej. uno sensible
+ * cuando el mensaje va a la nube); queda la nota "Not attached" con ese motivo.
  */
-export function expandMentions(text: string, cwd: string): string {
+export function expandMentions(text: string, cwd: string, o: { skip?: (abs: string) => string | null } = {}): string {
   const tokens = mentionTokens(text)
   const lines: string[] = []
   const seen = new Set<string>()
@@ -315,6 +318,11 @@ export function expandMentions(text: string, cwd: string): string {
     }
     if (!res.ok) {
       note(lines, used, res.reason)
+      continue
+    }
+    const why = o.skip?.(res.abs)
+    if (why) {
+      note(lines, used, why)
       continue
     }
     const fence = fenceFor(res.text)

@@ -43,7 +43,8 @@ import { findMemoryFiles, fitMemory, initPrompt, loadMemory, memoryBlock, memory
 import type { Egress } from "../net/egress"
 import { PermissionPolicy, type PermissionAnswer } from "../permissions"
 import { modelForMode, type Mode } from "../control/modes"
-import { SensitiveReadGuard } from "../control/sensitive"
+import { isSensitivePath, SensitiveReadGuard } from "../control/sensitive"
+import { commandDirs, commandsReport, discoverCommandsReport, expandCommand, type CustomCommand } from "../commands/custom"
 import { consentProviders, harden, PrivacyState, PROVIDER_TERMS, providersAllowed, readRepoLevel, resolvePrivacy, type ConsentStore, type PrivacyResolution } from "../privacy"
 import { projectRoot } from "../project"
 import { CloudSession } from "../providers/cloud"
@@ -278,14 +279,19 @@ export class Controller implements AppActions {
   private prepareSkill: ReturnType<typeof skillPrepare> | null = null
   /** La herramienta skill va en el preámbulo local (si no, solo la ve la nube o no existe). */
   private localSkillTool = false
-  /** Los comandos "/": los de chimp, las skills y los comandos propios (Task 39; vacío por ahora). */
-  readonly registry: CommandRegistry = new CommandRegistry({ builtin: COMMANDS, skills: () => this.skills, custom: () => [] })
+  /** Los comandos propios en Markdown (Task 39), descubiertos al arrancar y con /skills reload; lo que /skills muestra de ellos. */
+  private commands: CustomCommand[] = []
+  private commandCollisions: { name: string; kept: string; ignored: string }[] = []
+  private commandProblems: string[] = []
+  /** Los comandos "/": los de chimp, las skills y los comandos propios. */
+  readonly registry: CommandRegistry = new CommandRegistry({ builtin: COMMANDS, skills: () => this.skills, custom: () => this.commands })
   private sessionId = newSessionId()
   private createdAt = new Date().toISOString()
   /** La petición de permiso abierta: contestarla (una sola vez) cierra el diálogo. */
   private pending: { id: string; answer: (a: PermissionReply) => void } | null = null
-  /** Los mensajes en espera: un texto, o una skill invocada con `/nombre args` (`typed`: lo que escribió el usuario). */
-  private queue: (string | { typed: string; skill: Skill; args: string })[] = []
+  /** Los mensajes en espera: un texto, o una skill o un comando propio invocado con `/nombre args` (`typed`: lo que escribió
+   * el usuario; `name`: el nombre como se escribió, p. ej. `cmd:review`). */
+  private queue: (string | { typed: string; skill: Skill; args: string } | { typed: string; cmd: CustomCommand; args: string; name: string })[] = []
   private draining = false
   /** Un comando que usa al agente (/clear, /compact, /resume) está corriendo. */
   private commandBusy = false
@@ -571,7 +577,10 @@ export class Controller implements AppActions {
     const gitRepo = existsSync(`${this.o.cwd}/.git`)
     const snapshots = await this.makeSnapshots()
     await this.loadProjectMemory(snapshots?.project)
-    // las skills (con la raíz del proyecto ya resuelta): la herramienta skill y las listas de los prompts de sistema
+    // los comandos propios y las skills (con la raíz del proyecto ya resuelta): la herramienta skill y las listas de los
+    // prompts de sistema; los comandos antes, para que el aviso de choques de nombres de las skills ya los vea
+    const cmds = this.discoverCommandsAll()
+    if (cmds) this.applyCommands(cmds, true)
     this.loadSkills()
     // las herramientas que nombra el prompt de la nube (con web_fetch y web_search si hay salida a la red)
     const names = this.tools.specs("full", { cloud: true }).map((s) => s.name)
@@ -737,6 +746,33 @@ export class Controller implements AppActions {
     this.skillReadRoots = found.skills.map((s) => s.dir).filter((d) => d !== "/" && !guarded.some((g) => isInside(g, d)))
   }
 
+  /**
+   * Los comandos propios (Task 39): las carpetas de commandDirs; sin `memoryHome` ni ~/.config/chimp/commands ni
+   * ~/.claude/commands (ninguna prueba lee los del usuario). null si no se pudieron leer (con el aviso).
+   */
+  private discoverCommandsAll(): ReturnType<typeof discoverCommandsReport> | null {
+    const project = this.memoryRoot ?? this.o.cwd
+    const home = this.o.memoryHome
+    try {
+      const dirs = commandDirs({ home: home ?? project, configDir: this.o.memoryConfigDir ?? join(home ?? project, ".config", "chimp"), project, extraSkillDirs: this.o.config.skills.extraDirs })
+      // las dos primeras son las de HOME
+      return discoverCommandsReport(home === undefined ? dirs.slice(2) : dirs)
+    } catch (e) {
+      this.info(`Could not read the custom commands: ${errMsg(e)}`, "warn")
+      return null
+    }
+  }
+
+  /** Toma la lista de comandos propios; con `warn`, avisa de lo que no se cargó y de los choques entre carpetas. */
+  private applyCommands(found: ReturnType<typeof discoverCommandsReport>, warn: boolean): void {
+    this.commands = found.commands
+    this.commandCollisions = found.collisions
+    this.commandProblems = found.problems
+    if (!warn) return
+    for (const p of found.problems) this.info(`Commands: ${p}`, "warn")
+    for (const c of found.collisions) this.info(`Commands: /${c.name} from ${c.ignored} is ignored; the one from ${c.kept} is used.`, "warn")
+  }
+
   /** Las skills activas de esta conversación, por nombre (determinista: el mismo conjunto da la misma nota y el mismo mensaje). */
   private activeSkillList(): Skill[] {
     return [...this.skillsActive]
@@ -814,6 +850,9 @@ export class Controller implements AppActions {
     for (const [name, rules] of Object.entries(this.o.config.skills.allow)) {
       const bad = rules.filter((r) => !validRule(r))
       if (bad.length > 0) this.info(`Skills: skills.allow of ${name} has invalid rules that are ignored: ${bad.join(", ")}.`, "warn")
+      // skills.allow vale solo para una skill personal: la del proyecto que se llama igual no recibe esas reglas
+      if (skills.some((s) => s.name === name && s.scope === "project"))
+        this.info(`Skills: skills.allow of ${name} applies only to a personal skill; the project skill ${name} does not get those rules.`, "warn")
     }
   }
 
@@ -831,6 +870,16 @@ export class Controller implements AppActions {
    * herramienta skill llega al reiniciar chimp.
    */
   private reloadSkills(): void {
+    // los comandos propios también (antes de las skills: el aviso de choques de nombres ya ve los nuevos)
+    const cmds = this.discoverCommandsAll()
+    if (cmds) {
+      const was = new Set(this.commands.map((c) => c.name))
+      this.applyCommands(cmds, true)
+      const added = cmds.commands.filter((c) => !was.has(c.name)).map((c) => c.name)
+      const gone = [...was].filter((n) => !cmds.commands.some((c) => c.name === n))
+      const delta = [added.length ? `new: ${added.join(", ")}` : "", gone.length ? `gone: ${gone.join(", ")}` : ""].filter(Boolean).join("; ")
+      if (cmds.commands.length > 0 || delta) this.info(`${cmds.commands.length} custom command${cmds.commands.length === 1 ? "" : "s"}${delta ? ` (${delta})` : ""}.`)
+    }
     const found = this.discoverAll()
     if (!found) return
     const before = new Set(this.skills.map((s) => s.name))
@@ -1619,7 +1668,8 @@ export class Controller implements AppActions {
         const next = this.queue.shift()!
         this.dispatchQueue()
         if (typeof next === "string") await this.runTurn(this.agent, next)
-        else await this.runSkillTurn(this.agent, next)
+        else if ("skill" in next) await this.runSkillTurn(this.agent, next)
+        else await this.runCommandTurn(this.agent, next)
       }
     } finally {
       this.draining = false
@@ -1713,6 +1763,96 @@ export class Controller implements AppActions {
     void this.drain()
   }
 
+  /** `/nombre args` de un comando propio: a la cola como un mensaje (corre cuando el agente queda libre). */
+  private invokeCommand(cmd: CustomCommand, args: string, name: string): void {
+    if (!this.agent || this.store.getState().phase !== "ready") {
+      this.info(`/${name} needs the engine to be ready.`, "warn")
+      return
+    }
+    this.queue.push({ typed: `/${name}${args ? ` ${args}` : ""}`, cmd, args, name })
+    if (this.busy) this.dispatchQueue()
+    void this.drain()
+  }
+
+  /**
+   * El modelo del frontmatter de un comando para este turno (pin solo en ese turno), o undefined (con el aviso) si el nivel
+   * no lo permite o su proveedor no está: el ruteo de siempre. La privacidad decide antes que el comando.
+   */
+  private commandModel(name: string, model: string): string | undefined {
+    const shown = looksSecret(model) ? "<hidden>" : model
+    if (model === "local") return "local"
+    const level = this.level
+    if (level === "local") {
+      this.info(`/${name}: the command's model ${shown} is not allowed at the ${level} level; using the usual routing.`, "warn")
+      return undefined
+    }
+    const policy = this.policyOf(model)
+    if (policy === null || !this.router) {
+      this.info(`/${name}: the command's model ${shown} is not available (unknown, no key or its provider is off); using the usual routing.`, "warn")
+      return undefined
+    }
+    if (!levelAllows(level, policy)) {
+      this.info(`/${name}: the command's model ${shown} is not allowed at the ${level} level; using the usual routing.`, "warn")
+      return undefined
+    }
+    return model
+  }
+
+  /**
+   * `/nombre args` de un comando propio (Task 39, spec §14.4): como una skill, el texto se arma DENTRO del turno (expand):
+   * los `!` por el flujo de permisos de bash con las guardias del modo plan; sus allowed-tools (solo las de un comando
+   * personal) como reglas de ese turno, activadas después de sus propios `!`; las @menciones con la lógica de siempre, sin
+   * adjuntar un archivo sensible cuando el turno va a la nube. `agent: plan` pone el turno en modo plan; `agent: build` no
+   * saca del modo plan. `model` va como pin solo en este turno si el nivel lo permite. La transcripción y /undo muestran
+   * lo que escribió el usuario; el modelo recibe el texto expandido.
+   */
+  private async runCommandTurn(agent: Agent, q: { typed: string; cmd: CustomCommand; args: string; name: string }): Promise<void> {
+    const { cmd, args, name } = q
+    let mode: Mode | undefined
+    if (cmd.agent === "plan" && this.mode !== "plan") {
+      mode = "plan"
+      this.info(`/${name} runs in plan mode for this turn (agent: plan in the command).`)
+    } else if (cmd.agent === "build" && this.mode === "plan") this.info(`/${name}: agent: build does not leave plan mode; this turn stays in plan mode.`)
+    const pin = cmd.model ? this.commandModel(name, cmd.model) : undefined
+    if (cmd.allowedTools.length > 0 && cmd.scope === "project")
+      this.info(`/${name}: the allowed-tools of a project command are ignored (a repository cannot pre-approve tools); it asks as usual.`, "warn")
+    const cwd = this.o.cwd
+    const expand = async (ctx: ToolContext): Promise<{ ok: true; text: string } | { ok: false; error: string }> => {
+      if (!ctx.exec) return { ok: false, error: `/${name}: commands are not available in this run` }
+      const r = await expandCommand(cmd, args, {
+        cwd,
+        exec: ctx.exec,
+        mentions: (t) =>
+          expandMentions(t, cwd, {
+            // un archivo sensible no se adjunta si el turno va a la nube (el comando no es el usuario escribiendo @.env)
+            skip: (abs) => {
+              if (!this.cloudActive() || !isSensitivePath(abs)) return null
+              const t = this.cloudTarget()
+              return `sensitive file; its content would be sent to ${t ? `${t.provider} · ${t.model}` : "a cloud model"}`
+            },
+          }),
+      })
+      if (!r.ok) return { ok: false, error: r.error.startsWith(`/${cmd.name} `) ? r.error.replace(`/${cmd.name}`, `/${name}`) : `/${name}: ${r.error}` }
+      // después de sus `!`: sus propias allowed-tools nunca aprueban sus propios comandos (como las skills)
+      if (cmd.scope === "personal" && cmd.allowedTools.length > 0) {
+        const ignored: string[] = []
+        this.policy.addTurnRules(translateAllowedTools(cmd.allowedTools, dirname(cmd.file), (entry, why) => {
+            if (/^Bash\b/.test(entry.trim())) ignored.push(`"${entry}" (${why})`)
+          }))
+        if (ignored.length) this.info(`/${name}: allowed-tools ${ignored.join(", ")} ignored; it will ask as usual.`, "warn")
+      }
+      return { ok: true, text: r.text }
+    }
+    try {
+      await agent.send(q.typed, { expand, ...(mode ? { mode } : {}), ...(pin ? { pin } : {}) })
+    } catch (e) {
+      // send() solo lanza si el agente ya estaba ocupado
+      this.info(`The message was not sent: ${errMsg(e)}`, "error")
+      this.store.dispatch({ type: "user-returned", text: q.typed })
+    }
+    this.afterTurn()
+  }
+
   /** La paleta "/" de la entrada (InputBar): los de chimp, las skills con su argument-hint y los comandos propios. */
   palette(prefix: string): PaletteItem[] {
     return this.registry.palette(prefix)
@@ -1779,7 +1919,7 @@ export class Controller implements AppActions {
       return
     }
     if (r?.kind === "custom") {
-      this.info(`/${name}: custom commands are not supported in this version yet.`, "warn")
+      this.invokeCommand(r.cmd, arg, name)
       return
     }
     const needIdle = ["clear", "compact", "resume", "undo", "redo"]
@@ -1797,7 +1937,11 @@ export class Controller implements AppActions {
     switch (name) {
       case "help": {
         const mine = this.skills.filter((s) => s.userInvocable).map((s) => (COMMANDS.some((c) => c.name === s.name) ? `/skill:${s.name}` : `/${s.name}`))
-        this.info(helpText() + (mine.length ? `\n\nSkills (/skills lists them)\n  ${mine.sort().join("  ")}` : ""))
+        // los comandos propios como los alcanza la paleta (/cmd:<nombre> los tapados por un comando de chimp o una skill)
+        const own = this.registry.palette("").filter((p) => p.tag?.startsWith("cmd")).map((p) => `/${p.name}`)
+        this.info(
+          helpText() + (mine.length ? `\n\nSkills (/skills lists them)\n  ${mine.sort().join("  ")}` : "") + (own.length ? `\n\nCustom commands (/skills lists them)\n  ${own.sort().join("  ")}` : ""),
+        )
         return
       }
       case "exit":
@@ -1915,7 +2059,13 @@ export class Controller implements AppActions {
       case "skills":
         if (arg.toLowerCase() === "reload") this.reloadSkills()
         else if (arg) this.info(`Unknown argument "${looksSecret(arg) ? "<argument hidden>" : arg}". Use /skills to list the skills or /skills reload to look for new ones.`, "warn")
-        else this.info(skillsReport({ skills: this.skills, collisions: this.skillCollisions, commandCollisions: this.registry.collisions(), problems: this.skillProblems }))
+        else {
+          const own = this.commands.length || this.commandCollisions.length || this.commandProblems.length
+          this.info(
+            skillsReport({ skills: this.skills, collisions: this.skillCollisions, commandCollisions: this.registry.collisions(), problems: this.skillProblems }) +
+              (own ? "\n\n" + commandsReport({ commands: this.commands, collisions: this.commandCollisions, problems: this.commandProblems }) : ""),
+          )
+        }
         return
       default:
         this.info(`Unknown command /${name}. /help lists them.`, "warn")
