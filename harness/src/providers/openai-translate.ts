@@ -4,6 +4,8 @@
 // - el razonamiento propio (local o de otro modelo) nunca se manda; los `extras` solo al mismo "<proveedor>:<modelo>";
 // - una llamada inválida va como texto del asistente junto con su resultado (no hay id que emparejar);
 // - la nota <environment> y la memoria del proyecto viajan dentro del primer mensaje de usuario (no se quitan);
+// - el historial siempre sale válido: llamadas sin resultado reciben uno sintético, resultados huérfanos y notas de sistema pasan a texto de usuario,
+//   asistentes vacíos se omiten, ids únicos por ocurrencia y usuarios consecutivos se fusionan;
 // - imágenes: Task 47 (aquí, un marcador de texto).
 import { assignCallIds, type AssistantMsg, type Msg } from "../core/conversation"
 import { lastQueryIndex, type ToolSpec } from "../agent/template"
@@ -56,58 +58,111 @@ const argsText = (a: Record<string, unknown> | string) => (typeof a === "string"
 const imageMarkers = (m: { parts?: { type: string; ref?: { path: string; width: number; height: number } }[] }) =>
   (m.parts ?? []).filter((p) => p.type === "image" && p.ref).map((p) => `\n[image ${p.ref!.path} ${p.ref!.width}x${p.ref!.height}]`).join("")
 
+export const INTERRUPTED = "[no result: the tool call was interrupted]"
+
+type UserContent = string | OpenAIPart[] | null
+const asParts = (c: UserContent): OpenAIPart[] => (Array.isArray(c) ? c : [{ type: "text", text: c ?? "" }])
+function mergeUsers(list: OpenAIMessage[]): OpenAIMessage[] {
+  const r: OpenAIMessage[] = []
+  for (const m of list) {
+    const p = r[r.length - 1]
+    if (p && p.role === "user" && m.role === "user") {
+      p.content = typeof p.content === "string" && typeof m.content === "string" ? `${p.content}\n\n${m.content}` : [...asParts(p.content), ...asParts(m.content)]
+    } else r.push(m)
+  }
+  return r
+}
+
+interface OpenBlock {
+  msg: OpenAIMessage
+  calls: { id: string; sent: string; done: boolean }[]
+  invalid: Set<string>
+}
+
 export function toOpenAIMessages(msgs0: Msg[], system: string, o: TranslateOptions): { messages: OpenAIMessage[]; ids: Map<string, string> } {
   const msgs = assignCallIds(o.flatten ? flattenCurrentTurn(msgs0) : msgs0)
   const ids = new Map<string, string>()
+  const used = new Set<string>()
   let n = 0
+  // un id enviado por cada ocurrencia de llamada (el mismo id de la conversación puede repetirse en turnos distintos)
   const mapId = (id: string) => {
-    let v = ids.get(id)
-    if (v === undefined) {
-      v = o.idFormat ? o.idFormat(++n) : id
-      ids.set(id, v)
+    let v = o.idFormat ? o.idFormat(++n) : id
+    if (used.has(v)) {
+      let k = 2
+      while (used.has(`${v}_${k}`)) k++
+      v = `${v}_${k}`
     }
+    used.add(v)
+    if (!ids.has(id)) ids.set(id, v)
     return v
   }
-  // ids de llamadas inválidas → mensaje de asistente que las lleva (sus resultados se vuelven texto)
-  const invalid = new Map<string, OpenAIMessage>()
   const out: OpenAIMessage[] = [{ role: "system", content: system }]
-  for (const m of msgs) {
-    if (m.role === "system") continue
-    if (m.role === "user") {
+  let block: OpenBlock | null = null
+  const deferred: string[] = [] // resultados degradados dentro de un bloque: salen cuando el bloque se cierra
+  const close = () => {
+    if (!block) return
+    for (const c of block.calls) if (!c.done) out.push({ role: "tool", tool_call_id: c.sent, content: INTERRUPTED })
+    block = null
+    for (const t of deferred) out.push({ role: "user", content: t })
+    deferred.length = 0
+  }
+  const degraded = (text: string) => (block ? deferred.push(text) : out.push({ role: "user", content: text }))
+  msgs.forEach((m, i) => {
+    if (m.role === "system") {
+      if (i === 0) return
+      close()
+      out.push({ role: "user", content: `[note] ${m.content}` })
+    } else if (m.role === "user") {
+      close()
       out.push({ role: "user", content: m.content + imageMarkers(m) })
     } else if (m.role === "assistant") {
+      close()
       const ex = messageExtrasFor(m, o.key)
       const calls: OpenAIToolCall[] = []
+      const open: OpenBlock = { msg: { role: "assistant", content: "" }, calls: [], invalid: new Set() }
       const texts: string[] = m.content ? [m.content] : []
       // los extras van primero: nunca pisan role/content/tool_calls/id/function
       const msg: OpenAIMessage = { ...(ex?.message ?? {}), role: "assistant", content: "" }
+      open.msg = msg
       for (const c of m.toolCalls ?? []) {
         if (c.invalidRaw !== undefined) {
-          invalid.set(c.id!, msg)
+          open.invalid.add(c.id!)
           texts.push(`[invalid tool call] ${c.invalidRaw}`)
           continue
         }
         const extra = ex && Object.hasOwn(ex.calls, c.id!) ? ex.calls[c.id!]! : {}
-        calls.push({ ...extra, id: mapId(c.id!), type: "function", function: { name: c.name, arguments: argsText(c.arguments) } })
+        const sent = mapId(c.id!)
+        open.calls.push({ id: c.id!, sent, done: false })
+        calls.push({ ...extra, id: sent, type: "function", function: { name: c.name, arguments: argsText(c.arguments) } })
       }
       msg.content = texts.join("\n")
       if (calls.length) {
         msg.tool_calls = calls
         if (msg.content === "") msg.content = null
       } else delete msg.tool_calls
+      if (!calls.length && msg.content === "") return // solo razonamiento: no hay nada que mandar
       out.push(msg)
+      block = open
     } else {
-      const a = m.toolCallId !== undefined ? invalid.get(m.toolCallId) : undefined
-      if (a) {
-        a.content = `${(a.content as string | null) ?? ""}\n→ ${m.content}`
-      } else if (m.toolCallId === undefined) {
-        out.push({ role: "user", content: `[tool result] ${m.content}` })
-      } else {
-        out.push({ role: "tool", tool_call_id: mapId(m.toolCallId), content: m.content + imageMarkers(m) })
+      const id = m.toolCallId
+      const b = block as OpenBlock | null
+      if (id !== undefined && b) {
+        if (b.invalid.has(id)) {
+          b.msg.content = `${(b.msg.content as string | null) ?? ""}\n→ ${m.content}`
+          return
+        }
+        const c = b.calls.find((x) => x.id === id && !x.done)
+        if (c) {
+          c.done = true
+          out.push({ role: "tool", tool_call_id: c.sent, content: m.content + imageMarkers(m) })
+          return
+        }
       }
+      degraded(`[tool result] ${m.content}`)
     }
-  }
-  return { messages: out, ids }
+  })
+  close()
+  return { messages: mergeUsers(out), ids }
 }
 
 export const toOpenAITools = (specs: ToolSpec[]) => specs.map((f) => ({ type: "function" as const, function: f }))
@@ -123,6 +178,7 @@ export function flattenCurrentTurn(msgs0: Msg[]): Msg[] {
   // cada entrada es un bloque (texto suelto, o llamada + sus resultados); sin indexOf: dos llamadas iguales no chocan
   const blocks: string[][] = []
   const byId = new Map<string, string[]>()
+  const extra: Msg[] = [] // usuarios (y notas de sistema) posteriores a la última pregunta: no se pierden
   for (const m of msgs.slice(q + 1)) {
     if (m.role === "assistant") {
       if (m.content) blocks.push([`[assistant] ${m.content}`])
@@ -135,8 +191,9 @@ export function flattenCurrentTurn(msgs0: Msg[]): Msg[] {
       const block = m.toolCallId !== undefined ? byId.get(m.toolCallId) : undefined
       if (block) block.push(`→ ${m.content}`)
       else blocks.push([`→ ${m.content}`])
-    }
+    } else if (m.role === "user") extra.push(m)
+    else extra.push({ role: "user", content: `[note] ${m.content}` })
   }
   const text = blocks.map((b) => b.join("\n")).join("\n")
-  return [...msgs.slice(0, q + 1), { role: "user", content: `Tool calls made so far in this turn and their results:\n${text}` }]
+  return [...msgs.slice(0, q + 1), { role: "user", content: `Tool calls made so far in this turn and their results:\n${text}` }, ...extra]
 }

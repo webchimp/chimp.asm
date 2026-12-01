@@ -99,8 +99,10 @@ describe("neutral -> OpenAI", () => {
 
   test("flatten option translates the flattened turn", () => {
     const m = toOpenAIMessages(local, "S", { key: "k", flatten: true }).messages
-    expect(m.map((x) => x.role)).toEqual(["system", "user", "user"])
-    expect(m[2]!.content).toContain("[tool call read_file")
+    // la pregunta y la transcripción son dos usuarios seguidos: salen fusionados
+    expect(m.map((x) => x.role)).toEqual(["system", "user"])
+    expect(m[1]!.content).toContain("read a\n\nTool calls made so far")
+    expect(m[1]!.content).toContain("[tool call read_file")
   })
 
   test("flatten: calls and results of the current turn become one user message", () => {
@@ -124,5 +126,129 @@ describe("neutral -> OpenAI", () => {
   test("tools", () => {
     const spec = { name: "x", description: "d", parameters: { type: "object" as const, properties: {} } }
     expect(toOpenAITools([spec])).toEqual([{ type: "function", function: spec }])
+  })
+})
+
+describe("history validity", () => {
+  const INT = "[no result: the tool call was interrupted]"
+  const call = (id: string, name = "t") => ({ id, name, arguments: {} })
+  const roles = (m: { role: string }[]) => m.map((x) => x.role)
+
+  test("calls without results get a synthetic one before the next message", () => {
+    const msgs: Msg[] = [
+      { role: "user", content: "q" },
+      { role: "assistant", content: "", toolCalls: [call("a"), call("b")] },
+      { role: "tool", content: "ra", toolCallId: "a" },
+      { role: "user", content: "next" },
+    ]
+    const m = toOpenAIMessages(msgs, "S", { key: "k" }).messages
+    expect(roles(m)).toEqual(["system", "user", "assistant", "tool", "tool", "user"])
+    expect(m[3]).toEqual({ role: "tool", tool_call_id: "a", content: "ra" })
+    expect(m[4]).toEqual({ role: "tool", tool_call_id: "b", content: INT })
+  })
+
+  test("an interrupted call at the end of history also gets a result", () => {
+    const msgs: Msg[] = [{ role: "user", content: "q" }, { role: "assistant", content: "x", toolCalls: [call("a")] }]
+    const m = toOpenAIMessages(msgs, "S", { key: "k" }).messages
+    expect(m[3]).toEqual({ role: "tool", tool_call_id: "a", content: INT })
+  })
+
+  test("a result with no matching preceding call degrades to user text and takes no id", () => {
+    const msgs: Msg[] = [
+      { role: "user", content: "q" },
+      { role: "tool", content: "stray", toolCallId: "zzz" },
+      { role: "assistant", content: "", toolCalls: [call("a")] },
+      { role: "tool", content: "ra", toolCallId: "a" },
+    ]
+    const { messages, ids } = toOpenAIMessages(msgs, "S", { key: "k", idFormat: (n) => `id${n}` })
+    expect(roles(messages)).toEqual(["system", "user", "assistant", "tool"])
+    expect(messages[1]!.content).toBe("q\n\n[tool result] stray")
+    expect(messages[3]!.tool_call_id).toBe("id1")
+    expect(ids.has("zzz")).toBe(false)
+  })
+
+  test("an assistant with only reasoning is omitted and its neighbours merge", () => {
+    const msgs: Msg[] = [{ role: "user", content: "a" }, { role: "assistant", content: "", reasoning: "x" }, { role: "user", content: "b" }]
+    expect(toOpenAIMessages(msgs, "S", { key: "k" }).messages).toEqual([
+      { role: "system", content: "S" },
+      { role: "user", content: "a\n\nb" },
+    ])
+  })
+
+  test("the same call id in two turns is sent with unique ids, results pair with their own turn", () => {
+    const msgs: Msg[] = [
+      { role: "user", content: "q" },
+      { role: "assistant", content: "", toolCalls: [call("x")] },
+      { role: "tool", content: "r1", toolCallId: "x" },
+      { role: "assistant", content: "", toolCalls: [call("x")] },
+      { role: "tool", content: "r2", toolCallId: "x" },
+    ]
+    const m = toOpenAIMessages(msgs, "S", { key: "k" }).messages
+    const sent = m.filter((x) => x.tool_calls).map((x) => (x.tool_calls as { id: string }[])[0]!.id)
+    expect(new Set(sent).size).toBe(2)
+    expect(m.filter((x) => x.role === "tool").map((x) => [x.tool_call_id, x.content])).toEqual([[sent[0], "r1"], [sent[1], "r2"]])
+  })
+
+  test("system notes mid-history are kept as user text; user messages after the last query survive flatten", () => {
+    const msgs: Msg[] = [
+      { role: "system", content: "ignored" },
+      { role: "user", content: "q" },
+      { role: "assistant", content: "hi" },
+      { role: "system", content: "compacted" },
+      { role: "user", content: "more" },
+    ]
+    const m = toOpenAIMessages(msgs, "S", { key: "k" }).messages
+    expect(roles(m)).toEqual(["system", "user", "assistant", "user"])
+    expect(m[3]!.content).toBe("[note] compacted\n\nmore")
+    const flat = flattenCurrentTurn([
+      { role: "user", content: "q" },
+      { role: "assistant", content: "", toolCalls: [call("a")] },
+      { role: "tool", content: "r", toolCallId: "a" },
+      { role: "system", content: "n" },
+      { role: "user", content: "<tool_response>extra</tool_response>" },
+    ])
+    expect(flat.map((x) => x.content).slice(2)).toEqual(["[note] n", "<tool_response>extra</tool_response>"])
+    expect(flat[1]!.content).toContain("[tool call t {}]")
+  })
+
+  test("property: random histories always translate to an acceptable request", () => {
+    let seed = 12345
+    const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32)
+    const pick = (k: number) => Math.floor(rnd() * k)
+    for (let iter = 0; iter < 300; iter++) {
+      const msgs: Msg[] = [{ role: "system", content: "s" }]
+      const pool = ["a", "b", "c", "d"] // pocos ids: se repiten entre turnos
+      for (let j = 0, len = 1 + pick(10); j < len; j++) {
+        const r = pick(10)
+        if (r < 3) msgs.push({ role: "user", content: `u${j}` })
+        else if (r < 6) {
+          const calls = Array.from({ length: pick(4) }, () => ({ id: pool[pick(4)]!, name: "t", arguments: {} }))
+          msgs.push({ role: "assistant", content: pick(2) ? `t${j}` : "", reasoning: pick(2) ? "r" : "", toolCalls: calls })
+        } else if (r < 9) msgs.push({ role: "tool", content: `r${j}`, toolCallId: pool[pick(4)]! })
+        else msgs.push({ role: "system", content: `n${j}` })
+      }
+      for (const flatten of [false, true]) {
+        const m = toOpenAIMessages(msgs, "S", { key: "k", flatten, idFormat: pick(2) ? (x) => `i${x}` : undefined }).messages
+        const sent = new Set<string>()
+        for (let i = 0; i < m.length; i++) {
+          const x = m[i]!
+          if (x.role === "assistant") {
+            const cs = (x.tool_calls ?? []) as { id: string }[]
+            expect(cs.length > 0 || (typeof x.content === "string" && x.content !== "")).toBe(true)
+            let k = i + 1
+            const got: string[] = []
+            while (m[k]?.role === "tool") got.push(m[k++]!.tool_call_id!)
+            expect(got.slice().sort()).toEqual(cs.map((c) => c.id).sort())
+            for (const c of cs) {
+              expect(sent.has(c.id)).toBe(false)
+              sent.add(c.id)
+            }
+          } else if (x.role === "tool") {
+            expect(m[i - 1]!.role === "assistant" || m[i - 1]!.role === "tool").toBe(true)
+          }
+          if (x.role === "user") expect(m[i - 1]!.role).not.toBe("user")
+        }
+      }
+    }
   })
 })
