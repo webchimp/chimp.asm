@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, type Check } from "../src/cli"
-import { ConfigError, defaultConfig, loadConfig } from "../src/config"
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { appendDebug, ConfigError, defaultConfig, loadConfig } from "../src/config"
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tempDir } from "./helpers"
 
@@ -167,5 +167,26 @@ describe("fake engine command", () => {
     expect(cmd[0]).toBe(process.execPath)
     expect(cmd.slice(1, 3)).toEqual(["--no-env-file", "--config=/dev/null"])
     expect(cmd).toContain("/s.json")
+  })
+})
+
+describe("appendDebug", () => {
+  test("hardens an existing file to 0600 and rotates once to .1 past the cap", () => {
+    const dir = tempDir()
+    const f = join(dir, "debug.log")
+    writeFileSync(f, "old\n", { mode: 0o644 })
+    chmodSync(f, 0o644)
+    appendDebug(f, "one", 100)
+    expect(statSync(f).mode & 0o777).toBe(0o600)
+    expect(readFileSync(f, "utf8")).toBe("old\none\n")
+    appendDebug(f, "x".repeat(200), 100)
+    appendDebug(f, "after", 100)
+    expect(readFileSync(f + ".1", "utf8")).toContain("x".repeat(200))
+    expect(readFileSync(f, "utf8")).toBe("after\n")
+    expect(statSync(f + ".1").mode & 0o777).toBe(0o600)
+    appendDebug(f, "y".repeat(200), 100)
+    appendDebug(f, "z", 100)
+    expect(readFileSync(f + ".1", "utf8")).toContain("y".repeat(200))
+    expect(readFileSync(f + ".1", "utf8")).not.toContain("x".repeat(200))
   })
 })

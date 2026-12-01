@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdirSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { AgentEvent } from "../src/agent/events"
 import { stripEnvNote } from "../src/agent/prompt"
@@ -92,6 +92,18 @@ describe("cloud session", () => {
     expect(r.agent.messages[1]!.content).toContain("The user said hi.")
     expect(server!.requests[1]!.body.messages.at(-1).content).toContain("Summarize our conversation")
     expect(server!.requests[1]!.body.tools).toBeUndefined()
+    await r.engine.quit()
+  })
+
+  test("/compact does not accept a summary cut off by the output limit", async () => {
+    const r = await rig([
+      { kind: "sse", events: [chunk({ content: "One." }, "stop"), DONE] },
+      { kind: "sse", events: [chunk({ content: "The user said" }, "length"), DONE] },
+    ])
+    await r.agent.send("hi")
+    const before = r.agent.messages.length
+    await expect(r.agent.compact()).rejects.toThrow("summary was cut off")
+    expect(r.agent.messages.length).toBe(before)
     await r.engine.quit()
   })
 
@@ -333,5 +345,98 @@ describe("/model", () => {
     expect(last.text).toContain("privacy level of this project is local")
     expect(c.agent!.session).toBe(c.agent!.local)
     await c.exit()
+  })
+})
+
+describe("/model consent (interim dialog)", () => {
+  async function make(consentSet: boolean) {
+    server = startFakeOpenAI([{ kind: "sse", events: [chunk({ content: "Hola." }, "stop"), DONE] }])
+    const root = tempDir()
+    const home = tempDir()
+    mkdirSync(join(home, ".config", "chimp"), { recursive: true })
+    const config = defaultConfig({ HOME: home })
+    const store = new UiStore(initialState({ cwd: root, model: "m", theme: "tokyo-night", think: true, expectedLoadMs: 0 }))
+    const { secrets } = Secrets.load({ env: { OPENROUTER_API_KEY: "sk-or-v1-" + "e5".repeat(32) }, path: join(home, "none.json"), providers: config.providers })
+    const consentPath = join(home, ".config", "chimp", "consent.json")
+    const consent = new ConsentStore(consentPath)
+    if (consentSet) consent.set("openrouter", true)
+    const privacy = new PrivacyState({ level: "any", source: "test" })
+    const egress = createEgress({ level: () => privacy.level, consent: async (p) => consent.get(p) === true, secretValues: () => secrets.values(), webInLocal: false })
+    const catalog = new Catalog({ bundledPath: join(home, "none.json"), cachePath: join(home, "cache.json"), level: () => privacy.level })
+    const providers = new ProviderSet({ secrets, egress, level: () => privacy.level, catalog, config, baseUrls: { openrouter: server.url } })
+    const c = new Controller({
+      config,
+      cwd: root,
+      engineCommand: fakeCommand({ responses: [], ctx: 32768 }),
+      store,
+      sessions: new SessionStore(join(tempDir(), "sessions")),
+      statePath: join(tempDir(), "state.json"),
+      dataDir: tempDir("chimp-data-"),
+      protectedDirs: [join(home, ".config", "chimp")],
+      secrets,
+      privacy,
+      consent,
+      egress,
+      catalog,
+      providers,
+      onExit: () => {},
+    })
+    const notices = () => store.getState().items.filter((i) => i.kind === "notice").map((i) => (i as { text: string }).text)
+    await c.start()
+    const dialog = async () => {
+      const until = Date.now() + 5000
+      while (!store.getState().permission && Date.now() < until) await Bun.sleep(5)
+      return store.getState().permission
+    }
+    return { c, store, notices, consent, consentPath, dialog }
+  }
+
+  test("an answer of allow saves the consent and the next message reaches the server", async () => {
+    const r = await make(false)
+    const done = r.c.command("model", "openrouter:m:free")
+    const req = await r.dialog()
+    expect(req).toMatchObject({ id: "consent-openrouter", tool: "consent", rule: "consent:openrouter", preview: { kind: "path", path: "openrouter · m:free" } })
+    expect(req!.summary).toContain("send this project's conversation and files to openrouter")
+    expect(req!.note).toContain("https://openrouter.ai/docs/features/privacy-and-logging")
+    r.c.answerPermission("session")
+    await done
+    expect(JSON.parse(readFileSync(r.consentPath, "utf8")).openrouter.consent).toBe(true)
+    expect(r.notices().at(-1)).toContain("Using openrouter · m:free (pinned)")
+    expect(r.notices().at(-1)).not.toContain("No consent")
+    r.c.submit("hola")
+    const until = Date.now() + 10_000
+    while (server!.requests.length < 1 && Date.now() < until) await Bun.sleep(10)
+    expect(server!.requests.length).toBe(1)
+    await r.c.exit()
+  })
+
+  test("deny stores nothing and does not pin; a recorded consent skips the dialog", async () => {
+    const r = await make(false)
+    const done = r.c.command("model", "openrouter:m:free")
+    await r.dialog()
+    r.c.answerPermission("deny")
+    await done
+    expect(existsSync(r.consentPath)).toBe(false)
+    expect(r.notices().at(-1)).toContain("not pinned")
+    expect(r.c.agent!.session).toBe(r.c.agent!.local)
+    await r.c.exit()
+    const k = await make(true)
+    await k.c.command("model", "openrouter:m:free")
+    expect(k.store.getState().permission).toBeNull()
+    expect(k.notices().at(-1)).toContain("(pinned)")
+    await k.c.exit()
+  })
+
+  test("an unknown argument that looks like a key is not echoed", async () => {
+    const r = await make(true)
+    const key = "sk-or-v1-" + "f6".repeat(32)
+    await r.c.command("model", key)
+    expect(r.notices().at(-1)).toContain("<argument hidden>")
+    expect(r.notices().at(-1)).not.toContain(key)
+    await r.c.command("model", "nope:" + "a".repeat(80))
+    expect(r.notices().at(-1)).toContain("<argument hidden>")
+    await r.c.command("model", "nope:x")
+    expect(r.notices().at(-1)).toContain('"nope:x"')
+    await r.c.exit()
   })
 })

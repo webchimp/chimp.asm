@@ -1,5 +1,5 @@
 // Configuración de chimp: ~/.config/chimp/config.json (o $XDG_CONFIG_HOME/chimp/config.json).
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, statSync } from "node:fs"
+import { appendFileSync, chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { ConfigError } from "./config-error"
@@ -88,6 +88,26 @@ export function configPath(env: Record<string, string | undefined> = process.env
 export function dataDir(env: Record<string, string | undefined> = process.env): string {
   const base = xdgBase(env.XDG_DATA_HOME) ?? join(env.HOME ?? homedir(), ".local", "share")
   return join(base, "chimp")
+}
+
+/**
+ * Una línea al log de depuración (0600 también si el archivo ya existía). Al pasar de `cap` bytes el archivo pasa a
+ * `<path>.1` (se sobrescribe) y se empieza otro; así el log no se detiene para siempre.
+ */
+export function appendDebug(path: string, line: string, cap = 1 << 20): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+  try {
+    if (statSync(path).size > cap) renameSync(path, path + ".1")
+  } catch {
+    // sin archivo todavía
+  }
+  appendFileSync(path, `${line}\n`, { mode: 0o600 })
+  try {
+    chmodSync(path, 0o600)
+    chmodSync(path + ".1", 0o600)
+  } catch {
+    // sin rotación todavía
+  }
 }
 
 /** La carpeta de la caché de prefijo: $XDG_CACHE_HOME/chimp/prefix (solo si es absoluta) o ~/.cache/chimp/prefix. */

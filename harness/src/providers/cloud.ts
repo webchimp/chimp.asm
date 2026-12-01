@@ -264,6 +264,7 @@ export class CloudSession implements ProviderSession {
     const conv = { messages: [...this.messages, { role: "user" as const, content: SUMMARY_REQUEST }] }
     const got = await this.askFlattening({ conv, model: t.model, tools: [], maxTokens: AUX_MAX_TOKENS, think: false, class: "aux", system: this.o.system(t) }, t, false)
     if (got === null || got.finish === "interrupted") throw new Interrupted()
+    if (got.finish === "length") throw new Error("the summary was cut off by the output limit; the conversation was not compacted")
     const summary = got.msg.content.trim()
     if (!summary) throw new Error("the model returned an empty summary")
     const system = this.messages[0]!

@@ -37,12 +37,12 @@ import type { Catalog } from "../catalog/models-dev"
 import { findMemoryFiles, fitMemory, initPrompt, loadMemory, memoryBlock, memoryTokens, type MemoryFile } from "../memory"
 import type { Egress } from "../net/egress"
 import { PermissionPolicy, type PermissionAnswer } from "../permissions"
-import type { ConsentStore, PrivacyState } from "../privacy"
+import { PROVIDER_TERMS, type ConsentStore, type PrivacyState } from "../privacy"
 import { projectRoot } from "../project"
 import { CLOUD_OUTPUT_DEFAULT, CloudSession, type CloudTarget } from "../providers/cloud"
 import { parseModelRef, ProviderSet } from "../providers/registry"
 import { levelAllows } from "../providers/types"
-import type { Secrets } from "../secrets"
+import { redactSecrets, type Secrets } from "../secrets"
 import { newSessionId, titleOf, type SessionStore } from "../sessions"
 
 /** La fecha de HOY en el calendario local (AAAA-MM-DD), no la UTC: de noche en México ya sería "mañana". */
@@ -152,6 +152,8 @@ function writePersisted(path: string, s: PersistedState): void {
   renameSync(tmp, path)
 }
 
+/** Un argumento que parece una llave (patrones de redactSecrets) o es larguísimo no se repite en pantalla. */
+const looksSecret = (s: string) => s.length > 64 || redactSecrets(s, []).count > 0
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 /**
@@ -909,7 +911,7 @@ export class Controller implements AppActions {
     const ref = parseModelRef(arg)
     const p = ref && this.providers ? this.providers.get(ref.provider) : null
     if (!ref || !p) {
-      this.info(`Unknown or unavailable model "${arg}": the provider needs a key (chimp --set-key <provider>) and to be enabled. /model lists the configured providers.`, "warn")
+      this.info(`Unknown or unavailable model "${looksSecret(arg) ? "<argument hidden>" : arg}": the provider needs a key (chimp --set-key <provider>) and to be enabled. /model lists the configured providers.`, "warn")
       return
     }
     const level = this.level
@@ -922,6 +924,31 @@ export class Controller implements AppActions {
         "warn",
       )
       return
+    }
+    // consentimiento provisional (el diálogo de la Task 23 lo reemplaza): el diálogo de permisos, y se guarda
+    if (this.o.consent && this.o.consent.get(p.id) !== true) {
+      const terms = PROVIDER_TERMS[p.id]
+      const a = await this.ask(
+        {
+          id: `consent-${p.id}`,
+          tool: "consent",
+          icon: "?",
+          summary: `send this project's conversation and files to ${p.id}`,
+          preview: { kind: "path", path: `${p.id} · ${ref.model}` },
+          note: terms ? `${terms.line} ${terms.url}` : undefined,
+          rule: `consent:${p.id}`,
+        },
+        new AbortController().signal,
+      )
+      if (a !== "once" && a !== "session") {
+        this.info(`No consent given for ${p.id}: the model was not pinned.`, "warn")
+        return
+      }
+      this.o.consent.set(p.id, true)
+      if (this.busy || this.agent !== agent) {
+        this.info("/model needs the model to be idle (Esc interrupts it).", "warn")
+        return
+      }
     }
     const target: CloudTarget = { provider: p, model: ref.model }
     const names = this.tools.specs().map((s) => s.name)

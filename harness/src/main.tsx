@@ -10,7 +10,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { Controller, EXIT_SIGNALS, installProcessHandlers, readPersisted, readyTimeoutFor } from "./app/controller"
 import { Catalog, catalogCacheDir } from "./catalog/models-dev"
 import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, prefixLine, USAGE, type Check, type CliArgs } from "./cli"
-import { cacheDir, configPath, ConfigError, dataDir, loadConfig, saveConfigPatch, type ChimpConfig } from "./config"
+import { appendDebug, cacheDir, configPath, ConfigError, dataDir, loadConfig, saveConfigPatch, type ChimpConfig } from "./config"
 import { engineHasher, PrefixCache } from "./engine/prefix-cache"
 import { createEgress } from "./net/egress"
 import { ConsentStore, consentPath, PrivacyState, resolvePrivacy } from "./privacy"
@@ -196,10 +196,7 @@ async function main() {
   // log de depuración (errores de los proveedores, ya redactados): <dataDir>/debug.log, 0600, hasta 1 MiB
   const debugLog = (line: string) => {
     try {
-      const f = join(dataDir(), "debug.log")
-      mkdirSync(dataDir(), { recursive: true, mode: 0o700 })
-      if (existsSync(f) && statSync(f).size > 1 << 20) return
-      appendFileSync(f, `${new Date().toISOString()} ${line}\n`, { mode: 0o600 })
+      appendDebug(join(dataDir(), "debug.log"), `${new Date().toISOString()} ${line}`)
     } catch {
       // sin registro
     }
