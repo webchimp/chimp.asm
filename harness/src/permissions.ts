@@ -34,15 +34,20 @@
 // variable del proceso va en Decision.env como `undefined` (la herramienta bash la quita): LD_*, BASH_ENV,
 // BASH_FUNC_*, RIPGREP_CONFIG_PATH, GIT_*, XDG_*, TZ, MAGIC… Además, un tope de tiempo corto (timeoutMs).
 // Los comandos permitidos por una regla o aprobados por el usuario conservan su entorno completo (a propósito).
+//
+// Modos de permiso (control/permission-modes.ts): sobre la decisión de arriba, edits y auto convierten algunas preguntas en
+// "allow" (motivo MODE_ALLOW_REASON, sin `env`: el mismo entorno que un comando aprobado por el usuario, sin llaves). Las
+// reglas deny y las preguntas `sticky` van antes y no se aflojan; lo que el modo no cubre pregunta con una nota.
 import { accessSync, constants, lstatSync, realpathSync, statSync, type Dirent, type Stats } from "node:fs"
 import { readdir } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { configPath } from "./config"
 import type { Args, Tool } from "./tools/types"
-import { isInside, resolvePath, targetIdentity } from "./tools/util"
+import { displayPath, isInside, resolvePath, targetIdentity } from "./tools/util"
 import { childScrubNames, inheritEnv } from "./secrets"
 import { isProcPath, rgIgnoreFilesRegular, rgIgnoreProblem } from "./tools/fsguard"
 import { isLoopbackHost } from "./net/url-safety"
+import { bashRail, inTmp, insideRoots, isPermissionMode, MODE_ALLOW_REASON, stillAsksNote, type PermissionMode } from "./control/permission-modes"
 export { isProcPath, rgIgnoreFilesRegular, rgIgnoreProblem }
 
 export type GitEnv = Record<string, string | undefined>
@@ -56,7 +61,9 @@ export type AllowDecision = { kind: "allow"; reason: string; env?: GitEnv; timeo
 /** Git de solo lectura auto-permitido: SIEMPRE trae el entorno de lista blanca con el endurecimiento (gitHardeningEnv()). */
 export type GitAllowDecision = { kind: "allow"; reason: "read-only git command"; env: GitEnv; timeoutMs: number; hardenedGit: true }
 
-export type Decision = AllowDecision | GitAllowDecision | { kind: "deny"; reason: string } | { kind: "ask"; rule: string }
+/** `note`: por qué pregunta aunque el modo de permiso permitiría (una línea para el diálogo; ver control/permission-modes.ts). */
+export type AskDecision = { kind: "ask"; rule: string; note?: string }
+export type Decision = AllowDecision | GitAllowDecision | { kind: "deny"; reason: string } | AskDecision
 
 export type PermissionAnswer = "once" | "session" | "deny"
 
@@ -1478,10 +1485,17 @@ export interface PolicyOptions {
    * cuenta como dentro. La guarda de archivos sensibles (control/sensitive.ts) sigue aplicando encima.
    */
   readRoots?: () => string[]
+  /**
+   * La raíz del proyecto (realpath; null mientras no se conoce): con la carpeta de trabajo, lo que los modos edits y auto
+   * cuentan como "dentro del proyecto".
+   */
+  projectRoot?: () => string | null
 }
 
 /** Resultado intermedio: un git de solo lectura que falta verificar (gitRepoTrusted). */
 type Pending = { kind: "git"; dir: string; rule: string; env: GitEnv }
+/** Una pregunta que ningún modo de permiso afloja (`sticky`: el porqué, para la nota del diálogo). */
+type Sticky = { kind: "ask"; rule: string; sticky: string }
 
 /** Herramientas que una regla de skill puede nombrar sola (allowed-tools traducidas o skills.allow). */
 const SKILL_TOOL_RULES = new Set(["read_file", "write_file", "edit_file", "glob", "grep", "list_dir"])
@@ -1505,13 +1519,81 @@ export class PermissionPolicy {
   private skillRules = new Map<string, string[]>()
   private protectedDirs: string[]
   private readRoots: () => string[]
+  private projectRoot: () => string | null
+  /**
+   * El modo de permiso de esta sesión (control/permission-modes.ts): empieza en `permissions.mode` de la configuración del
+   * usuario ("ask" si falta o no es válido) y lo cambian Shift+Tab y /permissions. Nunca se guarda en la sesión.
+   */
+  mode: PermissionMode
   constructor(
-    private cfg: { allow: string[]; deny: string[] },
+    private cfg: { allow: string[]; deny: string[]; mode?: PermissionMode },
     private cwd: string,
     opts: PolicyOptions = {},
   ) {
     this.protectedDirs = opts.protectedDirs ?? [dirname(configPath())]
     this.readRoots = opts.readRoots ?? (() => [])
+    this.projectRoot = opts.projectRoot ?? (() => null)
+    this.mode = isPermissionMode(cfg.mode) ? cfg.mode : "ask"
+  }
+
+  /** Lo que los modos edits y auto cuentan como el proyecto: la carpeta de trabajo y la raíz del proyecto. */
+  private projectRoots(): string[] {
+    const root = this.projectRoot()
+    return root && root !== this.cwd ? [this.cwd, root] : [this.cwd]
+  }
+
+  /**
+   * ¿Escribir en `p` deja el archivo dentro del proyecto (o, con `tmp`, de /tmp)? Por la ruta y por el destino real de la
+   * escritura (targetIdentity: sigue un enlace final; uno colgante cuenta como fuera).
+   */
+  private writeInside(p: string, roots: string[], tmp: boolean): boolean {
+    const target = targetIdentity(p)
+    if (!target.startsWith("/")) return false
+    if (roots.some((r) => isInside(p, r) && isInside(target, r))) return true
+    return tmp && inTmp(p) && inTmp(target)
+  }
+
+  /**
+   * Aplica el modo de permiso a una pregunta de la política. edits: write_file / edit_file dentro del proyecto. auto: además
+   * escrituras en /tmp, lecturas dentro del proyecto o de /tmp, todo bash salvo lo que bashRail detiene y las demás
+   * herramientas (web_fetch, web_search, screenshot…). Lo que el modo no cubre sigue preguntando, con una nota que dice
+   * por qué. Las preguntas `sticky` (escrituras protegidas, un comando que podría esquivar una regla deny) nunca se aflojan.
+   */
+  private applyMode(tool: Tool, args: Args, r: AskDecision | Sticky): Decision {
+    const m = this.mode
+    const covers = m === "auto" || (m === "edits" && tool.kind === "write")
+    if ("sticky" in r) return covers ? { kind: "ask", rule: r.rule, note: stillAsksNote(m, r.sticky) } : { kind: "ask", rule: r.rule }
+    if (!covers) return r
+    const roots = this.projectRoots()
+    const allow: Decision = { kind: "allow", reason: MODE_ALLOW_REASON[m as "edits" | "auto"] }
+    const outside = (p: string) => stillAsksNote(m, `${displayPath(p, this.cwd)} is outside the project${m === "edits" ? "" : " and /tmp"}`)
+    let paths: string[]
+    try {
+      paths = tool.paths(args, this.cwd)
+    } catch {
+      return r
+    }
+    if (tool.kind === "write") {
+      if (paths.length === 0) return r
+      const out = paths.find((p) => !this.writeInside(p, roots, m === "auto"))
+      return out === undefined ? allow : { ...r, note: outside(out) }
+    }
+    if (tool.spec.name === "bash") {
+      const cmd = String(args.command ?? "")
+      const why = bashRail(cmd, paths[0] ?? this.cwd, roots)
+      // la regla exacta: "esta sesión" en este diálogo no debe permitir otros comandos con el mismo prefijo
+      return why === null ? allow : { kind: "ask", rule: "bash=" + cmd.trim(), note: stillAsksNote(m, why) }
+    }
+    if (tool.kind === "read") {
+      const out = paths.find((p) => !insideRoots(p, roots) && !inTmp(p))
+      return out === undefined ? allow : { ...r, note: outside(out) }
+    }
+    return allow
+  }
+
+  /** Una decisión de la política con el modo de permiso aplicado. */
+  private withMode(tool: Tool, args: Args, r: Decision | Sticky): Decision {
+    return r.kind === "ask" ? this.applyMode(tool, args, r) : r
   }
 
   /** Motivo por el que una escritura siempre pregunta (.git, configuración de chimp, enlace duro), o null. */
@@ -1535,7 +1617,7 @@ export class PermissionPolicy {
   }
 
   /** Toda la política salvo la verificación de repositorio de git, que es asíncrona. */
-  private evaluate(tool: Tool, args: Args): Decision | Pending {
+  private evaluate(tool: Tool, args: Args): Decision | Pending | Sticky {
     const name = tool.spec.name
     for (const r of this.cfg.deny) if (r === name) return { kind: "deny", reason: `denied by rule "${r}" in config.json` }
     const paths = tool.paths(args, this.cwd)
@@ -1551,7 +1633,7 @@ export class PermissionPolicy {
       if (d.kind === "uncertain") {
         // Solo una regla exacta aprobada por el usuario permite un comando que podría esquivar una regla deny.
         if (inCwd) for (const [r, src] of rules) if (r.startsWith("bash=") && matchesBashRule(r, args)) return { kind: "allow", reason: `rule "${r}" (${src})` }
-        return { kind: "ask", rule: "bash=" + cmd.trim() }
+        return { kind: "ask", rule: "bash=" + cmd.trim(), sticky: "the command may run something a deny rule in your config blocks" }
       }
       for (const [r, src] of rules) if (r === "bash") return { kind: "allow", reason: `rule "${r}" (${src})` }
       // Las reglas de prefijo o exactas valen solo si la llamada corre dentro del directorio de trabajo.
@@ -1580,7 +1662,8 @@ export class PermissionPolicy {
     }
     const rawPath = String(args.path ?? "")
     if (tool.kind === "write") {
-      if (this.protectedWrite(paths)) return { kind: "ask", rule: name }
+      const prot = this.protectedWrite(paths)
+      if (prot) return { kind: "ask", rule: name, sticky: prot }
       for (const r of this.cfg.allow) if (r === name) return { kind: "allow", reason: `rule "${r}" (config)` }
       // "siempre en esta sesión" para escribir solo vale dentro del directorio de trabajo y sin "..".
       if (inCwd && !hasDotDot(rawPath)) {
@@ -1594,7 +1677,7 @@ export class PermissionPolicy {
       if (name === "glob") {
         // La herramienta ya rechaza estos patrones; aquí, por si acaso, se pregunta.
         const pattern = String(args.pattern ?? "")
-        if (isAbsolute(pattern) || /^[A-Za-z]:/.test(pattern) || /^[\\/~]/.test(pattern) || pattern.includes("..")) return { kind: "ask", rule: name }
+        if (isAbsolute(pattern) || /^[A-Za-z]:/.test(pattern) || /^[\\/~]/.test(pattern) || pattern.includes("..")) return { kind: "ask", rule: name, sticky: "the glob pattern leaves the working directory" }
       }
       // "enlace/.." se resuelve léxicamente aquí, pero físicamente si la ruta llega cruda a otro programa (rg).
       if (hasDotDot(rawPath)) return { kind: "ask", rule: name }
@@ -1617,18 +1700,18 @@ export class PermissionPolicy {
    */
   async decide(tool: Tool, args: Args): Promise<Decision> {
     const r = this.evaluate(tool, args)
-    if (r.kind !== "git") return r
+    if (r.kind !== "git") return this.withMode(tool, args, r)
     if (await gitRepoTrusted(r.dir, this.cwd)) return { kind: "allow", reason: "read-only git command", env: r.env, timeoutMs: AUTO_ALLOW_TIMEOUT_MS, hardenedGit: true }
-    return { kind: "ask", rule: r.rule }
+    return this.withMode(tool, args, { kind: "ask", rule: r.rule })
   }
 
   /**
    * Versión síncrona y más estricta de decide(): igual en todo, salvo que un git de solo lectura nunca se
-   * auto-permite (pregunta), porque verificar el repositorio requiere correr git.
+   * auto-permite (pregunta), porque verificar el repositorio requiere correr git. El modo de permiso se aplica igual.
    */
   check(tool: Tool, args: Args): Decision {
     const r = this.evaluate(tool, args)
-    return r.kind === "git" ? { kind: "ask", rule: r.rule } : r
+    return this.withMode(tool, args, r.kind === "git" ? { kind: "ask", rule: r.rule } : r)
   }
 
   remember(rule: string): void {

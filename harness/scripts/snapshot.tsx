@@ -465,4 +465,37 @@ for (const theme of ["tokyo-night", "gruvbox-dark"] as const) {
   await save(`18-tool-images-${theme}`, r.t)
   await r.close()
 }
+
+// 14. Modos de permiso (Shift+Tab): [edits] en el acento y [auto] en rojo junto a las otras insignias, el borde de la entrada
+// del mismo color, el aviso de una línea y el pie con "shift+tab permissions"; en 120, 80 y 60 columnas, con y sin plan
+for (const [width, height, theme, presses, plan] of [
+  [120, 40, "tokyo-night", 1, false],
+  [120, 40, "tokyo-night", 2, false],
+  [120, 40, "dracula", 2, false],
+  [120, 40, "gruvbox-dark", 2, true],
+  [80, 24, "tokyo-night", 2, true],
+  [60, 20, "catppuccin-mocha", 2, true],
+] as const) {
+  const r = await startUi({ responses: [], width, height, config: { theme } })
+  await r.ready()
+  if (plan) await r.key((m) => m.pressTab())
+  for (let i = 0; i < presses; i++) await r.key((m) => m.pressTab({ shift: true }))
+  const badge = presses === 1 ? "[edits]" : "[auto]"
+  await r.until((f) => f.split("\n")[0]!.includes(badge), "permission badge")
+  await save(`19-permissions-${badge.slice(1, -1)}${plan ? "-plan" : ""}-${width}x${height}-${theme}`, r.t)
+  await r.close()
+}
+
+// 14b. Lo que sigue preguntando en auto: el diálogo con la nota de una línea que dice por qué
+{
+  const r = await startUi({ responses: [reply({ think: "Install it.", calls: [{ name: "bash", arguments: { command: "sudo apt install ripgrep" } }] }), "Ok."], tokDelayMs: 8, ...SIZE })
+  await r.ready()
+  await r.key((m) => m.pressTab({ shift: true }))
+  await r.key((m) => m.pressTab({ shift: true }))
+  await r.type("install ripgrep")
+  await r.key("return")
+  await r.until((f) => f.includes("Still asks in auto mode"), "rail dialog")
+  await save("19-permissions-auto-still-asks", r.t)
+  await r.close()
+}
 process.exit(0)

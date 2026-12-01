@@ -4,6 +4,7 @@ import { homedir } from "node:os"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { ConfigError } from "./config-error"
 import { applySection, defaultSections, looksLikeSecretKey, SECTION_NAMES, secretKeyError, type Sections } from "./config-sections"
+import { isPermissionMode, PERMISSION_MODES, type PermissionMode } from "./control/permission-modes"
 import { ALL_TOOLS } from "./tools/registry"
 import { writeAtomic } from "./tools/util"
 import { chimpConfigDir, xdgBase } from "./xdg"
@@ -41,7 +42,11 @@ export interface ChimpConfig extends Sections {
   /** Guardar lo que se escribe en la entrada (↑/↓ entre sesiones) en ~/.local/share/chimp/history. false: el
    * historial queda solo en memoria durante la sesión (el archivo no se lee ni se escribe). */
   history: boolean
-  permissions: { allow: string[]; deny: string[] }
+  /**
+   * `mode` (control/permission-modes.ts): el modo de permiso con el que empieza cada sesión ("ask" si falta). Solo se lee
+   * de este archivo (la configuración del usuario): <proyecto>/.chimp/config.json nunca lo fija ni lo afloja.
+   */
+  permissions: { allow: string[]; deny: string[]; mode?: PermissionMode }
 }
 
 export const REPO_ROOT = resolve(import.meta.dir, "..", "..")
@@ -280,13 +285,16 @@ function applyConfig(cfg: ChimpConfig, o: Record<string, unknown>, path: string)
     const v = o[k]
     if (k === "permissions") {
       if (typeof v !== "object" || v === null || Array.isArray(v))
-        throw new ConfigError(`${path}: "permissions" must be {"allow": [...], "deny": [...]}`)
+        throw new ConfigError(`${path}: "permissions" must be {"allow": [...], "deny": [...], "mode": "ask"}`)
       const p = v as Record<string, unknown>
       for (const pk of Object.keys(p))
-        if (pk !== "allow" && pk !== "deny") throw new ConfigError(`${path}: unknown key "permissions.${pk}" (expected "allow" and "deny")`)
+        if (pk !== "allow" && pk !== "deny" && pk !== "mode") throw new ConfigError(`${path}: unknown key "permissions.${pk}" (expected "allow", "deny" and "mode")`)
+      if (Object.hasOwn(p, "mode") && !isPermissionMode(p.mode))
+        throw new ConfigError(`${path}: "permissions.mode" must be ${PERMISSION_MODES.map((m) => `"${m}"`).join(", ")}`)
       cfg.permissions = {
         allow: ruleList(Object.hasOwn(p, "allow") ? p.allow : undefined, path, "allow"),
         deny: ruleList(Object.hasOwn(p, "deny") ? p.deny : undefined, path, "deny"),
+        ...(Object.hasOwn(p, "mode") ? { mode: p.mode as PermissionMode } : {}),
       }
       continue
     }

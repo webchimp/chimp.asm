@@ -29,6 +29,7 @@ import type { Decision } from "../permissions"
 import type { GuardBefore, GuardCall, GuardCheck, ToolGuard } from "../core/tool-runner"
 import type { ToolOutput } from "../tools/types"
 import { isInside, targetIdentity } from "../tools/util"
+import { isModeAllow } from "./permission-modes"
 import type { BlobRead, TreeSnapshot, TreeSnapshotter } from "./snapshot-git"
 import {
   BackupFailed,
@@ -338,7 +339,8 @@ export class SnapshotGuard implements ToolGuard {
 
   async check(c: GuardCall, d: Decision): Promise<GuardCheck | void> {
     if (c.name === "write_file" || c.name === "edit_file") {
-      if (d.kind === "ask") this.asked.add(c.id)
+      // aprobada en el diálogo, o por el modo de permiso (auto permite /tmp, fuera del proyecto: se anota sin otro diálogo)
+      if (d.kind === "ask" || isModeAllow(d)) this.asked.add(c.id)
       const outside = this.outsidePaths(c)
       if (outside.length > 0) return { kind: "note", note: `/undo will not cover ${outside.join(", ")}: it is outside the project, so it is not backed up.` }
       return

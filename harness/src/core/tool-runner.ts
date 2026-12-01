@@ -240,6 +240,7 @@ export class ToolRunner {
     }
     if (d.kind === "deny") return { kind: "denied", reason: d.reason }
     if (d.kind === "ask") {
+      if (d.note) note = `${note}\n${d.note}`
       this.status("asking")
       let a: PermissionReply | null
       try {
@@ -497,7 +498,8 @@ export class ToolRunner {
         finish(false, `Error: ${preview.message}`)
         return
       }
-      const note = [preview.kind === "diff" ? preview.note : undefined, guardNote].filter(Boolean).join("\n") || undefined
+      // la nota del modo de permiso (por qué pregunta aunque el modo permitiría), antes de las de las guardias
+      const note = [preview.kind === "diff" ? preview.note : undefined, d.note, guardNote].filter(Boolean).join("\n") || undefined
       const t0 = performance.now()
       let ans: PermissionReply | null
       try {

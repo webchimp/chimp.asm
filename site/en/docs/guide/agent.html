@@ -189,7 +189,7 @@
         <figcaption>A captured frame of <code>chimp --fake</code> at 96 columns: the turn is scripted, but the tools ran for real. The fake engine counts one token per byte, so its context meter reads higher than with the model.</figcaption>
       </figure>
       <ul>
-        <li><strong>Header:</strong> folder, the privacy level as a badge (<code>local</code> green, <code>no-train</code> blue, <code>any</code> amber) with the provider and model that see the data right now, the <code>plan</code> mode when it is on, a context meter (amber from 60&nbsp;%, red from 85&nbsp;%, with a <code>/compact</code> hint), live tok/s and the thinking mode.</li>
+        <li><strong>Header:</strong> folder, the privacy level as a badge (<code>local</code> green, <code>no-train</code> blue, <code>any</code> amber) with the provider and model that see the data right now, the <code>plan</code> mode when it is on, the permission mode (<code>[edits]</code> or <code>[auto]</code>), a context meter (amber from 60&nbsp;%, red from 85&nbsp;%, with a <code>/compact</code> hint), live tok/s and the thinking mode.</li>
         <li><strong>Transcript:</strong> Markdown with highlighted code, the model's thinking folded into one line, and a card for every tool call with its arguments, status, duration and result. Edits show as colored diffs. Ctrl+O expands the thinking and the full tool output.</li>
         <li><strong>Input:</strong> several lines, history with ↑ and ↓ (kept between sessions), a <code>/</code> palette of commands and <code>@path</code> completion; a mentioned file is attached to the message.</li>
         <li><strong>Footer:</strong> the keys and what the agent is doing (reading, generating, running a tool, waiting for you). During a long read, such as a big tool result, a rebuild of the cache or a compaction, it shows the progress: “reading · 3,200 / 8,000 tokens”. With the cloud it also shows the countdown of a quota wait, the lazy load of the engine and the quota left for each provider (“quota left …”).</li>
@@ -256,6 +256,10 @@
       <p>“Always this session” remembers the tool (<code>edit_file</code>) or, for <code>bash</code>, the start of the command: one word (<code>bash:pytest</code>), two for tools with subcommands (<code>bash:git commit</code>, <code>bash:npm test</code>, <code>bash:make test</code>) or the exact command for interpreters and copy tools (<code>bash=python3 -m unittest -v</code>). A write remembered that way only applies inside the working folder.</p>
       <p>A short list of read-only commands runs without asking: <code>ls</code>, <code>cat</code>, <code>head</code>, <code>tail</code>, <code>wc</code>, <code>grep</code>, <code>rg</code>, <code>find</code>, <code>diff</code>, <code>stat</code>, <code>file</code>, <code>sort</code>, <code>uniq</code>, <code>pwd</code>, <code>echo</code>, <code>which</code>, <code>date</code> and <code>git status</code>, <code>diff</code>, <code>log</code>, <code>show</code>, <code>branch</code>, <code>blame</code>, <code>ls-files</code>, <code>rev-parse</code>. Only with the options the agent knows, without pipes, redirections or substitutions and with every path inside the folder; read-only <code>git</code> also needs the repository to start at the working folder, with a plain <code>.git</code> and a trusted local configuration. These commands run with a sanitized environment (a <code>PATH</code> without folders of the project, <code>HOME</code>, <code>USER</code> and the locale; no <code>LD_*</code>, <code>BASH_ENV</code>, <code>GIT_*</code> or <code>XDG_*</code>) and stop after 30&nbsp;s. Commands that you approve or that a rule allows keep your full environment.</p>
       <p>Writes inside a <code>.git</code> folder, to hard-linked files and to the configuration of <code>chimp</code> always ask, even with a rule that allows the tool. Permanent rules go in <code>permissions</code> in <code>config.json</code>: a tool (<code>edit_file</code>), <code>bash:&lt;prefix&gt;</code> (whole words, no wildcards) or <code>bash=&lt;exact command&gt;</code>, as in <code>"allow": ["bash:make test"]</code> and <code>"deny": ["bash:git push"]</code>. Deny always wins. <code>/permissions</code> shows all of it.</p>
+
+      <h2 id="permission-modes">Permission modes<a class="anchor" href="#permission-modes" aria-label="Link to this section">#</a></h2>
+      <p>Shift+Tab (with no list open) cycles <code>ask</code> → <code>edits</code> → <code>auto</code>, and <code>/permissions ask|edits|auto</code> sets one. <code>ask</code> is everything above. <code>edits</code> (badge <code>[edits]</code>) does not ask for <code>write_file</code> or <code>edit_file</code> inside the project (the working folder or the repository root). <code>auto</code> (red <code>[auto]</code> badge, and an input border of the same color) does not ask for normal work: writes inside the project or <code>/tmp</code>, any <code>bash</code> (with the environment of an approved command, no keys), <code>web_fetch</code>, <code>web_search</code>, <code>screenshot</code>, skills and the <code>!</code> lines of skills and commands.</p>
+      <p>In <code>auto</code> these still ask, with one line that says why: paths outside the project and <code>/tmp</code> (written, read or in a command), <code>sudo</code>, <code>su</code> and <code>doas</code>, <code>rm -r</code> outside the project, on the whole project or on a path with <code>$VAR</code>, <code>mkfs</code> and <code>fdisk</code>, <code>dd</code> to a device, <code>chmod -R /</code>, <code>git push --force</code> or <code>--delete</code>, <code>git reset --hard</code>, <code>git clean</code>, <code>shutdown</code> and <code>reboot</code>, <code>crontab -r</code>, <code>curl … | sh</code>, the usual protected writes and a command that may dodge a <code>deny</code> rule. Reading the command is best effort: it does not look inside <code>python -c</code> or a script. <code>deny</code> rules, <code>plan</code> mode, sensitive files with the cloud, consent and <code>/undo</code> do not change. The mode is not saved with the session: each launch starts at <code>permissions.mode</code> (<code>"ask"</code> by default) in your <code>config.json</code>; a project's <code>.chimp/config.json</code> cannot set it.</p>
 
       <h2 id="providers">Providers and keys<a class="anchor" href="#providers" aria-label="Link to this section">#</a></h2>
       <p>Five providers with a free tier are built in: <code>openrouter</code>, <code>nvidia</code>, <code>gemini</code> and <code>groq</code> (on by default: <code>providers.&lt;p&gt;.enabled</code> is <code>true</code>) and <code>cloudflare</code> (off by default; it needs <code>providers.cloudflare.accountId</code>). A provider of your own that is OpenAI-compatible is declared with <code>kind: "openai-compatible"</code>, <code>baseUrl</code> (https; http only to 127.0.0.1, ::1 or localhost), <code>keyEnv</code> (the name of the variable, never the key), <code>dataPolicy</code> (<code>"no-train"</code> or <code>"trains"</code>) and <code>models</code>.</p>
@@ -343,7 +347,7 @@
             <tr><td><code>/compact</code></td><td>Summarize the conversation to free context</td></tr>
             <tr><td><code>/think</code>, <code>/no_think</code></td><td>Thinking on or off</td></tr>
             <tr><td><code>/theme [name]</code></td><td>Next theme, or the named one</td></tr>
-            <tr><td><code>/permissions</code></td><td>Rules in force</td></tr>
+            <tr><td><code>/permissions [ask|edits|auto]</code></td><td>The permission mode and the rules in force, or set the mode</td></tr>
             <tr><td><code>/sessions</code>, <code>/resume [id]</code></td><td>List and resume sessions of this folder</td></tr>
             <tr><td><code>/undo [list]</code>, <code>/redo</code></td><td>Undo the last turn (or list the saved points) and redo it</td></tr>
             <tr><td><code>/memory</code>, <code>/init</code></td><td>Show the project memory and who gets it; ask for an <code>AGENTS.md</code></td></tr>
@@ -366,6 +370,7 @@
             <tr><td>Shift+Enter, Ctrl+J</td><td>New line</td></tr>
             <tr><td>Esc</td><td>Interrupt the model or a running command; a question the model had not started on goes back to the input</td></tr>
             <tr><td>Tab</td><td>Switch the <code>build</code> and <code>plan</code> modes (with no list open)</td></tr>
+            <tr><td>Shift+Tab</td><td>Permission mode: <code>ask</code> → <code>edits</code> → <code>auto</code> (with no list open)</td></tr>
             <tr><td>Ctrl+O</td><td>Expand thinking and tool output</td></tr>
             <tr><td>PgUp, PgDn</td><td>Scroll the conversation</td></tr>
             <tr><td>↑, ↓</td><td>Input history</td></tr>
@@ -401,7 +406,7 @@
             <tr><td><code>stripThinkingMaxRefeed</code></td><td><code>256</code></td><td>Most tokens re-read to remove old reasoning</td></tr>
             <tr><td><code>maxRefeedTokens</code></td><td><code>8192</code></td><td>Longest conversation re-read on resume; longer ones are summarized</td></tr>
             <tr><td><code>readyTimeoutMs</code></td><td><code>120000</code></td><td>Minimum wait for <code>READY</code>; 0 waits forever</td></tr>
-            <tr><td><code>permissions</code></td><td>empty</td><td><code>allow</code> and <code>deny</code> rules</td></tr>
+            <tr><td><code>permissions</code></td><td>empty</td><td><code>allow</code> and <code>deny</code> rules, and <code>mode</code> (<code>"ask"</code>): the permission mode at launch</td></tr>
           </tbody>
         </table>
       </div>
@@ -433,6 +438,7 @@
       <li><a href="#interface">The interface</a></li>
       <li><a href="#tools">Tools</a></li>
       <li><a href="#permissions">Permissions</a></li>
+      <li><a href="#permission-modes">Permission modes</a></li>
       <li><a href="#providers">Providers and keys</a></li>
       <li><a href="#privacy">Privacy</a></li>
       <li><a href="#models">Models and routing</a></li>

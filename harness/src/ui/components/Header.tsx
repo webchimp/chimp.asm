@@ -1,12 +1,14 @@
-// Encabezado: directorio, insignia del nivel de privacidad (y la del modo plan, "[plan]", cuando aplica), modelo (o
-// "proveedor · modelo" de la nube: quién ve los datos), medidor de contexto (color según ocupación), tok/s en vivo y
-// razonamiento.
+// Encabezado: directorio, insignia del nivel de privacidad (y la del modo plan, "[plan]", y la del modo de permiso,
+// "[edits]" o "[auto]", cuando aplican), modelo (o "proveedor · modelo" de la nube: quién ve los datos), medidor de
+// contexto (color según ocupación), tok/s en vivo y razonamiento.
 // Tres anchos: ≥ 100 columnas todo; 61–99 sin "ctx" ni cifras; ≤ 60 sin modelo local ni tok/s (las insignias, el modelo
-// corto de la nube y "● think" siempre).
+// corto de la nube y "● think" siempre). Con la insignia del modo plan o la del modo de permiso, el diseño angosto empieza
+// antes si el de en medio no cabe.
 // Sin el motor local cargado (motor perezoso, spec §8.8) el medidor dice "○ local engine: not loaded" (o "◌ … loading")
 // hasta que el modelo de la nube activo reporta su contexto.
 import { homedir } from "node:os"
 import { basename } from "node:path"
+import type { PermissionMode } from "../../control/permission-modes"
 import { fmtK, useUi } from "../context"
 import type { UiState } from "../state"
 import { cellWidth } from "../text"
@@ -92,6 +94,11 @@ export function fitPath(p: string, w: number): string {
   return midCut(last, w)
 }
 
+/** La insignia del modo de permiso: "[edits]", "[auto]" o nada (ask). */
+export function permissionBadge(m: PermissionMode): string {
+  return m === "ask" ? "" : `[${m}]`
+}
+
 /** Lo mínimo que se le deja al nombre de la carpeta frente al modelo de la nube. */
 const DIR_KEEP = 24
 /** Lo mínimo del modelo para mostrarlo junto al proveedor (con menos, solo el proveedor). */
@@ -121,9 +128,6 @@ const labelWidth = (l: { provider?: string; model?: string }) =>
 export function Header({ s }: { s: UiState }) {
   const { theme: t, width } = useUi()
   const wide = width >= WIDE
-  const narrow = width <= NARROW
-  const cb = contextBar(s.pos, s.ctx, narrow ? 5 : 10)
-  const color = cb.level === "err" ? t.err : cb.level === "warn" ? t.warn : t.ok
   const busy = s.status === "generating"
   const dir = wide ? shortPath(s.cwd) : basename(s.cwd) || s.cwd
   const level = s.privacy?.level
@@ -135,24 +139,48 @@ export function Header({ s }: { s: UiState }) {
   // del modelo de la nube activo (evento context de su sesión)
   const noLocal = !s.engine.loaded
   const meter = !noLocal || (cloud !== null && s.ctx > 0)
-  const engineText = s.engine.loading ? (narrow ? "◌ local: loading" : "◌ local engine: loading") : narrow ? "○ local: off" : "○ local engine: not loaded"
-  // la parte derecha (contexto, tok/s, modo): se mide para saber cuánto queda para el modelo de la nube
-  const ctxParts = [
-    meter && wide ? `${fmtK(s.pos)}/${fmtK(s.ctx)} ` : "",
-    meter ? cb.bar : engineText,
-    meter ? ` ${Math.round(cb.pct * 100)}%` : "",
-    meter && cb.level !== "ok" ? " /compact" : "",
-    " · ",
-    narrow ? "" : `${s.tokPerSec > 0 ? s.tokPerSec.toFixed(1) : "–"} tok/s · `,
-    s.think ? "● think" : "○ no_think",
-  ]
-  const dirMin = Math.min(cellWidth(dir), cloud ? 6 : 12)
   // el modo plan (spec §14.2): una insignia como la del nivel, en el ámbar del borde de la entrada; build no lleva nada
   const modeBadge = s.mode === "plan" ? "[plan]" : ""
-  const children = 4 + (level ? 1 : 0) + (modeBadge ? 1 : 0)
+  // el modo de permiso: "[edits]" en el acento y "[auto]" en rojo; "ask" (lo de siempre) no lleva nada
+  const perm = permissionBadge(s.permissionMode)
+  // auto: el rojo del borde de fondo y el rojo legible (errText) en el texto
+  const permTint = s.permissionMode === "auto" ? t.err : t.accent
+  const permFg = s.permissionMode === "auto" ? t.errText : t.accent
+  const badgesW = cellWidth(badge) + cellWidth(modeBadge) + cellWidth(perm)
+  /** La parte derecha (contexto, tok/s, modo) en el diseño angosto (`n`) o el de siempre; se mide para el modelo de la nube. */
+  const right = (n: boolean) => {
+    const cb = contextBar(s.pos, s.ctx, n ? 5 : 10)
+    const engineText = s.engine.loading ? (n ? "◌ local: loading" : "◌ local engine: loading") : n ? "○ local: off" : "○ local engine: not loaded"
+    const parts = [
+      meter && wide ? `${fmtK(s.pos)}/${fmtK(s.ctx)} ` : "",
+      meter ? cb.bar : engineText,
+      meter ? ` ${Math.round(cb.pct * 100)}%` : "",
+      meter && cb.level !== "ok" ? " /compact" : "",
+      " · ",
+      n ? "" : `${s.tokPerSec > 0 ? s.tokPerSec.toFixed(1) : "–"} tok/s · `,
+      s.think ? "● think" : "○ no_think",
+    ]
+    return { cb, engineText, parts }
+  }
+  /** Lo mínimo que ocupa la fila sin la nube: carpeta (12), insignias, modelo local (8, no en angosto) y la derecha. */
+  const need = (n: boolean, gap: number) => {
+    const pieces = 3 + (level ? 1 : 0) + (modeBadge ? 1 : 0) + (perm ? 1 : 0) + (n ? 0 : 1)
+    return 2 + cellWidth("◆ chimp") + Math.min(cellWidth(dir), 12) + badgesW + (n ? 0 : Math.min(cellWidth(s.model), 8)) + cellWidth(right(n).parts.join("")) + gap * (pieces - 1)
+  }
+  // con la insignia del modo plan o la del modo de permiso (sin la nube, que reparte su propio lugar) el diseño de siempre
+  // puede no caber: se usa el angosto (sin el modelo local ni tok/s, medidor corto) y, si ni así cabe, las piezas van a un
+  // espacio y la carpeta cede hasta 6 celdas, antes que cortar el medidor o "think". Sin esas insignias, nada cambia.
+  const squeeze = (perm !== "" || modeBadge !== "") && !cloud
+  const narrow = width <= NARROW || (squeeze && need(false, 2) > width)
+  const tight = squeeze && need(narrow, 2) > width
+  const gap = tight ? 1 : 2
+  const { cb, engineText, parts: ctxParts } = right(narrow)
+  const color = cb.level === "err" ? t.err : cb.level === "warn" ? t.warn : t.ok
+  const children = 4 + (level ? 1 : 0) + (modeBadge ? 1 : 0) + (perm ? 1 : 0)
+  const dirMin = Math.min(cellWidth(dir), cloud || tight ? 6 : 12)
   // con la nube, el lugar de la carpeta y del modelo se reparte aquí: primero se cortan modelo y proveedor, y la carpeta
   // conserva al menos su último segmento (hasta DIR_KEEP celdas; en angosto, lo que deje el modelo corto)
-  const room = width - 2 - cellWidth("◆ chimp") - cellWidth(badge) - cellWidth(modeBadge) - cellWidth(ctxParts.join("")) - 2 * (children - 1)
+  const room = width - 2 - cellWidth("◆ chimp") - cellWidth(badge) - cellWidth(modeBadge) - cellWidth(perm) - cellWidth(ctxParts.join("")) - gap * (children - 1)
   const lastSeg = basename(s.cwd) || s.cwd
   const dirKeep = narrow
     ? Math.min(cellWidth(lastSeg), Math.max(6, room - Math.min(cellWidth(shortModel(cloud?.model ?? "")), MODEL_MIN)))
@@ -160,7 +188,7 @@ export function Header({ s }: { s: UiState }) {
   const cl = cloud ? cloudLabel(cloud.provider, cloud.model, room - dirKeep, narrow) : null
   const dirText = cl ? fitPath(dir, Math.max(1, room - labelWidth(cl))) : dir
   return (
-    <box flexDirection="row" height={1} flexShrink={0} backgroundColor={t.panel} paddingLeft={1} paddingRight={1} gap={2}>
+    <box flexDirection="row" height={1} flexShrink={0} backgroundColor={t.panel} paddingLeft={1} paddingRight={1} gap={gap}>
       <text flexShrink={0} wrapMode="none">
         <span fg={t.accent}>
           <strong>◆ chimp</strong>
@@ -183,6 +211,14 @@ export function Header({ s }: { s: UiState }) {
         <text flexShrink={0} wrapMode="none">
           <span fg={t.warn} bg={mix(t.panel, t.warn, 0.16)}>
             <strong>{modeBadge}</strong>
+          </span>
+        </text>
+      ) : null}
+      {/* la insignia del modo de permiso (edits / auto), junto a las otras: tampoco se corta */}
+      {perm ? (
+        <text flexShrink={0} wrapMode="none">
+          <span fg={permFg} bg={mix(t.panel, permTint, 0.16)}>
+            <strong>{perm}</strong>
           </span>
         </text>
       ) : null}

@@ -409,10 +409,27 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   `permissions.allow` / `deny` aceptan una herramienta (`edit_file`), `bash:<prefijo>` o
   `bash=<comando exacto>`; los comandos permitidos por una regla o aprobados por el usuario
   conservan el entorno completo. `/permissions` muestra todo esto.
+- **Modos de permiso:** Shift+Tab (sin una lista abierta) recorre `ask` → `edits` → `auto`, y
+  `/permissions ask|edits|auto` lo fija. `ask` es lo de arriba. `edits` (insignia `[edits]`) no
+  pregunta por `write_file` ni `edit_file` dentro del proyecto (la carpeta de trabajo o la raíz del
+  repositorio); lo demás pregunta igual. `auto` (insignia `[auto]` en rojo) no pregunta por el trabajo
+  normal: escrituras dentro del proyecto o de `/tmp`, cualquier `bash` (con el mismo entorno que un
+  comando aprobado, sin llaves), `web_fetch`, `web_search`, `screenshot`, las skills y los `!` de
+  skills y comandos. Siguen preguntando, con una línea que dice por qué: rutas fuera del proyecto y de
+  `/tmp` (escribir, leer o en un comando), `sudo`/`su`/`doas`, `rm -r` fuera del proyecto, sobre el
+  proyecto entero o sobre una ruta con `$VAR`, `mkfs`/`fdisk`, `dd` a un dispositivo, `chmod -R /`,
+  `git push --force`/`--delete`, `git reset --hard`, `git clean`, `shutdown`/`reboot`, `crontab -r`,
+  `curl … | sh`, las escrituras protegidas de siempre y un comando que podría esquivar una regla
+  `deny`. La lectura del comando es de mejor esfuerzo (no entra a `python -c` ni a un script). Las
+  reglas `deny`, el modo `plan`, los archivos sensibles con la nube, el consentimiento y `/undo`
+  siguen igual. El modo no se guarda en la sesión: cada arranque empieza en `permissions.mode`
+  (`"ask"` por omisión) del `config.json` del usuario; el `.chimp/config.json` de un proyecto no
+  puede fijarlo.
 - **Teclas:** Enter envía, Shift+Enter o Ctrl+J agregan una línea, Esc interrumpe (y devuelve a la
   entrada una pregunta que el modelo aún no empezaba a contestar), Ctrl+O expande el pensamiento y
   los resultados, PgUp/PgDn desplazan, ↑/↓ recorren el historial (que se guarda entre sesiones),
-  Ctrl+C dos veces sale, Tab alterna los modos `build` y `plan` (sin una lista abierta). Lo que se
+  Ctrl+C dos veces sale, Tab alterna los modos `build` y `plan` y Shift+Tab los modos de permiso (sin
+  una lista abierta). Lo que se
   escribe mientras el modelo trabaja queda en cola. `/` abre la paleta de comandos (`/help`,
   `/clear`, `/compact`, `/think`, `/no_think`, `/theme`, `/permissions`, `/sessions`, `/resume`,
   `/undo`, `/redo`, `/memory`, `/init`, `/model`, `/usage`, `/privacy`, `/plan`, `/build`, `/skills`,

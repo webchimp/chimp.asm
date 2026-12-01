@@ -5,8 +5,8 @@ import { useUi } from "../context"
 import type { UiState } from "../state"
 import { NARROW } from "./Header"
 
-const HINTS = "esc interrupt · ctrl+c ×2 quit · pgup/pgdn scroll · ctrl+o expand · /help"
-const HINTS_SHORT = "esc stop · ^c×2 quit · ^o expand · /help"
+const HINTS = "esc interrupt · ctrl+c ×2 quit · pgup/pgdn scroll · ctrl+o expand · shift+tab permissions · /help"
+const HINTS_SHORT = "esc stop · ^c×2 quit · ^o expand · shift+tab perms · /help"
 const HINTS_TINY = "esc stop · ^o expand · /help"
 
 export function Footer({ s }: { s: UiState }) {

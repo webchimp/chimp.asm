@@ -189,7 +189,7 @@
         <figcaption>Un cuadro capturado de <code>chimp --fake</code> a 96 columnas: el turno tiene guion, pero las herramientas corrieron de verdad. El motor falso cuenta un token por byte, así que su medidor de contexto marca más que con el modelo. La interfaz está en inglés.</figcaption>
       </figure>
       <ul>
-        <li><strong>Encabezado:</strong> carpeta, el nivel de privacidad como insignia (<code>local</code> verde, <code>no-train</code> azul, <code>any</code> ámbar) con el proveedor y el modelo que ven los datos ahora, el modo <code>plan</code> si está activo, un medidor del contexto (ámbar desde 60&nbsp;%, rojo desde 85&nbsp;%, con la sugerencia <code>/compact</code>), tok/s en vivo y el modo de pensamiento.</li>
+        <li><strong>Encabezado:</strong> carpeta, el nivel de privacidad como insignia (<code>local</code> verde, <code>no-train</code> azul, <code>any</code> ámbar) con el proveedor y el modelo que ven los datos ahora, el modo <code>plan</code> si está activo, el modo de permiso (<code>[edits]</code> o <code>[auto]</code>), un medidor del contexto (ámbar desde 60&nbsp;%, rojo desde 85&nbsp;%, con la sugerencia <code>/compact</code>), tok/s en vivo y el modo de pensamiento.</li>
         <li><strong>Transcripción:</strong> Markdown con código resaltado, el pensamiento del modelo plegado en una línea y una tarjeta por cada llamada a herramienta con sus argumentos, estado, duración y resultado. Las ediciones se ven como diff con colores. Ctrl+O expande el pensamiento y la salida completa de las herramientas.</li>
         <li><strong>Entrada:</strong> varias líneas, historial con ↑ y ↓ (se guarda entre sesiones), paleta de comandos con <code>/</code> y autocompletado de <code>@ruta</code>; el archivo mencionado se adjunta al mensaje.</li>
         <li><strong>Pie:</strong> las teclas y lo que está haciendo el agente (leyendo, generando, corriendo una herramienta, esperándote). En una lectura larga, como un resultado grande de herramienta, la reconstrucción de la caché o una compactación, muestra el avance: “reading · 3,200 / 8,000 tokens”. Con la nube muestra también la cuenta regresiva de una espera de cuota, la carga perezosa del motor y la cuota que queda de cada proveedor (“quota left …”).</li>
@@ -256,6 +256,10 @@
       <p>“Siempre en esta sesión” recuerda la herramienta (<code>edit_file</code>) o, en <code>bash</code>, el inicio del comando: una palabra (<code>bash:pytest</code>), dos en programas con subcomandos (<code>bash:git commit</code>, <code>bash:npm test</code>, <code>bash:make test</code>) o el comando exacto en intérpretes y herramientas de copia (<code>bash=python3 -m unittest -v</code>). Una escritura recordada así solo vale dentro de la carpeta de trabajo.</p>
       <p>Una lista corta de comandos de solo lectura corre sin preguntar: <code>ls</code>, <code>cat</code>, <code>head</code>, <code>tail</code>, <code>wc</code>, <code>grep</code>, <code>rg</code>, <code>find</code>, <code>diff</code>, <code>stat</code>, <code>file</code>, <code>sort</code>, <code>uniq</code>, <code>pwd</code>, <code>echo</code>, <code>which</code>, <code>date</code> y <code>git status</code>, <code>diff</code>, <code>log</code>, <code>show</code>, <code>branch</code>, <code>blame</code>, <code>ls-files</code>, <code>rev-parse</code>. Solo con las opciones que el agente conoce, sin tuberías, redirecciones ni sustituciones y con todas las rutas dentro de la carpeta; el <code>git</code> de solo lectura además pide que el repositorio empiece en la carpeta de trabajo, con un <code>.git</code> normal y una configuración local confiable. Estos comandos corren con un entorno saneado (un <code>PATH</code> sin carpetas del proyecto, <code>HOME</code>, <code>USER</code> y el idioma; sin <code>LD_*</code>, <code>BASH_ENV</code>, <code>GIT_*</code> ni <code>XDG_*</code>) y se detienen a los 30&nbsp;s. Los comandos que apruebas o que permite una regla conservan tu entorno completo.</p>
       <p>Escribir dentro de una carpeta <code>.git</code>, en archivos con enlaces duros o en la configuración de <code>chimp</code> siempre pregunta, aunque una regla permita la herramienta. Las reglas permanentes van en <code>permissions</code> de <code>config.json</code>: una herramienta (<code>edit_file</code>), <code>bash:&lt;prefijo&gt;</code> (palabras completas, sin comodines) o <code>bash=&lt;comando exacto&gt;</code>, como en <code>"allow": ["bash:make test"]</code> y <code>"deny": ["bash:git push"]</code>. Negar siempre gana. <code>/permissions</code> muestra todo esto.</p>
+
+      <h2 id="permission-modes">Modos de permiso<a class="anchor" href="#permission-modes" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Shift+Tab (sin una lista abierta) recorre <code>ask</code> → <code>edits</code> → <code>auto</code>, y <code>/permissions ask|edits|auto</code> fija uno. <code>ask</code> es lo de arriba. <code>edits</code> (insignia <code>[edits]</code>) no pregunta por <code>write_file</code> ni <code>edit_file</code> dentro del proyecto (la carpeta de trabajo o la raíz del repositorio). <code>auto</code> (insignia <code>[auto]</code> en rojo, y el borde de la entrada del mismo color) no pregunta por el trabajo normal: escrituras dentro del proyecto o de <code>/tmp</code>, cualquier <code>bash</code> (con el entorno de un comando aprobado, sin llaves), <code>web_fetch</code>, <code>web_search</code>, <code>screenshot</code>, las skills y los <code>!</code> de skills y comandos.</p>
+      <p>En <code>auto</code> siguen preguntando, con una línea que dice por qué: rutas fuera del proyecto y de <code>/tmp</code> (al escribir, al leer o en un comando), <code>sudo</code>, <code>su</code> y <code>doas</code>, <code>rm -r</code> fuera del proyecto, sobre el proyecto entero o sobre una ruta con <code>$VAR</code>, <code>mkfs</code> y <code>fdisk</code>, <code>dd</code> a un dispositivo, <code>chmod -R /</code>, <code>git push --force</code> o <code>--delete</code>, <code>git reset --hard</code>, <code>git clean</code>, <code>shutdown</code> y <code>reboot</code>, <code>crontab -r</code>, <code>curl … | sh</code>, las escrituras protegidas de siempre y un comando que podría esquivar una regla <code>deny</code>. La lectura del comando es de mejor esfuerzo: no entra a <code>python -c</code> ni a un script. Las reglas <code>deny</code>, el modo <code>plan</code>, los archivos sensibles con la nube, el consentimiento y <code>/undo</code> no cambian. El modo no se guarda en la sesión: cada arranque empieza en <code>permissions.mode</code> (<code>"ask"</code> por omisión) de tu <code>config.json</code>; el <code>.chimp/config.json</code> de un proyecto no puede fijarlo.</p>
 
       <h2 id="providers">Proveedores y llaves<a class="anchor" href="#providers" aria-label="Enlace a esta sección">#</a></h2>
       <p>Vienen cinco proveedores con capa gratuita: <code>openrouter</code>, <code>nvidia</code>, <code>gemini</code> y <code>groq</code> (encendidos por omisión: <code>providers.&lt;p&gt;.enabled</code> es <code>true</code>) y <code>cloudflare</code> (apagado por omisión; pide <code>providers.cloudflare.accountId</code>). Un proveedor propio compatible con OpenAI se declara con <code>kind: "openai-compatible"</code>, <code>baseUrl</code> (https; http solo a 127.0.0.1, ::1 o localhost), <code>keyEnv</code> (el nombre de la variable, nunca la llave), <code>dataPolicy</code> (<code>"no-train"</code> o <code>"trains"</code>) y <code>models</code>.</p>
@@ -343,7 +347,7 @@
             <tr><td><code>/compact</code></td><td>Resumir la conversación para liberar contexto</td></tr>
             <tr><td><code>/think</code>, <code>/no_think</code></td><td>Pensamiento sí o no</td></tr>
             <tr><td><code>/theme [nombre]</code></td><td>El siguiente tema, o el indicado</td></tr>
-            <tr><td><code>/permissions</code></td><td>Reglas vigentes</td></tr>
+            <tr><td><code>/permissions [ask|edits|auto]</code></td><td>El modo de permiso y las reglas vigentes, o fijar el modo</td></tr>
             <tr><td><code>/sessions</code>, <code>/resume [id]</code></td><td>Listar y retomar sesiones de esta carpeta</td></tr>
             <tr><td><code>/undo [list]</code>, <code>/redo</code></td><td>Deshacer el último turno (o ver los puntos guardados) y rehacerlo</td></tr>
             <tr><td><code>/memory</code>, <code>/init</code></td><td>Ver la memoria del proyecto y a quién va; pedir un <code>AGENTS.md</code></td></tr>
@@ -366,6 +370,7 @@
             <tr><td>Shift+Enter, Ctrl+J</td><td>Línea nueva</td></tr>
             <tr><td>Esc</td><td>Interrumpir al modelo o al comando en curso; una pregunta que el modelo aún no empezaba a contestar regresa a la entrada</td></tr>
             <tr><td>Tab</td><td>Alternar los modos <code>build</code> y <code>plan</code> (sin una lista abierta)</td></tr>
+            <tr><td>Shift+Tab</td><td>Modo de permiso: <code>ask</code> → <code>edits</code> → <code>auto</code> (sin una lista abierta)</td></tr>
             <tr><td>Ctrl+O</td><td>Expandir el pensamiento y la salida de las herramientas</td></tr>
             <tr><td>RePág, AvPág</td><td>Desplazar la conversación</td></tr>
             <tr><td>↑, ↓</td><td>Historial de la entrada</td></tr>
@@ -401,7 +406,7 @@
             <tr><td><code>stripThinkingMaxRefeed</code></td><td><code>256</code></td><td>Lo más que se relee para quitar el razonamiento anterior</td></tr>
             <tr><td><code>maxRefeedTokens</code></td><td><code>8192</code></td><td>La conversación más larga que se relee al retomar; las más largas se resumen</td></tr>
             <tr><td><code>readyTimeoutMs</code></td><td><code>120000</code></td><td>Espera mínima del <code>READY</code>; con 0 espera sin límite</td></tr>
-            <tr><td><code>permissions</code></td><td>vacío</td><td>Reglas <code>allow</code> y <code>deny</code></td></tr>
+            <tr><td><code>permissions</code></td><td>vacío</td><td>Reglas <code>allow</code> y <code>deny</code>, y <code>mode</code> (<code>"ask"</code>): el modo de permiso al arrancar</td></tr>
           </tbody>
         </table>
       </div>
@@ -433,6 +438,7 @@
       <li><a href="#interface">La interfaz</a></li>
       <li><a href="#tools">Herramientas</a></li>
       <li><a href="#permissions">Permisos</a></li>
+      <li><a href="#permission-modes">Modos de permiso</a></li>
       <li><a href="#providers">Proveedores y llaves</a></li>
       <li><a href="#privacy">Privacidad</a></li>
       <li><a href="#models">Modelos y ruteo</a></li>

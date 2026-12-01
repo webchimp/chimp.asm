@@ -1,10 +1,13 @@
 // En una sesión que va a la nube, leer rutas sensibles pregunta aunque estén dentro de la carpeta (spec SP5 §7.5): el
 // contenido viajaría al proveedor. Cuenta el nombre de la ruta y el del destino final de sus enlaces (notes.txt -> .env
 // es tan sensible como .env), y también grep cuando busca dentro de un solo archivo sensible. Un bash de solo lectura que
-// mostraría un archivo sensible o leería toda una carpeta también pregunta (cloudReadRisk).
+// mostraría un archivo sensible o leería toda una carpeta también pregunta (cloudReadRisk). En el modo de permiso auto, un
+// bash que el modo permitió puede ser cualquier comando: se revisan todas sus palabras (autoCloudRisk, también tras
+// tuberías, $(…) y sh -c).
 import { statSync } from "node:fs"
 import type { GuardCall, GuardCheck, ToolGuard } from "../core/tool-runner"
-import { cloudReadRisk } from "../permissions"
+import { cloudReadRisk, type Decision } from "../permissions"
+import { autoCloudRisk, isModeAllow } from "./permission-modes"
 import { isSensitivePath } from "./sensitive-names"
 
 // la lista y sus pruebas viven en un módulo hoja (grep y el servidor estático lo importan sin el ciclo
@@ -32,10 +35,11 @@ export class SensitiveReadGuard implements ToolGuard {
    * recursivamente una carpeta (`grep -r`, `rg`) pregunta, aunque la política lo auto-permita: su salida viaja al proveedor.
    * Con el motor local no cambia nada.
    */
-  private checkBash(c: GuardCall, t: string): GuardCheck | void {
+  private checkBash(c: GuardCall, t: string, d?: Decision): GuardCheck | void {
     const cmd = String(c.args.command ?? "")
     const dir = c.tool.paths(c.args, this.o.cwd)[0] ?? this.o.cwd
-    const r = cloudReadRisk(cmd, dir, isSensitivePath)
+    // un comando que permitió el modo auto puede ser cualquiera (tuberías, $(…), sh -c): se revisan todas sus palabras
+    const r = cloudReadRisk(cmd, dir, isSensitivePath) ?? (d && isModeAllow(d) ? autoCloudRisk(cmd, dir, isSensitivePath) : null)
     if (!r) return
     const note =
       r.kind === "sensitive"
@@ -50,10 +54,10 @@ export class SensitiveReadGuard implements ToolGuard {
     if (p && isFile(p)) return
     return { skipSensitive: true }
   }
-  async check(c: GuardCall): Promise<GuardCheck | void> {
+  async check(c: GuardCall, d?: Decision): Promise<GuardCheck | void> {
     if (c.name === "bash") {
       const t = this.o.target()
-      return t ? this.checkBash(c, t) : undefined
+      return t ? this.checkBash(c, t, d) : undefined
     }
     // view_image (Task 50): la imagen también viaja al proveedor
     if (c.name !== "read_file" && c.name !== "grep" && c.name !== "view_image") return

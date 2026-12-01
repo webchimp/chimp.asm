@@ -1,11 +1,13 @@
 // Entrada multilínea con historial, paleta de comandos "/" y autocompletado de rutas "@".
 // Los manejadores de useKeyboard corren antes que la textarea enfocada y preventDefault() le quita la tecla:
-// así ↑/↓/Tab/Enter/Esc sirven a la lista y al historial sin llegar al editor.
+// así ↑/↓/Tab/Enter/Esc sirven a la lista y al historial sin llegar al editor. Sin lista abierta, Tab alterna build / plan
+// y Shift+Tab recorre los modos de permiso.
 import type { TextareaRenderable } from "@opentui/core"
 import { useKeyboard } from "@opentui/react"
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { PaletteItem } from "../../app/command-registry"
 import { matchCommands, parseCommand } from "../../app/commands"
+import type { PermissionMode } from "../../control/permission-modes"
 import { mentionQuery, replaceMention } from "../../app/mentions"
 import { useUi } from "../context"
 import type { InputHistory } from "../history-store"
@@ -25,6 +27,8 @@ export interface InputActions {
   history?: InputHistory
   /** Tab sin una lista abierta: alterna build / plan (spec §14.2). Sin ella, Tab no hace nada fuera de una lista. */
   toggleMode?(): void
+  /** Shift+Tab sin una lista abierta: el modo de permiso ask → edits → auto. Sin ella, Shift+Tab no hace nada fuera de una lista. */
+  cyclePermissions?(): void
   /** La paleta "/" (Task 38: los de chimp, las skills con su argument-hint y los comandos propios); sin ella, los de chimp. */
   palette?(prefix: string): PaletteItem[]
   /** ¿Es un comando, una skill o un comando propio? (el aviso "unknown command"); sin ella, solo los de chimp. */
@@ -100,6 +104,7 @@ export const InputBar = memo(function InputBar({
   disabled,
   restore = null,
   plan = false,
+  permissions = "ask",
 }: {
   actions: InputActions
   busy: boolean
@@ -108,6 +113,8 @@ export const InputBar = memo(function InputBar({
   restore?: { seq: number; text: string } | null
   /** Modo plan: el borde de la entrada va en ámbar (`warn`), como la insignia de la cabecera. */
   plan?: boolean
+  /** Modo de permiso: con auto el borde va en rojo (`err`) y con edits en el acento, como su insignia (plan manda). */
+  permissions?: PermissionMode
 }) {
   const { theme: t, input: shared, width } = useUi()
   const ref = useRef<TextareaRenderable>(null)
@@ -216,9 +223,10 @@ export const InputBar = memo(function InputBar({
       }
       return
     }
-    // Tab sin lista abierta: build ↔ plan (la tecla no llega al editor)
-    if (k.name === "tab" && !k.ctrl && !k.meta && !k.shift) {
-      actions.toggleMode?.()
+    // Tab sin lista abierta: build ↔ plan; Shift+Tab: el modo de permiso (la tecla no llega al editor)
+    if (k.name === "tab" && !k.ctrl && !k.meta) {
+      if (k.shift) actions.cyclePermissions?.()
+      else actions.toggleMode?.()
       k.preventDefault()
       return
     }
@@ -267,7 +275,8 @@ export const InputBar = memo(function InputBar({
   const labelWidth = Math.min(sugg.kind === "command" ? LABEL_MAX : Infinity, Math.max(0, ...items.map((s) => cellWidth(s.label))))
   // la columna de etiquetas ("✦ skill", "⌘ command") solo si alguna fila la lleva: la paleta de siempre no cambia
   const tagWidth = Math.max(0, ...items.map((s) => (s.tag ? cellWidth(tagParts(s.tag).text) : 0)))
-  const accent = plan ? t.warn : busy ? t.hl : t.accent
+  // plan manda (en plan nada se escribe); luego el modo de permiso: auto en rojo, edits en el acento aunque esté ocupado
+  const accent = plan ? t.warn : permissions === "auto" ? t.err : permissions === "edits" ? t.accent : busy ? t.hl : t.accent
   const more = all.length > items.length ? ` · ${cur0 + 1}/${all.length}` : ""
   return (
     <box flexDirection="column" flexShrink={0}>

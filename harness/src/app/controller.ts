@@ -52,6 +52,7 @@ import { findMemoryFiles, fitMemory, initPrompt, loadMemory, memoryBlock, memory
 import type { Egress } from "../net/egress"
 import { PermissionPolicy, trustedProgram } from "../permissions"
 import { modelForMode, type Mode } from "../control/modes"
+import { isPermissionMode, nextPermissionMode, PERMISSION_MODES, permissionModeLines, permissionModeNotice, type PermissionMode } from "../control/permission-modes"
 import { isSensitivePath, SensitiveReadGuard } from "../control/sensitive"
 import { commandDirs, commandsReport, discoverCommandsReport, expandCommand, type CustomCommand } from "../commands/custom"
 import { consentProviders, harden, PrivacyState, PROVIDER_TERMS, providersAllowed, readRepoLevel, resolvePrivacy, type ConsentStore, type PrivacyResolution } from "../privacy"
@@ -272,7 +273,8 @@ export class Controller implements AppActions {
   engine: EngineClient | null = null
   readonly files: FileIndex
   readonly history?: InputHistory
-  private policy: PermissionPolicy
+  /** La política de permisos de la sesión (con su modo: ask, edits o auto). */
+  readonly policy: PermissionPolicy
   /** El motor local recibe las descripciones cortas (presupuesto del preámbulo, Task 13). web_fetch (Task 42) y web_search
    * (tarea WS) solo con la salida a la red (egress); sin web.inLocal las ven solo las sesiones de la nube (en el nivel
    * local egress las niega y el preámbulo local no cambia). */
@@ -419,10 +421,13 @@ export class Controller implements AppActions {
       this.screenshotCloudOnly = true
     }
     this.tools = new ToolRegistry(this.baseTools, { variant: "short", cloudOnly: this.baseCloudOnly })
+    // el modo de permiso empieza en el de la configuración del usuario (o.config: nunca la del proyecto)
     this.policy = new PermissionPolicy(o.config.permissions, o.cwd, {
       ...(o.protectedDirs ? { protectedDirs: o.protectedDirs } : {}),
       readRoots: () => this.skillReadRoots,
+      projectRoot: () => this.memoryRoot,
     })
+    if (this.policy.mode !== "ask") o.store.dispatch({ type: "permission-mode", mode: this.policy.mode })
     this.files = new FileIndex(o.cwd)
     if (o.history) this.history = o.history
     this.privacy = o.privacy ?? new PrivacyState({ level: "local", source: "not resolved yet" })
@@ -581,6 +586,8 @@ export class Controller implements AppActions {
     const t0 = Date.now()
     // secrets.json rechazado (permisos, dueño, enlace, tamaño o JSON): se sigue sin esas llaves y se dice por qué
     for (const p of this.o.secretProblems ?? []) this.info(`API keys: ${p}`, "warn")
+    // un modo de permiso que no es "ask" desde la configuración del usuario: se dice al arrancar
+    if (this.policy.mode !== "ask") this.info(`${permissionModeNotice(this.policy.mode)} (permissions.mode in config.json)`, this.policy.mode === "auto" ? "warn" : "info")
     if (this.screenshotCloudOnly) this.info("screenshot does not fit in the local engine's prompt together with web.inLocal: only cloud models get it.")
     // el nivel de privacidad se resuelve (y, si es "ask", se pregunta mientras el motor carga el modelo: hasta la respuesta
     // el nivel es local)
@@ -2348,9 +2355,19 @@ export class Controller implements AppActions {
         }
         return
       }
-      case "permissions":
-        this.info(["Permissions", ...this.policy.describe().map((l) => "  " + l)].join("\n"))
+      case "permissions": {
+        const want = arg.toLowerCase()
+        if (want) {
+          if (!isPermissionMode(want)) {
+            this.info(`Unknown permission mode "${looksSecret(arg) ? "<argument hidden>" : arg}". Modes: ${PERMISSION_MODES.join(", ")}.`, "warn")
+            return
+          }
+          this.setPermissionMode(want)
+          return
+        }
+        this.info(["Permissions", ...permissionModeLines(this.policy.mode).map((l) => "  " + l), ...this.policy.describe().map((l) => "  " + l)].join("\n"))
         return
+      }
       case "clear":
         await this.withAgent(async (agent) => {
           this.save()
@@ -2449,6 +2466,28 @@ export class Controller implements AppActions {
       default:
         this.info(`Unknown command /${name}. /help lists them.`, "warn")
     }
+  }
+
+  // ---------- modos de permiso (control/permission-modes.ts) ----------
+
+  /** El modo de permiso de esta sesión. */
+  get permissionMode(): PermissionMode {
+    return this.policy.mode
+  }
+
+  /** Shift+Tab sin lista abierta en la entrada: ask → edits → auto → ask. */
+  cyclePermissions(): void {
+    this.setPermissionMode(nextPermissionMode(this.policy.mode))
+  }
+
+  /**
+   * Cambia el modo de permiso de la sesión (vale desde la siguiente decisión, también a media respuesta) y lo dice en una
+   * línea. No se guarda en la sesión: cada arranque empieza en `permissions.mode` de la configuración del usuario.
+   */
+  setPermissionMode(mode: PermissionMode): void {
+    this.policy.mode = mode
+    this.store.dispatch({ type: "permission-mode", mode })
+    this.info(permissionModeNotice(mode), mode === "auto" ? "warn" : "info")
   }
 
   // ---------- modos build / plan (spec §14.2) ----------
