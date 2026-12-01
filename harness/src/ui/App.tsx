@@ -150,7 +150,7 @@ export function App({
               ) : null}
               {/* oculta (no desmontada) mientras hay un diálogo: conserva lo escrito y el historial */}
               <box visible={s.permission === null && s.choice === null && s.picker === null} flexShrink={0} flexDirection="column">
-                <InputBar actions={actions} busy={s.status !== "idle"} disabled={s.permission !== null || s.choice !== null || s.picker !== null} restore={s.inputRestore} />
+                <InputBar actions={actions} busy={s.status !== "idle"} disabled={s.permission !== null || s.choice !== null || s.picker !== null} restore={s.inputRestore} plan={s.mode === "plan"} />
               </box>
             </box>
             <Footer s={s} />

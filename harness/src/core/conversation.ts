@@ -3,7 +3,7 @@
 // Los campos v2 (ids, origen, extras, uso, partes) son opcionales: la sesión local nunca los pone (así sus mensajes
 // quedan como hoy); la ausencia de `origin` significa "local".
 import { isAbsolute, relative, resolve, sep } from "node:path"
-import { stripEnvNote } from "../agent/prompt"
+import { stripNotes } from "../agent/prompt"
 import { noNul, plainText } from "../agent/template"
 
 export type ImageMime = "image/png" | "image/jpeg" | "image/webp"
@@ -299,7 +299,7 @@ export function transcript(msgs: Msg[], maxChars: number): string {
   for (const m of msgs) {
     if (m.role === "system") continue
     if (m.role === "user") {
-      lines.push(`USER: ${seenUser ? m.content : stripEnvNote(m.content)}`)
+      lines.push(`USER: ${stripNotes(m.content, !seenUser)}`)
       seenUser = true
     }
     else if (m.role === "tool") lines.push(`TOOL RESULT: ${clip(m.content, 600)}`)

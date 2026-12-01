@@ -103,7 +103,9 @@ export function hasEnvNote(content: string): boolean {
 
 /** El mensaje sin la nota de entorno ni el bloque de memoria que la sigue (para mostrarlo, titular la sesión o
  * resumir). Solo se llama con el PRIMER mensaje del usuario: la nota vive únicamente ahí. El texto de la memoria
- * nunca trae el cierre del bloque (memoryBlock lo neutraliza): el primer cierre es el del bloque. */
+ * nunca trae el cierre del bloque (memoryBlock lo neutraliza): el primer cierre es el del bloque. Un bloque
+ * <project-memory> justo después de la nota siempre es de chimp: si no hay memoria y el texto del usuario empieza con
+ * uno, joinEnvNote pone antes uno vacío (EMPTY_MEMORY), así que aquí se quita ese y el del usuario se queda. */
 export function stripEnvNote(content: string): string {
   const m = ENV_NOTE_RE.exec(content)
   if (!m) return content
@@ -111,4 +113,47 @@ export function stripEnvNote(content: string): string {
   if (!rest.startsWith(MEMORY_OPEN)) return rest
   const end = rest.indexOf(MEMORY_CLOSE)
   return end < 0 ? rest : rest.slice(end + MEMORY_CLOSE.length)
+}
+
+/** El bloque de memoria vacío que separa la nota de entorno (sin memoria) de un texto que empieza con <project-memory>. */
+export const EMPTY_MEMORY = MEMORY_OPEN + MEMORY_CLOSE
+
+/**
+ * La nota de entorno (`env`, de envNote) delante del texto del primer mensaje (`body`). Si la nota no trae memoria y el
+ * texto empieza con <project-memory>, va antes un bloque vacío: así stripEnvNote quita solo lo que puso chimp (el bloque
+ * del usuario no se confunde con la memoria, ni al mostrarlo ni al cambiar la nota en /resume o al cambiar de sesión).
+ */
+export function joinEnvNote(env: string, body: string): string {
+  if (!env) return body
+  const m = ENV_NOTE_RE.exec(env)
+  return m && m[0].length === env.length && body.startsWith(MEMORY_OPEN) ? env + EMPTY_MEMORY + body : env + body
+}
+
+/** El bloque del modo (spec §14.2): en plan, al principio de cada mensaje del usuario (nunca en el prompt de sistema). */
+export const MODE_OPEN = "<mode>\n"
+export const MODE_CLOSE = "</mode>\n\n"
+export const PLAN_LINE = "You are in plan mode: investigate and write the plan to .chimp/plans/<name>.md; do not change other files."
+export const planNote = () => `${MODE_OPEN}${PLAN_LINE}\n${MODE_CLOSE}`
+/** El bloque de modo vacío: en build, va antes de un texto del usuario que empieza EXACTAMENTE como una nota de modo de
+ * chimp (planNote o este mismo bloque), para que stripNotes quite solo lo que puso chimp. Nunca pasa en la práctica. */
+export const EMPTY_MODE = MODE_OPEN + MODE_CLOSE
+
+/** El cuerpo de un mensaje del usuario según el modo: en plan, con la nota; en build, el texto (o, si empieza como una
+ * nota de chimp, con el bloque vacío delante). */
+export function withModeNote(plan: boolean, text: string): string {
+  if (plan) return planNote() + text
+  return text.startsWith(planNote()) || text.startsWith(EMPTY_MODE) ? EMPTY_MODE + text : text
+}
+
+/**
+ * El texto del usuario sin la nota de entorno, la memoria ni el bloque de modo (para mostrarlo, titular o resumir).
+ * `first`: es el primer mensaje del usuario de la conversación (el único con nota de entorno y memoria); en los demás
+ * solo se quita el bloque de modo. Solo se quita lo que pone chimp: la nota de entorno con su forma exacta, el primer
+ * bloque de memoria tras ella (ver joinEnvNote) y una nota de modo exacta (planNote o EMPTY_MODE, ver withModeNote).
+ * La línea "The plan is in …" de build se queda: es parte del mensaje que el modelo leyó y no sobra al resumir.
+ */
+export function stripNotes(content: string, first = true): string {
+  const s = first ? stripEnvNote(content) : content
+  for (const n of [planNote(), EMPTY_MODE]) if (s.startsWith(n)) return s.slice(n.length)
+  return s
 }

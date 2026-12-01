@@ -22,6 +22,8 @@ export interface InputActions {
   searchFiles(query: string): Promise<FileMatches>
   /** Historial que sobrevive entre sesiones (HistoryFile); sin él, solo el de esta sesión. */
   history?: InputHistory
+  /** Tab sin una lista abierta: alterna build / plan (spec §14.2). Sin ella, Tab no hace nada fuera de una lista. */
+  toggleMode?(): void
 }
 
 export interface Suggestion {
@@ -70,12 +72,15 @@ export const InputBar = memo(function InputBar({
   busy,
   disabled,
   restore = null,
+  plan = false,
 }: {
   actions: InputActions
   busy: boolean
   disabled: boolean
   /** Texto devuelto por el agente (pregunta sin contestar): vuelve a la entrada, antes de lo que se esté escribiendo. */
   restore?: { seq: number; text: string } | null
+  /** Modo plan: el borde de la entrada va en ámbar (`warn`), como la insignia de la cabecera. */
+  plan?: boolean
 }) {
   const { theme: t, input: shared, width } = useUi()
   const ref = useRef<TextareaRenderable>(null)
@@ -178,6 +183,12 @@ export const InputBar = memo(function InputBar({
       }
       return
     }
+    // Tab sin lista abierta: build ↔ plan (la tecla no llega al editor)
+    if (k.name === "tab" && !k.ctrl && !k.meta && !k.shift) {
+      actions.toggleMode?.()
+      k.preventDefault()
+      return
+    }
     if (k.ctrl || k.meta || k.shift || (k.name !== "up" && k.name !== "down")) return
     // ↑/↓ mueven el cursor dentro de un texto de varias filas (partidas o con saltos); el historial solo cambia
     // desde la primera / última fila VISUAL
@@ -221,7 +232,7 @@ export const InputBar = memo(function InputBar({
   // la columna de comandos no pasa de LABEL_MAX celdas: uno con argumentos largos (/privacy) se corta con "…" (las rutas
   // de "@" no se cortan)
   const labelWidth = Math.min(sugg.kind === "command" ? LABEL_MAX : Infinity, Math.max(0, ...items.map((s) => cellWidth(s.label))))
-  const accent = busy ? t.hl : t.accent
+  const accent = plan ? t.warn : busy ? t.hl : t.accent
   return (
     <box flexDirection="column" flexShrink={0}>
       {open ? (

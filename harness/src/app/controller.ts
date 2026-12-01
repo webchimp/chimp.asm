@@ -40,12 +40,13 @@ import type { Catalog } from "../catalog/models-dev"
 import { findMemoryFiles, fitMemory, initPrompt, loadMemory, memoryBlock, memoryTokens, type MemoryFile } from "../memory"
 import type { Egress } from "../net/egress"
 import { PermissionPolicy, type PermissionAnswer } from "../permissions"
+import { modelForMode, type Mode } from "../control/modes"
 import { SensitiveReadGuard } from "../control/sensitive"
 import { consentProviders, harden, PrivacyState, PROVIDER_TERMS, providersAllowed, readRepoLevel, resolvePrivacy, type ConsentStore, type PrivacyResolution } from "../privacy"
 import { projectRoot } from "../project"
 import { CloudSession } from "../providers/cloud"
 import { parseModelRef, profilesFor, ProviderSet } from "../providers/registry"
-import { levelAllows, type PrivacyLevel } from "../providers/types"
+import { levelAllows, type DataPolicy, type PrivacyLevel, type TaskClass } from "../providers/types"
 import { Limiter } from "../router/limiter"
 import { abortableSleep, Router } from "../router/router"
 import { expandChain } from "../router/select"
@@ -296,6 +297,10 @@ export class Controller implements AppActions {
   private engineLoading: Promise<EngineClient> | null = null
   /** La última carga perezosa falló: el ruteo ya no cae solo al motor local (un /model local lo vuelve a intentar). */
   private lazyFailed = false
+  /** El modo de los mensajes (Tab, /plan, /build; spec §14.2); el agente lo recibe al crearse y en cada cambio. */
+  private mode: Mode = "build"
+  /** Los modelos de modo no permitidos que ya se avisaron (un aviso por modo, modelo y nivel). */
+  private modeWarned = new Set<string>()
 
   constructor(private o: ControllerOptions) {
     this.policy = new PermissionPolicy(o.config.permissions, o.cwd, o.protectedDirs ? { protectedDirs: o.protectedDirs } : {})
@@ -525,6 +530,8 @@ export class Controller implements AppActions {
       emit: (e) => this.onAgentEvent(e),
       prefixCache: this.o.prefixCache,
       ...(snapshots ? { snapshots } : {}),
+      // la carpeta de planes del modo plan: la de la raíz del proyecto (y la de la carpeta de trabajo)
+      project: this.memoryRoot ?? this.o.cwd,
       // con la sesión de la nube activa, leer un archivo sensible pregunta (su contenido iría al proveedor)
       guards: [
         new SensitiveReadGuard({
@@ -540,6 +547,8 @@ export class Controller implements AppActions {
         ? {
             router,
             level: () => this.level,
+            // el modelo de cada modo (config modes) dentro del nivel
+            modeRoute: (m: Mode) => this.modeRoute(m),
             cloud: (h) =>
               (this.cloud = new CloudSession(h, {
                 router,
@@ -550,6 +559,7 @@ export class Controller implements AppActions {
         : {}),
     })
     this.agent.think = this.store.getState().think
+    this.agent.mode = this.mode
     // sin motor: la sesión de la nube queda activa (el ruteo elige de todos modos en cada mensaje)
     if (!this.engine) {
       const cloud = this.agent.cloudSession()
@@ -1389,7 +1399,7 @@ export class Controller implements AppActions {
         messages: agent.messages,
         privacy: this.level,
         pin: this.router?.pin ?? null,
-        mode: "build",
+        mode: agent.mode,
         activeSkills: [],
         checkpoints: checkpointsFor(agent.checkpoints, agent.messages),
       })
@@ -1542,9 +1552,56 @@ export class Controller implements AppActions {
       case "privacy":
         await this.privacyCommand(arg)
         return
+      case "plan":
+      case "build":
+        this.setMode(name)
+        return
       default:
         this.info(`Unknown command /${name}. /help lists them.`, "warn")
     }
+  }
+
+  // ---------- modos build / plan (spec §14.2) ----------
+
+  /** Tab sin lista abierta en la entrada: build ↔ plan. */
+  toggleMode(): void {
+    this.setMode(this.mode === "plan" ? "build" : "plan")
+  }
+
+  /** Cambia el modo de los mensajes (también a media respuesta: vale desde el siguiente) y lo dice en corto. */
+  private setMode(mode: Mode): void {
+    this.mode = mode
+    if (this.agent) this.agent.mode = mode
+    this.store.dispatch({ type: "mode", mode })
+    const later = this.agent?.busy ? " It applies from the next message." : ""
+    this.info(mode === "plan" ? `Plan mode: read-only; the plan goes to .chimp/plans/.${later}` : `Build mode.${later}`)
+  }
+
+  /** La política de datos de un modelo ("local" = el motor), o null si su proveedor no está (sin llave o apagado). */
+  private policyOf(ref: string): DataPolicy | null {
+    if (ref === "local") return "local"
+    const r = parseModelRef(ref)
+    const p = r && this.providers ? this.providers.get(r.provider) : null
+    return r && p ? p.dataPolicy(r.model) : null
+  }
+
+  /**
+   * El modelo del modo de un turno (config `modes`, control/modes.ts modelForMode): el nivel manda; un modelo fijo que
+   * el nivel no permite (o sin proveedor disponible) se ignora con un aviso, una vez por modo, modelo y nivel.
+   */
+  private modeRoute(mode: Mode): { class: TaskClass } | { ref: string } | null {
+    const level = this.level
+    const spec = this.o.config.modes[mode]
+    const r = modelForMode(mode, this.o.config.modes, level, (ref) => this.policyOf(ref))
+    if (r === null && "model" in spec) {
+      const key = `${mode} ${spec.model} ${level}`
+      if (!this.modeWarned.has(key)) {
+        this.modeWarned.add(key)
+        const shown = looksSecret(spec.model) ? "<hidden>" : spec.model
+        this.info(`The ${mode} mode model ${shown} is not available or not allowed at the ${level} privacy level of this project: the normal routing answers.`, "warn")
+      }
+    }
+    return r
   }
 
   /**
@@ -1805,6 +1862,9 @@ export class Controller implements AppActions {
     try {
       agent.think = s.think
       this.store.dispatch({ type: "set-think", think: s.think })
+      // el modo con el que se guardó (la cabecera lo muestra)
+      this.mode = agent.mode = s.mode === "plan" ? "plan" : "build"
+      this.store.dispatch({ type: "mode", mode: this.mode })
       await agent.restore(s.messages)
     } catch (e) {
       // la conversación quedó a medias: ningún punto puede rebobinarla

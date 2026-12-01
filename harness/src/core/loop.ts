@@ -8,11 +8,12 @@
 // sin respuesta en `messages`; las llamadas que sí corrieron nunca se reportan como "no corrió"; las herramientas solo
 // corren cuando la respuesta terminó completa.
 import type { AgentEvent, AgentStatus, PermissionReply, PermissionRequest, TurnEndReason } from "../agent/events"
-import { stripEnvNote } from "../agent/prompt"
+import { joinEnvNote, stripEnvNote, withModeNote } from "../agent/prompt"
 import { noNul } from "../agent/template"
 import type { ChimpConfig } from "../config"
 import { appendIndex, applyCheckpoint, checkpointShas, SnapshotGuard, type ConfirmOverwrite, type Snapshots, type UndoReport } from "../control/checkpoints"
 import { LoopDetector } from "../control/loop-detect"
+import { latestPlanFrom, PlanModeGuard, type Mode } from "../control/modes"
 import { CHECKPOINT_LIMITS, newestCheckpoints, type Checkpoint, type FileChange } from "../control/types"
 import { EngineCrashed, type EngineClient } from "../engine/client"
 import type { PermissionPolicy } from "../permissions"
@@ -63,6 +64,12 @@ export interface AgentOptions {
   cloud?: (h: AgentHost) => CloudLike
   /** El nivel de privacidad vigente (se lee en cada send()); sin él, local. */
   level?: () => PrivacyLevel
+  /** La raíz del proyecto (carpeta de planes del modo plan, control/modes.ts); por omisión `cwd`. */
+  project?: string
+  /** El modelo del modo del turno (control/modes.ts modelForMode, ya con el nivel): `{ class }` = la clase de la tarea;
+   * `{ ref }` = ese modelo solo en ese turno ("local" = el motor local); null = la clasificación de siempre. No se usa
+   * con un pin de /model (el pin manda) ni con el nivel local. */
+  modeRoute?: (mode: Mode) => { class: TaskClass } | { ref: string } | null
 }
 
 /** La sesión de la nube vista desde el núcleo (providers/cloud.ts). */
@@ -114,6 +121,16 @@ export class Agent {
   /** Pila de /redo: lo que deshizo cada /undo (el punto, los mensajes que quitó y los archivos que sí restauró). Se
    * vacía con cada mensaje nuevo, /clear y /resume. */
   redoStack: RedoEntry[] = []
+  /** El modo de los mensajes que se manden (spec §14.2). Cambiarlo a media operación vale desde el siguiente mensaje. */
+  mode: Mode = "build"
+  /** El modo del turno en curso (el guardián del modo plan lo lee): se fija al empezar cada send(). */
+  private turnMode: Mode = "build"
+  /** El modo del último mensaje que quedó en la conversación: al pasar de plan a build, el siguiente cita el plan. */
+  private lastMode: Mode = "build"
+  /** Cuándo empezó la racha de mensajes en plan (Date.now()): el plan citado es uno escrito desde entonces. */
+  private planSince = 0
+  /** El pin que puso el modelo del modo para el turno en curso (se quita al terminarlo), o null. */
+  private modePin: string | null = null
 
   constructor(private o: AgentOptions) {
     this.think = o.config.think
@@ -205,6 +222,9 @@ export class Agent {
         },
       }),
     )
+    // modo plan: justo después de la de llamadas repetidas (antes del permiso, de la de archivos sensibles y de los
+    // respaldos): lo que el modo no permite se niega sin diálogo
+    this.runner.guards.splice(1, 0, new PlanModeGuard({ mode: () => self.turnMode, cwd: o.cwd, project: o.project ?? o.cwd }))
   }
 
   /** Pregunta al usuario; null si llega un Esc antes de la respuesta; "cancelled" si el diálogo falla (sin respuesta). */
@@ -291,7 +311,25 @@ export class Agent {
       router.startTask("heavy")
       return
     }
+    // el modelo del modo (config modes, spec §14.2): solo sin pin de /model (el pin del usuario manda)
+    const m = router.pin === null ? (this.o.modeRoute?.(this.turnMode) ?? null) : null
+    if (m && "ref" in m && m.ref === "local") {
+      this.active = this.local
+      router.startTask("heavy")
+      return
+    }
     this.active = cloud
+    if (m && "ref" in m) {
+      // ese modelo como pin solo en este turno (send() lo quita al terminar)
+      router.pin = m.ref
+      this.modePin = m.ref
+      router.startTask("heavy")
+      return
+    }
+    if (m) {
+      router.startTask(m.class)
+      return
+    }
     const estimate = cloud.requestEstimate ? cloud.requestEstimate(text, "fast") : (cloud.estimate?.() ?? 0) + Math.ceil(text.length / 3.2)
     router.startTask(router.pin !== null ? "heavy" : classify({ text, mentions, skill: false, estimate }))
   }
@@ -467,7 +505,7 @@ export class Agent {
   }
   /** El contenido de una pregunta: con la nota de entorno si la conversación todavía no tiene mensajes del usuario. */
   private withEnvIfFirst(text: string): string {
-    return this.messages.some((m) => m.role === "user") ? text : this.env + text
+    return this.messages.some((m) => m.role === "user") ? text : joinEnvNote(this.env, text)
   }
 
   /** Empieza una operación ocupada (send, compact, restore, init, clear): Esc la interrumpe. */
@@ -524,6 +562,8 @@ export class Agent {
     this.redoStack = []
     const t: TurnQuestion = { text, added: false }
     this.turn.question = t
+    // el modo de este turno: cambiarlo mientras corre vale desde el siguiente mensaje
+    this.turnMode = this.mode
     try {
       let reason: TurnEndReason
       try {
@@ -537,19 +577,47 @@ export class Agent {
       } catch {
         // el resultado del turno es lo que importa
       }
+      // el mensaje quedó en la conversación: su modo es el del último (uno devuelto a la entrada no cuenta)
+      if (t.added) this.lastMode = this.turnMode
       this.safeEmit({ type: "turn-end", reason })
       return reason
     } finally {
+      this.releaseModePin()
       this.closeCheckpoint(t)
       this.turn.question = undefined
       this.finish()
     }
   }
 
+  /** Quita el pin que puso el modelo del modo para el turno (si nadie lo cambió mientras). */
+  private releaseModePin(): void {
+    const router = this.o.router
+    if (this.modePin !== null && router && router.pin === this.modePin) router.pin = null
+    this.modePin = null
+  }
+
+  /**
+   * El cuerpo del mensaje según el modo del turno (spec §14.2): en plan, la nota <mode> delante (la sesión le antepone
+   * luego la nota de entorno si es el primero); el primer mensaje en build después de mensajes en plan empieza con una
+   * línea que cita el plan más reciente escrito desde que se entró a plan (si hay uno).
+   */
+  private bodyFor(text: string): string {
+    if (this.turnMode === "plan") {
+      if (this.lastMode !== "plan") this.planSince = Date.now()
+      return withModeNote(true, text)
+    }
+    if (this.lastMode === "plan") {
+      const plan = latestPlanFrom(this.o.cwd, this.o.project ?? this.o.cwd, this.planSince)
+      // con la cita delante no hay nada que confundir con una nota de modo: el texto va tal cual
+      if (plan) return `The plan is in ${plan}.\n${text}`
+    }
+    return withModeNote(false, text)
+  }
+
   private async runTurn(text: string, t: TurnQuestion): Promise<TurnEndReason> {
     let s = this.active
     if (s === this.local) await this.needLocal()
-    const content = await s.admitUser(text)
+    const content = await s.admitUser(noNul(this.bodyFor(text)))
     if (content === null) return "error"
     const msg: Msg = { role: "user", content }
     t.uid = this.id("u")
@@ -887,7 +955,7 @@ export class Agent {
       // reemplaza. Se relee desde 0 de todos modos y la nota queda fuera del preámbulo cacheado; con la misma nota
       // (reinicio tras una caída) el contenido no cambia
       const first = body.findIndex((m) => m.role === "user")
-      if (this.env && first >= 0) body[first] = { ...body[first]!, content: this.env + stripEnvNote(body[first]!.content) } as Msg
+      if (this.env && first >= 0) body[first] = { ...body[first]!, content: joinEnvNote(this.env, stripEnvNote(body[first]!.content)) } as Msg
       if (this.active === this.local) await this.needLocal()
       await this.active.restore(body)
     } catch (e) {

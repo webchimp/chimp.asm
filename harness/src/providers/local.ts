@@ -49,7 +49,7 @@
 //   de esta (como restore()), así el motor ve siempre una sola nota, la local.
 import type { AgentEvent, AgentStatus } from "../agent/events"
 import { parseAssistant, parseAssistantTokens, type ParsedAssistant } from "../agent/parse"
-import { CONTINUE_TASK, PENDING_RESULTS_HEADER, PENDING_RESULTS_SEPARATOR, stripEnvNote, SUMMARY_ACK, SUMMARY_HEADER, SUMMARY_REQUEST } from "../agent/prompt"
+import { CONTINUE_TASK, joinEnvNote, PENDING_RESULTS_HEADER, PENDING_RESULTS_SEPARATOR, stripEnvNote, SUMMARY_ACK, SUMMARY_HEADER, SUMMARY_REQUEST } from "../agent/prompt"
 import {
   MARK,
   PREAMBLE,
@@ -482,7 +482,7 @@ export class LocalSession implements ProviderSession {
     const first = msgs.findIndex((m) => m.role === "user")
     if (env && first >= from) {
       const m = msgs[first]!
-      const content = env + stripEnvNote(m.content)
+      const content = joinEnvNote(env, stripEnvNote(m.content))
       if (content !== m.content) msgs[first] = { ...m, content } as Msg
     }
     // un grupo de resultados de herramientas es un solo pedazo de la caché

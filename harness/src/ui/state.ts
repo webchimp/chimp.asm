@@ -3,6 +3,7 @@ import { useSyncExternalStore } from "react"
 import type { AgentEvent, AgentStatus, PermissionRequest } from "../agent/events"
 import { parseAssistant } from "../agent/parse"
 import type { ThemeName } from "../config"
+import type { Mode } from "../control/modes"
 import type { ImageRef } from "../core/conversation"
 import type { EndReason } from "../engine/protocol"
 import type { PrivacyLevel, TaskClass } from "../providers/types"
@@ -125,6 +126,8 @@ export interface UiState {
   ctx: number
   tokPerSec: number
   think: boolean
+  /** El modo de los mensajes (spec §14.2): en plan, la insignia de la cabecera y el borde de la entrada en ámbar. */
+  mode: Mode
   theme: ThemeName
   /** La petición abierta (con su `note`, p. ej. "(line endings CRLF→LF)"), o null. */
   permission: PermissionRequest | null
@@ -164,6 +167,7 @@ export type UiAction =
   | { type: "picker"; picker: PickerState | null }
   | { type: "set-theme"; theme: ThemeName }
   | { type: "set-think"; think: boolean }
+  | { type: "mode"; mode: Mode }
   | { type: "toggle-expanded" }
   | { type: "exit-armed"; on: boolean }
   | { type: "clear-items" }
@@ -199,6 +203,7 @@ export function initialState(o: {
     ctx: 0,
     tokPerSec: 0,
     think: o.think,
+    mode: "build",
     theme: o.theme,
     permission: null,
     choice: null,
@@ -459,6 +464,8 @@ export function reduce(s: UiState, a: UiAction): UiState {
       return { ...s, theme: a.theme }
     case "set-think":
       return { ...s, think: a.think }
+    case "mode":
+      return a.mode === s.mode ? s : { ...s, mode: a.mode }
     case "toggle-expanded":
       return { ...s, expanded: !s.expanded }
     case "exit-armed":

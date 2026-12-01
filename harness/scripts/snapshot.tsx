@@ -265,4 +265,24 @@ for (const [width, height, theme] of [
   }
   await r.close()
 }
+
+// 10. Modo plan (Tab): la insignia [plan] junto a la del nivel y el borde de la entrada en ámbar; con la nube (120×40,
+// los cuatro temas) y en angosto (60×20)
+for (const [width, height, theme] of [
+  [120, 40, "tokyo-night"],
+  [120, 40, "dracula"],
+  [120, 40, "catppuccin-mocha"],
+  [120, 40, "gruvbox-dark"],
+  [60, 20, "tokyo-night"],
+] as const) {
+  const r = await startUi({ responses: [], width, height, config: { theme, privacy: { default: "no-train", projects: {} } } as never })
+  await act(async () => {
+    r.store.dispatch({ type: "route", provider: "openrouter", model: "nvidia/nemotron-3-ultra-550b-a55b:free", reason: "heavy, first available", class: "heavy" })
+    r.store.dispatch({ type: "privacy", level: "no-train", seenBy: "openrouter" })
+  })
+  await r.key((m) => m.pressTab())
+  await r.until((f) => f.includes("[plan]") && f.includes("Plan mode"), "plan mode")
+  await save(`14-plan-mode-${width}x${height}-${theme}`, r.t)
+  await r.close()
+}
 process.exit(0)

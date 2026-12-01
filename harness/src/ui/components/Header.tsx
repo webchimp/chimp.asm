@@ -1,7 +1,8 @@
-// Encabezado: directorio, insignia del nivel de privacidad, modelo (o "proveedor · modelo" de la nube: quién ve los
-// datos), medidor de contexto (color según ocupación), tok/s en vivo y modo.
-// Tres anchos: ≥ 100 columnas todo; 61–99 sin "ctx" ni cifras; ≤ 60 sin modelo local ni tok/s (la insignia, el modelo
-// corto de la nube y el modo "● think" siempre).
+// Encabezado: directorio, insignia del nivel de privacidad (y la del modo plan, "[plan]", cuando aplica), modelo (o
+// "proveedor · modelo" de la nube: quién ve los datos), medidor de contexto (color según ocupación), tok/s en vivo y
+// razonamiento.
+// Tres anchos: ≥ 100 columnas todo; 61–99 sin "ctx" ni cifras; ≤ 60 sin modelo local ni tok/s (las insignias, el modelo
+// corto de la nube y "● think" siempre).
 // Sin el motor local cargado (motor perezoso, spec §8.8) el medidor dice "○ local engine: not loaded" (o "◌ … loading")
 // hasta que el modelo de la nube activo reporta su contexto.
 import { homedir } from "node:os"
@@ -146,10 +147,12 @@ export function Header({ s }: { s: UiState }) {
     s.think ? "● think" : "○ no_think",
   ]
   const dirMin = Math.min(cellWidth(dir), cloud ? 6 : 12)
-  const children = 4 + (level ? 1 : 0)
+  // el modo plan (spec §14.2): una insignia como la del nivel, en el ámbar del borde de la entrada; build no lleva nada
+  const modeBadge = s.mode === "plan" ? "[plan]" : ""
+  const children = 4 + (level ? 1 : 0) + (modeBadge ? 1 : 0)
   // con la nube, el lugar de la carpeta y del modelo se reparte aquí: primero se cortan modelo y proveedor, y la carpeta
   // conserva al menos su último segmento (hasta DIR_KEEP celdas; en angosto, lo que deje el modelo corto)
-  const room = width - 2 - cellWidth("◆ chimp") - cellWidth(badge) - cellWidth(ctxParts.join("")) - 2 * (children - 1)
+  const room = width - 2 - cellWidth("◆ chimp") - cellWidth(badge) - cellWidth(modeBadge) - cellWidth(ctxParts.join("")) - 2 * (children - 1)
   const lastSeg = basename(s.cwd) || s.cwd
   const dirKeep = narrow
     ? Math.min(cellWidth(lastSeg), Math.max(6, room - Math.min(cellWidth(shortModel(cloud?.model ?? "")), MODEL_MIN)))
@@ -172,6 +175,14 @@ export function Header({ s }: { s: UiState }) {
         <text flexShrink={0} wrapMode="none">
           <span fg={levelFg} bg={mix(t.panel, levelFg, 0.16)}>
             <strong>{badge}</strong>
+          </span>
+        </text>
+      ) : null}
+      {/* la insignia del modo plan, junto a la del nivel: tampoco se corta */}
+      {modeBadge ? (
+        <text flexShrink={0} wrapMode="none">
+          <span fg={t.warn} bg={mix(t.panel, t.warn, 0.16)}>
+            <strong>{modeBadge}</strong>
           </span>
         </text>
       ) : null}

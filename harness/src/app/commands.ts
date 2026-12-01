@@ -23,6 +23,8 @@ export const COMMANDS: CommandDef[] = [
   { name: "model", args: "[provider:model | local | auto]", help: "Choose the model (no argument: the picker with each model's state)" },
   { name: "usage", help: "Requests and tokens per provider (session and today) and the quota left" },
   { name: "privacy", args: "[local|no-train|any | consent <provider|all> [on|off]]", help: "Show or change who can see this project's data; give provider consent once for all projects" },
+  { name: "plan", help: "Plan mode: read and investigate; only plans in .chimp/plans/ are written (Tab switches)" },
+  { name: "build", help: "Build mode: change files and run commands (the default)" },
   { name: "exit", help: "Quit chimp" },
 ]
 
@@ -30,6 +32,7 @@ export const KEYS: [string, string][] = [
   ["Enter", "send"],
   ["Shift+Enter / Ctrl+J", "new line"],
   ["Esc", "interrupt the model or a command"],
+  ["Tab", "switch build / plan (when no list is open)"],
   ["Ctrl+C twice", "quit"],
   ["PgUp / PgDn", "scroll the conversation"],
   ["Ctrl+O", "expand thinking and tool output"],
