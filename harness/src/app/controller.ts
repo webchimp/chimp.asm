@@ -33,6 +33,7 @@ import { SnapshotStore } from "../control/snapshots"
 import { newestCheckpoints, type Checkpoint } from "../control/types"
 import type { Msg } from "../core/conversation"
 import { EngineClient, type EngineCrashed } from "../engine/client"
+import { estimateTokens, findMemoryFiles, fitMemory, INIT_PROMPT, loadMemory, type MemoryFile } from "../memory"
 import { PermissionPolicy, type PermissionAnswer } from "../permissions"
 import { projectRoot } from "../project"
 import { newSessionId, titleOf, type SessionStore } from "../sessions"
@@ -81,6 +82,11 @@ export interface ControllerOptions {
   prefixCache?: PrefixStore
   /** Carpeta de datos de chimp (respaldos de /undo en `<dataDir>/snapshots`); por omisión dataDir() de config.ts. */
   dataDir?: string
+  /** HOME para la memoria global (`~/.claude/CLAUDE.md`) y las importaciones con `~/`. Sin ella no se busca memoria
+   * global (solo la del proyecto): así ninguna prueba lee la del usuario; main.tsx pasa la real. */
+  memoryHome?: string
+  /** Carpeta de `AGENTS.md` global (por omisión `<memoryHome>/.config/chimp`; main.tsx pasa la de config.json). */
+  memoryConfigDir?: string
   /** Al terminar: código 0 en una salida normal; 1 y el error tras un error fatal (fatal()). */
   onExit: (code: number, error?: unknown) => void
 }
@@ -195,6 +201,8 @@ export class Controller implements AppActions {
   /** La limpieza de respaldos del arranque (pruebas: esperar a que termine). */
   pruning: Promise<void> = Promise.resolve()
   private undoAsks = 0
+  /** La memoria del proyecto de esta corrida (se lee al arrancar; null antes o si no se pudo leer). */
+  private memory: { files: MemoryFile[]; text: string; used: number; total: number; trimmed: boolean } | null = null
 
   constructor(private o: ControllerOptions) {
     this.policy = new PermissionPolicy(o.config.permissions, o.cwd, o.protectedDirs ? { protectedDirs: o.protectedDirs } : {})
@@ -282,6 +290,7 @@ export class Controller implements AppActions {
     this.store.dispatch({ type: "loaded", ms: Date.now() - t0 })
     const gitRepo = existsSync(`${this.o.cwd}/.git`)
     const snapshots = await this.makeSnapshots()
+    await this.loadProjectMemory(snapshots?.project)
     this.agent = new Agent({
       engine: this.engine,
       tools: this.tools,
@@ -289,7 +298,7 @@ export class Controller implements AppActions {
       config: this.o.config,
       cwd: this.o.cwd,
       system: systemPrompt(),
-      envNote: envNote({ cwd: this.o.cwd, date: localDate(), platform: `${process.platform} (${process.arch})`, gitRepo }),
+      envNote: envNote({ cwd: this.o.cwd, date: localDate(), platform: `${process.platform} (${process.arch})`, gitRepo }, this.memory?.text ?? ""),
       ask: (r, signal) => this.ask(r, signal),
       emit: (e) => this.onAgentEvent(e),
       prefixCache: this.o.prefixCache,
@@ -307,6 +316,52 @@ export class Controller implements AppActions {
     this.snapshots = snapshots
     if (snapshots) this.pruneInBackground(snapshots)
     if (this.o.resume !== undefined) await this.withAgent(() => this.doResume(this.o.resume!))
+  }
+
+  /**
+   * La memoria del proyecto (memory.ts): AGENTS.md / CLAUDE.md de la raíz del proyecto a la carpeta actual y la global,
+   * con el tope de tokens del motor local. Va con la nota de entorno del primer mensaje de cada conversación (nunca en
+   * el prompt de sistema). Un error al leerla no impide arrancar: se sigue sin memoria y se avisa.
+   */
+  private async loadProjectMemory(project?: string): Promise<void> {
+    try {
+      let root = project
+      if (root === undefined) {
+        try {
+          root = await projectRoot(this.o.cwd)
+        } catch {
+          root = this.o.cwd
+        }
+      }
+      const home = this.o.memoryHome
+      const paths = findMemoryFiles({
+        cwd: this.o.cwd,
+        projectRoot: root,
+        home: home ?? root,
+        configDir: this.o.memoryConfigDir ?? join(home ?? root, ".config", "chimp"),
+        // sin HOME de memoria: solo la del proyecto
+        global: home !== undefined,
+      })
+      const files = loadMemory(paths, { followImports: this.o.config.memory.followImports, home: home ?? root, projectRoot: root })
+      this.memory = { files, ...fitMemory(files, { max: this.o.config.memory.localMaxTokens, measure: estimateTokens }) }
+      if (this.memory.trimmed)
+        this.info(`Project memory trimmed: ${this.memory.used} of ${this.memory.total} tokens (estimated); see /memory.`, "warn")
+    } catch (e) {
+      this.memory = null
+      this.info(`Could not read the project memory (AGENTS.md / CLAUDE.md): ${errMsg(e)}`, "warn")
+    }
+  }
+
+  /** /memory: qué archivos, cuántos tokens y a quién se mandan. */
+  private memoryReport(): string {
+    const m = this.memory
+    if (!m || m.files.length === 0) return "No project memory: create AGENTS.md (or CLAUDE.md) in the project, or ~/.config/chimp/AGENTS.md."
+    return [
+      `Project memory (${m.used} of ${m.total} tokens, estimated${m.trimmed ? ", trimmed" : ""}); sent to: local engine`,
+      ...m.files.map((f) => `  ${f.label}  ${Buffer.byteLength(f.text)} bytes`),
+      "It goes with the first message of each conversation; changes to these files apply the next time chimp starts.",
+      "@imports are " + (this.o.config.memory.followImports ? "followed (depth 3; from project files only inside the project)." : "not followed (memory.followImports)."),
+    ].join("\n")
   }
 
   /**
@@ -696,6 +751,17 @@ export class Controller implements AppActions {
         return
       case "redo":
         await this.undoRedo("redo")
+        return
+      case "memory":
+        this.info(this.memoryReport())
+        return
+      case "init":
+        // un mensaje más (en cola si el modelo está ocupado): write_file / edit_file con su diálogo de permiso
+        if (!this.agent || this.store.getState().phase !== "ready") {
+          this.info("/init needs the engine to be ready.", "warn")
+          return
+        }
+        this.submit(INIT_PROMPT)
         return
       default:
         this.info(`Unknown command /${name}. /help lists them.`, "warn")

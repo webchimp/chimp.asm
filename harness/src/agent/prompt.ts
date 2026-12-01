@@ -1,4 +1,5 @@
 // Prompt de sistema (en inglés, corto y preciso: rol, reglas de herramientas, estilo).
+import { MEMORY_CLOSE, MEMORY_OPEN, memoryBlock } from "../memory"
 
 export interface PromptEnv {
   cwd: string
@@ -62,8 +63,11 @@ export const PENDING_RESULTS_SEPARATOR = "\n\n---\n\n"
 export const ENV_OPEN = "<environment>\n"
 export const ENV_CLOSE = "</environment>\n\n"
 
-export function envNote(e: PromptEnv): string {
-  return `${ENV_OPEN}Working directory: ${JSON.stringify(e.cwd)}\nPlatform: ${e.platform}\nDate: ${e.date}\nGit repository: ${e.gitRepo ? "yes" : "no"}\n${ENV_CLOSE}`
+/** La nota de entorno y, si hay memoria del proyecto (memory.ts), su bloque <project-memory> justo después: así la
+ * memoria viaja con la nota (una sola vez por conversación, también tras /resume y la compactación, que vuelven a
+ * poner la nota completa) y nunca en el prompt de sistema. */
+export function envNote(e: PromptEnv, memory = ""): string {
+  return `${ENV_OPEN}Working directory: ${JSON.stringify(e.cwd)}\nPlatform: ${e.platform}\nDate: ${e.date}\nGit repository: ${e.gitRepo ? "yes" : "no"}\n${ENV_CLOSE}${memoryBlock(memory)}`
 }
 
 /** El formato EXACTO de envNote(): un texto del usuario que solo se le parece no cuenta. El directorio es una
@@ -74,9 +78,14 @@ export function hasEnvNote(content: string): boolean {
   return ENV_NOTE_RE.test(content)
 }
 
-/** El mensaje sin la nota de entorno (para mostrarlo, titular la sesión o resumir). Solo se llama con el PRIMER
- * mensaje del usuario: la nota vive únicamente ahí. */
+/** El mensaje sin la nota de entorno ni el bloque de memoria que la sigue (para mostrarlo, titular la sesión o
+ * resumir). Solo se llama con el PRIMER mensaje del usuario: la nota vive únicamente ahí. El texto de la memoria
+ * nunca trae el cierre del bloque (memoryBlock lo neutraliza): el primer cierre es el del bloque. */
 export function stripEnvNote(content: string): string {
   const m = ENV_NOTE_RE.exec(content)
-  return m ? content.slice(m[0].length) : content
+  if (!m) return content
+  const rest = content.slice(m[0].length)
+  if (!rest.startsWith(MEMORY_OPEN)) return rest
+  const end = rest.indexOf(MEMORY_CLOSE)
+  return end < 0 ? rest : rest.slice(end + MEMORY_CLOSE.length)
 }

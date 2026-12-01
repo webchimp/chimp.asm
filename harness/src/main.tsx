@@ -5,6 +5,7 @@
 import { createCliRenderer } from "@opentui/core"
 import { createRoot } from "@opentui/react"
 import { appendFileSync, existsSync, mkdirSync, statSync } from "node:fs"
+import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { Controller, EXIT_SIGNALS, installProcessHandlers, readPersisted, readyTimeoutFor } from "./app/controller"
 import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, prefixLine, USAGE, type Check, type CliArgs } from "./cli"
@@ -172,6 +173,9 @@ async function main() {
     // la precarga del motor falso no dice nada del modelo real: no se guarda
     recordLoadMs: !fake,
     prefixCache,
+    // memoria global (~/.config/chimp/AGENTS.md o ~/.claude/CLAUDE.md)
+    memoryHome: process.env.HOME || homedir(),
+    memoryConfigDir: dirname(configPath()),
     resume: args.resume,
     saveConfigPatch: (p) => saveConfigPatch(p),
     // "history": false en config.json: historial solo en memoria (no se lee ni se escribe el archivo)
