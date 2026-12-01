@@ -589,4 +589,63 @@ describe.skipIf(!hasGit)("bash snapshots: failures turn them off, gaps are repor
     const long = await runBoundedRaw(["/bin/sh", "-c", "for i in 1 2 3; do head -c 10000 /dev/zero | tr '\\0' x; printf '\\0'; done"], { cwd: "/", env, timeoutMs: 5000, maxRecords: 3 })
     expect(long.ok && long.stdout.length).toBe(30003)
   })
+
+  test("runBoundedRaw passes `input` as standard input", async () => {
+    const r = await runBoundedRaw(["/bin/cat"], { cwd: "/", env: { PATH: "/usr/bin:/bin" }, timeoutMs: 5000, input: new TextEncoder().encode("a\0b\n") })
+    expect(r).toEqual({ ok: true, code: 0, stdout: new Uint8Array([97, 0, 98, 10]), stderr: "" })
+  })
+
+  test("blobs reads many paths in batches: contents, modes, links, missing and too large (never read), shared objects once", async () => {
+    const p = tempDir()
+    mkdirSync(join(p, "d"))
+    writeFileSync(join(p, "a.txt"), "same\n")
+    writeFileSync(join(p, "d", "b.txt"), "same\n")
+    writeFileSync(join(p, "run.sh"), "#!/bin/sh\n")
+    chmodSync(join(p, "run.sh"), 0o755)
+    writeFileSync(join(p, "big.bin"), Buffer.alloc(5000, 7))
+    writeFileSync(join(p, "bin"), new Uint8Array([0, 10, 255, 0]))
+    symlinkSync("a.txt", join(p, "link"))
+    const s = snapper(p)
+    const a = await s.snapshot()
+    if (!a.ok) throw new Error("snapshot failed")
+    const got = new Map<string, unknown>()
+    const paths = ["a.txt", "d/b.txt", "run.sh", "big.bin", "bin", "link", "nothing.txt", "d"]
+    const left = await s.blobs(a.tree, paths, { maxBytes: 4096 }, (path, b) => {
+      expect(got.has(path)).toBe(false)
+      got.set(path, b)
+    })
+    expect(left).toEqual([])
+    expect([...got.keys()].sort()).toEqual([...paths].sort())
+    const text = (k: string) => new TextDecoder().decode((got.get(k) as { bytes: Uint8Array }).bytes)
+    expect(text("a.txt")).toBe("same\n")
+    expect(text("d/b.txt")).toBe("same\n")
+    expect(got.get("a.txt")).toMatchObject({ mode: 0o644, symlink: false })
+    expect(got.get("run.sh")).toMatchObject({ mode: 0o755, symlink: false })
+    expect(got.get("bin")).toMatchObject({ bytes: new Uint8Array([0, 10, 255, 0]) })
+    expect(got.get("link")).toMatchObject({ symlink: true, bytes: new TextEncoder().encode("a.txt") })
+    expect(got.get("big.bin")).toEqual({ tooLarge: 5000 })
+    expect(got.get("nothing.txt")).toBeNull()
+    expect(got.get("d")).toBeNull()
+    // lo mismo que blob(), ruta por ruta
+    for (const k of ["a.txt", "run.sh", "bin", "link"]) expect(got.get(k)).toEqual((await s.blob(a.tree, k))!)
+    await expect(s.blobs(a.tree, ["../x"], { maxBytes: 10 }, () => {})).rejects.toThrow("not a clean relative path")
+    await expect(s.blobs("nope", ["a.txt"], { maxBytes: 10 }, () => {})).rejects.toThrow("not a tree id")
+  })
+
+  test("blobs: stop is checked before each cat-file and returns the paths not delivered; a lost object throws", async () => {
+    const p = tempDir()
+    // 3 archivos de 20 MiB: con tandas de 32 MiB, cada cat-file lleva uno
+    for (const n of ["x", "y", "z"]) writeFileSync(join(p, n), Buffer.alloc(20 << 20, n.charCodeAt(0)))
+    const gitDir = join(tempDir(), "git")
+    const s = new TreeSnapshotter({ project: p, gitDir, maxTreeFiles: 100, maxTreeBytes: 1 << 30, home: "/nonexistent-home" })
+    const a = await s.snapshot()
+    if (!a.ok) throw new Error("snapshot failed")
+    const seen: string[] = []
+    const left = await s.blobs(a.tree, ["x", "y", "z"], { maxBytes: 1 << 30, stop: () => seen.length >= 1 }, (path) => seen.push(path))
+    expect(seen).toHaveLength(1)
+    expect([...seen, ...left].sort()).toEqual(["x", "y", "z"])
+    // un objeto que falta (gc de otra instancia): lanza, nunca "no existía"
+    for (const d of readdirSync(join(gitDir, "objects"))) if (/^[0-9a-f]{2}$/.test(d)) rmSync(join(gitDir, "objects", d), { recursive: true })
+    await expect(s.blobs(a.tree, ["x"], { maxBytes: 1 << 30 }, () => {})).rejects.toThrow()
+  })
 })

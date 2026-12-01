@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { Controller } from "../src/app/controller"
+import { checkpointsFor, Controller } from "../src/app/controller"
 import { defaultConfig } from "../src/config"
 import { CheckpointRecorder, SnapshotGuard } from "../src/control/checkpoints"
-import { sha256Hex, SnapshotStore } from "../src/control/snapshots"
+import { BackupFailed, sha256Hex, SnapshotStore } from "../src/control/snapshots"
+import { TreeSnapshotter } from "../src/control/snapshot-git"
+import { CHECKPOINT_LIMITS, parseCheckpoints, type Checkpoint } from "../src/control/types"
+import { CANCELLED_NOTE, DENIED_SKIP_NOTE, SKIPPED_NOTE, type GuardCall } from "../src/core/tool-runner"
 import { SessionStore } from "../src/sessions"
 import { initialState, UiStore } from "../src/ui/state"
 import { makeAgent, reply } from "./agent-helpers"
@@ -66,7 +69,7 @@ describe("checkpoint recorder", () => {
     expect(cp.uncovered.find((u) => u.startsWith(join(dir, "link")))).toContain("symbolic link")
   })
 
-  test("a file that grew past the limit keeps its after hash (not stored) and a real deletion is recorded", () => {
+  test("a file that grew past the limit is uncovered as too large without being read; a real deletion is recorded", () => {
     const dir = tempDir()
     const store = new SnapshotStore(join(tempDir(), "s"), 4, dir)
     writeFileSync(join(dir, "a"), "1")
@@ -77,13 +80,31 @@ describe("checkpoint recorder", () => {
     r.beforeWrite(join(dir, "gone"))
     writeFileSync(join(dir, "a"), "much longer")
     rmSync(join(dir, "gone"))
+    const read: string[] = []
+    const capture = store.capture.bind(store)
+    store.capture = (p, o) => (read.push(p), capture(p, o))
     const cp = r.end()!
-    expect(cp.files).toEqual([
-      { path: join(dir, "a"), before: sha256Hex("1"), after: sha256Hex("much longer"), modeBefore: expect.any(Number), modeAfter: expect.any(Number) },
-      { path: join(dir, "gone"), before: sha256Hex("2"), after: null, modeBefore: expect.any(Number) },
-    ])
+    expect(cp.files).toEqual([{ path: join(dir, "gone"), before: sha256Hex("2"), after: null, modeBefore: expect.any(Number) }])
+    expect(cp.uncovered).toEqual([`${join(dir, "a")} (too large after the turn: larger than the backup size limit; /undo will not restore it)`])
+    // decidido por el tamaño: el archivo grande nunca se abre (ni para su hash)
+    expect(read).toEqual([join(dir, "gone")])
     expect(store.has(sha256Hex("much longer"))).toBe(false)
-    expect(cp.uncovered).toEqual([])
+  })
+
+  test("end() with a 1 GiB file touched in the turn returns at once (sparse file, never hashed)", () => {
+    const dir = tempDir()
+    const store = new SnapshotStore(join(tempDir(), "s"), 10 << 20, dir)
+    const r = new CheckpointRecorder(store)
+    const big = join(dir, "big.bin")
+    r.begin("q", 1)
+    r.beforeWrite(big) // no existía
+    writeFileSync(big, "")
+    truncateSync(big, 1 << 30)
+    const t0 = performance.now()
+    const cp = r.end()!
+    expect(performance.now() - t0).toBeLessThan(200)
+    expect(cp.files).toEqual([])
+    expect(cp.uncovered).toEqual([`${big} (too large after the turn: larger than the backup size limit; /undo will not restore it)`])
   })
 
   test("uncovered entries stay within the session limits", () => {
@@ -206,7 +227,7 @@ describe("checkpoints in the agent", () => {
     // el guard se creó con el árbol; uno nuevo sin árbol (sin git) para esta prueba
     r.agent.runner.guards.length = 0
     r.agent.runner.guards.push(
-      new SnapshotGuard({ recorder: r.snapshots!.recorder, store: r.snapshots!.store, tree: null, project: r.dir, cwd: r.dir, confirm: async () => true }),
+      new SnapshotGuard({ recorder: r.snapshots!.recorder, store: r.snapshots!.store, tree: null, project: r.dir, cwd: r.dir, confirm: async () => "once" }),
     )
     expect(await r.agent.send("shell")).toBe("done")
     expect(r.asks[0]!.note).toContain("/undo does not cover what this command does (git is not installed)")
@@ -307,5 +328,380 @@ describe("checkpoints in the session", () => {
     await b.c.resume(id)
     expect(b.c.agent!.checkpoints).toEqual([cp])
     await b.c.exit()
+  })
+})
+
+// Ronda de correcciones 1 (revisión adversaria de la Task 9: .superpowers/sdd/rv-m9/adv.test.ts).
+describe("the backup dialog answers like the permission dialog", () => {
+  const toolMsgs = (r: { agent: { messages: { role: string; content: string; status?: string }[] } }) => r.agent.messages.filter((m) => m.role === "tool")
+
+  test("deny is a user denial: the tool does not run and the rest of the reply is skipped", async () => {
+    const r = await makeAgent({
+      responses: [
+        reply({ calls: [{ name: "write_file", arguments: { path: "README.md", content: "x" } }, { name: "bash", arguments: { command: "echo ran > ran.txt" } }] }),
+        reply({ text: "Ok." }),
+      ],
+      snapshots: { maxFileBytes: 1 },
+      answer: (req) => (req.rule === "no-backup" ? "deny" : "once"),
+    })
+    expect(await r.agent.send("go")).toBe("done")
+    const tools = toolMsgs(r)
+    expect(tools.map((m) => m.status)).toEqual(["denied", "skipped"])
+    expect(tools[0]!.content).toContain("could not back up")
+    expect(tools[0]!.content).toContain("Do not retry it")
+    expect(tools[1]!.content).toBe(DENIED_SKIP_NOTE)
+    expect(existsSync(join(r.dir, "ran.txt"))).toBe(false)
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("# demo\nhello\n")
+    expect(r.asks.filter((a) => a.rule === "no-backup")).toHaveLength(1)
+    await r.engine.quit()
+  })
+
+  test("a cancelled dialog (no answer) is skipped, not a denial, and the rest of the reply is skipped too", async () => {
+    const r = await makeAgent({
+      responses: [
+        reply({ calls: [{ name: "write_file", arguments: { path: "README.md", content: "x" } }, { name: "write_file", arguments: { path: "z.txt", content: "z" } }] }),
+        reply({ text: "Ok." }),
+      ],
+      snapshots: { maxFileBytes: 1 },
+      answer: (req) => (req.rule === "no-backup" ? "cancelled" : "once"),
+    })
+    await r.agent.send("go")
+    const tools = toolMsgs(r)
+    expect(tools.map((m) => [m.status, m.content])).toEqual([
+      ["skipped", CANCELLED_NOTE],
+      ["skipped", CANCELLED_NOTE],
+    ])
+    const ends = r.events.filter((e) => e.type === "tool-end")
+    expect(ends.map((e) => e.type === "tool-end" && [e.denied, e.skipped])).toEqual([
+      [false, true],
+      [false, true],
+    ])
+    expect(existsSync(join(r.dir, "z.txt"))).toBe(false)
+    await r.engine.quit()
+  })
+
+  test("Esc in the dialog: skipped with the neutral note (never 'not approved'); the next call is skipped", async () => {
+    let rr: Awaited<ReturnType<typeof makeAgent>> | undefined
+    const r = await makeAgent({
+      responses: [
+        reply({ calls: [{ name: "write_file", arguments: { path: "README.md", content: "x" } }, { name: "write_file", arguments: { path: "z.txt", content: "z" } }] }),
+        reply({ text: "Ok." }),
+      ],
+      snapshots: { maxFileBytes: 1 },
+      answer: (req) => {
+        if (req.rule !== "no-backup") return "once"
+        setTimeout(() => rr!.agent.interrupt(), 10)
+        return new Promise(() => {})
+      },
+    })
+    rr = r
+    expect(await r.agent.send("go")).toBe("interrupted")
+    expect(toolMsgs(r).map((m) => [m.status, m.content])).toEqual([
+      ["skipped", SKIPPED_NOTE],
+      ["skipped", SKIPPED_NOTE],
+    ])
+    expect(existsSync(join(r.dir, "z.txt"))).toBe(false)
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("# demo\nhello\n")
+    await r.engine.quit()
+  })
+
+  test("the card asks while the backup dialog is open and runs again after it", async () => {
+    let rr: Awaited<ReturnType<typeof makeAgent>> | undefined
+    let atAsk: string | undefined
+    const r = await makeAgent({
+      responses: [reply({ calls: [{ name: "write_file", arguments: { path: "README.md", content: "x" } }] }), reply({ text: "Ok." })],
+      snapshots: { maxFileBytes: 1 },
+      answer: (req) => {
+        if (req.rule === "no-backup") {
+          const st = rr!.events.filter((e) => e.type === "tool-status" && e.id === req.id)
+          atAsk = st.at(-1)?.type === "tool-status" ? (st.at(-1) as { status: string }).status : undefined
+        }
+        return "once"
+      },
+    })
+    rr = r
+    expect(await r.agent.send("go")).toBe("done")
+    expect(atAsk).toBe("asking")
+    const id = r.asks.find((a) => a.rule === "no-backup")!.id
+    const seq = r.events.filter((e) => (e.type === "tool-status" || e.type === "tool-end") && e.id === id).map((e) => (e.type === "tool-status" ? e.status : "end"))
+    expect(seq.slice(-2)).toEqual(["running", "end"])
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("x")
+    await r.engine.quit()
+  })
+
+  test("'this session' only covers the same reason: a disk error after 'too large' still asks", async () => {
+    const r = await makeAgent({
+      responses: [
+        reply({
+          calls: [
+            { name: "write_file", arguments: { path: "README.md", content: "x" } },
+            { name: "write_file", arguments: { path: "big.txt", content: "y" } },
+            { name: "write_file", arguments: { path: "io.txt", content: "z" } },
+          ],
+        }),
+        reply({ text: "Ok." }),
+      ],
+      snapshots: { maxFileBytes: 1 },
+      answer: (req) => (req.rule === "no-backup" ? "session" : "once"),
+    })
+    writeFileSync(join(r.dir, "big.txt"), "big")
+    const rec = r.snapshots!.recorder
+    const orig = rec.beforeWrite.bind(rec)
+    rec.beforeWrite = (p: string) => {
+      if (p.endsWith("/io.txt")) throw new BackupFailed("could not save the backup 0123 (ENOSPC)")
+      orig(p)
+    }
+    expect(await r.agent.send("go")).toBe("done")
+    expect(r.asks.filter((a) => a.rule === "no-backup").map((a) => a.summary)).toEqual(["no backup (too large)", "no backup (backup error)"])
+    expect(readFileSync(join(r.dir, "io.txt"), "utf8")).toBe("z")
+    expect(r.agent.checkpoints[0]!.uncovered).toHaveLength(3)
+    expect(r.agent.checkpoints[0]!.partial).toBeUndefined()
+    // nunca una regla de la política
+    expect([...(r.agent as unknown as { o: { policy: { sessionRules: Set<string> } } }).o.policy.sessionRules]).toEqual([])
+    await r.engine.quit()
+  })
+
+  test("a write outside the project approved in the permission dialog: no backup dialog, the dialog said so, uncovered", async () => {
+    const out = join(realpathSync(tempDir()), "outside.txt")
+    const r = await makeAgent({
+      responses: [reply({ calls: [{ name: "write_file", arguments: { path: out, content: "o" } }] }), reply({ calls: [{ name: "write_file", arguments: { path: out, content: "p" } }] }), reply({ text: "Ok." })],
+      snapshots: true,
+    })
+    expect(await r.agent.send("out")).toBe("done")
+    expect(r.asks.map((a) => a.rule)).not.toContain("no-backup")
+    expect(r.asks[0]!.note).toContain(`/undo will not cover ${out}: it is outside the project`)
+    expect(readFileSync(out, "utf8")).toBe("p")
+    expect(r.agent.checkpoints[0]!.uncovered).toEqual([`${out} (outside the project, not backed up)`])
+    expect(r.agent.checkpoints[0]!.files).toEqual([])
+    await r.engine.quit()
+  })
+
+  test("a write outside the project allowed without a dialog still asks before running without a backup", async () => {
+    const out = join(realpathSync(tempDir()), "o.txt")
+    const r = await makeAgent({ responses: [], snapshots: true, answer: (req) => (req.rule === "no-backup" ? "deny" : "once") })
+    const g = r.agent.runner.guards.find((x) => x.name === "snapshots")!
+    r.snapshots!.recorder.begin("q", 1)
+    const c: GuardCall = { id: "t9", tool: r.tools.get("write_file")!, name: "write_file", args: { path: out, content: "o" }, index: 0 }
+    await g.check!(c, { kind: "allow", reason: 'rule "write_file" (config)' })
+    expect(await g.beforeRun!(c)).toMatchObject({ kind: "deny" })
+    expect(r.asks.map((a) => [a.rule, a.summary])).toEqual([["no-backup", "no backup (outside the project)"]])
+    await r.engine.quit()
+  })
+
+  test("a guard that throws in beforeRun: the tool does not run", async () => {
+    const r = await makeAgent({
+      responses: [reply({ calls: [{ name: "write_file", arguments: { path: "README.md", content: "x" } }] }), reply({ text: "Ok." })],
+      snapshots: true,
+    })
+    r.snapshots!.recorder.beforeWrite = () => {
+      throw new Error("boom")
+    }
+    await r.agent.send("x")
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("# demo\nhello\n")
+    expect(toolMsgs(r)[0]!.content).toBe("Error: boom")
+    await r.engine.quit()
+  })
+})
+
+describe("checkpoints of a turn that ends badly", () => {
+  test("an engine crash after a write still closes the checkpoint", async () => {
+    const r = await makeAgent({
+      responses: [reply({ calls: [{ name: "write_file", arguments: { path: "c.txt", content: "c" } }] }), reply({ text: "never" })],
+      snapshots: true,
+      crashOnGen: 2,
+    })
+    expect(await r.agent.send("crash")).toBe("error")
+    const cp = r.agent.checkpoints[0]!
+    expect(cp.files.map((f) => [f.path.endsWith("/c.txt"), f.before])).toEqual([[true, null]])
+  })
+
+  test.skipIf(!hasGit)("Esc in the middle of a bash: what it changed before the kill is recorded", async () => {
+    let rr: Awaited<ReturnType<typeof makeAgent>> | undefined
+    const r = await makeAgent({
+      responses: [reply({ calls: [{ name: "bash", arguments: { command: "echo x > f.txt; echo y >> README.md; sleep 20" } }] }), reply({ text: "Ok." })],
+      snapshots: true,
+      answer: () => {
+        setTimeout(() => rr!.agent.interrupt(), 1500)
+        return "once"
+      },
+    })
+    rr = r
+    expect(await r.agent.send("sh")).toBe("interrupted")
+    const cp = r.agent.checkpoints[0]!
+    const by = Object.fromEntries(cp.files.map((f) => [f.path.split("/").pop()!, f]))
+    expect(Object.keys(by).sort()).toEqual(["README.md", "f.txt"])
+    expect(by["README.md"]!.before).toBe(sha256Hex("# demo\nhello\n"))
+    expect(by["f.txt"]!.before).toBeNull()
+    expect(cp.partial).toBeUndefined()
+    await r.engine.quit()
+  }, 30_000)
+})
+
+describe.skipIf(!hasGit)("bash checkpoints", () => {
+  test("write, bash and edit on the same files: the first before and the last after", async () => {
+    const r = await makeAgent({
+      responses: [
+        reply({ calls: [{ name: "write_file", arguments: { path: "a.txt", content: "1" } }, { name: "edit_file", arguments: { path: "README.md", old_string: "hello", new_string: "bye" } }] }),
+        reply({ calls: [{ name: "bash", arguments: { command: "echo 2 > a.txt && sed -i s/bye/ciao/ README.md" } }] }),
+        reply({ calls: [{ name: "edit_file", arguments: { path: "README.md", old_string: "ciao", new_string: "fin" } }] }),
+        reply({ text: "Ok." }),
+      ],
+      snapshots: true,
+    })
+    await r.agent.send("go")
+    const cp = r.agent.checkpoints[0]!
+    const by = Object.fromEntries(cp.files.map((f) => [f.path.split("/").pop()!, f]))
+    expect(by["a.txt"]!.before).toBeNull()
+    expect(by["a.txt"]!.after).toBe(sha256Hex("2\n"))
+    expect(by["README.md"]!.before).toBe(sha256Hex("# demo\nhello\n"))
+    expect(by["README.md"]!.after).toBe(sha256Hex("# demo\nfin\n"))
+    expect(r.snapshots!.store.get(by["README.md"]!.before!)).toBeTruthy()
+    expect(cp.uncovered).toEqual([])
+    await r.engine.quit()
+  })
+
+  test("a FIFO at the end of the turn does not hang and is reported", async () => {
+    const r = await makeAgent({
+      responses: [
+        reply({ calls: [{ name: "write_file", arguments: { path: "p.txt", content: "p" } }] }),
+        reply({ calls: [{ name: "bash", arguments: { command: "rm p.txt && mkfifo p.txt && mkfifo q.fifo" } }] }),
+        reply({ text: "Ok." }),
+      ],
+      snapshots: true,
+    })
+    const t0 = Date.now()
+    await r.agent.send("fifo")
+    expect(Date.now() - t0).toBeLessThan(10_000)
+    const cp = r.agent.checkpoints[0]!
+    expect(cp.uncovered.some((u) => u.startsWith(`${join(r.snapshots!.project, "p.txt")} (could not read it after the turn`))).toBe(true)
+    await r.engine.quit()
+  })
+
+  test("a file deleted by bash comes back with 0666 minus the umask (0777 if git had it executable)", async () => {
+    const r = await makeAgent({
+      responses: [reply({ calls: [{ name: "bash", arguments: { command: "rm README.md run.sh && chmod +x ex.sh" } }] }), reply({ text: "Ok." })],
+      snapshots: true,
+    })
+    chmodSync(join(r.dir, "README.md"), 0o644)
+    writeFileSync(join(r.dir, "run.sh"), "#!/bin/sh\n")
+    chmodSync(join(r.dir, "run.sh"), 0o750)
+    writeFileSync(join(r.dir, "ex.sh"), "#!/bin/sh\n")
+    chmodSync(join(r.dir, "ex.sh"), 0o640)
+    await r.agent.send("rm")
+    const um = process.umask()
+    const by = Object.fromEntries(r.agent.checkpoints[0]!.files.map((f) => [f.path.split("/").pop()!, f]))
+    expect(by["README.md"]).toMatchObject({ modeBefore: 0o666 & ~um, after: null })
+    expect(by["run.sh"]).toMatchObject({ modeBefore: 0o777 & ~um, after: null })
+    // existe: sus permisos con el bit de ejecución de git
+    expect(by["ex.sh"]).toMatchObject({ modeBefore: 0o640, modeAfter: statSync(join(r.dir, "ex.sh")).mode & 0o777 })
+    await r.engine.quit()
+  })
+
+  test("a bash deleting 2100 files: every one is backed up (in batches)", async () => {
+    const r = await makeAgent({
+      responses: [reply({ calls: [{ name: "bash", arguments: { command: "rm -rf many" } }] }), reply({ text: "Ok." })],
+      snapshots: true,
+    })
+    mkdirSync(join(r.dir, "many"))
+    for (let i = 0; i < 2100; i++) writeFileSync(join(r.dir, "many", `f${i}`), `c${i % 7}\n`)
+    await r.agent.send("rm")
+    const cp = r.agent.checkpoints[0]!
+    expect(cp.files).toHaveLength(2100)
+    expect(cp.files.every((f) => f.before !== null && f.after === null)).toBe(true)
+    expect(cp.files.find((f) => f.path.endsWith("/many/f9"))!.before).toBe(sha256Hex("c2\n"))
+    expect(cp.uncovered).toEqual([])
+    expect(cp.partial).toBeUndefined()
+    await r.engine.quit()
+  }, 120_000)
+
+  test("a new Esc while a bash's changes are saved stops between batches: the rest is uncovered and the checkpoint is partial", async () => {
+    const P = realpathSync(tempDir())
+    for (let i = 0; i < 5; i++) writeFileSync(join(P, `f${i}`), `c${i}\n`)
+    const store = new SnapshotStore(join(tempDir(), "s"), 1 << 20, P)
+    const tree = new TreeSnapshotter({ project: P, gitDir: join(tempDir(), "git"), maxTreeFiles: 1000, maxTreeBytes: 1 << 26, home: "/nonexistent-home" })
+    const rec = new CheckpointRecorder(store)
+    let esc = 1 // el Esc que cortó el comando
+    const blobs = tree.blobs.bind(tree)
+    tree.blobs = async (t, p, o, each) => {
+      const left = await blobs(t, p, o, each)
+      esc = 2 // otro Esc tras la primera tanda
+      return left
+    }
+    const g = new SnapshotGuard({ recorder: rec, store, tree, project: P, cwd: P, confirm: async () => "once", escapes: () => esc, blobBatch: 2 })
+    g.turnStart("q", 1)
+    const c = { id: "t1", name: "bash", args: { command: "rm f*" }, tool: {} as never, index: 0 } as GuardCall
+    await g.beforeRun(c)
+    for (let i = 0; i < 5; i++) rmSync(join(P, `f${i}`))
+    await g.afterRun(c, { ok: true, output: "" })
+    const cp = rec.end()!
+    expect(cp.files.map((f) => [f.path.slice(P.length + 1), f.before])).toEqual([
+      ["f0", sha256Hex("c0\n")],
+      ["f1", sha256Hex("c1\n")],
+    ])
+    expect(cp.uncovered).toEqual(["rm f* (3 changed files not backed up: interrupted)"])
+    expect(cp.partial).toBe(true)
+  })
+
+  test("an uncovered bash marks the checkpoint partial (a later covered bash sees a deleted file as new)", async () => {
+    const P = realpathSync(tempDir())
+    writeFileSync(join(P, "keep.txt"), "orig\n")
+    const store = new SnapshotStore(join(tempDir(), "s"), 1 << 20, P)
+    const tree = new TreeSnapshotter({ project: P, gitDir: join(tempDir(), "git"), maxTreeFiles: 1000, maxTreeBytes: 1 << 26, home: "/nonexistent-home" })
+    const rec = new CheckpointRecorder(store)
+    let n = 0
+    const snap = tree.snapshot.bind(tree)
+    tree.snapshot = async () => (++n === 1 ? { ok: false as const, reason: "transient" } : snap())
+    const g = new SnapshotGuard({ recorder: rec, store, tree, project: P, cwd: P, confirm: async () => "once" })
+    g.turnStart("q", 1)
+    const c1 = { id: "t1", name: "bash", args: { command: "rm keep.txt" }, tool: {} as never, index: 0 } as GuardCall
+    await g.beforeRun(c1)
+    rmSync(join(P, "keep.txt"))
+    await g.afterRun(c1, { ok: true, output: "" })
+    const c2 = { id: "t2", name: "bash", args: { command: "echo new > keep.txt" }, tool: {} as never, index: 0 } as GuardCall
+    await g.beforeRun(c2)
+    writeFileSync(join(P, "keep.txt"), "new\n")
+    await g.afterRun(c2, { ok: true, output: "" })
+    const cp = rec.end()!
+    expect(cp.files.map((f) => [f.path.slice(P.length + 1), f.before])).toEqual([["keep.txt", null]])
+    expect(cp.uncovered).toEqual(["rm keep.txt (transient)"])
+    expect(cp.partial).toBe(true)
+  })
+})
+
+describe("checkpoint limits keep the newest", () => {
+  const cp = (i: number): Checkpoint => ({ id: `c${i}`, at: "2026-11-30T00:00:00.000Z", question: "q", msgIndex: -1, files: [], uncovered: ["x"] })
+  const n = CHECKPOINT_LIMITS.checkpoints
+
+  test("parseCheckpoints and checkpointsFor keep the newest past the limit; partial is validated", () => {
+    const many = Array.from({ length: n + 2 }, (_, i) => cp(i))
+    for (const kept of [parseCheckpoints(many), checkpointsFor(many, [])]) {
+      expect(kept).toHaveLength(n)
+      expect(kept[0]!.id).toBe("c2")
+      expect(kept.at(-1)!.id).toBe(`c${n + 1}`)
+    }
+    expect(parseCheckpoints([{ ...cp(1), partial: true }])).toEqual([{ ...cp(1), partial: true }])
+    expect(parseCheckpoints([{ ...cp(1), partial: false }])).toEqual([cp(1)])
+    expect(parseCheckpoints([{ ...cp(1), partial: "yes" }])).toEqual([])
+  })
+
+  test("checkpointsFor never keeps an index on a message that is not the user's", () => {
+    const msgs = [
+      { role: "system" as const, content: "" },
+      { role: "user" as const, content: "a" },
+      { role: "assistant" as const, content: "b" },
+    ]
+    const cps = [1, 2, 9, -1].map((msgIndex, i) => ({ ...cp(i), msgIndex }))
+    expect(checkpointsFor(cps, msgs).map((c) => c.msgIndex)).toEqual([1, -1, -1, -1])
+    expect(checkpointsFor(cps, msgs, false).map((c) => c.msgIndex)).toEqual([-1, -1, -1, -1])
+  })
+
+  test("the agent drops the oldest checkpoint past the limit", async () => {
+    const r = await makeAgent({ responses: [reply({ calls: [{ name: "write_file", arguments: { path: "a.txt", content: "a" } }] }), reply({ text: "Ok." })], snapshots: true })
+    r.agent.checkpoints = Array.from({ length: n }, (_, i) => cp(i))
+    await r.agent.send("one more")
+    expect(r.agent.checkpoints).toHaveLength(n)
+    expect(r.agent.checkpoints[0]!.id).toBe("c1")
+    expect(r.agent.checkpoints.at(-1)!.question).toBe("one more")
+    await r.engine.quit()
   })
 })

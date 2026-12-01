@@ -21,7 +21,7 @@ import { dataDir, THEME_NAMES, type ChimpConfig, type ThemeName } from "../confi
 import { CheckpointRecorder, type Snapshots } from "../control/checkpoints"
 import { TreeSnapshotter } from "../control/snapshot-git"
 import { SnapshotStore } from "../control/snapshots"
-import type { Checkpoint } from "../control/types"
+import { newestCheckpoints, type Checkpoint } from "../control/types"
 import type { Msg } from "../core/conversation"
 import { EngineClient, type EngineCrashed } from "../engine/client"
 import { PermissionPolicy, type PermissionAnswer } from "../permissions"
@@ -119,10 +119,11 @@ const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 /**
  * Los puntos de control con el índice validado contra `messages`: uno que no cae en un mensaje del usuario (o con
  * `intact` false: la conversación se resumió o cambió de largo) queda en -1 (/undo solo restaura sus archivos). Así un
- * archivo de sesión nunca guarda un índice que parseSession descartaría.
+ * archivo de sesión nunca guarda un índice que parseSession descartaría. Pasado el tope de la sesión quedan los más
+ * nuevos (como al leerla).
  */
 export function checkpointsFor(cps: readonly Checkpoint[], messages: readonly Msg[], intact = true): Checkpoint[] {
-  return cps.map((c) => (intact && c.msgIndex >= 0 && messages[c.msgIndex]?.role === "user" ? c : { ...c, msgIndex: -1 }))
+  return newestCheckpoints(cps).map((c) => (intact && c.msgIndex >= 0 && messages[c.msgIndex]?.role === "user" ? c : { ...c, msgIndex: -1 }))
 }
 
 /** Cuánto espera exit() a que el agente cierre el turno interrumpido antes de guardar. */

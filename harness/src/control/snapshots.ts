@@ -54,6 +54,8 @@ export class TooLarge extends Error {}
 export class BackupFailed extends Error {}
 /** La ruta no es absoluta y normalizada, no es un archivo regular, es un enlace colgante o queda fuera del proyecto. */
 export class UnsafeTarget extends BackupFailed {}
+/** La ruta queda fuera del proyecto: el almacén no la respalda (no es una falla del disco). */
+export class OutsideProject extends UnsafeTarget {}
 /**
  * El archivo no está como el llamador esperaba (otro contenido, ahora es un enlace simbólico o una carpeta de su
  * camino cambió): restore() no lo toca y /undo pregunta.
@@ -327,7 +329,7 @@ export class SnapshotStore {
     }
     // targetIdentity describe un enlace colgante con un texto que no es una ruta absoluta.
     if (!t.startsWith("/")) throw new UnsafeTarget(`${path} is a symbolic link to a missing file`)
-    if (!inside) throw new UnsafeTarget(`${path} is outside the project`)
+    if (!inside) throw new OutsideProject(`${path} is outside the project`)
     return t
   }
 
@@ -530,7 +532,7 @@ export class SnapshotStore {
         throw new TargetChanged(`the folder of ${path} changed (${why(e)}); it was left as it is`)
       }
       if (real !== dir) throw new TargetChanged(`the folder of ${path} changed; it was left as it is`)
-      if (!inside) throw new UnsafeTarget(`${path} is outside the project`)
+      if (!inside) throw new OutsideProject(`${path} is outside the project`)
     }
     /** Justo antes de tocar: en `path` sigue el mismo archivo que se revisó (no un enlace ni otro archivo). */
     const sameFile = (seen: Observed) => {

@@ -11,6 +11,8 @@
 //   configuración y un Esc durante el diálogo no omiten las demás.
 // - Un diálogo cancelado sin respuesta (motor caído, chimp saliendo) se registra como omitido (CANCELLED_NOTE), nunca
 //   como negación del usuario, y omite el resto de la respuesta con la misma nota.
+// - El diálogo propio de una guardia (`beforeRun`, p. ej. "¿seguir sin respaldo?") sigue las mismas reglas: negarlo omite
+//   el resto de la respuesta, cancelarlo es omitida (no negación) y un Esc solo la omite.
 // - La espera del diálogo no cuenta en `durationMs` (va aparte en `waitMs`).
 // - Las guardias nunca pierden resultados ni amplían permisos: una que lanza en `afterRun`/`afterBatch` deja el
 //   resultado real con una nota; `afterBatch` solo cambia `content` (sin 0x00); un Esc durante `beforeRun` impide la
@@ -66,7 +68,13 @@ export interface GuardCall {
 }
 
 export type GuardCheck = { kind: "deny"; output: string } | { kind: "skip"; output: string } | { kind: "ask"; note: string; rule: string } | { kind: "note"; note: string }
-export type GuardBefore = { kind: "abort"; output: string }
+/**
+ * Lo que `beforeRun` puede pedir: no correr la llamada (`abort`, un error); o, cuando la guardia abrió su propio diálogo,
+ * lo mismo que ese diálogo valdría en el del permiso: `deny` = el usuario dijo que no (omite el resto de la respuesta
+ * con DENIED_SKIP_NOTE), `cancelled` = se cerró sin respuesta (motor caído, chimp saliendo: omitida, y el resto con
+ * CANCELLED_NOTE) y `skip` = Esc (omitida, con SKIPPED_NOTE).
+ */
+export type GuardBefore = { kind: "abort"; output: string } | { kind: "deny"; output: string } | { kind: "cancelled" } | { kind: "skip" }
 
 /**
  * Un guardián de las llamadas. Etapas: `check` (antes del permiso: negar o saltar sin diálogo, forzar el diálogo con una
@@ -384,13 +392,25 @@ export class ToolRunner {
     }
     this.status("tool")
     this.h.emit({ type: "tool-status", id, status: "running" })
-    // guardias: aprobada, justo antes de correr (p. ej. sin respaldo no se escribe); su tiempo no cuenta en durationMs
+    // guardias: aprobada, justo antes de correr (p. ej. sin respaldo no se escribe); su tiempo no cuenta en durationMs.
+    // Lo que el usuario contestó en el diálogo de una guardia vale como en el del permiso.
     for (const g of this.guards) {
       const v = g.beforeRun ? await g.beforeRun(gc) : undefined
-      if (v?.kind === "abort") {
-        finish(false, v.output)
+      if (!v) continue
+      if (v.kind === "deny") {
+        finish(false, v.output, { denied: true })
+        return "user-denied"
+      }
+      if (v.kind === "cancelled") {
+        finish(false, CANCELLED_NOTE, { skipped: true })
+        return "cancelled"
+      }
+      if (v.kind === "skip") {
+        finish(false, SKIPPED_NOTE, { skipped: true })
         return
       }
+      finish(false, v.output)
+      return
     }
     // un Esc mientras esperaban las guardias: la llamada no corre
     if (this.h.interrupted) {

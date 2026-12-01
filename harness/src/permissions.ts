@@ -723,7 +723,8 @@ const MAX_BOUNDED_STDERR = 64 << 10
 export type BoundedRun = { ok: true; code: number; stdout: Uint8Array; stderr: string } | { ok: false; why: "spawn" | "timeout" | "output" | "records" }
 
 /**
- * Corre `argv` (ruta absoluta) sin entrada, con tope de tiempo y de salida (`maxOutput` bytes, 1 MiB por omisión), y
+ * Corre `argv` (ruta absoluta) sin entrada (o con los bytes de `input` como entrada estándar), con tope de tiempo y de
+ * salida (`maxOutput` bytes, 1 MiB por omisión), y
  * devuelve la salida en bytes, el código y, con `stderr: true`, hasta 64 KiB del error estándar. Con `maxRecords`, la
  * salida se cuenta al vuelo en registros terminados en NUL (`-z`) y pasar de ese número la corta (`records`), sin suponer
  * cuánto mide cada uno. El proceso va en su propio grupo (setsid): al vencer el tope o pasar la salida del suyo se mata
@@ -731,10 +732,11 @@ export type BoundedRun = { ok: true; code: number; stdout: Uint8Array; stderr: s
  */
 export async function runBoundedRaw(
   argv: string[],
-  o: { cwd: string; env: Record<string, string>; timeoutMs: number; maxOutput?: number; maxRecords?: number; stderr?: boolean },
+  o: { cwd: string; env: Record<string, string>; timeoutMs: number; maxOutput?: number; maxRecords?: number; stderr?: boolean; input?: Uint8Array },
 ): Promise<BoundedRun> {
   const max = o.maxOutput ?? MAX_PROBE_OUTPUT
-  const spawn = () => Bun.spawn(argv, { cwd: o.cwd, env: o.env, stdin: "ignore", stdout: "pipe", stderr: o.stderr ? "pipe" : "ignore", detached: true })
+  const spawn = () =>
+    Bun.spawn(argv, { cwd: o.cwd, env: o.env, stdin: o.input ?? "ignore", stdout: "pipe", stderr: o.stderr ? "pipe" : "ignore", detached: true })
   let proc: ReturnType<typeof spawn>
   try {
     proc = spawn()

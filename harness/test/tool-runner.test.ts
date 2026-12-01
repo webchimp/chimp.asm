@@ -99,6 +99,27 @@ describe("ToolRunner", () => {
     const res = await r.runner.run([call("bash", { command: "touch z" }), call("read_file", { path: "a.txt" })])
     expect(res.map((x) => x.content)).toEqual([CANCELLED_NOTE, CANCELLED_NOTE])
   })
+
+  test("a guard's own dialog in beforeRun answers like the permission dialog: deny, cancelled and Esc", async () => {
+    const outcome = async (v: Awaited<ReturnType<NonNullable<ToolGuard["beforeRun"]>>>) => {
+      const r = rig()
+      let first = true
+      r.runner.guards.push({ name: "backup", beforeRun: async () => (first ? ((first = false), v) : undefined) })
+      return (await r.runner.run([call("read_file", { path: "a.txt" }), call("read_file", { path: "a.txt" })])).map((x) => [x.status, x.ran, x.content.slice(0, 40)])
+    }
+    expect(await outcome({ kind: "deny", output: "Error: not run: no backup." })).toEqual([
+      ["denied", false, "Error: not run: no backup."],
+      ["skipped", false, DENIED_SKIP_NOTE.slice(0, 40)],
+    ])
+    expect(await outcome({ kind: "cancelled" })).toEqual([
+      ["skipped", false, CANCELLED_NOTE.slice(0, 40)],
+      ["skipped", false, CANCELLED_NOTE.slice(0, 40)],
+    ])
+    const esc = await outcome({ kind: "skip" })
+    expect(esc[0]).toEqual(["skipped", false, SKIPPED_NOTE.slice(0, 40)])
+    // un Esc de la guardia solo omite su llamada (el Esc del usuario ya omite las demás por `interrupted`)
+    expect(esc[1]!.slice(0, 2)).toEqual(["ok", true])
+  })
 })
 
 describe("ToolRunner guards that fail or misbehave", () => {

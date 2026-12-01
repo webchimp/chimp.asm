@@ -24,6 +24,11 @@ export interface Checkpoint {
   files: FileChange[]
   /** Comandos de bash que /undo no cubre (respaldo apagado por topes o sin git). */
   uncovered: string[]
+  /**
+   * Algún bash del turno quedó (todo o en parte) sin cubrir: los "antes" de `files` son relativos a lo que sí se
+   * cubrió (un archivo que borró un bash sin respaldo y recreó otro bash queda como "no existía"). /undo lo avisa.
+   */
+  partial?: true
 }
 
 /** Topes de lo que se acepta de un archivo de sesión (muy por encima de lo que produce chimp). */
@@ -104,18 +109,35 @@ function checkpoint(v: unknown, messages: number | undefined): Checkpoint | null
     seen.add(ch.path)
     files.push(ch)
   }
-  return { id: c.id, at: c.at, question: c.question, msgIndex: i, files, uncovered: [...(c.uncovered as string[])] }
+  if (c.partial !== undefined && typeof c.partial !== "boolean") return null
+  return {
+    id: c.id,
+    at: c.at,
+    question: c.question,
+    msgIndex: i,
+    files,
+    uncovered: [...(c.uncovered as string[])],
+    ...(c.partial === true ? { partial: true as const } : {}),
+  }
+}
+
+/** Los `CHECKPOINT_LIMITS.checkpoints` más nuevos (la lista va del más viejo al más nuevo): pasado el tope se
+ * descartan los más viejos, igual al guardar, al leer una sesión y en memoria. */
+export function newestCheckpoints<T>(list: readonly T[]): T[] {
+  const n = CHECKPOINT_LIMITS.checkpoints
+  return list.length > n ? list.slice(list.length - n) : [...list]
 }
 
 /**
  * Los puntos de control bien formados de un valor leído de una sesión (los demás se descartan, también un id repetido:
- * queda el primero). `messages`: cuántos mensajes tiene la sesión (msgIndex debe caer dentro, o ser -1).
+ * queda el primero). `messages`: cuántos mensajes tiene la sesión (msgIndex debe caer dentro, o ser -1). Pasado el
+ * tope quedan los más nuevos.
  */
 export function parseCheckpoints(x: unknown, o: { messages?: number } = {}): Checkpoint[] {
   if (!Array.isArray(x)) return []
   const out: Checkpoint[] = []
   const ids = new Set<string>()
-  for (const v of x.slice(0, CHECKPOINT_LIMITS.checkpoints)) {
+  for (const v of newestCheckpoints(x)) {
     const c = checkpoint(v, o.messages)
     if (!c || ids.has(c.id)) continue
     ids.add(c.id)

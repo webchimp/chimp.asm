@@ -79,6 +79,9 @@ export interface TreeDiff {
   uncovered: string[]
 }
 
+/** Lo que blobs() entrega de cada ruta: su contenido, null (ahí no hay un archivo) o su tamaño si pasa del tope. */
+export type BlobRead = TreeBlob | { tooLarge: number } | null
+
 type Check = { ok: true } | { ok: false; reason: string }
 
 /**
@@ -132,6 +135,12 @@ const HEX = /^[0-9a-f]{40}([0-9a-f]{24})?$/
  * (maxRecords): este solo protege la memoria, sin suponer cuánto mide una ruta.
  */
 const MAX_LIST_BYTES = 256 << 20
+
+/** Bytes de rutas en la línea de comandos de cada `ls-tree` de blobs() (Linux admite unos 2 MiB en total). */
+const LS_TREE_ARG_BYTES = 256 << 10
+/** Bytes de contenido que lee cada `cat-file --batch` de blobs() (lo que queda en memoria por tanda; un objeto más
+ * grande va solo). */
+const BLOB_BATCH_BYTES = 32 << 20
 
 /** lstat en paralelo al medir (en /mnt de WSL cada uno tarda milisegundos; en serie bloquearían el ciclo de eventos). */
 const LSTAT_PARALLEL = 32
@@ -249,7 +258,10 @@ export class TreeSnapshotter {
     return env
   }
 
-  private run(args: string[], o: { maxOutput?: number; maxRecords?: number; timeoutMs?: number; literal?: boolean } = {}): Promise<BoundedRun> {
+  private run(
+    args: string[],
+    o: { maxOutput?: number; maxRecords?: number; timeoutMs?: number; literal?: boolean; input?: Uint8Array } = {},
+  ): Promise<BoundedRun> {
     const project = real(this.o.project)
     return runBoundedRaw([this.git!, ...GIT_FLAGS, `--git-dir=${this.o.gitDir}`, `--work-tree=${project}`, ...args], {
       cwd: project,
@@ -258,6 +270,7 @@ export class TreeSnapshotter {
       maxOutput: o.maxOutput,
       maxRecords: o.maxRecords,
       stderr: true,
+      ...(o.input ? { input: o.input } : {}),
     })
   }
 
@@ -580,6 +593,100 @@ export class TreeSnapshotter {
         return { bytes: cat.stdout, mode: m[1] === "100755" ? 0o755 : 0o644, symlink: false }
       }
       return null
+    })
+  }
+
+  /**
+   * blob() para muchas rutas con pocos procesos de git: un `ls-tree` por tanda de argumentos y un `cat-file --batch` por
+   * tanda de objetos (a lo más BLOB_BATCH_BYTES en memoria; los objetos repetidos se leen una vez). Entrega cada ruta a
+   * `each` (que no debe llamar a otro método de esta instancia): su contenido, null si en `tree` no hay un archivo ahí,
+   * o `{ tooLarge }` (sin leerlo) si pasa de `maxBytes`. Con `stop`, se revisa antes de cada `cat-file`: si dice que
+   * pare, devuelve las rutas que faltaban (sin entregarlas). Lanza si git falla o un objeto falta (las ya entregadas
+   * quedan entregadas). Solo lee del git aparte.
+   */
+  async blobs(
+    tree: string,
+    paths: readonly string[],
+    o: { maxBytes: number; stop?: () => boolean },
+    each: (path: string, b: BlobRead) => void,
+  ): Promise<string[]> {
+    if (!HEX.test(tree)) throw new Error("not a tree id")
+    for (const p of paths) if (!cleanRelative(p)) throw new Error(`not a clean relative path: ${JSON.stringify(p)}`)
+    const unique = [...new Set(paths)]
+    return this.serial(async () => {
+      const enc = new TextEncoder()
+      const dec = new TextDecoder()
+      // 1) modo, tipo, objeto y tamaño de cada ruta (las rutas van en la línea de comandos: por tandas de bytes)
+      const info = new Map<string, { mode: string; type: string; sha: string; size: number | null }>()
+      for (let i = 0; i < unique.length; ) {
+        const chunk: string[] = []
+        let bytes = 0
+        while (i < unique.length) {
+          const n = enc.encode(unique[i]!).length + 1
+          if (chunk.length > 0 && bytes + n > LS_TREE_ARG_BYTES) break
+          bytes += n
+          chunk.push(unique[i++]!)
+        }
+        const ls = await this.run(["ls-tree", "-z", "-l", "--full-tree", tree, "--", ...chunk], {
+          literal: true,
+          maxOutput: bytes + chunk.length * 200 + 4096,
+        })
+        if (!ls.ok || ls.code !== 0) throw new Error(this.why("ls-tree", ls))
+        for (const entry of splitZ(ls.stdout)) {
+          const tab = entry.indexOf(9)
+          const path = tab < 0 ? null : utf8(entry.subarray(tab + 1))
+          if (path === null) continue
+          const m = /^(\d{6}) (\w+) ([0-9a-f]{40,64}) +(\d+|-)$/.exec(dec.decode(entry.subarray(0, tab)))
+          if (!m) throw new Error("git ls-tree printed an unexpected line")
+          info.set(path, { mode: m[1]!, type: m[2]!, sha: m[3]!, size: m[4] === "-" ? null : Number(m[4]) })
+        }
+      }
+      // 2) lo que no es un archivo o pasa del tope se entrega sin leerlo; el resto se agrupa por objeto
+      const objects = new Map<string, { size: number; paths: { path: string; mode: string }[] }>()
+      for (const p of unique) {
+        const e = info.get(p)
+        if (!e || e.type !== "blob" || e.size === null) each(p, null)
+        else if (e.size > o.maxBytes) each(p, { tooLarge: e.size })
+        else {
+          const obj = objects.get(e.sha) ?? { size: e.size, paths: [] }
+          obj.paths.push({ path: p, mode: e.mode })
+          objects.set(e.sha, obj)
+        }
+      }
+      // 3) los contenidos, por tandas de bytes
+      const list = [...objects.entries()]
+      for (let i = 0; i < list.length; ) {
+        if (o.stop?.()) return list.slice(i).flatMap(([, x]) => x.paths.map((q) => q.path))
+        const batch: typeof list = []
+        let bytes = 0
+        while (i < list.length) {
+          const size = list[i]![1].size
+          if (batch.length > 0 && bytes + size > BLOB_BATCH_BYTES) break
+          bytes += size
+          batch.push(list[i++]!)
+        }
+        const input = enc.encode(batch.map(([sha]) => `${sha}\n`).join(""))
+        const cat = await this.run(["cat-file", "--batch"], { input, maxOutput: bytes + batch.length * 160 + 1 })
+        if (!cat.ok || cat.code !== 0) throw new Error(this.why("cat-file", cat))
+        const out = cat.stdout
+        let pos = 0
+        for (const [sha, x] of batch) {
+          const nl = out.indexOf(10, pos)
+          const head = nl < 0 ? "" : dec.decode(out.subarray(pos, nl))
+          const m = /^([0-9a-f]{40,64}) blob (\d+)$/.exec(head)
+          if (!m || m[1] !== sha || Number(m[2]) !== x.size)
+            throw new Error(`git cat-file --batch did not return ${x.paths[0]!.path}: ${JSON.stringify(head.slice(0, 100))}`)
+          const start = nl + 1
+          const end = start + x.size
+          if (end >= out.length || out[end] !== 10) throw new Error(`git cat-file --batch returned ${x.paths[0]!.path} cut short`)
+          // una copia: la salida entera de la tanda no se queda viva por un archivo guardado
+          const content = out.slice(start, end)
+          for (const q of x.paths)
+            each(q.path, q.mode === "120000" ? { bytes: content, mode: 0o777, symlink: true } : { bytes: content, mode: q.mode === "100755" ? 0o755 : 0o644, symlink: false })
+          pos = end + 1
+        }
+      }
+      return []
     })
   }
 

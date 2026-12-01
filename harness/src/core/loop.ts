@@ -12,7 +12,7 @@ import { stripEnvNote } from "../agent/prompt"
 import { noNul } from "../agent/template"
 import type { ChimpConfig } from "../config"
 import { SnapshotGuard, type Snapshots } from "../control/checkpoints"
-import type { Checkpoint } from "../control/types"
+import { CHECKPOINT_LIMITS, newestCheckpoints, type Checkpoint } from "../control/types"
 import { EngineCrashed, type EngineClient } from "../engine/client"
 import type { PermissionPolicy } from "../permissions"
 import { CUT_NOTE, LocalSession, LOST_BY_ESC, type PrefixStore } from "../providers/local"
@@ -65,6 +65,8 @@ export class Agent {
   private active: ProviderSession
   private seq = 0
   private abort = new AbortController()
+  /** Esc de la operación en curso (el primero corta lo que corre; otro más corta también el respaldo de un bash). */
+  private escapes = 0
   /** El estado de la operación ocupada en curso, compartido con la sesión activa. */
   private readonly turn: TurnState = { interrupted: false, pendingResults: undefined, compactReplaced: false, question: undefined }
   /** Los puntos de control de /undo de esta conversación (uno por turno que cambió archivos), del más viejo al más
@@ -96,9 +98,6 @@ export class Agent {
     })
     if (o.snapshots) {
       const sn = o.snapshots
-      /** "Permitir en esta sesión" en el diálogo de un respaldo fallido: ya no se pregunta (cada archivo sin respaldo se
-       * sigue anotando como no cubierto). */
-      let noBackupSession = false
       this.runner.guards.push(
         new SnapshotGuard({
           recorder: sn.recorder,
@@ -106,26 +105,33 @@ export class Agent {
           tree: sn.tree,
           project: sn.project,
           cwd: o.cwd,
-          confirm: async (c, text) => {
-            if (noBackupSession) return true
+          // "¿seguir sin respaldo?": la tarjeta pasa a "pide permiso" mientras el diálogo está abierto (nunca un diálogo
+          // con la tarjeta "corriendo") y vuelve a "corriendo" (con su tiempo desde ahí) si el usuario acepta
+          confirm: async (c, text, what) => {
+            self.emit({ type: "status", status: "asking" })
+            self.emit({ type: "tool-status", id: c.id, status: "asking" })
             const a = await self.askOrEsc({
               id: c.id,
               tool: c.name,
               icon: c.tool.icon,
-              summary: "backup failed",
+              summary: `no backup (${what})`,
               preview: { kind: "path", path: String(c.args.path ?? sn.project) },
               note: text,
               rule: "no-backup",
             })
-            if (a === "session") noBackupSession = true
-            return a === "once" || a === "session"
+            if (a === "once" || a === "session") {
+              self.emit({ type: "status", status: "tool" })
+              self.emit({ type: "tool-status", id: c.id, status: "running" })
+            }
+            return a
           },
+          escapes: () => self.escapes,
         }),
       )
     }
   }
 
-  /** Pregunta al usuario; null si llega un Esc antes de la respuesta (o el diálogo falla). */
+  /** Pregunta al usuario; null si llega un Esc antes de la respuesta; "cancelled" si el diálogo falla (sin respuesta). */
   private askOrEsc(req: PermissionRequest): Promise<PermissionReply | null> {
     const signal = this.abort.signal
     if (signal.aborted) return Promise.resolve(null)
@@ -138,7 +144,7 @@ export class Agent {
       }
       Promise.resolve()
         .then(() => this.o.ask(req, signal))
-        .then(done, () => done(null))
+        .then(done, () => done("cancelled"))
     })
   }
 
@@ -274,6 +280,8 @@ export class Agent {
     // la pregunta ya no está en su lugar (se quitó o la conversación cambió): solo se pueden restaurar los archivos
     if (cp.msgIndex >= 0 && (t.msg === undefined || this.messages[cp.msgIndex] !== t.msg)) cp.msgIndex = -1
     this.checkpoints.push(cp)
+    // el tope de la sesión: se descartan los más viejos (igual que al guardarla y al leerla)
+    if (this.checkpoints.length > CHECKPOINT_LIMITS.checkpoints) this.checkpoints = newestCheckpoints(this.checkpoints)
   }
 
   private status(s: AgentStatus) {
@@ -298,6 +306,7 @@ export class Agent {
     if (this.busy) throw new Error("the agent is busy")
     this.busy = true
     this.turn.interrupted = false
+    this.escapes = 0
     this.abort = new AbortController()
     this.turn.pendingResults = undefined
     this.turn.compactReplaced = false
@@ -316,6 +325,7 @@ export class Agent {
 
   interrupt(): void {
     if (!this.busy) return
+    this.escapes++
     this.turn.interrupted = true
     this.abort.abort()
     this.active.interrupt()
