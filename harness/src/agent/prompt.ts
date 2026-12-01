@@ -47,7 +47,7 @@ export function systemPrompt(o: PromptOptions = { kind: "local" }, skills = ""):
     "# Rules",
     "- Read files with the tools before answering about them; never invent file contents.",
     "- Read a file before editing it; edit_file needs old_string copied exactly, indentation included.",
-    "- edit_file changes existing files; write_file creates files or rewrites them whole.",
+    "- Prefer edit_file for changes; use write_file only for new files or full rewrites.",
     "- Find code with grep and glob instead of guessing paths.",
     "- Use bash for tests, builds and git; avoid interactive or endless commands.",
     "- The user approves writes and commands. If a call is denied, do not repeat it: ask or try another way.",

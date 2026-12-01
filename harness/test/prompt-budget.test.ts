@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { LANGUAGE_RULE, LOCAL_PREAMBLE_MAX_CHARS, systemPrompt } from "../src/agent/prompt"
 import { localPreamble } from "../scripts/prompt-budget"
-import { ToolRegistry } from "../src/tools/registry"
+import { ALL_TOOLS, ToolRegistry } from "../src/tools/registry"
 
 describe("local prompt budget", () => {
   test("system + tools fit the calibrated character bound of 1,500 tokens", () => {
@@ -27,5 +27,12 @@ describe("local prompt budget", () => {
     expect(short.map((s) => s.name)).toEqual(full.map((s) => s.name))
     expect(JSON.stringify(short).length).toBeLessThan(JSON.stringify(full).length * 0.8)
     short.forEach((s, i) => expect(s.parameters.required).toEqual(full[i]!.parameters.required))
+    // cada parámetro de una versión corta existe en la completa (un nombre mal escrito no se agrega en silencio)
+    for (const t of ALL_TOOLS) {
+      for (const k of Object.keys(t.short?.params ?? {})) expect([t.spec.name, k, k in t.spec.parameters.properties]).toEqual([t.spec.name, k, true])
+    }
+  })
+  test("the local prompt prefers edit_file for changes", () => {
+    expect(systemPrompt()).toContain("Prefer edit_file for changes; use write_file only for new files or full rewrites.")
   })
 })

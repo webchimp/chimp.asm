@@ -313,7 +313,7 @@ export const grep: Tool = {
   short: {
     description: "Search file contents with a regex; returns path:line:text.",
     params: {
-      pattern: "Regex.",
+      pattern: "Regex (ripgrep syntax).",
       path: "File or directory.",
       glob: "Only files matching, e.g. *.ts",
       ignore_case: "Case-insensitive.",
