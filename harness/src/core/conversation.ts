@@ -67,7 +67,8 @@ export interface MarkedParts {
   reasoning?: string
 }
 
-export type UserMsg = { role: "user"; content: string; parts?: ContentPart[] }
+/** `note: "hook"`: no lo escribió el usuario, es la nota con la que un hook Stop pidió seguir (hookNote). */
+export type UserMsg = { role: "user"; content: string; parts?: ContentPart[]; note?: "hook" }
 export type AssistantMsg = {
   role: "assistant"
   content: string
@@ -93,6 +94,16 @@ const CUT_NOTE_HEAD = "[chimp] Your previous reply was cut at the output limit o
  */
 export const cutNote = (limit: number): Msg => ({ role: "system", content: `${CUT_NOTE_HEAD}${limit} tokens before you finished. Continue the task. ${SMALLER_STEPS}.` })
 export const isCutNote = (m: Msg | undefined): boolean => m?.role === "system" && m.content.startsWith(CUT_NOTE_HEAD)
+
+/**
+ * La nota con la que el núcleo sigue un turno cuando un hook Stop lo bloquea con un motivo (texto NO confiable del hook,
+ * ya limpio y con tope en hooks/runner.ts): "[hook <nombre>] <motivo>". Va como mensaje del usuario (Claude Code la manda
+ * igual: el modelo la contesta como una petición), marcado con `note: "hook"`: la transcripción de /resume la muestra
+ * como aviso, y el título y el conteo de turnos no la cuentan. En la nube, junto a otro usuario se une a él (el traductor
+ * une usuarios seguidos); en el motor local entra con admitUser como cualquier pregunta (la caché sigue igual a la plantilla).
+ */
+export const hookNote = (name: string, reason: string): UserMsg => ({ role: "user", content: `[hook ${name}] ${reason}`, note: "hook" })
+export const isHookNote = (m: Msg | undefined): boolean => m?.role === "user" && m.note === "hook"
 
 /** La conversación compartida por el núcleo y las sesiones (messages[0] es el sistema: Decisión 2 del plan). */
 export interface Conversation {
@@ -193,7 +204,7 @@ export function sanitizeMsg(m0: unknown, opts: { keepMarked?: boolean; imagesDir
   if (role === "system") return { role, content }
   if (role === "user") {
     const ps = parts(m0.parts, opts.imagesDir) // v2
-    return { role, content, ...(ps ? { parts: ps } : {}) }
+    return { role, content, ...(ps ? { parts: ps } : {}), ...(m0.note === "hook" ? { note: "hook" as const } : {}) }
   }
   if (role === "tool") {
     const name = str(m0.name)

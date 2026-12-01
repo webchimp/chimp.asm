@@ -11,6 +11,7 @@ import { SPECIAL_TEXTS, renderConversation, type Wire } from "../src/agent/templ
 import { defaultConfig, type ChimpConfig } from "../src/config"
 import { EngineClient, EngineError } from "../src/engine/client"
 import type { ToolGuard } from "../src/core/tool-runner"
+import type { HookSpec } from "../src/hooks/runner"
 import { PermissionPolicy } from "../src/permissions"
 import { discoverSkills, type Skill, type SkillRoot } from "../src/skills/discover"
 import { skillPrepare } from "../src/skills/prepare"
@@ -123,6 +124,8 @@ export async function makeAgent(o: {
   guards?: (dir: string) => ToolGuard[]
   /** Más opciones del agente (ruteo, nube, nivel), con la carpeta de trabajo. */
   agentOptions?: (dir: string) => Partial<AgentOptions>
+  /** Hooks del ciclo (AgentOptions.hooks; Task 41). */
+  hooks?: HookSpec[]
 }): Promise<AgentRig> {
   const dir = tempDir()
   writeFileSync(join(dir, "README.md"), "# demo\nhello\n")
@@ -203,6 +206,7 @@ export async function makeAgent(o: {
     ...(snapshots ? { snapshots } : {}),
     ...(o.guards ? { guards: o.guards(dir) } : {}),
     confirmHeavy: async () => (typeof o.heavyAnswer === "function" ? o.heavyAnswer() : (o.heavyAnswer ?? "load")),
+    ...(o.hooks ? { hooks: () => o.hooks!, sessionId: () => "test-session" } : {}),
     ...(o.agentOptions ? o.agentOptions(dir) : {}),
   })
   agentRef = agent

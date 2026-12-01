@@ -23,7 +23,9 @@ import { classify } from "../router/classify"
 import type { Router } from "../router/router"
 import type { ToolRegistry } from "../tools/registry"
 import type { ToolContext } from "../tools/types"
-import { cutNote, isCutNote, LOCAL_ORIGIN, sanitizeMsg, type Conversation, type Msg, type ToolResultStatus } from "./conversation"
+import { HooksGuard } from "../hooks/guard"
+import type { HookSpec } from "../hooks/runner"
+import { cutNote, hookNote, isCutNote, isHookNote, LOCAL_ORIGIN, sanitizeMsg, type Conversation, type Msg, type ToolResultStatus } from "./conversation"
 import { EngineNotLoaded, errMsg, Interrupted, isInterrupt } from "./errors"
 import { SKIPPED_NOTE, ToolRunner, type ToolGuard } from "./tool-runner"
 
@@ -76,6 +78,12 @@ export interface AgentOptions {
   confirmHeavy?: (skill: string, tokens: number, signal: AbortSignal) => Promise<"load" | "cloud" | "cancel">
   /** Task 38: la nota de las skills activas al final del resumen de una compactación local (AgentHost.skillsNote). */
   skillsNote?: () => string
+  /** Task 41: los hooks vigentes (los del usuario y los de fuentes confiadas con /hooks trust); se lee en cada llamada.
+   * Con ellos, PostToolUse corre tras cada herramienta que terminó bien (hooks/guard.ts) y Stop tras cada respuesta sin
+   * llamadas. */
+  hooks?: () => HookSpec[]
+  /** El id de la sesión (session_id de la entrada de los hooks). */
+  sessionId?: () => string
 }
 
 /** Opciones de un turno (send). */
@@ -104,6 +112,8 @@ export type CloudLike = ProviderSession & { estimate?(): number; requestEstimate
 export const ESCALATE_AFTER_TOOL_STEPS = 3
 /** Respuestas de la nube cortadas sin llamadas que correr tras las que el turno sigue solo (continueAfterCut). */
 export const MAX_AUTO_CONTINUES = 2
+/** Largo del motivo de un hook Stop en el aviso de la UI (el modelo recibe el motivo entero, con su tope de runner.ts). */
+const STOP_REASON_SHOWN = 200
 
 /** Recorta a n caracteres (sin partir un par sustituto) y agrega el aviso (para answerLost). */
 function cutTo(s: string, n: number): string {
@@ -160,6 +170,10 @@ export class Agent {
   private modePin: string | null = null
   /** El pin que había antes del de este turno (el de un comando propio puede tapar el de /model): vuelve al terminar. */
   private modePinPrev: string | null = null
+  /** Los hooks del ciclo (AgentOptions.hooks), o null sin ellos. */
+  private readonly hooks: HooksGuard | null = null
+  /** El turno ya siguió una vez por un hook Stop (stop_hook_active): no sigue otra vez. Se pone en false en cada send(). */
+  private stopActive = false
 
   constructor(private o: AgentOptions) {
     this.think = o.config.think
@@ -255,6 +269,22 @@ export class Agent {
     // modo plan: justo después de la de llamadas repetidas (antes del permiso, de la de archivos sensibles y de los
     // respaldos): lo que el modo no permite se niega sin diálogo
     this.runner.guards.splice(1, 0, new PlanModeGuard({ mode: () => self.turnMode, cwd: o.cwd, project: o.project ?? o.cwd }))
+    // hooks: al final (después del modo plan, de los archivos sensibles y de los respaldos): una llamada negada nunca llega
+    // a afterRun, así que un hook no deshace una negación; su texto va después del de las demás guardias
+    if (o.hooks) {
+      const hooks = o.hooks
+      this.hooks = new HooksGuard({
+        hooks: () => hooks(),
+        project: o.project ?? o.cwd,
+        cwd: o.cwd,
+        sessionId: () => o.sessionId?.() ?? "",
+        emit: (e) => self.emit(e),
+        notice: (text, level) => self.notice(level, text),
+        signal: () => self.abort.signal,
+        providers: o.config.providers ?? {},
+      })
+      this.runner.guards.push(this.hooks)
+    }
   }
 
   /** Pregunta al usuario; null si llega un Esc antes de la respuesta; "cancelled" si el diálogo falla (sin respuesta). */
@@ -611,6 +641,8 @@ export class Agent {
     this.turn.question = t
     // el modo de este turno: cambiarlo mientras corre vale desde el siguiente mensaje
     this.turnMode = opts.mode ?? this.mode
+    // un turno nuevo puede seguir una vez por un hook Stop
+    this.stopActive = false
     try {
       let reason: TurnEndReason
       try {
@@ -621,8 +653,9 @@ export class Agent {
         reason = await this.turnFailed(e)
       }
       try {
-        // una nota de corte que se quedó sin respuesta (Esc o error en el paso siguiente) no se queda en la conversación
-        if (isCutNote(this.messages.at(-1))) await this.active.dropLast()
+        // una nota de corte o de un hook Stop que se quedó sin respuesta (Esc o error en el paso siguiente) no se queda en
+        // la conversación
+        if (isCutNote(this.messages.at(-1)) || isHookNote(this.messages.at(-1))) await this.active.dropLast()
         await this.settleQuestion(t)
       } catch {
         // el resultado del turno es lo que importa
@@ -729,8 +762,11 @@ export class Agent {
       if (g.calls.length === 0) {
         if (cut && (await this.continueAfterCut(s, g.cutAt!, ++cuts, true))) continue
         if (g.atLimit) this.notice("warn", `The answer stopped at the limit of ${g.cutAt ?? this.o.config.maxTokensPerTurn} tokens.`)
+        // hooks Stop: un bloqueo con motivo sigue el turno UNA vez (los cortes de la nube tienen su propio tope)
+        if (this.hooks && (await this.continueAfterStop(s))) continue
         s.afterAnswer()
-        return "done"
+        // Esc mientras corrían los hooks Stop: la respuesta ya está completa, pero el turno se cortó
+        return this.turn.interrupted ? "interrupted" : "done"
       }
       const results = await this.runner.run(g.calls)
       this.turn.pendingResults = results
@@ -759,6 +795,27 @@ export class Agent {
     if (this.o.router?.cls === "fast") this.o.router.escalate("the reply was cut at the output limit")
     this.notice("info", `Reply cut at ${limit} tokens; asking the model to continue in smaller steps.`)
     if (note) await s.appendUser(cutNote(limit))
+    return true
+  }
+
+  /**
+   * Los hooks Stop tras una respuesta sin llamadas (spec §11.1). Si uno bloquea con un motivo y el turno todavía no siguió
+   * por un Stop, se agrega la nota "[hook <nombre>] <motivo>" (hookNote: entra con admitUser como cualquier pregunta, así
+   * la caché local sigue igual a la plantilla) y el turno sigue: true. La segunda vez los hooks reciben
+   * `stop_hook_active: true` y un bloqueo ya no sigue (un turno nunca se queda dando vueltas entre hooks). Nunca muta
+   * mensajes: la nota es un objeto nuevo.
+   */
+  private async continueAfterStop(s: ProviderSession): Promise<boolean> {
+    const st = await this.hooks!.runStop(this.stopActive)
+    if (this.turn.interrupted || st.block === undefined || st.block === "" || this.stopActive) return false
+    this.stopActive = true
+    const name = st.name ?? "Stop"
+    const note = hookNote(name, st.block)
+    const content = await s.admitUser(note.content)
+    if (content === null) return false
+    const shown = st.block.length > STOP_REASON_SHOWN ? `${st.block.slice(0, STOP_REASON_SHOWN)}…` : st.block
+    this.notice("info", `Hook ${name} asked to continue: ${shown.replace(/\s+/g, " ")}`)
+    await s.appendUser(content === note.content ? note : { ...note, content })
     return true
   }
 
@@ -985,7 +1042,7 @@ export class Agent {
         if (this.messages.length === i) {
           entry.removed = removed
           rep.rewound = true
-          rep.turns = removed.filter((m) => m.role === "user").length
+          rep.turns = removed.filter((m) => m.role === "user" && !isHookNote(m)).length
           this.safeEmit({ type: "user-returned", text: cp.question })
         }
       }
@@ -1018,7 +1075,7 @@ export class Agent {
         }
         if (this.messages[i] === e.removed[0]) {
           rep.rewound = true
-          rep.turns = e.removed.filter((m) => m.role === "user").length
+          rep.turns = e.removed.filter((m) => m.role === "user" && !isHookNote(m)).length
         }
       }
       if (!rep.rewound) e.cp.msgIndex = -1

@@ -39,6 +39,8 @@ import { LOCAL_ORIGIN, type Msg } from "../core/conversation"
 import { EngineClient, type EngineCrashed } from "../engine/client"
 import { findOtherEngines } from "../engine/others"
 import type { Catalog } from "../catalog/models-dev"
+import { specsFrom, type HookSpec } from "../hooks/runner"
+import { hookSources, sourceJson, TrustStore, type HookSource } from "../hooks/trust"
 import { findMemoryFiles, fitMemory, initPrompt, loadMemory, memoryBlock, memoryTokens, type MemoryFile } from "../memory"
 import type { Egress } from "../net/egress"
 import { PermissionPolicy, type PermissionAnswer } from "../permissions"
@@ -144,6 +146,9 @@ export interface ControllerOptions {
   /** Otros `asm-moe --serve` del mismo usuario (engine/others.ts), para avisar antes de lanzar el motor (pruebas: uno
    * falso). Por omisión se buscan en /proc solo si el comando es el motor real (asm-moe): el falso no compite. */
   otherEngines?: () => { pid: number; cmd: string }[]
+  /** trust.json de los hooks (hooks/trust.ts; por omisión `<memoryConfigDir>/trust.json`). Sin ninguno de los dos, los
+   * hooks del proyecto y los importados nunca corren y /hooks trust no está disponible. */
+  trustPath?: string
   /** Al terminar: código 0 en una salida normal; 1 y el error tras un error fatal (fatal()). */
   onExit: (code: number, error?: unknown) => void
 }
@@ -348,6 +353,12 @@ export class Controller implements AppActions {
   private mode: Mode = "build"
   /** Los modelos de modo no permitidos que ya se avisaron (un aviso por modo, modelo y nivel). */
   private modeWarned = new Set<string>()
+  /** Las fuentes de hooks leídas (al arrancar, con /hooks y /hooks trust): lo que corre sale de esta lectura. */
+  private hookSrc: HookSource[] = []
+  /** Los hooks que corren: los de la configuración del usuario y los de fuentes confiadas (con su JSON exacto). */
+  private hookSpecs: HookSpec[] = []
+  /** Las fuentes sin confianza ya avisadas en esta corrida (un aviso por fuente). */
+  private hookWarned = new Set<string>()
 
   constructor(private o: ControllerOptions) {
     const egress = o.egress
@@ -582,6 +593,8 @@ export class Controller implements AppActions {
     const cmds = this.discoverCommandsAll()
     if (cmds) this.applyCommands(cmds, true)
     this.loadSkills()
+    // hooks (Task 41): los del usuario corren; los del proyecto y los importados de Claude Code, solo tras /hooks trust
+    this.loadHooks(true)
     // las herramientas que nombra el prompt de la nube (con web_fetch y web_search si hay salida a la red)
     const names = this.tools.specs("full", { cloud: true }).map((s) => s.name)
     // la fecha se fija al arrancar (la nota es la misma en toda la corrida); la memoria, con el tope de la sesión activa
@@ -602,6 +615,9 @@ export class Controller implements AppActions {
       confirmHeavy: (skill, tokens, signal) => this.confirmHeavy(skill, tokens, signal),
       // tras compactar con el motor local: los nombres de las skills activas al final del resumen (Task 38)
       skillsNote: () => reattachSkills(this.activeSkillList(), true).note,
+      // hooks PostToolUse y Stop (Task 41): solo los que corren (hookSpecs se rehace con /hooks y /hooks trust)
+      hooks: () => this.hookSpecs,
+      sessionId: () => this.sessionId,
       prefixCache: this.o.prefixCache,
       ...(snapshots ? { snapshots } : {}),
       // la carpeta de planes del modo plan: la de la raíz del proyecto (y la de la carpeta de trabajo)
@@ -854,6 +870,144 @@ export class Controller implements AppActions {
       if (skills.some((s) => s.name === name && s.scope === "project"))
         this.info(`Skills: skills.allow of ${name} applies only to a personal skill; the project skill ${name} does not get those rules.`, "warn")
     }
+  }
+
+  // ---------- hooks (Task 41, spec SP5 §11) ----------
+
+  /** trust.json (null: sin dónde guardarlo; los hooks ajenos nunca corren). */
+  private trustStore(): TrustStore | null {
+    const p = this.o.trustPath ?? (this.o.memoryConfigDir ? join(this.o.memoryConfigDir, "trust.json") : null)
+    return p ? new TrustStore(p) : null
+  }
+
+  /** ¿La fuente corre? La del usuario siempre; las demás, con su JSON exacto confiado en trust.json. */
+  private hookTrusted(s: HookSource, store = this.trustStore()): boolean {
+    if (s.userOwned) return true
+    try {
+      return store?.isTrusted(s.path, sourceJson(s)) === true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Lee las fuentes de hooks (la raíz del proyecto ya resuelta; ~/.claude solo con `memoryHome`: ninguna prueba lee la
+   * del usuario) y rehace la lista de los que corren. Con `warn`, avisa una vez por fuente sin confianza y de los
+   * problemas de lectura.
+   */
+  private loadHooks(warn: boolean): void {
+    try {
+      this.hookSrc = hookSources({ config: this.o.config, project: this.memoryRoot ?? this.o.cwd, ...(this.o.memoryHome !== undefined ? { home: this.o.memoryHome } : {}) })
+    } catch (e) {
+      this.hookSrc = []
+      this.info(`Could not read the hooks: ${errMsg(e)}`, "warn")
+    }
+    const store = this.trustStore()
+    const specs: HookSpec[] = []
+    for (const s of this.hookSrc) {
+      const runs = this.hookTrusted(s, store)
+      if (runs) specs.push(...specsFrom(s.groups.PostToolUse, s.source), ...specsFrom(s.groups.Stop, s.source, "Stop"))
+      if (!warn) continue
+      for (const p of s.problems) this.info(`Hooks: ${p}`, "warn")
+      const count = s.groups.PostToolUse.length + s.groups.Stop.length
+      if (!runs && count > 0 && !this.hookWarned.has(s.path)) {
+        this.hookWarned.add(s.path)
+        this.info(`Hooks in ${s.source} are not run until you review them with /hooks and run /hooks trust.`, "warn")
+      }
+    }
+    this.hookSpecs = specs
+  }
+
+  /** Las líneas de los hooks de una fuente: evento, matcher (y paths) y comando, sin caracteres de control y acotados. */
+  private hookLines(s: HookSource, max = 20): string[] {
+    const clean = (t: string, n: number) => {
+      const one = t.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ").trim()
+      return one.length > n ? `${one.slice(0, n - 1)}…` : one
+    }
+    const lines: string[] = []
+    for (const ev of ["PostToolUse", "Stop"] as const)
+      for (const g of s.groups[ev]) {
+        const when = ev === "Stop" ? "Stop" : `PostToolUse ${clean(g.matcher || "*", 40)}${g.paths?.length ? ` ${clean(g.paths.join(","), 40)}` : ""}`
+        for (const h of g.hooks) lines.push(`    ${when}  ${clean(h.command, 100)}${h.timeout ? `  (${h.timeout} s)` : ""}`)
+      }
+    return lines.length > max ? [...lines.slice(0, max), `    … ${lines.length - max} more`] : lines
+  }
+
+  /** /hooks: cada fuente con su estado y sus hooks, los integrados y cómo confiar. */
+  private hooksReport(): string {
+    const store = this.trustStore()
+    const out = ["Hooks"]
+    if (this.hookSrc.length === 0) out.push("  None. Add them to hooks.PostToolUse / hooks.Stop in ~/.config/chimp/config.json (Claude Code format).")
+    let waiting = 0
+    for (const s of this.hookSrc) {
+      const count = s.groups.PostToolUse.length + s.groups.Stop.length
+      const runs = this.hookTrusted(s, store)
+      if (!runs && count > 0) waiting++
+      out.push(`  ${s.source}  ${count === 0 ? "no usable hooks" : runs ? "trusted" : "waiting for /hooks trust"}`)
+      out.push(...this.hookLines(s))
+      for (const p of s.problems) out.push(`    ! ${p}`)
+    }
+    const b = this.o.config.hooks.builtin
+    const ext = (v: boolean | "auto" | readonly unknown[]) => (v === "auto" ? "auto" : v === true ? "on" : v === false ? "off" : `custom (${v.length})`)
+    out.push(`  Built-in: link-check ${b.linkCheck ? "on" : "off"} · verify ${ext(b.verify)} · format ${ext(b.format)} · impeccable ${ext(b.impeccable)}`)
+    if (!this.o.config.hooks.importClaude) out.push("  Claude Code settings (.claude/settings*.json) are not read: hooks.importClaude is off.")
+    if (waiting > 0)
+      out.push(
+        store
+          ? `  ${waiting === 1 ? "1 source" : `${waiting} sources`} waiting: review the commands, then /hooks trust (asked again if they change).`
+          : "  Trust is not available in this run (no chimp configuration folder): those hooks do not run.",
+      )
+    return out.join("\n")
+  }
+
+  /** /hooks [trust]: listar, o confiar en las fuentes pendientes (con un diálogo que muestra sus comandos). */
+  private async hooksCommand(arg: string): Promise<void> {
+    // se vuelve a leer: lo que se muestra (y se confía) es lo que hay ahora en los archivos
+    this.loadHooks(false)
+    if (!arg) {
+      this.info(this.hooksReport())
+      return
+    }
+    if (arg.toLowerCase() !== "trust") {
+      this.info(`Unknown argument "${looksSecret(arg) ? "<argument hidden>" : arg}". Use /hooks to list the hooks or /hooks trust to run the ones waiting for trust.`, "warn")
+      return
+    }
+    const store = this.trustStore()
+    const pending = this.hookSrc.filter((s) => s.groups.PostToolUse.length + s.groups.Stop.length > 0 && !this.hookTrusted(s, store))
+    if (pending.length === 0) {
+      this.info("No hooks are waiting for trust.")
+      return
+    }
+    if (!store) {
+      this.info("Trust is not available in this run (no chimp configuration folder): the hooks of the project and of Claude Code do not run.", "warn")
+      return
+    }
+    // la huella es la del JSON que se muestra: si el archivo cambia después, se pregunta otra vez
+    const snapshot = pending.map((s) => ({ s, json: sourceJson(s) }))
+    const k = await this.choose({
+      title: "Run these hooks?",
+      lines: [
+        // la ruta exacta del archivo que se confía (el nombre corto "<project>/…" no dice de qué proyecto)
+        ...pending.flatMap((s) => [s.path.replace(/[\x00-\x1f\x7f-\x9f]/g, "?"), ...this.hookLines(s, 8).map((l) => l.slice(2))]),
+        "They run as shell commands with your user after tools and answers. Saved by their exact content: any change asks again.",
+      ],
+      options: [
+        { key: "y", label: "yes, run them" },
+        { key: "n", label: "no", highlight: true },
+      ],
+    })
+    if (k !== "y") {
+      this.info("Hooks not trusted: they stay off.")
+      return
+    }
+    try {
+      for (const { s, json } of snapshot) store.trust(s.path, json)
+    } catch (e) {
+      this.info(`Could not save the trust: ${errMsg(e)}`, "error")
+      return
+    }
+    this.loadHooks(false)
+    this.info(`Trusted: ${pending.map((s) => s.source).join(", ")}. Their hooks run from now on.`)
   }
 
   /** Las skills de la conversación anterior ya no están en esta (/clear, /resume): sus skills.allow dejan de valer. */
@@ -2051,6 +2205,9 @@ export class Controller implements AppActions {
         return
       case "privacy":
         await this.privacyCommand(arg)
+        return
+      case "hooks":
+        await this.hooksCommand(arg)
         return
       case "plan":
       case "build":

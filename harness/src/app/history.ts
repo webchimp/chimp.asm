@@ -1,5 +1,6 @@
 // Convertir una conversación guardada en elementos de la transcripción (para /resume).
 import { stripNotes } from "../agent/prompt"
+import { isHookNote } from "../core/conversation"
 import type { Msg } from "../agent/template"
 import { ALL_TOOLS } from "../tools/registry"
 import type { Item, ToolStatus } from "../ui/state"
@@ -57,7 +58,12 @@ export function itemsFromMessages(msgs: Msg[]): Item[] {
   let seenUser = false
   for (const m of msgs) {
     if (m.role === "system") continue
-    if (m.role === "user") {
+    if (m.role === "user" && isHookNote(m)) {
+      // la nota de un hook Stop (no la escribió el usuario): el mismo aviso que se vio en vivo
+      const h = /^\[hook ([^\]\n]{1,300})\] ([\s\S]*)$/.exec(m.content)
+      const why = (h?.[2] ?? m.content).replace(/\s+/g, " ")
+      items.push({ kind: "notice", id: `h${++n}`, level: "info", text: `Hook ${h?.[1] ?? "Stop"} asked to continue: ${why.length > 200 ? `${why.slice(0, 200)}…` : why}` })
+    } else if (m.role === "user") {
       items.push({ kind: "user", id: `h${++n}`, text: shownUser(stripNotes(m.content, !seenUser)) })
       seenUser = true
     } else if (m.role === "assistant") {

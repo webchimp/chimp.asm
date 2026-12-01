@@ -44,6 +44,8 @@ export interface UiRig {
   consent: () => ConsentStore
   /** La raíz del proyecto del rig (la carpeta de trabajo temporal, en realpath). */
   projectRoot: string
+  /** El trust.json temporal de los hooks (Task 41). */
+  trustPath: string
 }
 
 export async function startUi(o: {
@@ -112,6 +114,8 @@ export async function startUi(o: {
     ...(o.resume !== undefined ? { resume: o.resume } : {}),
     saveConfigPatch: o.saveConfigPatch ?? ((p) => saveConfigPatch(p, cfgPath)),
     consent,
+    // la confianza de los hooks (Task 41), también en la carpeta temporal (nunca ~/.config/chimp/trust.json)
+    trustPath: join(cfgDir, "trust.json"),
     interactive: o.interactive ?? false,
     onExit: (code, error) => {
       exits.push(error === undefined ? { code } : { code, error })
@@ -202,6 +206,7 @@ export async function startUi(o: {
     savedConfig: () => (existsSync(cfgPath) ? JSON.parse(readFileSync(cfgPath, "utf8")) : {}),
     consent: () => consent,
     projectRoot: realpathSync(dir),
+    trustPath: join(cfgDir, "trust.json"),
   }
   return rig
 }

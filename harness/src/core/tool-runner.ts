@@ -282,6 +282,8 @@ export class ToolRunner {
       const id = this.h.id("t")
       let tRun: number | undefined
       let waitMs: number | undefined
+      /** Cuándo terminó la herramienta (antes de los afterRun: el tiempo de los hooks va en su propia línea). */
+      let tEnd: number | undefined
       let finished = false
       const finish: Finish = (ok, output0, extra = {}) => {
         if (finished) return
@@ -295,7 +297,7 @@ export class ToolRunner {
           ...(extra.skipped ? { skipped: true } : {}),
           output,
           display: extra.display,
-          durationMs: tRun === undefined ? 0 : performance.now() - tRun,
+          durationMs: tRun === undefined ? 0 : (tEnd ?? performance.now()) - tRun,
           ...(waitMs !== undefined ? { waitMs } : {}),
         })
         results.push({
@@ -335,6 +337,9 @@ export class ToolRunner {
             waited: (ms) => {
               waitMs = ms
             },
+            ended: () => {
+              tEnd = performance.now()
+            },
           },
           ran,
           index,
@@ -373,7 +378,7 @@ export class ToolRunner {
     c: RunCall,
     id: string,
     finish: Finish,
-    timing: { started: () => void; waited: (ms: number) => void },
+    timing: { started: () => void; waited: (ms: number) => void; ended: () => void },
     ran: GuardCall[],
     index: number,
   ): Promise<"user-denied" | "cancelled" | void> {
@@ -528,6 +533,7 @@ export class ToolRunner {
     })
     // guardias: corrió, bien o mal (cada guardia decide con `out.ok`); su texto se agrega al resultado. Una guardia que
     // lanza no cambia el resultado real (salida, ok, display): solo agrega una nota.
+    timing.ended()
     const { ok, display } = r
     let output = r.output
     for (const g of this.guards) {

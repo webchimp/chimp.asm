@@ -76,9 +76,57 @@ function statusText(item: ToolItem, spin: string): { mark: string; text: string 
   }
 }
 
-/** Una lectura que va (o fue) bien se dibuja en una línea; con Ctrl+O, como tarjeta. */
+/** Una lectura que va (o fue) bien se dibuja en una línea; con Ctrl+O, como tarjeta. Con hooks, siempre tarjeta (sus
+ * líneas van debajo del resumen). */
 export function isOneLine(item: ToolItem, expanded: boolean): boolean {
-  return !expanded && READ_TOOLS.has(item.name) && (item.status === "ok" || item.status === "pending" || item.status === "running")
+  return !expanded && !item.hooks?.length && READ_TOOLS.has(item.name) && (item.status === "ok" || item.status === "pending" || item.status === "running")
+}
+
+type HookLine = NonNullable<ToolItem["hooks"]>[number]
+
+/**
+ * La salida sin lo que agregaron los hooks al final (hooks/guard.ts: "\n\n" + los textos unidos con "\n\n"): ese texto
+ * se muestra plegado bajo la línea de cada hook, no dos veces.
+ */
+export function withoutHookText(out: string, hooks: readonly HookLine[] | undefined): string {
+  const texts = (hooks ?? []).map((h) => h.text).filter((t): t is string => !!t)
+  if (texts.length === 0) return out
+  const tail = "\n\n" + texts.join("\n\n")
+  if (out.endsWith(tail)) return out.slice(0, -tail.length)
+  return out === tail.slice(2) ? "" : out
+}
+
+/** Una línea por hook bajo el resumen: "hook <nombre> ✓ 120ms" (✗ si falló; spinner mientras corre). Con texto para el
+ * modelo, plegado: "· N lines (ctrl+o)"; expandido, el texto debajo. */
+function HookRow({ hook, expanded, cols }: { hook: HookLine; expanded: boolean; cols: number }) {
+  const { theme: t } = useUi()
+  const running = hook.ok === undefined
+  const spin = useSpinner(running)
+  const mark = running ? spin : hook.ok ? "✓" : "✗"
+  const color = running ? t.accent : hook.ok ? t.ok : t.err
+  // la etiqueta "[hook <nombre>]" que ve el modelo ya está en la línea: debajo va solo el cuerpo
+  const head = `[hook ${hook.name}]\n`
+  const body = hook.text?.startsWith(head) ? hook.text.slice(head.length) : hook.text
+  const lines = body ? body.split("\n").length : 0
+  const tail = running ? "" : ` ${fmtMs(hook.ms ?? 0)}${lines && !expanded ? ` · ${lines} line${lines === 1 ? "" : "s"} (ctrl+o)` : ""}`
+  const name = cutLine(hook.name, Math.max(8, cols - 7 - mark.length - tail.length))
+  return (
+    <box flexDirection="column">
+      <text wrapMode="none" truncate>
+        <span fg={t.muted}>{"hook "}</span>
+        <span fg={t.fg}>{name}</span>
+        <span fg={color}>{` ${mark}`}</span>
+        <span fg={t.muted}>{tail}</span>
+      </text>
+      {expanded && body ? (
+        <box paddingLeft={2}>
+          <text fg={t.muted} wrapMode="word">
+            {body}
+          </text>
+        </box>
+      ) : null}
+    </box>
+  )
 }
 
 /**
@@ -143,7 +191,7 @@ function Card({ item, expanded, marginTop }: { item: ToolItem; expanded: boolean
   const stats = diff ? diffStats(diff.diff) : null
   const rows = diff ? diffRows(diff.diff) : 0
   // cuerpo de texto: errores y bash siempre (plegados a 4 líneas cortadas al ancho); denegadas y omitidas solo expandidas
-  const out = item.output.replace(/\n+$/, "")
+  const out = withoutHookText(item.output.replace(/\n+$/, ""), item.hooks)
   const quiet = item.status === "denied" || item.status === "skipped"
   const showText = !diff && out !== "" && item.status !== "asking" && !active && (expanded || !quiet)
   const body = showText ? preview(out, expanded, cardCols(width)) : null
@@ -166,6 +214,13 @@ function Card({ item, expanded, marginTop }: { item: ToolItem; expanded: boolean
         </text>
         <text fg={color} flexShrink={0} wrapMode="none">{`${st.mark} ${st.text}`}</text>
       </box>
+      {item.hooks?.length ? (
+        <box flexDirection="column">
+          {item.hooks.map((h, i) => (
+            <HookRow key={`${i}-${h.name}`} hook={h} expanded={expanded} cols={cardCols(width)} />
+          ))}
+        </box>
+      ) : null}
       {diff && stats ? (
         <box flexDirection="column">
           <text>

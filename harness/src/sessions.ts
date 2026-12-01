@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { stripNotes } from "./agent/prompt"
 import type { Msg } from "./agent/template"
 import { parseCheckpoints, type Checkpoint } from "./control/types"
-import { migrateV1Messages } from "./core/conversation"
+import { isHookNote, migrateV1Messages } from "./core/conversation"
 import type { PrivacyLevel } from "./providers/types"
 
 export type SessionMode = "build" | "plan"
@@ -65,7 +65,7 @@ export function newSessionId(now = new Date()): string {
 }
 
 export function titleOf(messages: Msg[]): string {
-  const first = messages.find((m) => m?.role === "user" && typeof m.content === "string")
+  const first = messages.find((m) => m?.role === "user" && typeof m.content === "string" && !isHookNote(m))
   const t = stripNotes(first?.content ?? "").replace(/\s+/g, " ").trim() || "(empty)"
   // por caracteres Unicode (no unidades UTF-16): no parte un par sustituto (emoji)
   const chars = Array.from(t)
@@ -233,7 +233,7 @@ export class SessionStore {
       createdAt: s.createdAt,
       updatedAt: s.updatedAt,
       think: s.think,
-      turns: s.messages.filter((m) => m?.role === "user").length,
+      turns: s.messages.filter((m) => m?.role === "user" && !isHookNote(m)).length,
       privacy: s.privacy ?? "local",
       pin: s.pin ?? null,
       mode: s.mode ?? "build",
@@ -378,7 +378,7 @@ export class SessionStore {
         let info = readHeader(path, id)
         if (!info) {
           const s = parseSession(readFileSync(path, "utf8"), id)
-          info = { id: s.id, title: s.title, cwd: s.cwd, updatedAt: s.updatedAt, turns: s.messages.filter((m) => m.role === "user").length }
+          info = { id: s.id, title: s.title, cwd: s.cwd, updatedAt: s.updatedAt, turns: s.messages.filter((m) => m.role === "user" && !isHookNote(m)).length }
         }
         if (cwd && info.cwd !== cwd) continue
         out.push(info)

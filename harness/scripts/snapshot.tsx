@@ -169,7 +169,7 @@ for (const theme of THEME_NAMES) {
     await r.key((m) => m.pressBackspace())
     await r.key((m) => m.pressBackspace())
     await r.key("up")
-    await r.until((f) => f.includes("/skill:help") && f.includes("24/24"), "palette end")
+    await r.until((f) => f.includes("/skill:help") && f.includes("25/25"), "palette end")
     await save("05c-palette-skills-end", r.t)
   }
   await r.close()
@@ -330,6 +330,67 @@ for (const [width, height, theme] of [
   await r.key((m) => m.pressTab())
   await r.until((f) => f.includes("[plan]") && f.includes("Plan mode"), "plan mode")
   await save(`14-plan-mode-${width}x${height}-${theme}`, r.t)
+  await r.close()
+}
+
+// 11. Hooks (Task 41): la línea "hook <nombre> ✓ 120ms" bajo el resumen de la tarjeta (✗ si falló, con el texto para el
+// modelo plegado y debajo con Ctrl+O), el aviso de un Stop que pidió seguir, el aviso del arranque de una fuente sin
+// confianza, /hooks y el diálogo de /hooks trust
+for (const theme of ["tokyo-night", "gruvbox-dark"] as const) {
+  const dir = tempDir()
+  writeFileSync(join(dir, "README.md"), "# demo\nhello\n")
+  mkdirSync(join(dir, ".chimp"))
+  writeFileSync(
+    join(dir, ".chimp", "config.json"),
+    JSON.stringify({
+      hooks: {
+        PostToolUse: [{ matcher: "Write|Edit", paths: ["**/*.ts"], hooks: [{ type: "command", command: 'npx eslint --fix "$FILE"' }] }],
+        Stop: [{ hooks: [{ type: "command", command: "./scripts/check-tests.sh", timeout: 60 }] }],
+      },
+    }),
+  )
+  const hooks = { PostToolUse: [{ matcher: "Write|Edit", hooks: [{ type: "command", command: 'prettier --write "$FILE"' }] }], Stop: [], builtin: { linkCheck: true, impeccable: "auto", verify: "auto", format: false }, importClaude: false }
+  const r = await startUi({ responses: [], dir, ...SIZE, config: { theme, hooks } as never })
+  const diff = [
+    "Index: src/greet.ts",
+    "===================================================================",
+    "--- src/greet.ts",
+    "+++ src/greet.ts",
+    "@@ -1,3 +1,3 @@",
+    " // The greeting shown on the home page.",
+    '-export const greeting = "hello"',
+    '+export const greeting = "hello, world"',
+    " export default greeting",
+    "",
+  ].join("\n")
+  const lint = "[hook <project>/.chimp/config.json#1.1]\nsrc/greet.ts\n  2:39  error  Missing semicolon  semi\n\n✖ 1 problem (1 error, 0 warnings)"
+  await act(async () => {
+    r.store.dispatch({ type: "user", id: "u1", text: "fix the greeting in src/greet.ts" })
+    r.store.dispatch({ type: "tool-start", id: "t1", name: "edit_file", icon: "✎", summary: "src/greet.ts", args: {} })
+    r.store.dispatch({ type: "tool-status", id: "t1", status: "running" })
+    r.store.dispatch({ type: "hook-start", toolId: "t1", name: "config#1.1" })
+    r.store.dispatch({ type: "hook-end", toolId: "t1", name: "config#1.1", ok: true, ms: 120 })
+    r.store.dispatch({ type: "hook-start", toolId: "t1", name: "<project>/.chimp/config.json#1.1" })
+    r.store.dispatch({ type: "hook-end", toolId: "t1", name: "<project>/.chimp/config.json#1.1", ok: false, ms: 1840, text: lint })
+    r.store.dispatch({ type: "tool-end", id: "t1", ok: true, denied: false, output: `Edited src/greet.ts.\n\n${lint}`, display: { kind: "diff", path: "src/greet.ts", diff, filetype: "typescript" }, durationMs: 14 })
+    r.store.dispatch({ type: "notice", level: "info", text: "Hook config Stop#1.1 asked to continue: run the tests before you finish" })
+  })
+  await r.until((f) => f.includes("hook config#1.1") && f.includes("asked to continue"), "tool hooks")
+  await save(`15-tool-hooks-${theme}`, r.t)
+  if (theme === "tokyo-night") {
+    await r.key((m) => m.pressKey("o", { ctrl: true }))
+    await r.until((f) => f.includes("Missing semicolon"), "hook text expanded")
+    await save("15b-tool-hooks-expanded", r.t)
+    await r.key((m) => m.pressKey("o", { ctrl: true }))
+    await act(async () => r.store.dispatch({ type: "clear-items" }))
+    r.controller.submit("/hooks")
+    await r.until((f) => f.includes("waiting for /hooks trust") && f.includes("Built-in:"), "/hooks")
+    await save("16-hooks-list", r.t)
+    r.controller.submit("/hooks trust")
+    await r.until((f) => f.includes("Run these hooks?"), "trust dialog")
+    await save("16b-hooks-trust-dialog", r.t)
+    await r.key("escape")
+  }
   await r.close()
 }
 process.exit(0)

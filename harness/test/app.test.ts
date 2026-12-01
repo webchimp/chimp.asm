@@ -11,7 +11,7 @@ import { tempDir } from "./helpers"
 describe("commands", () => {
   test("match and parse", () => {
     expect(matchCommands("th").map((c) => c.name)).toEqual(["think", "theme"])
-    expect(matchCommands("").length).toBe(20)
+    expect(matchCommands("").length).toBe(21)
     expect(parseCommand("/theme dracula")).toEqual({ name: "theme", arg: "dracula", known: true })
     expect(parseCommand("/Resume  ")).toEqual({ name: "resume", arg: "", known: true })
     expect(parseCommand("hello /x")).toBeNull()

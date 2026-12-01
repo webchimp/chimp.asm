@@ -17,6 +17,8 @@ export interface HookSpec {
   matcher?: string
   paths?: string[]
   source: string
+  /** El evento del hook (por omisión PostToolUse). */
+  event?: "PostToolUse" | "Stop"
 }
 export interface HookResult {
   name: string
@@ -55,8 +57,14 @@ export function hookEnv(o: { project: string; file?: string; base?: Record<strin
 /**
  * ¿El matcher (formato de Claude Code) acepta la herramienta? "" o "*" = todas; una lista "A|B" de nombres se compara
  * exacta (sin RegExp); otra cosa es una expresión regular anclada. Se compara con el nombre de chimp y con el de Claude
- * Code. Una expresión inválida solo casa con su texto exacto.
+ * Code. Una expresión inválida (o de más de MATCHER_MAX caracteres) solo casa con su texto exacto.
+ * ReDoS: la expresión viene de una fuente confiada (la configuración del usuario o una fuente aceptada con /hooks trust)
+ * y solo se prueba contra nombres de herramientas (unas decenas de caracteres, nunca datos del modelo ni de archivos):
+ * el retroceso de una expresión patológica está acotado por ese largo.
  */
+export const MATCHER_MAX = 256
+/** El nombre de herramienta más largo contra el que se prueba un matcher (los de chimp y MCP son mucho más cortos). */
+const TOOL_NAME_MAX = 128
 function toolMatches(matcher: string, toolName: string): boolean {
   const names = [toolName]
   if (Object.hasOwn(CC_TOOL_NAMES, toolName)) names.push(CC_TOOL_NAMES[toolName]!)
@@ -66,6 +74,7 @@ function toolMatches(matcher: string, toolName: string): boolean {
     const alts = m.split("|")
     return names.some((n) => alts.includes(n))
   }
+  if (m.length > MATCHER_MAX || toolName.length > TOOL_NAME_MAX) return names.includes(m)
   let re: RegExp
   try {
     re = new RegExp(`^(?:${m})$`)
@@ -84,17 +93,20 @@ export function matches(h: HookSpec, toolName: string, relPaths: string[]): bool
   return true
 }
 
-export function specsFrom(groups: HookGroup[], source: string): HookSpec[] {
+export function specsFrom(groups: HookGroup[], source: string, event: "PostToolUse" | "Stop" = "PostToolUse"): HookSpec[] {
   const out: HookSpec[] = []
+  // los de Stop llevan el evento en el nombre: "config#1.1" y "config Stop#1.1" no se confunden en /hooks ni en avisos
+  const base = event === "Stop" ? `${source} Stop` : source
   groups.forEach((g, gi) =>
     g.hooks.forEach((h, hi) =>
       out.push({
-        name: `${source}#${gi + 1}.${hi + 1}`,
+        name: `${base}#${gi + 1}.${hi + 1}`,
         command: h.command,
         timeoutS: Math.min(120, h.timeout ?? DEFAULT_TIMEOUT_S),
         ...(g.matcher !== undefined ? { matcher: g.matcher } : {}),
         ...(g.paths ? { paths: g.paths } : {}),
         source,
+        event,
       }),
     ),
   )
