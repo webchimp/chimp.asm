@@ -1,6 +1,6 @@
 // Llaves de los proveedores (spec SP5 §6.2). Orden: CHIMP_<PROVEEDOR>_API_KEY → la variable estándar del proveedor →
 // ~/.config/chimp/secrets.json (archivo regular del usuario, 0600 o más estricto, ≤ 64 KiB). Cloudflare solo con
-// CHIMP_CLOUDFLARE_AI_TOKEN o secrets.json: CLOUDFLARE_API_TOKEN es el token de DNS del usuario; este módulo nunca lo lee
+// CHIMP_CLOUDFLARE_AI_TOKEN o secrets.json: CLOUDFLARE_API_TOKEN suele ser un token de DNS de otra herramienta; este módulo nunca lo lee
 // (solo consulta los nombres de su lista) y ningún proceso hijo de chimp lo hereda (CHILD_ENV_DENY: se BORRA del
 // entorno sin leer su valor). Las llaves nunca se muestran: describe() dice de dónde vienen.
 // Preferir secrets.json a exportar variables de llaves: cualquier proceso del mismo usuario puede leer el

@@ -32,7 +32,7 @@ describe("config sections", () => {
     expect(c.privacy).toEqual({ default: "ask", projects: { "/mnt/d/Work/**": "local" } })
     expect(c.providers.cloudflare).toEqual({ enabled: true, accountId: "abc" })
     expect(c.providers.openrouter).toEqual({ enabled: true })
-    // la configuración de Rodrigo: todo a la nube sin preguntar por proyecto
+    // una configuración que manda todo a la nube sin preguntar por proyecto
     expect(load({ privacy: { default: "any" } }).privacy).toEqual({ default: "any", projects: {} })
   })
 

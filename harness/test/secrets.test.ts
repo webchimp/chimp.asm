@@ -27,7 +27,7 @@ import { tempDir } from "./helpers"
 const fakeKey = (prefix: string, n = 48) => prefix + Array.from({ length: n }, (_, i) => "abcdef0123456789"[(i * 7) % 16]).join("")
 const providers = { openrouter: {}, nvidia: {}, gemini: {}, groq: {}, cloudflare: {}, "mi-gw": { keyEnv: "MI_GW_KEY" } }
 
-/** Un entorno que lanza si alguien lee CLOUDFLARE_API_TOKEN (el token de DNS del usuario). */
+/** Un entorno que lanza si alguien lee CLOUDFLARE_API_TOKEN (un token de DNS de otra herramienta). */
 function guardedEnv(vars: Record<string, string>) {
   return new Proxy(vars as Record<string, string | undefined>, {
     get(t, k) {

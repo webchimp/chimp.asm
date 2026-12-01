@@ -167,7 +167,7 @@ describe("view_image, @image and the vision sub-call (Task 50)", () => {
     expect(v.events.some((e) => e.type === "route")).toBe(false)
     await r.engine.quit()
 
-    // la configuración real de Rodrigo: solo la llave de OpenRouter (gemini y nvidia sin llave); el modelo activo
+    // una configuración típica: solo la llave de OpenRouter (gemini y nvidia sin llave); el modelo activo
     // (nemotron-3-ultra) no ve; la cadena vision/any cae a openrouter:nvidia/nemotron-3.5-super-vl:free
     const or = startFakeOpenAI([ok("The hero is a flat gray box.")])
     servers.push(or)

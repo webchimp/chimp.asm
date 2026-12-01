@@ -76,7 +76,7 @@ describe("privacy and consent UI", () => {
     await u.stop()
   })
 
-  test('privacy.default "any" (Rodrigo\'s setting) never asks: every project starts at any with the badge', async () => {
+  test('privacy.default "any" (an all-cloud setting) never asks: every project starts at any with the badge', async () => {
     const u = await startUi({ responses: [], interactive: true, config: { privacy: { default: "any", projects: {} } } as never })
     await u.ready()
     const f = await u.until((s) => s.includes("[any]"), "any badge")

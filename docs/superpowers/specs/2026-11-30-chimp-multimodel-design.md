@@ -368,8 +368,8 @@ al arrancar). Las claves actuales no cambian.
     "maxAttempts": 6, "maxWaitMs": 60000, "cloudCompactAtTokens": 96000
   },
   "engine": { "start": "auto" },
-  "skills": { "extraDirs": ["/mnt/c/Users/you/.claude/skills"], "disabled": [], "localMaxTokens": 1500,
-              "allow": { "impeccable": ["bash:/mnt/c/Users/you/.claude/skills/impeccable/scripts/impeccable"] } },
+  "skills": { "extraDirs": ["/mnt/c/Users/<you>/.claude/skills"], "disabled": [], "localMaxTokens": 1500,
+              "allow": { "impeccable": ["bash:/mnt/c/Users/<you>/.claude/skills/impeccable/scripts/impeccable"] } },
   "hooks": { "PostToolUse": [], "Stop": [], "builtin": { "linkCheck": true, "impeccable": "auto" },
              "importClaude": false },
   "web": { "inLocal": false },
@@ -393,8 +393,8 @@ cualquier nivel): el error dice dónde ponerla.
 - **Orden:** `CHIMP_<PROVEEDOR>_API_KEY` → la variable estándar del proveedor (`OPENROUTER_API_KEY`,
   `NVIDIA_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`) → `~/.config/chimp/secrets.json`.
 - **Cloudflare es la excepción:** solo `CHIMP_CLOUDFLARE_AI_TOKEN` o `secrets.json`, **nunca**
-  `CLOUDFLARE_API_TOKEN`. Esa variable puede existir y ser un token de edición de
-  DNS de otra herramienta; chimp jamás debe tomarlo por error.
+  `CLOUDFLARE_API_TOKEN`. Esa variable suele ser el token de un proveedor de DNS que otra herramienta
+  usa: un token de DNS en el entorno nunca debe llegar a chimp.
 - `secrets.json`: `{ "openrouter": "…", "nvidia": "…" }`. Se exige archivo regular (no enlace), del
   usuario, modo 0600 (o más estricto) y a lo más 64 KiB; si no, chimp no lo lee y explica cómo
   arreglarlo (como hace `ssh` con las llaves).
@@ -421,7 +421,7 @@ providers
   cloudflare  deshabilitado
 routing      heavy(any): nvidia:nemotron-3-ultra… ✓, openrouter:…:free ✓, gemini:gemini-4-hydrogen ✗ (sin llave)…
 privacy      este proyecto (/mnt/d/Work/llm-asm-moe): any (config global)
-skills       12 encontradas (impeccable 4.12.0 en /mnt/c/Users/you/.claude/skills) · 1 con avisos
+skills       12 encontradas (impeccable 4.12.0 en /mnt/c/Users/<you>/.claude/skills) · 1 con avisos
 browser      chrome-headless-shell 1xx en ~/.cache/chimp/browser ✓ (sandbox ok)
 engine       otro asm-moe --serve corriendo (pid 4121): competirán por la CPU
 ```
@@ -461,7 +461,7 @@ proveedor `custom` debe declararla; sin ella el arranque falla.
   nivel conocido muestra un diálogo con los tres niveles y qué proveedores entran en cada uno, con
   `local` resaltado; la respuesta se guarda en `privacy.projects`. Esc, sin terminal interactiva o
   `chimp run` (§22): `local` para esa sesión, sin guardar.
-- **Por qué no "any" ni "local" fijo:** Rodrigo usa chimp sobre todo en repos de clientes
+- **Por qué no "any" ni "local" fijo:** el uso principal de chimp es en repos de clientes
   (`D:\Work\<cliente>`). Un `any` equivocado es irreversible (el código ya se mandó y puede servir
   para entrenar); un `local` equivocado solo cuesta velocidad y se corrige con `/privacy`. Preguntar
   una sola vez por proyecto evita las dos fallas sin estorbar.
@@ -660,8 +660,8 @@ Orden (si dos tienen el mismo nombre gana la primera y `/skills` muestra la coli
 
 1. `~/.config/chimp/skills/`
 2. `~/.claude/skills/` (las personales de Claude Code)
-3. `skills.extraDirs` (en WSL: las de Windows, p. ej. `/mnt/c/Users/you/.claude/skills`, que
-   es donde Rodrigo tiene `impeccable`; `--doctor` sugiere esa ruta si encuentra exactamente una
+3. `skills.extraDirs` (en WSL: las de Windows, p. ej. `/mnt/c/Users/<you>/.claude/skills`, que
+   es donde suele estar `impeccable`; `--doctor` sugiere esa ruta si encuentra exactamente una
    carpeta `/mnt/c/Users/*/.claude/skills` legible)
 4. `<proyecto>/.claude/skills/` y `<proyecto>/.chimp/skills/` (marcadas "del proyecto")
 
@@ -772,7 +772,7 @@ chimp **no copia ni distribuye** skills: lee la instalación del usuario. `impec
   `~/.claude/settings.json` y `<proyecto>/.claude/settings*.json`) son código que decide otro: no
   corren hasta `/hooks trust`, que guarda el SHA-256 de su JSON en `~/.config/chimp/trust.json`; si
   cambian, se vuelve a pedir. `/hooks` lista todos con su origen y estado.
-- `importClaude` es `false` por omisión: los hooks de Claude Code de Rodrigo están pensados para
+- `importClaude` es `false` por omisión: los hooks de Claude Code del usuario están pensados para
   Claude Code (notificaciones, etc.); el detector de `impeccable` ya viene integrado (§11.4).
 
 ### 11.3 Integrado: verificador de enlaces (`link-check`)
@@ -1010,9 +1010,9 @@ muestra los puntos disponibles.
   `~/.config/chimp/AGENTS.md`; si no existe, `~/.claude/CLAUDE.md`. El orden en el prompt va de lo
   global a lo más cercano.
 - **Importaciones `@ruta`** (de Claude Code): no se siguen por omisión (`memory.followImports:
-  false`); con `true`, hasta profundidad 3 y solo dentro de HOME o del proyecto. Razón concreta: el
-  `CLAUDE.md` global de Rodrigo puede importar archivos privados (datos operativos), y
-  ese texto iría a todo proveedor permitido.
+  false`); con `true`, hasta profundidad 3 y solo dentro de HOME o del proyecto. Razón concreta: los
+  archivos de memoria del usuario pueden importar datos operativos privados (p. ej. servidores y
+  accesos), y ese texto iría a todo proveedor permitido.
 - **Topes:** con el local, `memory.localMaxTokens` (1,000) en total (cada token del prompt es tiempo
   hasta SP3); en la nube, `memory.cloudMaxBytes` (32 KiB, como Codex). Lo que no cabe se recorta por
   el final de los archivos más lejanos y la UI lo avisa una vez ("memoria recortada: 1,840 de 2,900
@@ -1191,7 +1191,7 @@ Todas sin red y sin el modelo grande, salvo las marcadas como opcionales.
 Cada hito se puede usar al terminar. Esfuerzo: S = días, M = una o dos semanas, L = varias semanas.
 M1 y M4 no dependen de la nube: después de M0 pueden ir en paralelo con M2–M3.
 
-| Hito | Entregable (esfuerzo por parte) | Hecho cuando | Necesita de Rodrigo |
+| Hito | Entregable (esfuerzo por parte) | Hecho cuando | Necesita del usuario |
 |---|---|---|---|
 | **M0** Núcleo neutral (L) | `core/conversation.ts`, `core/loop.ts`, `providers/local.ts`, `Msg` v2, sesiones v2 con migración, eventos estructurados. Sin cambios visibles | Toda la suite actual pasa sin tocar expectativas; pruebas nuevas de migración y de `dump()` | Nada |
 | **M1** Red de seguridad y memoria (M) | Respaldos con `/undo`/`/redo` (M), llamadas repetidas (S), `AGENTS.md`/`CLAUDE.md` con `/memory` y `/init` (S), presupuesto y recorte del prompt local (S). Todo sin red | Deshacer un turno con ediciones y `bash` en un proyecto sin git; prompt local ≤ 1,500 tokens sin perder calidad en la sesión real | Crear `~/.config/chimp/AGENTS.md` (§19) |
@@ -1202,12 +1202,12 @@ M1 y M4 no dependen de la nube: después de M0 pueden ir en paralelo con M2–M3
 | **M6** Visión (M) | Cliente CDP, `screenshot`, `view_image`, `@imagen`, imágenes en la conversación, sub-llamada `vision`, bloqueo de remotas en `local` | El agente ve el sitio de la primera prueba, encuentra el hero vacío y lo corrige | Instalar un navegador sin ventana en WSL (§19) |
 | **M7** Cierre (S–M) | Puntuación de salud, ajustes de cadenas con la telemetría real, README, spec del agente, sitio; humo en vivo completo | Una semana de uso real sin regresiones del modo local | Uso real y retroalimentación |
 
-## 19. Lo que Rodrigo tiene que hacer antes de cada hito
+## 19. Lo que el usuario tiene que hacer antes de cada hito
 
 - **Antes de M1 (memoria):** crear `~/.config/chimp/AGENTS.md` en WSL con lo que sí quiere que vea
   cualquier modelo (p. ej. la regla de responder en español mexicano). Si no existe, chimp usa
-  `~/.claude/CLAUDE.md` como respaldo; el de Windows puede traer instrucciones privadas e importar
-  la lista de servidores, que no conviene mandar a la nube (por eso las importaciones van apagadas,
+  `~/.claude/CLAUDE.md` como respaldo; los archivos de memoria del usuario pueden traer datos
+  operativos privados que no conviene mandar a la nube (por eso las importaciones van apagadas,
   §14.3). Con un `AGENTS.md` propio, aunque sea corto, el de Claude Code ya no se lee.
 - **Antes de M2 (OpenRouter):**
   1. Crear cuenta en openrouter.ai (correo, GitHub o Google; sin tarjeta) y una API key.
@@ -1225,13 +1225,13 @@ M1 y M4 no dependen de la nube: después de M0 pueden ir en paralelo con M2–M3
      Studio restringido) → `chimp --set-key gemini`.
   3. Groq: cuenta en console.groq.com, API key, y activar *Zero Data Retention* en *Data Controls* →
      `chimp --set-key groq`.
-  4. Cloudflare (opcional): un token **nuevo** con permiso *Workers AI* (no el de DNS que ya existe) y
+  4. Cloudflare (opcional): un token **nuevo** con permiso *Workers AI* (nunca un token de DNS) y
      el Account ID → `chimp --set-key cloudflare` y `providers.cloudflare.accountId`.
   5. Con todo puesto: `chimp --doctor --probe` una vez (gasta una petición por modelo).
 - **Antes de M4:** confirmar que las skills de Windows se leen desde
-  `/mnt/c/Users/you/.claude/skills` (o la ruta que dé `--doctor`).
+  `/mnt/c/Users/<you>/.claude/skills` (o la ruta que dé `--doctor`).
 - **Antes de M5:** desde WSL, dentro de un proyecto, correr una vez
-  `sh /mnt/c/Users/you/.claude/skills/impeccable/scripts/impeccable context` (baja el motor de
+  `sh /mnt/c/Users/<you>/.claude/skills/impeccable/scripts/impeccable context` (baja el motor de
   Linux de `impeccable` a su caché).
 - **Antes de M6:** un navegador sin ventana en WSL. Opción recomendada: Chrome for Testing
   `chrome-headless-shell` para linux64 descomprimido en `~/.cache/chimp/browser/` más sus

@@ -12,8 +12,8 @@
 //   BOM, y las etiquetas <project-memory> y <memory-file> (abiertas o cerradas, en cualquier caja) dentro del texto se
 //   neutralizan: nadie cierra el bloque o su archivo antes de tiempo ni finge ser otro archivo;
 // - tope de bytes por archivo y en total; el tope en tokens lo pone fitMemory.
-// Las @importaciones de Claude Code no se siguen por omisión (memory.followImports): un CLAUDE.md global puede
-// importar archivos privados. Con followImports, hasta 3 niveles; desde un archivo global, solo dentro
+// Las @importaciones de Claude Code no se siguen por omisión (memory.followImports): los archivos de memoria del
+// usuario pueden importar datos operativos privados. Con followImports, hasta 3 niveles; desde un archivo global, solo dentro
 // de HOME o del proyecto; desde un archivo del proyecto, solo dentro del proyecto (un AGENTS.md ajeno nunca jala
 // `@~/.aws/credentials`).
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs"

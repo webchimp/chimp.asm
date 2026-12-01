@@ -18,6 +18,7 @@ __pycache__/
 *.log
 
 # herramientas locales de desarrollo
+.claude/
 .superpowers/
 .impeccable/
 docs/superpowers/plans/
