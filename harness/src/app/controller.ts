@@ -19,7 +19,7 @@ import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { Agent, type PrefixStore } from "../agent/agent"
 import type { AgentEvent, PermissionReply, PermissionRequest } from "../agent/events"
-import { envNote, LOCAL_PREAMBLE_MAX_CHARS, systemPrompt } from "../agent/prompt"
+import { envNote, LOCAL_PREAMBLE_MAX_CHARS, localPreambleFits, systemPrompt } from "../agent/prompt"
 import { renderSystem } from "../agent/template"
 import { dataDir, THEME_NAMES, validRule, type ChimpConfig, type ThemeName } from "../config"
 import {
@@ -38,6 +38,8 @@ import { newestCheckpoints, type Checkpoint } from "../control/types"
 import { LOCAL_ORIGIN, type Msg } from "../core/conversation"
 import { EngineClient, type EngineCrashed } from "../engine/client"
 import { findOtherEngines } from "../engine/others"
+import { Browser } from "../browser/launch"
+import { imagesDir } from "../images"
 import type { Catalog } from "../catalog/models-dev"
 import { FormatGuard } from "../hooks/format-on-edit"
 import { ImpeccableGuard, impeccableStatus, type ImpeccableStatus } from "../hooks/impeccable"
@@ -77,6 +79,7 @@ import { ALL_TOOLS, ToolRegistry } from "../tools/registry"
 import { makeSkillTool } from "../tools/skill"
 import type { Tool, ToolContext } from "../tools/types"
 import { isInside } from "../tools/util"
+import { makeScreenshotTool } from "../tools/screenshot"
 import { makeWebFetchTool } from "../tools/web-fetch"
 import { makeWebSearchTool, SEARCH_DEFAULTS } from "../tools/web-search"
 import type { AppActions } from "../ui/App"
@@ -153,6 +156,10 @@ export interface ControllerOptions {
   /** trust.json de los hooks (hooks/trust.ts; por omisión `<memoryConfigDir>/trust.json`). Sin ninguno de los dos, los
    * hooks del proyecto y los importados nunca corren y /hooks trust no está disponible. */
   trustPath?: string
+  /** El navegador sin ventana que encontró main.tsx (browser/launch.ts findBrowser, spec §13.2); con él se registra la
+   * herramienta screenshot (también en el preámbulo local: su reporte de texto sirve sin visión, spec §15.1) y el
+   * navegador se lanza la primera vez que se usa. Sin ella (pruebas, ningún navegador) no hay screenshot. */
+  browserPath?: string | null
   /** Al terminar: código 0 en una salida normal; 1 y el error tras un error fatal (fatal()). */
   onExit: (code: number, error?: unknown) => void
 }
@@ -372,6 +379,11 @@ export class Controller implements AppActions {
   private hookSpecs: HookSpec[] = []
   /** Las fuentes sin confianza ya avisadas en esta corrida (un aviso por fuente). */
   private hookWarned = new Set<string>()
+  /** El navegador de screenshot (perezoso: la primera captura lo lanza; exit() y fatal() lo cierran). */
+  private browser: Browser | null = null
+  private browserStarting: Promise<Browser> | null = null
+  /** screenshot no cupo en el preámbulo local (web.inLocal): solo la ven las sesiones de la nube (se avisa al arrancar). */
+  private screenshotCloudOnly = false
 
   constructor(private o: ControllerOptions) {
     const egress = o.egress
@@ -382,8 +394,26 @@ export class Controller implements AppActions {
           makeWebSearchTool({ egress, braveKey: () => o.secrets?.get("brave"), settings: () => o.config.web?.search ?? SEARCH_DEFAULTS }),
         ]
       : []
-    this.baseTools = [...ALL_TOOLS, ...web]
+    // screenshot (Task 49): solo si main.tsx encontró un navegador; también en local (spec §15.1)
+    const browserPath = o.browserPath ?? null
+    const shot = browserPath
+      ? [
+          makeScreenshotTool({
+            browser: () => this.ensureBrowser(browserPath),
+            level: () => this.level,
+            imagesDir: imagesDir(),
+            // Esc a media captura: se cierra el navegador (su grupo de procesos); la siguiente captura lanza otro
+            onAbort: () => void this.closeBrowser().catch(() => {}),
+          }),
+        ]
+      : []
+    this.baseTools = [...ALL_TOOLS, ...web, ...shot]
     this.baseCloudOnly = o.config.web?.inLocal === true ? [] : ["web_fetch", "web_search"]
+    // screenshot en el local solo si el preámbulo sigue cabiendo en 1,500 tokens (con web.inLocal no cabe: solo la nube)
+    if (shot.length > 0 && !localPreambleFits(new ToolRegistry(this.baseTools, { variant: "short", cloudOnly: this.baseCloudOnly }).specs())) {
+      this.baseCloudOnly = [...this.baseCloudOnly, "screenshot"]
+      this.screenshotCloudOnly = true
+    }
     this.tools = new ToolRegistry(this.baseTools, { variant: "short", cloudOnly: this.baseCloudOnly })
     this.policy = new PermissionPolicy(o.config.permissions, o.cwd, {
       ...(o.protectedDirs ? { protectedDirs: o.protectedDirs } : {}),
@@ -547,6 +577,7 @@ export class Controller implements AppActions {
     const t0 = Date.now()
     // secrets.json rechazado (permisos, dueño, enlace, tamaño o JSON): se sigue sin esas llaves y se dice por qué
     for (const p of this.o.secretProblems ?? []) this.info(`API keys: ${p}`, "warn")
+    if (this.screenshotCloudOnly) this.info("screenshot does not fit in the local engine's prompt together with web.inLocal: only cloud models get it.")
     // el nivel de privacidad se resuelve (y, si es "ask", se pregunta mientras el motor carga el modelo: hasta la respuesta
     // el nivel es local)
     let known: (asking: boolean) => void = () => {}
@@ -2715,6 +2746,40 @@ export class Controller implements AppActions {
     }
   }
 
+  // ---------- navegador (screenshot) ----------
+
+  /** El navegador vivo, o uno nuevo (las capturas simultáneas comparten el arranque). Uno que se cayó se reemplaza. */
+  private async ensureBrowser(path: string): Promise<Browser> {
+    if (this.exiting) throw new Error("chimp is exiting")
+    if (this.browser?.alive) return this.browser
+    if (this.browser) {
+      const dead = this.browser
+      this.browser = null
+      await dead.close()
+    }
+    this.browserStarting ??= Browser.launch({ path, noSandbox: this.o.config.browser.noSandbox })
+      .then(async (b) => {
+        // salir mientras arrancaba: no queda vivo
+        if (this.exiting) {
+          await b.close()
+          throw new Error("chimp is exiting")
+        }
+        this.browser = b
+        return b
+      })
+      .finally(() => {
+        this.browserStarting = null
+      })
+    return await this.browserStarting
+  }
+
+  /** Cierra el navegador (mata su grupo de procesos y borra el perfil temporal). */
+  private async closeBrowser(): Promise<void> {
+    const b = this.browser
+    this.browser = null
+    await b?.close()
+  }
+
   // ---------- salida ----------
 
   /** Salir (Ctrl+C dos veces, /exit). Idempotente: varias llamadas comparten la misma salida. */
@@ -2741,7 +2806,7 @@ export class Controller implements AppActions {
           while (agent.busy && Date.now() < until) await Bun.sleep(20)
         }
         this.save()
-        await this.engine?.quit()
+        await Promise.all([this.engine?.quit(), this.closeBrowser().catch(() => {})])
       } catch {
         // salir siempre
       } finally {
@@ -2785,6 +2850,11 @@ export class Controller implements AppActions {
     }
     try {
       this.engine?.kill()
+    } catch {
+      // seguir
+    }
+    try {
+      this.browser?.killNow()
     } catch {
       // seguir
     }

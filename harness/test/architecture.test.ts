@@ -154,24 +154,27 @@ const ALLOWED: Record<string, string[]> = {
   "node:dns": ["net/url-safety.ts"],
   "Bun.dns": ["net/url-safety.ts"],
   WebSocket: ["browser/cdp.ts"],
+  // Task 49: el servidor estático de screenshot (127.0.0.1, solo lectura) es el único que escucha un puerto
+  "Bun.serve": ["browser/static-server.ts"],
 }
 
 /**
  * Lo único que src/ puede usar del objeto Bun o del módulo "bun" (una lista permitida: lo que Bun agregue en una versión
  * futura, como FetchSession, WebView, sql/SQL, postgres, redis/RedisClient, s3/S3Client, connect, listen o udpSocket,
  * queda marcado hasta que alguien lo revise y lo agregue aquí). La primera fila es lo que src/ usa hoy; la segunda, lo
- * local que el plan usa o va a usar (file/write con un nombre de archivo, spawnSync, serve para la Task 49, hash…).
- * Bun.dns va aparte: solo en net/url-safety.ts.
+ * local que el plan usa o va a usar (file/write con un nombre de archivo, spawnSync, hash…).
+ * Bun.dns y Bun.serve van aparte: solo en net/url-safety.ts y en browser/static-server.ts (Task 49).
  */
 const BUN_ALLOWED: ReadonlySet<string> = new Set([
   ...["Glob", "sleep", "sleepSync", "spawn", "stdin", "stringWidth", "version", "which"],
-  ...["file", "write", "spawnSync", "serve", "hash", "env", "argv", "revision", "main", "stdout", "stderr", "nanoseconds", "inspect", "deepEquals", "CryptoHasher", "YAML"],
+  ...["file", "write", "spawnSync", "hash", "env", "argv", "revision", "main", "stdout", "stderr", "nanoseconds", "inspect", "deepEquals", "CryptoHasher", "YAML"],
 ])
 const BUN_API = "Bun API outside the allowlist"
 const MODULE_LOADER = "module loader used as a value or with a computed name"
 
-/** Un nombre del objeto Bun o del módulo "bun": dns se juzga aparte (ALLOWED["Bun.dns"]); lo demás, por la lista. */
-const bunName = (name: string): string | null => (name === "dns" ? "Bun.dns" : BUN_ALLOWED.has(name) ? null : BUN_API)
+/** Un nombre del objeto Bun o del módulo "bun": dns y serve se juzgan aparte (ALLOWED["Bun.dns"], ALLOWED["Bun.serve"]);
+ * lo demás, por la lista. */
+const bunName = (name: string): string | null => (name === "dns" ? "Bun.dns" : name === "serve" ? "Bun.serve" : BUN_ALLOWED.has(name) ? null : BUN_API)
 
 /**
  * Lo que un `import … from "bun"` / `export … from "bun"` (la cadena "bun" empieza en `at` de `code`) trae y no está en
@@ -537,9 +540,6 @@ describe("architecture: the single HTTP egress (spec §3, §7.5)", () => {
       "const u = 'https://example.com/x' // la URL no es un comentario: lo de antes sigue siendo código",
       'const msg = "run bun run fetch-grammars, then fetch the page"',
       "const t = `web_fetch for ${name}`",
-      "Bun.serve({ port: 0, fetch(req) { return new Response('x') } })",
-      "Bun.serve({ port: 0, async fetch(req: Request): Promise<Response> { return new Response('x') } })",
-      "Bun.serve({ port: 0, fetch: (req) => new Response('x') })",
       "class S {\n  fetch(req: Request) {\n    return 1\n  }\n}",
       "interface E { fetchImpl?: typeof fetch; fetch?: (u: string) => Promise<Response> }",
       "const remote = { fetch: { sub: false } }",
@@ -556,5 +556,21 @@ describe("architecture: the single HTTP egress (spec §3, §7.5)", () => {
       "const p = { net: 'net', https: true }",
     ]
     for (const s of ok) expect([s, checkNetworkSource("sample.ts", s)]).toEqual([s, []])
+    // Task 49: Bun.serve solo en browser/static-server.ts, y ahí el manejador `fetch(req) { … }` / `fetch: …` no cuenta
+    const serve = [
+      "Bun.serve({ port: 0, fetch(req) { return new Response('x') } })",
+      "Bun.serve({ port: 0, async fetch(req: Request): Promise<Response> { return new Response('x') } })",
+      "Bun.serve({ port: 0, fetch: (req) => new Response('x') })",
+      'import { serve } from "bun"\nserve({ port: 0, fetch(req) { return new Response("x") } })',
+      "const { serve } = Bun",
+    ]
+    for (const s of serve) expect([s, checkNetworkSource("browser/static-server.ts", s)]).toEqual([s, []])
+    for (const rel of ["sample.ts", "browser/launch.ts", "browser/page.ts", "tools/screenshot.ts", "browser/static-server.tsx", "net/static-server.ts"])
+      for (const s of serve) expect([rel, s, checkNetworkSource(rel, s)]).toEqual([rel, s, [`${rel}: Bun.serve`]])
+    // y nada más se cuela con él: fetch, otra API de Bun o un módulo de red siguen marcados en static-server.ts
+    expect(checkNetworkSource("browser/static-server.ts", "await fetch(u)")).toEqual(["browser/static-server.ts: fetch"])
+    expect(checkNetworkSource("browser/static-server.ts", "Bun.listen({ port: 0, socket: {} })")).toEqual([`browser/static-server.ts: ${BUN_API}`])
+    expect(checkNetworkSource("browser/static-server.ts", 'import { createServer } from "node:http"')).toEqual(["browser/static-server.ts: node network modules"])
+    expect(checkNetworkSource("browser/static-server.ts", "const ws = new WebSocket(u)")).toEqual(["browser/static-server.ts: WebSocket"])
   })
 })

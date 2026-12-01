@@ -1,13 +1,16 @@
 // El preámbulo local (prompt de sistema + herramientas) en forma llana, para medirlo con el tokenizador real
 // (llama-tokenize -m $GGUF, solo el vocabulario). Uso: bun scripts/prompt-budget.ts [SALIDA] (por omisión /tmp).
-// Escribe tres: local-preamble.txt (el de siempre), local-preamble-web.txt (con web_fetch y web_search, el de
-// web.inLocal: true) y local-preamble-skills.txt (con la herramienta skill y la lista de 10 skills sintéticas, Task 36).
+// Escribe cinco: local-preamble.txt (el de siempre), local-preamble-web.txt (con web_fetch y web_search, el de
+// web.inLocal: true), local-preamble-skills.txt (con la herramienta skill y la lista de 10 skills sintéticas, Task 36),
+// local-preamble-browser.txt (con screenshot, Task 49) y local-preamble-all.txt (screenshot y las 10 skills; con
+// web.inLocal, screenshot no cabe y el controlador la deja solo para la nube).
 import { mkdirSync, writeFileSync } from "node:fs"
-import { LOCAL_PREAMBLE_MAX_CHARS, systemPrompt } from "../src/agent/prompt"
+import { LOCAL_PREAMBLE_MAX_CHARS, localPreambleFits, systemPrompt } from "../src/agent/prompt"
 import { renderSystem } from "../src/agent/template"
 import type { Skill } from "../src/skills/discover"
 import { fitLocalSkills } from "../src/skills/listing"
 import { ALL_TOOLS, ToolRegistry } from "../src/tools/registry"
+import { makeScreenshotTool } from "../src/tools/screenshot"
 import { makeSkillTool } from "../src/tools/skill"
 import { makeWebFetchTool } from "../src/tools/web-fetch"
 import { makeWebSearchTool, SEARCH_DEFAULTS } from "../src/tools/web-search"
@@ -53,13 +56,17 @@ export function syntheticSkills(n = 10): Skill[] {
  * salida a la red nunca se usa aquí). `skills`: con la herramienta skill y la lista que cabe (fitLocalSkills); si no cabe
  * ni un nombre, la herramienta queda solo para la nube y el preámbulo no cambia.
  */
-export function localPreamble(o: { web?: boolean; skills?: Skill[]; localMaxTokens?: number } = {}): string {
+export function localPreamble(o: { web?: boolean; skills?: Skill[]; localMaxTokens?: number; browser?: boolean } = {}): string {
   const egress = () => Promise.reject(new Error("no network in the prompt budget"))
   const web = o.web ? [makeWebFetchTool({ egress }), makeWebSearchTool({ egress, braveKey: () => undefined, settings: () => SEARCH_DEFAULTS })] : []
+  // screenshot (Task 49): el local la recibe si hay navegador (spec §15.1) y cabe, como en el controlador (con web.inLocal no
+  // cabe y queda solo para la nube); nunca se lanza un navegador aquí
+  const tool = makeScreenshotTool({ browser: async () => null, level: () => "local", imagesDir: "/nonexistent" })
+  const shot = o.browser && localPreambleFits(new ToolRegistry([...ALL_TOOLS, ...web, tool], { variant: "short" }).specs()) ? [tool] : []
   const skills = o.skills ?? []
   const skill = makeSkillTool({ skills: () => skills, projectDir: "/", sessionId: () => "", loaded: new Set() })
   const render = (listing: string, withTool: boolean) => {
-    const reg = new ToolRegistry([...ALL_TOOLS, ...web, ...(withTool ? [skill] : [])], { variant: "short" })
+    const reg = new ToolRegistry([...ALL_TOOLS, ...web, ...shot, ...(withTool ? [skill] : [])], { variant: "short" })
     return renderSystem(systemPrompt({ kind: "local", tools: reg.specs().map((t) => t.name) }, listing), reg.specs())
   }
   if (skills.length === 0) return render("", false)
@@ -76,5 +83,10 @@ if (import.meta.main) {
   writeFileSync(`${out}/local-preamble-web.txt`, web)
   const withSkills = localPreamble({ skills: syntheticSkills(10) })
   writeFileSync(`${out}/local-preamble-skills.txt`, withSkills)
-  console.log(`chars=${text.length} web=${web.length} skills=${withSkills.length}`)
+  // con navegador (Task 49): screenshot sola y con las 10 skills (con web.inLocal, screenshot no entra al local)
+  const browser = localPreamble({ browser: true })
+  writeFileSync(`${out}/local-preamble-browser.txt`, browser)
+  const all = localPreamble({ browser: true, skills: syntheticSkills(10) })
+  writeFileSync(`${out}/local-preamble-all.txt`, all)
+  console.log(`chars=${text.length} web=${web.length} skills=${withSkills.length} browser=${browser.length} all=${all.length}`)
 }

@@ -227,6 +227,8 @@ export function ruleProblem(r: string): string | null {
   if (TOOL_NAMES.has(r)) return null
   // web_search (tarea WS): solo la herramienta (la consulta no tiene host)
   if (r === "web_search") return null
+  // screenshot (Task 49): solo la herramienta (corre el JavaScript de la página en el navegador sin ventana)
+  if (r === "screenshot") return null
   if (r.startsWith("web_search")) return `"web_search" rules have no host or query form: use "web_search"`
   // web_fetch (Task 42): la herramienta (todos los dominios salvo localhost) o un dominio, con puerto opcional
   if (r.startsWith("web_fetch")) return WEB_RULE.test(r) ? null : `"web_fetch" rules are "web_fetch" or "web_fetch:<host>" with an optional port, such as "web_fetch:docs.example.com" or "web_fetch:localhost:3000"`

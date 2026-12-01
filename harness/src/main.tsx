@@ -8,6 +8,7 @@ import { appendFileSync, existsSync, mkdirSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { Controller, EXIT_SIGNALS, installProcessHandlers, readPersisted, readyTimeoutFor } from "./app/controller"
+import { browserCacheDir, browserDoctor, findBrowser } from "./browser/launch"
 import { Catalog, catalogCacheDir } from "./catalog/models-dev"
 import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, prefixLine, USAGE, type Check, type CliArgs } from "./cli"
 import { appendDebug, cacheDir, configPath, ConfigError, dataDir, loadConfig, saveConfigPatch, type ChimpConfig } from "./config"
@@ -109,6 +110,8 @@ async function doctor(cwd: string, config: ChimpConfig, secrets: Secrets): Promi
   catalog.load()
   const set = new ProviderSet({ secrets, egress, level: () => level, catalog, config })
   lines.push(...(await providerLines({ set, secrets, consent, config, level, probe: false })), privacyLine(resolved, project), searchLine({ secrets, config, level }))
+  // el navegador de screenshot (spec §13.2): cuál, su versión y si arranca (lo lanza una vez y lo cierra)
+  lines.push(await browserDoctor({ configured: config.browser.path, env: process.env, cacheDir: browserCacheDir(), cwd, allowWindows: config.browser.allowWindows, noSandbox: config.browser.noSandbox }))
   const problems = [
     ...(engine.ok ? [] : [`engine: ${engine.problem} (pass --engine or set enginePath)`]),
     ...(model.ok ? [] : [`model: ${model.problem} (pass --model or set modelPath / ASMBIN)`]),
@@ -307,6 +310,8 @@ async function main() {
     saveConfigPatch: (p) => saveConfigPatch(p),
     // "history": false en config.json: historial solo en memoria (no se lee ni se escribe el archivo)
     history: new HistoryFile(undefined, undefined, { enabled: config.history }),
+    // el navegador sin ventana de screenshot (spec §13.2); sin él, la herramienta no existe
+    browserPath: findBrowser({ configured: config.browser.path, env: process.env, cacheDir: browserCacheDir(), cwd, allowWindows: config.browser.allowWindows }),
     onExit: (code, error) => exitNow(code, error),
   })
   // señales de salida (también SIGINT: OpenTUI solo restaura la terminal con él) y errores no atrapados

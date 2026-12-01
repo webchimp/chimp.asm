@@ -2,7 +2,8 @@
 # Pruebas de integración contra el motor real con el modelo sintético (rápidas, sin el modelo grande).
 # Uso desde cualquier carpeta en WSL: bash harness/test/run-real.sh [argumentos extra de bun test]
 # Compila el motor, arma en un temporal los dos modelos sintéticos (5 especiales y los 26 de Qwen3) y corre
-# test/real-engine.test.ts y la parte de motor real de test/engine-marked.test.ts.
+# test/real-engine.test.ts, la parte de motor real de test/engine-marked.test.ts y test/screenshot-real.test.ts (con el
+# navegador sin ventana real).
 HARNESS=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 source "$HARNESS/../tools/env.sh"
 set -euo pipefail
@@ -20,7 +21,9 @@ cd "$HARNESS"
 # cuando falta el motor, --serve o el modelo: aquí eso es un error, no un verde).
 OUT="$SYNTH/bun-output.txt"
 set +e
-bun test --timeout 120000 test/real-engine.test.ts test/engine-marked.test.ts "$@" 2>&1 | tee "$OUT"
+# screenshot-real.test.ts (Task 49) usa el navegador sin ventana (browser.path, CHIMP_BROWSER, ~/.cache/chimp/browser o el
+# PATH): sin navegador se salta, y aquí eso es una falla
+bun test --timeout 120000 test/real-engine.test.ts test/engine-marked.test.ts test/screenshot-real.test.ts "$@" 2>&1 | tee "$OUT"
 status=${PIPESTATUS[0]}
 set -e
 [ "$status" -eq 0 ] || exit "$status"
@@ -38,14 +41,17 @@ fi
 # Presupuesto del prompt local con el tokenizador real (solo el vocabulario del GGUF; ligero)
 if [ -n "${GGUF:-}" ] && [ -x "${LLAMA_BIN:-}/llama-tokenize" ]; then
   bun "$HARNESS/scripts/prompt-budget.ts" "$SYNTH" > /dev/null
-  # el de siempre, el de web.inLocal (con web_fetch y web_search) y el de 10 skills (Task 36): los tres caben
-  for kind in "" "-web" "-skills"; do
+  # el de siempre, el de web.inLocal (con web_fetch y web_search), el de 10 skills (Task 36), el de screenshot (Task 49) y
+  # el de todo junto: los cinco caben
+  for kind in "" "-web" "-skills" "-browser" "-all"; do
     # `|| true`: con set -e y pipefail, un llama-tokenize que falla abortaría aquí sin mensaje; así lo dice la guarda de abajo
     n=$(timeout 120 "$LLAMA_BIN/llama-tokenize" -m "$GGUF" --file "$SYNTH/local-preamble$kind.txt" --ids --log-disable 2>/dev/null | tail -1 | tr -cd ',' | wc -c || true)
     n=$((n + 1))
     case "$kind" in
       -web) what="local preamble with web_fetch and web_search" ;;
       -skills) what="local preamble with the skill tool and 10 skills" ;;
+      -browser) what="local preamble with screenshot" ;;
+      -all) what="local preamble with screenshot and 10 skills" ;;
       *) what="local preamble" ;;
     esac
     # sin ids (llama-tokenize no leyó el GGUF) no hay medición: no es un verde

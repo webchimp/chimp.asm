@@ -1,5 +1,6 @@
 // Prompt de sistema (en inglés, corto y preciso: rol, reglas de herramientas, estilo).
 import { MEMORY_CLOSE, MEMORY_OPEN, memoryBlock } from "../memory"
+import { renderSystem, type ToolSpec } from "./template"
 
 export interface PromptEnv {
   cwd: string
@@ -23,6 +24,12 @@ export const LOCAL_PREAMBLE_MAX_TOKENS = 1500
 export const CHARS_PER_TOKEN = 4.02
 /** La cota en caracteres de las pruebas (con 3 % de margen); la exacta, con el tokenizador real, está en run-real.sh. */
 export const LOCAL_PREAMBLE_MAX_CHARS = Math.floor(LOCAL_PREAMBLE_MAX_TOKENS * CHARS_PER_TOKEN * 0.97)
+
+/** ¿El preámbulo local con estas herramientas (sin skills) cabe en la cota? (Task 49: screenshot va al local solo si cabe;
+ * con web.inLocal no cabe y la ven solo las sesiones de la nube.) */
+export function localPreambleFits(specs: ToolSpec[]): boolean {
+  return renderSystem(systemPrompt({ kind: "local", tools: specs.map((t) => t.name) }), specs).length <= LOCAL_PREAMBLE_MAX_CHARS
+}
 
 /**
  * El prompt de sistema. Local: estático (sin entorno, memoria ni modo: SP3 lo guarda en la caché de prefijo); la línea de
