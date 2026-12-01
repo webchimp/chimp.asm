@@ -13,7 +13,8 @@
     "test": "bun test",
     "typecheck": "bun --bun tsc --noEmit -p .",
     "snapshot": "bun scripts/snapshot.tsx",
-    "fetch-grammars": "bun scripts/fetch-grammars.ts"
+    "fetch-grammars": "bun scripts/fetch-grammars.ts",
+    "fetch-catalog": "bun scripts/fetch-catalog.ts"
   },
   "dependencies": {
     "@opentui/core": "0.9.10",
