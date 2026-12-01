@@ -165,7 +165,7 @@ const ALLOWED: Record<string, string[]> = {
  */
 const BUN_ALLOWED: ReadonlySet<string> = new Set([
   ...["Glob", "sleep", "sleepSync", "spawn", "stdin", "stringWidth", "version", "which"],
-  ...["file", "write", "spawnSync", "serve", "hash", "env", "argv", "revision", "main", "stdout", "stderr", "nanoseconds", "inspect", "deepEquals", "CryptoHasher"],
+  ...["file", "write", "spawnSync", "serve", "hash", "env", "argv", "revision", "main", "stdout", "stderr", "nanoseconds", "inspect", "deepEquals", "CryptoHasher", "YAML"],
 ])
 const BUN_API = "Bun API outside the allowlist"
 const MODULE_LOADER = "module loader used as a value or with a computed name"
