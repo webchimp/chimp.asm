@@ -5,20 +5,14 @@ import { realpathSync, statSync } from "node:fs"
 import { basename } from "node:path"
 import type { GuardCall, GuardCheck, ToolGuard } from "../core/tool-runner"
 
-const SENSITIVE = [
-  /^\.env/i,
-  /\.pem$/i,
-  /\.key$/i,
-  /^id_/i,
-  /secret/i,
-  /^credentials/i,
-  /^\.npmrc$/i,
-  /^\.netrc$/i,
-  /^\.git-credentials$/i,
-  /^\.pgpass$/i,
-]
+/** Nombres sensibles como globs de nombre (sin mayúsculas/minúsculas): la única lista; rg los recibe como --iglob. */
+export const SENSITIVE_GLOBS = [".env*", "*.pem", "*.key", "id_*", "*secret*", "credentials*", ".npmrc", ".netrc", ".git-credentials", ".pgpass"]
 
-const sensitiveName = (p: string) => SENSITIVE.some((re) => re.test(basename(p)))
+const globToRe = (g: string) => new RegExp("^" + g.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$", "i")
+const SENSITIVE = SENSITIVE_GLOBS.map(globToRe)
+
+/** El nombre (último componente) de la ruta es sensible. */
+export const sensitiveName = (p: string) => SENSITIVE.some((re) => re.test(basename(p)))
 
 /** La ruta o, si existe, el destino final de sus enlaces tiene nombre sensible. */
 export function isSensitivePath(p: string): boolean {
@@ -44,6 +38,13 @@ export class SensitiveReadGuard implements ToolGuard {
   readonly name = "sensitive-read"
   /** `target()`: "<proveedor> · <modelo>" cuando la sesión activa es la de la nube; null con el motor local. */
   constructor(private o: { cwd: string; target: () => string | null }) {}
+  /** Con la nube activa, grep sobre una carpeta (o sin ruta) salta los archivos sensibles sin preguntar. */
+  runCtx(c: GuardCall): { skipSensitive: true } | void {
+    if (c.name !== "grep" || !this.o.target()) return
+    const p = c.tool.paths(c.args, this.o.cwd)[0]
+    if (p && isFile(p)) return
+    return { skipSensitive: true }
+  }
   async check(c: GuardCall): Promise<GuardCheck | void> {
     if (c.name !== "read_file" && c.name !== "grep") return
     // grep sin "path" busca en la carpeta de trabajo: no es un archivo

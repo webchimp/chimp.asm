@@ -7,6 +7,8 @@ export interface ToolContext {
   bashTimeoutMs: number
   /** Variables que la herramienta bash nunca pasa al comando (las de llaves de config.providers, con sus keyEnv). */
   childEnvDeny?: string[]
+  /** grep sobre una carpeta salta los archivos de nombre sensible (control/sensitive.ts): la sesión activa es la nube. */
+  skipSensitive?: boolean
 }
 
 /** Lo que se muestra en el diálogo de permisos y en la tarjeta de la herramienta. */

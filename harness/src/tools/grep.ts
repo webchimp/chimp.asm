@@ -2,6 +2,7 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, sep } from "node:path"
 import { isProcPath, rgIgnoreProblem } from "./fsguard"
+import { SENSITIVE_GLOBS, sensitiveName } from "../control/sensitive"
 import { SKIP_DIRS } from "./fs"
 import { ToolError, type Args, type Tool, type ToolContext, type ToolOutput } from "./types"
 import { bool, displayPath, int, isBinary, isInside, resolvePath, str, userPath } from "./util"
@@ -85,6 +86,8 @@ export async function withRg(rg: string, a: Args, ctx: ToolContext, max: number,
   if (bool(a, "ignore_case")) args.push("-i")
   const g = str(a, "glob")
   if (g) args.push("--glob", g)
+  // sesión en la nube: los archivos de nombre sensible no se buscan (van después del glob del modelo, que no los reactiva)
+  if (ctx.skipSensitive) for (const s of SENSITIVE_GLOBS) args.push("--iglob", "!" + s)
   args.push("-e", str(a, "pattern"))
   // Se le pasa a rg la ruta ya resuelta físicamente (la misma que revisan paths()/isInside), no la cruda.
   const given = str(a, "path") ? rgPath(userPath(str(a, "path"), ctx.cwd), ctx.cwd) : ""
@@ -222,7 +225,7 @@ class Ignorer {
 }
 
 /** Recorre root (sin seguir enlaces simbólicos, respetando .gitignore) y devuelve archivos ordenados. */
-function listFiles(root: string, ctx: ToolContext): { files: string[]; truncated: boolean; skipped: number } {
+function listFiles(root: string, ctx: ToolContext, skipSensitive = false): { files: string[]; truncated: boolean; skipped: number } {
   const rst = statSync(root)
   if (rst.isFile()) return { files: [root], truncated: false, skipped: 0 }
   if (!rst.isDirectory()) throw new ToolError(`${root} is not a regular file or directory`)
@@ -243,6 +246,7 @@ function listFiles(root: string, ctx: ToolContext): { files: string[]; truncated
     for (const e of ents) {
       const p = join(dir, e.name)
       // Dirent no sigue enlaces: un enlace no es ni archivo ni carpeta aquí, así que se omite.
+      if (skipSensitive && sensitiveName(e.name)) continue
       if (e.isDirectory()) {
         if (!SKIP_DIRS.has(e.name) && !ign.ignored(p, e.name, true)) stack.push(p)
       } else if (e.isFile()) {
@@ -265,7 +269,7 @@ export function grepFallback(a: Args, ctx: ToolContext, max: number): ToolOutput
   const g = str(a, "glob")
   const matcher = g ? new Bun.Glob(g) : null
   const lines: string[] = []
-  const listing = listFiles(root, ctx)
+  const listing = listFiles(root, ctx, ctx.skipSensitive === true)
   for (const abs of listing.files) {
     if (ctx.signal.aborted || lines.length > max) break
     const rel = displayPath(abs, ctx.cwd)
@@ -292,6 +296,9 @@ export function grepFallback(a: Args, ctx: ToolContext, max: number): ToolOutput
   return notes.length ? { ...out, output: out.output + `
 (${notes.join("; ")})` } : out
 }
+
+/** Se agrega al resultado de una búsqueda en carpeta durante una sesión en la nube (los archivos sensibles se saltan). */
+export const SENSITIVE_NOTE = "(sensitive files such as .env are skipped in cloud sessions; read one explicitly with read_file to be asked)"
 
 export const grep: Tool = {
   spec: {
@@ -329,7 +336,8 @@ export const grep: Tool = {
     if (str(a, "path")) userPath(str(a, "path"), ctx.cwd)
     if (ctx.signal.aborted) return { ok: false, output: "[interrupted by the user]" }
     const rg = Bun.which("rg", { PATH: trustedPath(ctx.cwd) })
-    return rg && !isInside(rg, ctx.cwd) && !isProcPath(rg) ? withRg(rg, a, ctx, max) : grepFallback(a, ctx, max)
+    const out = rg && !isInside(rg, ctx.cwd) && !isProcPath(rg) ? await withRg(rg, a, ctx, max) : grepFallback(a, ctx, max)
+    return ctx.skipSensitive && out.ok ? { ...out, output: out.output + "\n" + SENSITIVE_NOTE } : out
   },
 }
 

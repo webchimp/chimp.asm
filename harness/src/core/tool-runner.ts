@@ -87,6 +87,8 @@ export interface ToolGuard {
   readonly name: string
   check?(c: GuardCall, d: Decision): Promise<GuardCheck | void>
   beforeRun?(c: GuardCall): Promise<GuardBefore | void>
+  /** Campos extra del contexto con el que corre esta llamada (p. ej. `skipSensitive`). */
+  runCtx?(c: GuardCall): Partial<ToolContext> | void
   afterRun?(c: GuardCall, out: ToolOutput): Promise<string | void>
   afterBatch?(calls: GuardCall[], results: CallResult[]): Promise<void>
   /** Empieza un turno del usuario (la pregunta y su índice en messages). */
@@ -426,7 +428,9 @@ export class ToolRunner {
       return
     }
     timing.started()
-    const r = await this.h.tools.run(c.name, args, this.toolCtx(), {
+    const rctx = this.toolCtx()
+    for (const g of this.guards) Object.assign(rctx, g.runCtx?.(gc) ?? {})
+    const r = await this.h.tools.run(c.name, args, rctx, {
       ...runOptionsFor(upgraded ?? d),
       ...(expectedHash !== undefined ? { expectedHash } : {}),
     })
