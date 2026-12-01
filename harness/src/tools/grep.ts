@@ -310,6 +310,16 @@ export const grep: Tool = {
       required: ["pattern"],
     },
   },
+  short: {
+    description: "Search file contents with a regex; returns path:line:text.",
+    params: {
+      pattern: "Regex.",
+      path: "File or directory.",
+      glob: "Only files matching, e.g. *.ts",
+      ignore_case: "Case-insensitive.",
+      max_results: "Max lines (default 200).",
+    },
+  },
   kind: "read",
   icon: "⌕",
   summary: (a) => str(a, "pattern") + (str(a, "path") ? `  in ${str(a, "path")}` : ""),

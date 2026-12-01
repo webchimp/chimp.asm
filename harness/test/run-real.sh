@@ -35,4 +35,23 @@ if [ "$SKIP" -gt 0 ] || grep -Eq '^ *[0-9]+ skip$' "$OUT"; then
   echo "run-real.sh: FAIL: $SKIP test(s) were skipped (engine, --serve or synthetic models missing?)" >&2
   exit 1
 fi
+# Presupuesto del prompt local con el tokenizador real (solo el vocabulario del GGUF; ligero)
+if [ -n "${GGUF:-}" ] && [ -x "${LLAMA_BIN:-}/llama-tokenize" ]; then
+  bun "$HARNESS/scripts/prompt-budget.ts" "$SYNTH" > /dev/null
+  n=$(timeout 120 "$LLAMA_BIN/llama-tokenize" -m "$GGUF" --file "$SYNTH/local-preamble.txt" --ids --log-disable 2>/dev/null | tail -1 | tr -cd ',' | wc -c)
+  n=$((n + 1))
+  # sin ids (llama-tokenize no leyó el GGUF) no hay medición: no es un verde
+  if [ "$n" -lt 100 ]; then
+    echo "run-real.sh: FAIL: llama-tokenize returned $n ids for the local preamble" >&2
+    exit 1
+  fi
+  if [ "$n" -gt 1500 ]; then
+    echo "run-real.sh: FAIL: the local preamble is $n tokens (limit 1500)" >&2
+    exit 1
+  fi
+  echo "run-real.sh: local preamble $n tokens (limit 1500)"
+else
+  echo "run-real.sh: FAIL: GGUF or llama-tokenize missing; cannot measure the local preamble" >&2
+  exit 1
+fi
 echo "run-real.sh: OK ($PASS pass, 0 skip)"

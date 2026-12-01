@@ -302,7 +302,7 @@ async function main() {
   }
 
   // el agente, como lo arma el controlador
-  const tools = new ToolRegistry()
+  const tools = new ToolRegistry(undefined, { variant: "short" })
   const policy = new PermissionPolicy(config.permissions, dir, { protectedDirs: [join(OUT, "protected")] })
   const callArgs = new Map<string, Record<string, unknown>>()
   let turn: (typeof metrics.turns)[number] | null = null
@@ -386,7 +386,7 @@ async function main() {
     policy,
     config,
     cwd: dir,
-    system: systemPrompt(),
+    system: systemPrompt({ kind: "local", tools: tools.specs().map((t) => t.name) }),
     envNote: envNote({ cwd: dir, date: new Date().toISOString().slice(0, 10), platform: `${process.platform} (${process.arch})`, gitRepo: true }),
     ask,
     emit,

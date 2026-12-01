@@ -110,6 +110,10 @@ export const bash: Tool = {
       required: ["command"],
     },
   },
+  short: {
+    description: "Run a command with bash -c; returns stdout, stderr and exit code. Not for interactive programs.",
+    params: { command: "Command line.", timeout_ms: "Timeout ms (max 600000).", cwd: "Directory (default: working dir)." },
+  },
   kind: "exec",
   icon: "❯",
   summary: (a) => str(a, "command").split("\n")[0]!,

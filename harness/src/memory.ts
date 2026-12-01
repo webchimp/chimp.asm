@@ -34,11 +34,35 @@ const MAX_TOTAL_BYTES = 1024 * 1024
 const MAX_FILES = 32
 const MAX_IMPORT_DEPTH = 3
 
-export const INIT_PROMPT =
-  "Review this repository and write an AGENTS.md at its root, at most 60 lines: how to build and test, the structure, and the conventions a coding agent must follow. Use write_file, or edit_file if AGENTS.md already exists. Do not invent commands: check them in the project files first."
+/** El mensaje de /init. `root`: la raíz del proyecto (la de la búsqueda de memoria) cuando chimp corre en una subcarpeta;
+ * así el modelo no escribe el AGENTS.md en la carpeta actual. */
+export function initPrompt(root?: string): string {
+  const where = root
+    ? `at the project root ${JSON.stringify(root)} (the working directory is a subfolder of it), so the file is ${JSON.stringify(join(root, "AGENTS.md"))}`
+    : "at its root"
+  return `Review this repository and write an AGENTS.md ${where}, at most 60 lines: how to build and test, the structure, and the conventions a coding agent must follow. Use write_file, or edit_file if AGENTS.md already exists. Do not invent commands: check them in the project files first.`
+}
 
-/** Cota de arriba de los tokens de un texto (sin tokenizador): un token por cada 3 bytes. */
-export const estimateTokens = (s: string): number => Math.ceil(Buffer.byteLength(s) / 3)
+export const INIT_PROMPT = initPrompt()
+
+/** Los pedazos del pre-tokenizador qwen2 (aproximado): contracciones, palabras con su espacio, cada dígito, puntuación,
+ * espacios. Ningún token cruza de un pedazo a otro. */
+const PIECES = /'(?:s|t|re|ve|m|ll|d)| ?\p{L}+| ?\p{N}| ?[^\s\p{L}\p{N}]+|\s+/gu
+
+/**
+ * Cota de arriba (estimada, sin tokenizador) de los tokens de un texto: cada pedazo del pre-tokenizador cuenta un token
+ * por cada 4 bytes (al menos uno). Medida contra llama-tokenize (Task 13) en 12 muestras de 1–4 KB: entre 7 % (español,
+ * tablas de números) y 58 % (inglés corto) por encima de la cuenta real; la razón de caracteres por token del preámbulo
+ * (4.02) y bytes/3 quedaban hasta 30 % por debajo con texto en español, tablas, Makefile o HTML.
+ */
+export function estimateTokens(s: string): number {
+  let n = 0
+  for (const m of s.matchAll(PIECES)) n += Math.max(1, Math.ceil(Buffer.byteLength(m[0].trim()) / 4))
+  return n
+}
+
+/** Los tokens estimados del bloque <project-memory> que lleva `text` (las etiquetas cuentan): el tope de la memoria. */
+export const memoryTokens = (text: string): number => estimateTokens(memoryBlock(text))
 
 const CLOSE_TAG = "</project-memory>"
 const CLOSE_NEUTRAL = "</project-memory_>"
@@ -170,7 +194,8 @@ export function loadMemory(paths: string[], o: { followImports: boolean; home: s
   let budget = MAX_TOTAL_BYTES
   const label = (p: string, real: string) => {
     const r = inside(real, root) ? relative(root, real) : null
-    if (r) return cleanLabel(r)
+    // una carpeta del proyecto llamada "~" no pasa por la memoria global del usuario
+    if (r) return cleanLabel(r.startsWith("~") ? "./" + r : r)
     const abs = resolve(p)
     return cleanLabel(inside(abs, o.home) ? "~/" + relative(o.home, abs) : abs)
   }
@@ -212,6 +237,14 @@ function cutAt(s: string, n: number): string {
   return s.slice(0, nl > 0 ? nl + 1 : k)
 }
 
+/**
+ * El texto de un archivo dentro del bloque: cada línea de título de nivel 1 (`#` y un espacio, un tab o nada más) va
+ * con un espacio delante. Así solo los encabezados reales (`# <etiqueta>` en la columna 0) tienen esa forma: un archivo
+ * no puede hacerse pasar por otro (p. ej. `# ~/.config/chimp/AGENTS.md` dentro de un AGENTS.md ajeno). En Markdown
+ * sigue siendo el mismo título (se admiten hasta 3 espacios delante).
+ */
+export const neutralHeaders = (text: string): string => text.replace(/^#(?=[ \t]|$)/gm, " #")
+
 /** Une la memoria con un tope; si no cabe, recorta por el final de los archivos más lejanos (los primeros). */
 export function fitMemory(
   files: MemoryFile[],
@@ -220,7 +253,7 @@ export function fitMemory(
   const render = (fs: { label: string; text: string }[]) =>
     fs
       .filter((f) => f.text.trim() !== "")
-      .map((f) => `# ${f.label}\n${f.text.replace(/\s+$/, "")}\n`)
+      .map((f) => `# ${f.label}\n${neutralHeaders(f.text.replace(/\s+$/, ""))}\n`)
       .join("\n")
   const total = o.measure(render(files))
   const parts = files.map((f) => ({ label: f.label, text: f.text }))

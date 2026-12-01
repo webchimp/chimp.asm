@@ -33,7 +33,7 @@ import { SnapshotStore } from "../control/snapshots"
 import { newestCheckpoints, type Checkpoint } from "../control/types"
 import type { Msg } from "../core/conversation"
 import { EngineClient, type EngineCrashed } from "../engine/client"
-import { estimateTokens, findMemoryFiles, fitMemory, INIT_PROMPT, loadMemory, type MemoryFile } from "../memory"
+import { findMemoryFiles, fitMemory, initPrompt, loadMemory, memoryTokens, type MemoryFile } from "../memory"
 import { PermissionPolicy, type PermissionAnswer } from "../permissions"
 import { projectRoot } from "../project"
 import { newSessionId, titleOf, type SessionStore } from "../sessions"
@@ -177,7 +177,8 @@ export class Controller implements AppActions {
   readonly files: FileIndex
   readonly history?: InputHistory
   private policy: PermissionPolicy
-  private tools = new ToolRegistry()
+  /** El motor local recibe las descripciones cortas (presupuesto del preámbulo, Task 13). */
+  private tools = new ToolRegistry(undefined, { variant: "short" })
   private sessionId = newSessionId()
   private createdAt = new Date().toISOString()
   /** La petición de permiso abierta: contestarla (una sola vez) cierra el diálogo. */
@@ -203,6 +204,8 @@ export class Controller implements AppActions {
   private undoAsks = 0
   /** La memoria del proyecto de esta corrida (se lee al arrancar; null antes o si no se pudo leer). */
   private memory: { files: MemoryFile[]; text: string; used: number; total: number; trimmed: boolean } | null = null
+  /** La raíz del proyecto que usó la búsqueda de memoria (para /init desde una subcarpeta). */
+  private memoryRoot: string | null = null
 
   constructor(private o: ControllerOptions) {
     this.policy = new PermissionPolicy(o.config.permissions, o.cwd, o.protectedDirs ? { protectedDirs: o.protectedDirs } : {})
@@ -297,7 +300,7 @@ export class Controller implements AppActions {
       policy: this.policy,
       config: this.o.config,
       cwd: this.o.cwd,
-      system: systemPrompt(),
+      system: systemPrompt({ kind: "local", tools: this.tools.specs().map((t) => t.name) }),
       envNote: envNote({ cwd: this.o.cwd, date: localDate(), platform: `${process.platform} (${process.arch})`, gitRepo }, this.memory?.text ?? ""),
       ask: (r, signal) => this.ask(r, signal),
       emit: (e) => this.onAgentEvent(e),
@@ -333,6 +336,7 @@ export class Controller implements AppActions {
           root = this.o.cwd
         }
       }
+      this.memoryRoot = root
       const home = this.o.memoryHome
       const paths = findMemoryFiles({
         cwd: this.o.cwd,
@@ -343,7 +347,7 @@ export class Controller implements AppActions {
         global: home !== undefined,
       })
       const files = loadMemory(paths, { followImports: this.o.config.memory.followImports, home: home ?? root, projectRoot: root })
-      this.memory = { files, ...fitMemory(files, { max: this.o.config.memory.localMaxTokens, measure: estimateTokens }) }
+      this.memory = { files, ...fitMemory(files, { max: this.o.config.memory.localMaxTokens, measure: memoryTokens }) }
       if (this.memory.trimmed)
         this.info(`Project memory trimmed: ${this.memory.used} of ${this.memory.total} tokens (estimated); see /memory.`, "warn")
     } catch (e) {
@@ -761,11 +765,24 @@ export class Controller implements AppActions {
           this.info("/init needs the engine to be ready.", "warn")
           return
         }
-        this.submit(INIT_PROMPT)
+        this.submit(initPrompt(this.subfolderRoot()))
         return
       default:
         this.info(`Unknown command /${name}. /help lists them.`, "warn")
     }
+  }
+
+  /** La raíz del proyecto si chimp corre en una subcarpeta de ella (si no, undefined: /init escribe en la carpeta). */
+  private subfolderRoot(): string | undefined {
+    const root = this.memoryRoot
+    if (root === null) return undefined
+    let cwd = this.o.cwd
+    try {
+      cwd = realpathSync(cwd)
+    } catch {
+      // se compara tal cual
+    }
+    return root !== cwd && root !== this.o.cwd ? root : undefined
   }
 
   /** Una ruta del proyecto como se muestra (relativa a la raíz del proyecto). */
