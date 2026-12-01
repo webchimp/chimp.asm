@@ -33,7 +33,10 @@ describe("SSE framing", () => {
     expect(await collect(['data: {"x":1}'])).toEqual(['{"x":1}'])
   })
   test("lone CR, CRLF split across chunks, data without a space, event/id/retry lines", async () => {
-    expect(await collect(["data:a\r\r", "data: b\r", "\ndata: c\r\n\r", "\n", "event: x\nid: 7\nretry: 5\ndata: d\n\n", "event: only\n\n", "data\n\n"])).toEqual(["a", "b\nc", "d", ""])
+    expect(await collect(["data:a\r\r", "data: b\r", "\ndata: c\r\n\r", "\n", "event: x\nid: 7\nretry: 5\ndata: d\n\n", "event: only\n\n", "data\n\n"])).toEqual(["a", "b\nc", "d"])
+  })
+  test("empty data events are not dispatched", async () => {
+    expect(await collect(["data:\n\n", "data\n\n", "data: \n\n", "data: x\n\n", "data:"])).toEqual(["x"])
   })
   test("a single event above the limit is refused with a ProviderError instead of growing without bound", async () => {
     const big = "x".repeat(1024 * 1024)
@@ -115,6 +118,78 @@ describe("stream assembly", () => {
   test("an SSE error event, even as the first and only one, throws", () => {
     expect(() => asm().push({ error: { code: 429, message: "rate limited" } })).toThrow(ProviderError)
     expect(() => asm().push(chunk({}, "error"))).toThrow(ProviderError)
+  })
+
+  test("same index with a different id starts a new call; the same id keeps appending", () => {
+    const a = asm()
+    feed(a, [
+      chunk({ tool_calls: [{ index: 0, id: "a", function: { name: "f", arguments: "{" } }] }),
+      chunk({ tool_calls: [{ index: 0, id: "b", function: { name: "g", arguments: "{}" } }] }),
+      chunk({ tool_calls: [{ index: 0, function: { arguments: " " } }] }),
+    ])
+    const r = a.result()
+    expect(r.calls.map((c) => [c.id, c.name, c.args])).toEqual([
+      ["a", "f", "{"],
+      ["b", "g", "{} "],
+    ])
+    expect(new Set(r.calls.map((c) => c.index)).size).toBe(2)
+  })
+
+  test("a Gemini error wrapped in an array reaches onError; other non-object chunks are ignored", () => {
+    expect(() => asm().push([{ error: { code: 400, message: "bad" } }])).toThrow(ProviderError)
+    expect(asm().push([1, "x", null])).toEqual([])
+    expect(asm().push("x")).toEqual([])
+    expect(feed(asm(), [[chunk({ content: "hi" })] as any]).length).toBeGreaterThan(0)
+  })
+
+  test("a null error does not throw", () => {
+    expect(() => asm().push({ error: null, choices: [] })).not.toThrow()
+  })
+
+  test("reasoning_content and reasoning together count once", () => {
+    const a = asm()
+    feed(a, [chunk({ reasoning_content: "same", reasoning: "same" })])
+    expect(a.result().reasoning).toBe("same")
+  })
+
+  test("newlines after </think> are trimmed even when they arrive in later chunks", () => {
+    const a = asm()
+    feed(a, [chunk({ content: "<think>p</think>" }), chunk({ content: "\n" }), chunk({ content: "\n" }), chunk({ content: "\nans" }), chunk({ content: "\nwer" })])
+    expect(a.result()).toMatchObject({ reasoning: "p", content: "ans\nwer" })
+  })
+
+  test("extra cannot change the prototype, normal fields survive", () => {
+    const a = asm()
+    const tc = JSON.parse('{"index":0,"id":"x","function":{"name":"f","arguments":"{}"},"__proto__":{"polluted":1},"keep":2}')
+    feed(a, [chunk({ tool_calls: [tc] })])
+    const extra = a.result().calls[0]!.extra!
+    expect(Object.getPrototypeOf(extra)).toBe(Object.prototype)
+    expect((extra as any).polluted).toBeUndefined()
+    expect(JSON.stringify(extra)).toBe('{"keep":2}')
+  })
+
+  test("truncated JSON: trailing comma, dangling key, dangling escape, partial literals and numbers", () => {
+    const ok = (raw: string, value: Record<string, unknown>) => expect(parseArgs(raw)).toEqual({ ok: true, value })
+    ok('{"a":1,', { a: 1 })
+    ok('{"a":', {})
+    ok('{"a":1,"b"', { a: 1 })
+    ok('{"a":1,"b":', { a: 1 })
+    ok('{"a":"x\\', { a: "x" })
+    ok('{"a":"x\\u00', { a: "x" })
+    ok('{"a":"x\\\\u00', { a: "x\\u00" })
+    ok('{"a":1,"b":tru', { a: 1 })
+    ok('{"a":1,"b":fals', { a: 1 })
+    ok('{"a":nul', {})
+    ok('{"a":1,"b":1.', { a: 1 })
+    ok('{"a":-', {})
+    ok('{"a":[1,2,', { a: [1, 2] })
+    ok('{"a":true', { a: true })
+    ok('{"ke', {})
+  })
+
+  test("a double-encoded JSON object string is accepted", () => {
+    expect(parseArgs('"{\\"a\\":1}"')).toEqual({ ok: true, value: { a: 1 } })
+    expect(parseArgs('"hello"')).toMatchObject({ ok: false })
   })
 
   test("argument repair: raw newlines, missing closers; still invalid becomes an error call", () => {

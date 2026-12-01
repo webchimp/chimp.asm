@@ -32,7 +32,9 @@ export async function* sseData(body: ReadableStream<Uint8Array>, onActivity: () 
       if (l === "data") data.push("")
       else if (l.startsWith("data:")) data.push(l.slice(5).replace(/^ /, ""))
     }
-    return data.length ? data.join("\n") : null
+    // un evento sin datos (`data:`, `data`, `data: `) no se despacha (spec SSE)
+    const joined = data.join("\n")
+    return joined === "" ? null : joined
   }
   try {
     for (;;) {
@@ -88,6 +90,8 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object
 const CALL_KEYS = new Set(["index", "id", "type", "function"])
 const OPEN = "<think>"
 const CLOSE = "</think>"
+/** Claves que no se copian a `extra`: con un objeto normal, "__proto__" cambiaría el prototipo. */
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"])
 
 export class StreamAssembler {
   private content = ""
@@ -100,6 +104,10 @@ export class StreamAssembler {
   /** Estado de <think> dentro de content: aún no se sabe, dentro, fuera; `hold` guarda un posible pedazo de etiqueta. */
   private think: "unknown" | "in" | "out" = "unknown"
   private hold = ""
+  /** Tras </think> se quitan los saltos de línea iniciales aunque lleguen en los chunks siguientes. */
+  private trimLead = false
+  /** Índice con el que el proveedor mandó cada llamada (el de AssembledCall.index es único aunque el proxy repita 0). */
+  private wire = new Map<AssembledCall, number>()
 
   constructor(private o: { extrasFields: string[]; onError: (body: unknown) => ProviderError }) {}
 
@@ -156,7 +164,12 @@ export class StreamAssembler {
       }
       this.addReasoning(s.slice(0, i), ev)
       this.think = "out"
-      s = s.slice(i + CLOSE.length).replace(/^\n+/, "")
+      s = s.slice(i + CLOSE.length)
+      this.trimLead = true
+    }
+    if (this.trimLead) {
+      s = s.replace(/^[\r\n]+/, "")
+      if (s) this.trimLead = false
     }
     this.addContent(s, ev)
   }
@@ -166,14 +179,22 @@ export class StreamAssembler {
     const name = typeof fn.name === "string" ? fn.name : ""
     const id = typeof tc.id === "string" && tc.id ? tc.id : undefined
     let call: AssembledCall | undefined
-    if (typeof tc.index === "number") call = this.calls.find((c) => c.index === tc.index)
-    else if (id) call = this.calls.find((c) => c.id === id)
+    if (typeof tc.index === "number") {
+      // Mismo index con otro id = llamada nueva (hay proxies que mandan index 0 en todas las paralelas).
+      const same = this.calls.filter((c) => this.wire.get(c) === tc.index)
+      call = id ? (same.findLast((c) => c.id === id) ?? same.findLast((c) => !c.id)) : same.at(-1)
+    } else if (id) call = this.calls.find((c) => c.id === id)
     else if (!name) call = this.calls.at(-1)
     if (!call) {
-      call = { index: typeof tc.index === "number" ? tc.index : this.calls.length, name: "", args: "" }
+      const wire = typeof tc.index === "number" ? tc.index : undefined
+      const taken = wire !== undefined && this.calls.some((c) => c.index === wire)
+      call = { index: wire !== undefined && !taken ? wire : Math.max(-1, ...this.calls.map((c) => c.index)) + 1, name: "", args: "" }
+      if (wire !== undefined) this.wire.set(call, wire)
       this.calls.push(call)
     }
     if (id) call.id = id
+    // Compromiso: el nombre llega completo en el primer delta (así lo mandan los proveedores); si un proveedor lo partiera en
+    // varios deltas se queda con el primer pedazo, porque concatenar duplicaría el nombre en los que lo repiten en cada delta.
     if (name && !call.name) call.name = name
     let args: string | undefined
     if (typeof fn.arguments === "string") args = fn.arguments
@@ -182,15 +203,20 @@ export class StreamAssembler {
       args = JSON.stringify(fn.arguments)
     }
     if (args) call.args += args
-    for (const k of Object.keys(tc)) if (!CALL_KEYS.has(k)) (call.extra ??= {})[k] = tc[k]
+    for (const k of Object.keys(tc)) if (!CALL_KEYS.has(k) && !UNSAFE_KEYS.has(k)) (call.extra ??= {})[k] = tc[k]
     ev.push({ type: "call-delta", index: call.index, ...(id ? { id } : {}), ...(name ? { name } : {}), ...(args ? { args } : {}) })
     this.markVisible(ev)
   }
 
   push(chunk: unknown): StreamEvent[] {
     const ev: StreamEvent[] = []
+    // Gemini envuelve el error en un arreglo: [{"error": …}]
+    if (Array.isArray(chunk)) {
+      for (const el of chunk) if (isObj(el)) ev.push(...this.push(el))
+      return ev
+    }
     if (!isObj(chunk)) return ev
-    if (chunk.error !== undefined) throw this.o.onError(chunk)
+    if (chunk.error != null) throw this.o.onError(chunk)
     if (isObj(chunk.usage)) {
       const u = chunk.usage
       const cached = isObj(u.prompt_tokens_details) && typeof u.prompt_tokens_details.cached_tokens === "number" ? u.prompt_tokens_details.cached_tokens : undefined
@@ -202,8 +228,9 @@ export class StreamAssembler {
     if (choice.finish_reason === "error") throw this.o.onError(chunk)
     if (typeof choice.finish_reason === "string") this.finish = choice.finish_reason
     const d = isObj(choice.delta) ? choice.delta : isObj(choice.message) ? choice.message : {}
+    // un solo canal por delta: algunos proveedores mandan reasoning_content y reasoning con el mismo texto
     if (typeof d.reasoning_content === "string") this.addReasoning(d.reasoning_content, ev)
-    if (typeof d.reasoning === "string") this.addReasoning(d.reasoning, ev)
+    else if (typeof d.reasoning === "string") this.addReasoning(d.reasoning, ev)
     else if (Array.isArray(d.reasoning_details))
       for (const r of d.reasoning_details) if (isObj(r)) this.addReasoning(typeof r.text === "string" ? r.text : typeof r.summary === "string" ? r.summary : "", ev)
     for (const f of this.o.extrasFields) {
@@ -228,7 +255,7 @@ export class StreamAssembler {
 }
 
 /** Cierra comillas, corchetes y llaves que quedaron abiertos (respetando cadenas y escapes). */
-export function closeJson(s: string): string {
+function scanJson(s: string): { stack: string[]; inStr: boolean; esc: boolean } {
   const stack: string[] = []
   let inStr = false
   let esc = false
@@ -242,21 +269,76 @@ export function closeJson(s: string): string {
     else if (ch === "[") stack.push("]")
     else if ((ch === "}" || ch === "]") && stack.at(-1) === ch) stack.pop()
   }
-  return s + (inStr ? '"' : "") + stack.reverse().join("")
+  return { stack, inStr, esc }
+}
+
+/** Inicio de la cadena que termina en el último carácter de `t` (una comilla de cierre). */
+function stringStart(t: string): number {
+  for (let j = t.length - 2; j >= 0; j--) {
+    if (t[j] !== '"') continue
+    let b = 0
+    while (j - 1 - b >= 0 && t[j - 1 - b] === "\\") b++
+    if (b % 2 === 0) return j
+  }
+  return 0
+}
+
+/**
+ * Cierra un JSON truncado: termina la cadena abierta, descarta lo que no se puede completar (coma final, clave sin valor,
+ * escape a medias, literal o número parcial) y cierra los corchetes y llaves abiertos.
+ */
+export function closeJson(s: string): string {
+  let t = s
+  const st = scanJson(t)
+  if (st.inStr) {
+    if (st.esc) t = t.slice(0, -1)
+    const m = /(\\+)u[0-9a-fA-F]{0,3}$/.exec(t)
+    if (m && m[1]!.length % 2 === 1) t = t.slice(0, t.length - m[0].length + m[1]!.length - 1)
+    t += '"'
+  }
+  for (;;) {
+    t = t.trimEnd()
+    const last = t.at(-1)
+    if (last === ",") t = t.slice(0, -1)
+    else if (last === ":") {
+      t = t.slice(0, -1).trimEnd()
+      if (t.endsWith('"')) t = t.slice(0, stringStart(t))
+    } else if (last === '"') {
+      const from = stringStart(t)
+      const before = t.slice(0, from).trimEnd().at(-1)
+      if (scanJson(t.slice(0, from)).stack.at(-1) === "}" && (before === "{" || before === ",")) t = t.slice(0, from)
+      else break
+    } else {
+      const m = /[^\s,:[\]{}"]+$/.exec(t)
+      if (!m) break
+      // solo se descarta un literal o número cortado a medias; cualquier otra cosa se deja para que falle el parseo
+      if (!/^(t(r(u)?)?|f(a(l(s)?)?)?|n(u(l)?)?|-|-?\d+\.|-?\d+(\.\d+)?[eE][+-]?)$/.test(m[0])) break
+      t = t.slice(0, t.length - m[0].length)
+    }
+  }
+  return t + scanJson(t).stack.reverse().join("")
 }
 
 export function parseArgs(raw: string): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
-  const s = raw.trim() === "" ? "{}" : raw
-  for (const cand of [s, repairJson(s), closeJson(repairJson(s))]) {
-    let v: unknown
-    try {
-      v = JSON.parse(cand)
-    } catch {
-      continue
+  const tryParse = (text: string): { v: unknown } | undefined => {
+    for (const cand of [text, repairJson(text), closeJson(repairJson(text))]) {
+      try {
+        return { v: JSON.parse(cand) }
+      } catch {
+        continue
+      }
     }
-    return isObj(v) ? { ok: true, value: v } : { ok: false, error: "the arguments are not a JSON object" }
+    return undefined
   }
-  return { ok: false, error: "the arguments are not valid JSON" }
+  const r = tryParse(raw.trim() === "" ? "{}" : raw)
+  if (!r) return { ok: false, error: "the arguments are not valid JSON" }
+  let v = r.v
+  // algunos proveedores mandan los argumentos como una cadena JSON dentro de otra cadena JSON
+  if (typeof v === "string") {
+    const inner = tryParse(v)
+    if (inner && isObj(inner.v)) v = inner.v
+  }
+  return isObj(v) ? { ok: true, value: v } : { ok: false, error: "the arguments are not a JSON object" }
 }
 
 /** Llamadas listas para el ToolRunner; las que no se pueden leer se contestan con un error de herramienta. */

@@ -37,18 +37,29 @@ export function startFakeOpenAI(steps: FakeStep[] | ((n: number, body: any) => F
         return new Response(typeof step.body === "string" ? step.body : JSON.stringify(step.body), { status: step.status, headers: { "content-type": "application/json", ...step.headers } })
       if (step.kind === "hang") return new Promise<Response>(() => {})
       const parts = step.raw ?? (step.events ?? []).map((e) => enc.encode(typeof e === "string" ? e : `data: ${JSON.stringify(e)}\n\n`))
+      let cancelled = false
       const stream = new ReadableStream<Uint8Array>({
         async start(ctrl) {
           for (let i = 0; i < parts.length; i++) {
+            if (cancelled) return
             if (step.cutAfter !== undefined && i >= step.cutAfter) {
               ctrl.error(new Error("connection cut"))
               return
             }
-            ctrl.enqueue(parts[i]!)
+            try {
+              ctrl.enqueue(parts[i]!)
+            } catch {
+              return // el cliente cerró la conexión
+            }
             if (step.delayMs) await Bun.sleep(step.delayMs)
           }
-          if (step.hangAfter) return
-          ctrl.close()
+          if (step.hangAfter || cancelled) return
+          try {
+            ctrl.close()
+          } catch {}
+        },
+        cancel() {
+          cancelled = true
         },
       })
       return new Response(stream, { status: step.status ?? 200, headers: { "content-type": "text/event-stream", ...step.headers } })
