@@ -211,6 +211,9 @@ const TOOL_NAMES = new Set(ALL_TOOLS.map((t) => t.spec.name))
 /** Prefijo de una regla `bash:<prefijo>`: palabras simples, sin sintaxis de shell ni comillas. */
 const BASH_PREFIX = /^[^\s;&|<>()`$'"\\#][^\s;&|<>()`$'"\\]*(?:[ \t]+[^\s;&|<>()`$'"\\#][^\s;&|<>()`$'"\\]*)*$/
 
+/** `web_fetch` o `web_fetch:<host>[:puerto]` (nombre o IPv4; IPv6 entre corchetes). */
+const WEB_RULE = /^web_fetch(:([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:\d+)?)?$/
+
 /** Comodines, llaves y tilde: en un prefijo `bash:` se compararían literalmente, nunca como patrón. */
 const PREFIX_GLOB = /[*?[\]{}~]/
 
@@ -220,8 +223,10 @@ const PREFIX_GLOB = /[*?[\]{}~]/
  * caracteres de control).
  */
 export function ruleProblem(r: string): string | null {
-  const generic = `expected a tool name — ${[...TOOL_NAMES].join(", ")} —, "bash:<command prefix>" or "bash=<exact command>"`
+  const generic = `expected a tool name — ${[...TOOL_NAMES, "web_fetch"].join(", ")} —, "bash:<command prefix>", "bash=<exact command>" or "web_fetch:<host>"`
   if (TOOL_NAMES.has(r)) return null
+  // web_fetch (Task 42): la herramienta (todos los dominios salvo localhost) o un dominio, con puerto opcional
+  if (r.startsWith("web_fetch")) return WEB_RULE.test(r) ? null : `"web_fetch" rules are "web_fetch" or "web_fetch:<host>" with an optional port, such as "web_fetch:docs.example.com" or "web_fetch:localhost:3000"`
   const m = /^bash([:=])([^]*)$/.exec(r)
   if (!m) return generic
   const body = m[2]!

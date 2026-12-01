@@ -106,9 +106,10 @@ export class CloudSession implements ProviderSession {
   private active(): Candidate | null {
     return this.lastCandidate ?? this.o.router.first()
   }
-  /** Las herramientas de una clase: en fast, las cortas y sin screenshot, view_image ni skill (spec §9). */
+  /** Las herramientas de una clase: en fast, las cortas y sin screenshot, view_image ni skill (spec §9). Con las que solo
+   * ve la nube (web_fetch sin web.inLocal). */
   private specsFor(cls: TaskClass): ToolSpec[] {
-    return cls === "fast" ? this.h.tools.specs("short").filter((s) => !FAST_HIDDEN_TOOLS.includes(s.name)) : this.h.tools.specs("full")
+    return cls === "fast" ? this.h.tools.specs("short", { cloud: true }).filter((s) => !FAST_HIDDEN_TOOLS.includes(s.name)) : this.h.tools.specs("full", { cloud: true })
   }
   private toolsChars(cls: TaskClass): number {
     return JSON.stringify(this.specsFor(cls)).length

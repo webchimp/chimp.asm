@@ -10,16 +10,22 @@ export const ALL_TOOLS: Tool[] = [readFile, writeFile, editFile, listDir, glob, 
 export class ToolRegistry {
   private byName = new Map<string, Tool>()
   private variant: "full" | "short"
-  constructor(tools: Tool[] = ALL_TOOLS, o: { variant?: "full" | "short" } = {}) {
+  /** Herramientas que solo ven las sesiones de la nube (web_fetch sin web.inLocal): fuera del preámbulo local. */
+  private cloudOnly: Set<string>
+  constructor(tools: Tool[] = ALL_TOOLS, o: { variant?: "full" | "short"; cloudOnly?: string[] } = {}) {
     for (const t of tools) this.byName.set(t.spec.name, t)
     this.variant = o.variant ?? "full"
+    this.cloudOnly = new Set(o.cloudOnly ?? [])
   }
   get(name: string): Tool | undefined {
     return this.byName.get(name)
   }
-  /** Las definiciones en la variante del registro (o la pedida): la corta cambia descripciones, nunca nombres ni tipos. */
-  specs(variant: "full" | "short" = this.variant): ToolSpec[] {
-    return [...this.byName.values()].map((t) => (variant === "short" && t.short ? shortSpec(t) : t.spec))
+  /**
+   * Las definiciones en la variante del registro (o la pedida): la corta cambia descripciones, nunca nombres ni tipos.
+   * Sin `cloud` (la sesión local y su prompt) no van las de `cloudOnly`.
+   */
+  specs(variant: "full" | "short" = this.variant, o: { cloud?: boolean } = {}): ToolSpec[] {
+    return [...this.byName.values()].filter((t) => o.cloud === true || !this.cloudOnly.has(t.spec.name)).map((t) => (variant === "short" && t.short ? shortSpec(t) : t.spec))
   }
   /** Ejecuta con validación; cualquier error se vuelve una salida con ok=false para el modelo. */
   async run(name: string, args: Args, ctx: ToolContext, opts?: RunOptions): Promise<ToolOutput> {

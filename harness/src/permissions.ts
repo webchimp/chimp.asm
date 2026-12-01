@@ -42,6 +42,7 @@ import type { Args, Tool } from "./tools/types"
 import { isInside, resolvePath, targetIdentity } from "./tools/util"
 import { childScrubNames, inheritEnv } from "./secrets"
 import { isProcPath, rgIgnoreFilesRegular, rgIgnoreProblem } from "./tools/fsguard"
+import { isLoopbackHost } from "./net/url-safety"
 export { isProcPath, rgIgnoreFilesRegular, rgIgnoreProblem }
 
 export type GitEnv = Record<string, string | undefined>
@@ -1171,12 +1172,32 @@ const SUB_LAUNCHERS: Record<string, Set<string>> = {
 const PLAIN_SUB = /^[A-Za-z][A-Za-z0-9_-]*(:[A-Za-z0-9_-]+)*$/
 const isAssignment = (w: string) => /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(w)
 
+/** web_fetch: la regla por dominio `web_fetch:<host[:puerto]>` (el host como lo deja URL: minúsculas, punycode, sin el
+ * puerto por omisión), o null si la URL no se puede leer. */
+function webRule(args: Args): string | null {
+  try {
+    return `web_fetch:${new URL(String(args.url ?? "").trim()).host}`
+  } catch {
+    return null
+  }
+}
+
+/** ¿La URL de web_fetch es de esta máquina (localhost, 127/8, ::1…)? Una URL que no se puede leer cuenta como sí. */
+function webLoopback(args: Args): boolean {
+  try {
+    return isLoopbackHost(new URL(String(args.url ?? "").trim()).hostname)
+  } catch {
+    return true
+  }
+}
+
 /**
  * Regla de "siempre en esta sesión": la herramienta, o para bash el prefijo del comando (`bash:rm`,
  * `bash:docker ps`) o, si un prefijo no limitaría nada (intérpretes, envolturas, copias/transferencias,
  * opciones o rutas en la segunda palabra, sintaxis de shell), el comando exacto (`bash=<comando>`).
  */
 export function ruleFor(tool: Tool, args: Args): string {
+  if (tool.spec.name === "web_fetch") return webRule(args) ?? "web_fetch"
   if (tool.spec.name !== "bash") return tool.spec.name
   const cmd = String(args.command ?? "").trim()
   const exact = "bash=" + cmd
@@ -1448,6 +1469,16 @@ export class PermissionPolicy {
       }
       return { kind: "ask", rule: ruleFor(tool, args) }
     }
+    if (name === "web_fetch") {
+      // por dominio (Task 42): "web_fetch:<host>" permite o niega ese host; "web_fetch" permite todos salvo localhost, que
+      // solo pasa con el permiso explícito del diálogo o con una regla de ese mismo host. Nunca se auto-permite.
+      const rule = ruleFor(tool, args)
+      const same = (r: string) => r.toLowerCase() === rule
+      for (const r of this.cfg.deny) if (same(r)) return { kind: "deny", reason: `denied by rule "${r}" in config.json` }
+      const loop = webLoopback(args)
+      for (const [r, src] of rules) if (same(r) || (r === name && !loop)) return { kind: "allow", reason: `rule "${r}" (${src})` }
+      return { kind: "ask", rule }
+    }
     const rawPath = String(args.path ?? "")
     if (tool.kind === "write") {
       if (this.protectedWrite(paths)) return { kind: "ask", rule: name }
@@ -1506,6 +1537,7 @@ export class PermissionPolicy {
       "commands allowed by a rule or approved by you keep your full environment",
       `read-only git (${Object.keys(GIT_READ_ONLY).join("/")}) only when the repository's top level is the working directory itself (not a parent), with a plain .git directory (no symlinks, FIFOs or devices inside, no worktree/submodules/alternates) and a trusted local config; otherwise it asks`,
       "always asked: writes inside .git directories, to hard-linked files and to the chimp configuration",
+      'web_fetch: asks per domain (rules "web_fetch" or "web_fetch:<host>"); localhost only with its own rule or your explicit approval',
     ]
   }
 }

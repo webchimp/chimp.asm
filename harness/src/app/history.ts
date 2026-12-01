@@ -11,7 +11,7 @@ function describeCall(name: string, args: Record<string, unknown> | string): { i
   const a = typeof args === "string" ? {} : args
   let summary = ""
   try {
-    summary = tool ? tool.summary(a) : String(a.path ?? a.command ?? a.pattern ?? "")
+    summary = tool ? tool.summary(a) : String(a.path ?? a.command ?? a.pattern ?? a.url ?? "")
   } catch {
     // argumentos mal formados: sin resumen
   }

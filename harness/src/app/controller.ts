@@ -60,7 +60,8 @@ export function localDate(d = new Date()): string {
   const p = (n: number) => String(n).padStart(2, "0")
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
 }
-import { ToolRegistry } from "../tools/registry"
+import { ALL_TOOLS, ToolRegistry } from "../tools/registry"
+import { makeWebFetchTool } from "../tools/web-fetch"
 import type { AppActions } from "../ui/App"
 import type { FileMatches } from "../ui/components/InputBar"
 import type { InputHistory } from "../ui/history-store"
@@ -238,8 +239,10 @@ export class Controller implements AppActions {
   readonly files: FileIndex
   readonly history?: InputHistory
   private policy: PermissionPolicy
-  /** El motor local recibe las descripciones cortas (presupuesto del preámbulo, Task 13). */
-  private tools = new ToolRegistry(undefined, { variant: "short" })
+  /** El motor local recibe las descripciones cortas (presupuesto del preámbulo, Task 13). web_fetch (Task 42) solo con la
+   * salida a la red (egress); sin web.inLocal la ven solo las sesiones de la nube (en el nivel local egress la niega y el
+   * preámbulo local no cambia). */
+  private tools: ToolRegistry
   private sessionId = newSessionId()
   private createdAt = new Date().toISOString()
   /** La petición de permiso abierta: contestarla (una sola vez) cierra el diálogo. */
@@ -303,6 +306,10 @@ export class Controller implements AppActions {
   private modeWarned = new Set<string>()
 
   constructor(private o: ControllerOptions) {
+    this.tools = new ToolRegistry([...ALL_TOOLS, ...(o.egress ? [makeWebFetchTool({ egress: o.egress })] : [])], {
+      variant: "short",
+      cloudOnly: o.config.web?.inLocal === true ? [] : ["web_fetch"],
+    })
     this.policy = new PermissionPolicy(o.config.permissions, o.cwd, o.protectedDirs ? { protectedDirs: o.protectedDirs } : {})
     this.files = new FileIndex(o.cwd)
     if (o.history) this.history = o.history
@@ -512,7 +519,8 @@ export class Controller implements AppActions {
     const gitRepo = existsSync(`${this.o.cwd}/.git`)
     const snapshots = await this.makeSnapshots()
     await this.loadProjectMemory(snapshots?.project)
-    const names = this.tools.specs().map((s) => s.name)
+    // las herramientas que nombra el prompt de la nube (con web_fetch si hay salida a la red)
+    const names = this.tools.specs("full", { cloud: true }).map((s) => s.name)
     // la fecha se fija al arrancar (la nota es la misma en toda la corrida); la memoria, con el tope de la sesión activa
     const env = { cwd: this.o.cwd, date: localDate(), platform: `${process.platform} (${process.arch})`, gitRepo }
     this.agent = new Agent({
