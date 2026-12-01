@@ -713,23 +713,36 @@ function launchTrusted(prog: string, cwd: string, extra?: GitEnv): boolean {
 /** Tope de la salida que se lee de un git de la política. */
 const MAX_PROBE_OUTPUT = 1 << 20
 
+/** Tope de lo que se guarda del error estándar (el resto se lee y se tira, para que el proceso no se trabe). */
+const MAX_BOUNDED_STDERR = 64 << 10
+
+/** Resultado de runBoundedRaw: el proceso terminó (con su código) o no se pudo lanzar, venció el tope o la salida pasó del suyo. */
+export type BoundedRun = { ok: true; code: number; stdout: Uint8Array; stderr: string } | { ok: false; why: "spawn" | "timeout" | "output" }
+
 /**
- * Corre `argv` (ruta absoluta) sin entrada, con tope de tiempo y de salida; la salida estándar si termina bien (código
- * 0), o null. El proceso va en su propio grupo (setsid): al vencer el tope se mata el GRUPO entero y se deja de leer, así
- * que un nieto que se queda con la salida abierta no alarga la espera.
+ * Corre `argv` (ruta absoluta) sin entrada, con tope de tiempo y de salida (`maxOutput` bytes, 1 MiB por omisión), y
+ * devuelve la salida en bytes, el código y, con `stderr: true`, hasta 64 KiB del error estándar. El proceso va en su
+ * propio grupo (setsid): al vencer el tope o pasar la salida del suyo se mata el GRUPO entero y se deja de leer, así que
+ * un nieto que se queda con la salida abierta no alarga la espera.
  */
-export async function runBounded(argv: string[], o: { cwd: string; env: Record<string, string>; timeoutMs: number }): Promise<string | null> {
-  const spawn = () => Bun.spawn(argv, { cwd: o.cwd, env: o.env, stdin: "ignore", stdout: "pipe", stderr: "ignore", detached: true })
+export async function runBoundedRaw(
+  argv: string[],
+  o: { cwd: string; env: Record<string, string>; timeoutMs: number; maxOutput?: number; stderr?: boolean },
+): Promise<BoundedRun> {
+  const max = o.maxOutput ?? MAX_PROBE_OUTPUT
+  const spawn = () => Bun.spawn(argv, { cwd: o.cwd, env: o.env, stdin: "ignore", stdout: "pipe", stderr: o.stderr ? "pipe" : "ignore", detached: true })
   let proc: ReturnType<typeof spawn>
   try {
     proc = spawn()
   } catch {
-    return null
+    return { ok: false, why: "spawn" }
   }
   const reader = proc.stdout.getReader()
-  let stopped = false
-  const stop = () => {
-    stopped = true
+  const errReader = o.stderr && proc.stderr instanceof ReadableStream ? proc.stderr.getReader() : null
+  let stopped: "timeout" | "output" | null = null
+  const stop = (why: "timeout" | "output") => {
+    if (stopped) return
+    stopped = why
     try {
       process.kill(-proc.pid, "SIGKILL")
     } catch {
@@ -737,8 +750,28 @@ export async function runBounded(argv: string[], o: { cwd: string; env: Record<s
     }
     proc.kill("SIGKILL")
     reader.cancel().catch(() => {})
+    errReader?.cancel().catch(() => {})
   }
-  const timer = setTimeout(stop, o.timeoutMs)
+  const timer = setTimeout(() => stop("timeout"), o.timeoutMs)
+  // El error estándar se lee a la par (si no, un proceso que escribe mucho ahí se traba y vence el tope).
+  const errChunks: Uint8Array[] = []
+  const errDone = (async () => {
+    if (!errReader) return
+    let kept = 0
+    try {
+      for (;;) {
+        const r = await errReader.read()
+        if (r.done || stopped) break
+        if (kept < MAX_BOUNDED_STDERR) {
+          const part = r.value.subarray(0, MAX_BOUNDED_STDERR - kept)
+          errChunks.push(part)
+          kept += part.length
+        }
+      }
+    } catch {
+      // cancelado
+    }
+  })()
   try {
     const chunks: Uint8Array[] = []
     let total = 0
@@ -746,22 +779,32 @@ export async function runBounded(argv: string[], o: { cwd: string; env: Record<s
       const r = await reader.read()
       if (r.done || stopped) break
       total += r.value.length
-      if (total > MAX_PROBE_OUTPUT) {
-        stop()
+      if (total > max) {
+        stop("output")
         break
       }
       chunks.push(r.value)
     }
-    if (stopped) return null
+    if (stopped) return { ok: false, why: stopped }
     const code = await proc.exited
-    if (stopped || code !== 0) return null
-    return Buffer.concat(chunks).toString("utf8")
+    await errDone
+    if (stopped) return { ok: false, why: stopped }
+    return { ok: true, code, stdout: new Uint8Array(Buffer.concat(chunks)), stderr: Buffer.concat(errChunks).toString("utf8") }
   } catch {
-    return null
+    return { ok: false, why: stopped ?? "timeout" }
   } finally {
     // Tras una salida normal no se mata el grupo: si ya no queda nadie en él, su número podría ser ya de otro proceso.
     clearTimeout(timer)
   }
+}
+
+/**
+ * Corre `argv` (ruta absoluta) sin entrada, con tope de tiempo y de salida (1 MiB); la salida estándar si termina bien
+ * (código 0), o null. Ver runBoundedRaw (grupo de procesos propio, se mata entero al vencer el tope).
+ */
+export async function runBounded(argv: string[], o: { cwd: string; env: Record<string, string>; timeoutMs: number }): Promise<string | null> {
+  const r = await runBoundedRaw(argv, o)
+  return r.ok && r.code === 0 ? Buffer.from(r.stdout).toString("utf8") : null
 }
 
 /** Corre git (ruta absoluta) sin entrada, con tope de tiempo; la salida estándar si termina bien, o null. */
