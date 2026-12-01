@@ -690,9 +690,17 @@ export class TreeSnapshotter {
     })
   }
 
-  /** `gc --auto` del git aparte (sin segundo plano) y limpieza de los índices de instancias que ya no existen. */
+  /**
+   * `gc --auto` del git aparte (sin segundo plano) y limpieza de los índices de instancias que ya no existen. Sin git
+   * aparte creado no hace nada; uno creado por otra corrida se usa tras las comprobaciones de precheck() (sin medir el
+   * árbol: la limpieza al arrancar no recorre el proyecto).
+   */
   async gcAuto(): Promise<void> {
-    if (!this.git || !this.inited) return
+    if (!this.git) return
+    if (!this.inited) {
+      if (!existsSync(join(this.o.gitDir, "HEAD"))) return
+      if (!(await this.precheck()).ok) return
+    }
     await this.serial(async () => {
       await this.run(["gc", "--auto", "--quiet"], { timeoutMs: Math.max(this.timeout, 120_000) })
       let names: string[] = []

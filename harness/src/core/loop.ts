@@ -11,8 +11,8 @@ import type { AgentEvent, AgentStatus, PermissionReply, PermissionRequest, TurnE
 import { stripEnvNote } from "../agent/prompt"
 import { noNul } from "../agent/template"
 import type { ChimpConfig } from "../config"
-import { SnapshotGuard, type Snapshots } from "../control/checkpoints"
-import { CHECKPOINT_LIMITS, newestCheckpoints, type Checkpoint } from "../control/types"
+import { appendIndex, applyCheckpoint, checkpointShas, SnapshotGuard, type ConfirmOverwrite, type Snapshots, type UndoReport } from "../control/checkpoints"
+import { CHECKPOINT_LIMITS, newestCheckpoints, type Checkpoint, type FileChange } from "../control/types"
 import { EngineCrashed, type EngineClient } from "../engine/client"
 import type { PermissionPolicy } from "../permissions"
 import { CUT_NOTE, LocalSession, LOST_BY_ESC, type PrefixStore } from "../providers/local"
@@ -54,6 +54,18 @@ function cutTo(s: string, n: number): string {
   return s.slice(0, k) + CUT_NOTE
 }
 
+/** Lo que /redo necesita de un /undo. */
+export interface RedoEntry {
+  cp: Checkpoint
+  /** Los mensajes que /undo quitó de la conversación ([] si no la rebobinó). */
+  removed: Msg[]
+  /** Los archivos que /undo dejó como estaban antes del turno: /redo vuelve a aplicar solo estos. */
+  applied: FileChange[]
+}
+
+/** Pregunta por un archivo que cambió después del turno; `signal` se aborta con Esc (la respuesta ya no cuenta). */
+export type UndoConfirm = (path: string, why: string, signal: AbortSignal) => Promise<boolean>
+
 export class Agent {
   readonly conv: Conversation = { messages: [] }
   think: boolean
@@ -72,6 +84,9 @@ export class Agent {
   /** Los puntos de control de /undo de esta conversación (uno por turno que cambió archivos), del más viejo al más
    * nuevo. `msgIndex` = -1 cuando la conversación se reescribió (compactación) y el turno ya no se puede quitar de ella. */
   checkpoints: Checkpoint[] = []
+  /** Pila de /redo: lo que deshizo cada /undo (el punto, los mensajes que quitó y los archivos que sí restauró). Se
+   * vacía con cada mensaje nuevo, /clear y /resume. */
+  redoStack: RedoEntry[] = []
 
   constructor(private o: AgentOptions) {
     this.think = o.config.think
@@ -255,6 +270,11 @@ export class Agent {
   private observe(e: AgentEvent) {
     if (e.type !== "compacted") return
     for (const c of this.checkpoints) c.msgIndex = -1
+    // /redo ya no puede devolver a la conversación lo que /undo quitó (sus archivos, sí)
+    for (const r of this.redoStack) {
+      r.cp.msgIndex = -1
+      r.removed = []
+    }
     this.o.snapshots?.recorder.invalidateIndex()
   }
 
@@ -263,6 +283,12 @@ export class Agent {
   private checkIndexes(expectedLength?: number) {
     const same = expectedLength === undefined || this.messages.length === expectedLength
     for (const c of this.checkpoints) if (c.msgIndex >= 0 && (!same || this.messages[c.msgIndex]?.role !== "user")) c.msgIndex = -1
+    // /redo: los mensajes quitados solo vuelven a una conversación que sigue igual
+    if (!same)
+      for (const r of this.redoStack) {
+        r.cp.msgIndex = -1
+        r.removed = []
+      }
   }
 
   /** Cierra el punto de control del turno (también tras un error o un Esc): los archivos que sí cambiaron se registran. */
@@ -280,6 +306,12 @@ export class Agent {
     // la pregunta ya no está en su lugar (se quitó o la conversación cambió): solo se pueden restaurar los archivos
     if (cp.msgIndex >= 0 && (t.msg === undefined || this.messages[cp.msgIndex] !== t.msg)) cp.msgIndex = -1
     this.checkpoints.push(cp)
+    // el índice del almacén (para la limpieza); si falla, la limpieza igual ve el punto en la sesión
+    try {
+      appendIndex(this.o.snapshots!.store.root, cp)
+    } catch {
+      // ignorado a propósito
+    }
     // el tope de la sesión: se descartan los más viejos (igual que al guardarla y al leerla)
     if (this.checkpoints.length > CHECKPOINT_LIMITS.checkpoints) this.checkpoints = newestCheckpoints(this.checkpoints)
   }
@@ -351,6 +383,8 @@ export class Agent {
    */
   async send(text: string): Promise<TurnEndReason> {
     this.begin()
+    // un mensaje nuevo: lo que deshizo /undo ya no se puede rehacer
+    this.redoStack = []
     const t: TurnQuestion = { text, added: false }
     this.turn.question = t
     try {
@@ -511,10 +545,115 @@ export class Agent {
     }
   }
 
+  // ---------- /undo y /redo ----------
+
+  /** La pregunta de /undo con Esc: el Esc cierra el diálogo abierto (cuenta como "no") y ya no se pregunta más. */
+  private undoConfirm(confirm: UndoConfirm): ConfirmOverwrite {
+    return (path, why) => {
+      const signal = this.abort.signal
+      if (signal.aborted) return Promise.resolve(false)
+      return new Promise<boolean>((resolve) => {
+        const onAbort = () => resolve(false)
+        signal.addEventListener("abort", onAbort, { once: true })
+        const done = (a: boolean) => {
+          signal.removeEventListener("abort", onAbort)
+          resolve(a)
+        }
+        Promise.resolve()
+          .then(() => confirm(path, why, signal))
+          .then(
+            (a) => done(a === true && !signal.aborted),
+            () => done(false),
+          )
+      })
+    }
+  }
+
+  /**
+   * /undo: restaura los archivos del último turno con cambios (applyCheckpoint: solo esos archivos, preguntando por los
+   * que cambiaron después) y, si se puede, quita ese turno de la conversación (y los que vinieron después) y devuelve su
+   * pregunta a la entrada (evento user-returned). Tras una compactación (msgIndex -1) solo restaura los archivos. null
+   * si no hay nada que deshacer.
+   */
+  async undo(confirm: UndoConfirm): Promise<UndoReport | null> {
+    const sn = this.o.snapshots
+    const cp = this.checkpoints.at(-1)
+    if (!sn || !cp) return null
+    this.begin()
+    try {
+      const rep = await applyCheckpoint(sn.store, cp, "undo", this.undoConfirm(confirm))
+      this.checkpoints.pop()
+      const entry: RedoEntry = { cp, removed: [], applied: rep.applied }
+      this.redoStack.push(entry)
+      const i = cp.msgIndex
+      if (i >= 1 && i < this.messages.length && this.messages[i]!.role === "user") {
+        const removed = this.messages.slice(i)
+        try {
+          await this.active.truncateTo(i)
+        } catch (e) {
+          this.safeEmit({ type: "notice", level: "warn", text: `Could not remove the turn from the conversation: ${errMsg(e)}` })
+        }
+        if (this.messages.length === i) {
+          entry.removed = removed
+          rep.rewound = true
+          rep.turns = removed.filter((m) => m.role === "user").length
+          this.safeEmit({ type: "user-returned", text: cp.question })
+        }
+      }
+      if (!rep.rewound) cp.msgIndex = -1
+      return rep
+    } finally {
+      this.finish()
+    }
+  }
+
+  /**
+   * /redo: vuelve a dejar como los dejó el turno SOLO los archivos que restauró el último /undo (con las mismas
+   * comprobaciones) y devuelve sus mensajes a la conversación si sigue como la dejó /undo (local: se releen antes del
+   * siguiente mensaje). null si no hay nada que rehacer.
+   */
+  async redo(confirm: UndoConfirm): Promise<UndoReport | null> {
+    const sn = this.o.snapshots
+    const e = this.redoStack.at(-1)
+    if (!sn || !e) return null
+    this.begin()
+    try {
+      this.redoStack.pop()
+      const rep = await applyCheckpoint(sn.store, { ...e.cp, files: e.applied }, "redo", this.undoConfirm(confirm))
+      const i = e.cp.msgIndex
+      if (e.removed.length > 0 && i >= 1 && this.messages.length === i) {
+        try {
+          await this.active.appendRestored(e.removed)
+        } catch (err) {
+          this.safeEmit({ type: "notice", level: "warn", text: `Could not put the turn back in the conversation: ${errMsg(err)}` })
+        }
+        if (this.messages[i] === e.removed[0]) {
+          rep.rewound = true
+          rep.turns = e.removed.filter((m) => m.role === "user").length
+        }
+      }
+      if (!rep.rewound) e.cp.msgIndex = -1
+      this.checkpoints.push(e.cp)
+      if (this.checkpoints.length > CHECKPOINT_LIMITS.checkpoints) this.checkpoints = newestCheckpoints(this.checkpoints)
+      return rep
+    } finally {
+      this.finish()
+    }
+  }
+
+  /** Los objetos del almacén que usan los puntos de esta conversación y la pila de /redo (la limpieza no los borra). */
+  liveShas(): string[] {
+    const out = new Set<string>()
+    for (const c of [...this.checkpoints, ...this.redoStack.map((r) => r.cp)]) for (const s of checkpointShas(c)) out.add(s)
+    return [...out]
+  }
+
   // ---------- limpiar y recargar ----------
 
   async clear(): Promise<void> {
     this.begin()
+    // conversación nueva (aunque falle a medias): /redo ya no aplica
+    this.redoStack = []
     try {
       await this.active.clear()
       // conversación nueva: los puntos de la anterior se quedan en su sesión (el controlador la guardó antes)
@@ -538,6 +677,8 @@ export class Agent {
    */
   async restore(msgs: Msg[]): Promise<void> {
     this.begin()
+    // otra conversación (/resume): /redo ya no aplica. La misma vuelta a leer (tras reiniciar el motor) lo conserva
+    if (msgs !== this.conv.messages) this.redoStack = []
     // cuántos mensajes llegan (antes de cargarlos: `msgs` puede ser el mismo arreglo que se reemplaza)
     const count = Array.isArray(msgs) ? msgs.length : 0
     try {

@@ -16,6 +16,8 @@ export const COMMANDS: CommandDef[] = [
   { name: "permissions", help: "Show the permission rules" },
   { name: "sessions", help: "List saved sessions" },
   { name: "resume", args: "[id]", help: "Resume a session (the latest one of this folder by default)" },
+  { name: "undo", args: "[list]", help: "Undo the file changes of the last turn and remove it from the conversation (list: show the checkpoints)" },
+  { name: "redo", help: "Redo what /undo undid" },
   { name: "exit", help: "Quit chimp" },
 ]
 

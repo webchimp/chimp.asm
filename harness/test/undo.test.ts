@@ -1,0 +1,548 @@
+import { describe, expect, test } from "bun:test"
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { appendIndex, HARD_LINK_WHY, pruneStore, readIndex, summarize, type StoreIndexEntry, type UndoReport } from "../src/control/checkpoints"
+import { SnapshotStore } from "../src/control/snapshots"
+import type { Checkpoint } from "../src/control/types"
+import { Controller } from "../src/app/controller"
+import { defaultConfig } from "../src/config"
+import { SessionStore } from "../src/sessions"
+import { initialState, UiStore } from "../src/ui/state"
+import { makeAgent, reply, type AgentRig } from "./agent-helpers"
+import { fakeCommand, tempDir } from "./helpers"
+
+const hasGit = Bun.spawnSync(["git", "--version"]).exitCode === 0
+const yes = async () => true
+
+describe("/undo and /redo", () => {
+  test("undo restores edited and created files, removes the turn and returns the question; redo puts it back", async () => {
+    const r = await makeAgent({
+      responses: [
+        reply({ calls: [{ name: "write_file", arguments: { path: "new.txt", content: "n\n" } }, { name: "edit_file", arguments: { path: "README.md", old_string: "hello", new_string: "bye" } }] }),
+        reply({ text: "Done." }),
+        // con razonamiento: en modo think la plantilla de Qwen3 pone el bloque <think> en la última respuesta
+        reply({ think: "again", text: "Again." }),
+      ],
+      snapshots: true,
+    })
+    expect(await r.agent.send("change things")).toBe("done")
+    const before = r.agent.messages.length
+    const rep = (await r.agent.undo(yes))!
+    expect(rep).toMatchObject({ edited: 1, created: 1, deleted: 0, skipped: [], rewound: true })
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("# demo\nhello\n")
+    expect(existsSync(join(r.dir, "new.txt"))).toBe(false)
+    expect(r.agent.messages.map((m) => m.role)).toEqual(["system"])
+    expect(r.events.filter((e) => e.type === "user-returned").at(-1)).toEqual({ type: "user-returned", text: "change things" })
+    expect(await r.dump()).toBe(r.templateForNext())
+    const rr = (await r.agent.redo(yes))!
+    expect(rr).toMatchObject({ edited: 1, created: 1 })
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toContain("bye")
+    expect(r.agent.messages.length).toBe(before)
+    expect(r.agent.cacheValid).toBe(false)
+    expect(await r.agent.send("next")).toBe("done")
+    expect(await r.dump()).toBe(r.template())
+    await r.engine.quit()
+  })
+
+  test("a file changed after the turn asks before being overwritten", async () => {
+    const r = await makeAgent({ responses: [reply({ calls: [{ name: "edit_file", arguments: { path: "README.md", old_string: "hello", new_string: "bye" } }] }), reply({ text: "Ok." })], snapshots: true })
+    expect(await r.agent.send("edit")).toBe("done")
+    writeFileSync(join(r.dir, "README.md"), "user edit\n")
+    const asked: string[] = []
+    const rep = (await r.agent.undo(async (p, why) => {
+      asked.push(`${p.endsWith("README.md")}:${why}`)
+      return false
+    }))!
+    expect(asked).toEqual(["true:it changed after the turn"])
+    expect(rep.skipped.length).toBe(1)
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("user edit\n")
+    await r.engine.quit()
+  })
+
+  test.skipIf(!hasGit)("bash: create, modify, delete and an exec bit come back byte for byte; redo touches only those files", async () => {
+    const r = await makeAgent({
+      responses: [reply({ calls: [{ name: "bash", arguments: { command: "printf 'a\\r\\nb' > made.txt && chmod 755 run.sh && rm README.md && printf z >> other.txt" } }] }), reply({ text: "Ok." })],
+      snapshots: true,
+    })
+    writeFileSync(join(r.dir, "run.sh"), "#!/bin/sh\n")
+    chmodSync(join(r.dir, "run.sh"), 0o644)
+    writeFileSync(join(r.dir, "other.txt"), "o")
+    writeFileSync(join(r.dir, "untouched.txt"), "u")
+    expect(await r.agent.send("shell")).toBe("done")
+    const mtime = statSync(join(r.dir, "untouched.txt")).mtimeMs
+    await r.agent.undo(yes)
+    expect(existsSync(join(r.dir, "made.txt"))).toBe(false)
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("# demo\nhello\n")
+    expect(statSync(join(r.dir, "run.sh")).mode & 0o777).toBe(0o644)
+    expect(readFileSync(join(r.dir, "other.txt"), "utf8")).toBe("o")
+    await r.agent.redo(yes)
+    expect(readFileSync(join(r.dir, "made.txt"), "utf8")).toBe("a\r\nb")
+    expect(statSync(join(r.dir, "run.sh")).mode & 0o777).toBe(0o755)
+    expect(statSync(join(r.dir, "untouched.txt")).mtimeMs).toBe(mtime)
+    await r.engine.quit()
+  })
+
+  test("undo after a compaction restores files but cannot rewind the conversation", async () => {
+    const r = await makeAgent({
+      responses: [reply({ calls: [{ name: "write_file", arguments: { path: "n.txt", content: "1" } }] }), reply({ text: "Ok." }), "Summary of it."],
+      snapshots: true,
+    })
+    expect(await r.agent.send("make n")).toBe("done")
+    await r.agent.compact()
+    const rep = (await r.agent.undo(yes))!
+    expect(rep.rewound).toBe(false)
+    expect(existsSync(join(r.dir, "n.txt"))).toBe(false)
+    await r.engine.quit()
+  })
+
+  test("a new message empties the redo stack", async () => {
+    const r = await makeAgent({ responses: [reply({ calls: [{ name: "write_file", arguments: { path: "n.txt", content: "1" } }] }), reply({ text: "Ok." }), reply({ text: "Hi." })], snapshots: true })
+    await r.agent.send("make n")
+    await r.agent.undo(yes)
+    expect(r.agent.redoStack.length).toBe(1)
+    await r.agent.send("hello")
+    expect(r.agent.redoStack.length).toBe(0)
+    expect(await r.agent.redo(yes)).toBeNull()
+    await r.engine.quit()
+  })
+})
+
+/** Un turno que escribe a.txt y b.txt (y crea c.txt), para las pruebas de un archivo a la vez. */
+async function threeFiles(): Promise<AgentRig> {
+  const r = await makeAgent({
+    responses: [
+      reply({
+        calls: [
+          { name: "write_file", arguments: { path: "a.txt", content: "A2" } },
+          { name: "write_file", arguments: { path: "b.txt", content: "B2" } },
+          { name: "write_file", arguments: { path: "c.txt", content: "C2" } },
+        ],
+      }),
+      reply({ text: "Ok." }),
+    ],
+    snapshots: true,
+  })
+  writeFileSync(join(r.dir, "a.txt"), "A1")
+  writeFileSync(join(r.dir, "b.txt"), "B1")
+  return r
+}
+
+describe("/undo never loses data: every file on its own", () => {
+  test("nothing to undo without a checkpoint or without backups", async () => {
+    const r = await makeAgent({ responses: [reply({ text: "Hi." })], snapshots: true })
+    expect(await r.agent.undo(yes)).toBeNull()
+    expect(await r.agent.redo(yes)).toBeNull()
+    await r.engine.quit()
+    const n = await makeAgent({ responses: [reply({ calls: [{ name: "write_file", arguments: { path: "x.txt", content: "x" } }] }), reply({ text: "Ok." })] })
+    await n.agent.send("x")
+    expect(await n.agent.undo(yes)).toBeNull()
+    expect(readFileSync(join(n.dir, "x.txt"), "utf8")).toBe("x")
+    await n.engine.quit()
+  })
+
+  test("a backup that is no longer in the store is reported as missing and its file is not touched; the others are restored", async () => {
+    const r = await threeFiles()
+    await r.agent.send("write")
+    const cp = r.agent.checkpoints[0]!
+    const a = cp.files.find((f) => f.path.endsWith("/a.txt"))!
+    // la limpieza (u otra instancia) se llevó el respaldo de a.txt
+    rmSync(join(r.snapshots!.store.root, "objects", a.before!.slice(0, 2), a.before!))
+    const asked: string[] = []
+    const rep = (await r.agent.undo(async (p) => {
+      asked.push(p)
+      return true
+    }))!
+    expect(asked).toEqual([])
+    expect(rep.missing).toEqual([a.path])
+    expect(readFileSync(join(r.dir, "a.txt"), "utf8")).toBe("A2")
+    expect(readFileSync(join(r.dir, "b.txt"), "utf8")).toBe("B1")
+    expect(existsSync(join(r.dir, "c.txt"))).toBe(false)
+    expect(rep).toMatchObject({ edited: 1, created: 1, failed: [] })
+    expect(summarize(rep, "undo", r.snapshots!.project)).toContain("No backup left (cleaned up or never saved), not touched:\n  a.txt")
+    await r.engine.quit()
+  })
+
+  test("a file replaced by a symbolic link is asked about and, even if accepted, never written through", async () => {
+    const r = await threeFiles()
+    await r.agent.send("write")
+    const outside = join(tempDir(), "victim.txt")
+    writeFileSync(outside, "keep me")
+    unlinkSync(join(r.dir, "a.txt"))
+    symlinkSync(outside, join(r.dir, "a.txt"))
+    const asked: string[] = []
+    const rep = (await r.agent.undo(async (p, why) => {
+      asked.push(`${p.endsWith("/a.txt")}:${why}`)
+      return true
+    }))!
+    expect(asked).toHaveLength(1)
+    expect(asked[0]).toStartWith("true:it changed after the turn (")
+    expect(rep.failed).toHaveLength(1)
+    expect(rep.failed[0]).toContain("a.txt")
+    expect(readFileSync(outside, "utf8")).toBe("keep me")
+    // los demás sí se restauraron
+    expect(readFileSync(join(r.dir, "b.txt"), "utf8")).toBe("B1")
+    expect(existsSync(join(r.dir, "c.txt"))).toBe(false)
+    expect(rep.applied.map((f) => f.path.split("/").at(-1)).sort()).toEqual(["b.txt", "c.txt"])
+    await r.engine.quit()
+  })
+
+  test("a folder where the file was and a file created after the turn: asked, kept, the rest restored", async () => {
+    const r = await threeFiles()
+    await r.agent.send("write")
+    rmSync(join(r.dir, "a.txt"))
+    mkdirSync(join(r.dir, "a.txt"))
+    // c.txt lo creó el turno: si el usuario lo borra, /undo no tiene nada que hacer y no pregunta
+    rmSync(join(r.dir, "c.txt"))
+    const asked: string[] = []
+    const rep = (await r.agent.undo(async (p, why) => {
+      asked.push(`${p.split("/").at(-1)}:${why.split(" (")[0]}`)
+      return false
+    }))!
+    expect(asked).toEqual(["a.txt:it changed after the turn"])
+    expect(rep.skipped.map((p) => p.split("/").at(-1))).toEqual(["a.txt"])
+    expect(statSync(join(r.dir, "a.txt")).isDirectory()).toBe(true)
+    expect(readFileSync(join(r.dir, "b.txt"), "utf8")).toBe("B1")
+    expect(rep).toMatchObject({ edited: 1, created: 1, failed: [], missing: [] })
+    await r.engine.quit()
+  })
+
+  test("a file with other hard links: never restored without a confirmation that explains it; accepted, only this name changes", async () => {
+    for (const accept of [false, true]) {
+      const r = await threeFiles()
+      await r.agent.send("write")
+      const other = join(tempDir(), "other-name.txt")
+      linkSync(join(r.dir, "b.txt"), other)
+      const asked: string[] = []
+      const rep = (await r.agent.undo(async (p, why) => {
+        asked.push(`${p.split("/").at(-1)}:${why}`)
+        return accept
+      }))!
+      expect(asked).toEqual([`b.txt:${HARD_LINK_WHY}`])
+      expect(HARD_LINK_WHY).toContain("breaks the link")
+      expect(readFileSync(other, "utf8")).toBe("B2")
+      expect(readFileSync(join(r.dir, "b.txt"), "utf8")).toBe(accept ? "B1" : "B2")
+      if (accept) expect(statSync(other).nlink).toBe(1)
+      expect(rep.skipped.length).toBe(accept ? 0 : 1)
+      expect(readFileSync(join(r.dir, "a.txt"), "utf8")).toBe("A1")
+      await r.engine.quit()
+    }
+  })
+
+  test("a confirm that throws counts as no", async () => {
+    const r = await threeFiles()
+    await r.agent.send("write")
+    writeFileSync(join(r.dir, "a.txt"), "mine")
+    const rep = (await r.agent.undo(async () => {
+      throw new Error("dialog broke")
+    }))!
+    expect(rep.skipped.map((p) => p.split("/").at(-1))).toEqual(["a.txt"])
+    expect(readFileSync(join(r.dir, "a.txt"), "utf8")).toBe("mine")
+    expect(readFileSync(join(r.dir, "b.txt"), "utf8")).toBe("B1")
+    await r.engine.quit()
+  })
+
+  test("Esc during a question keeps that file and asks nothing more; the files that need no question are restored", async () => {
+    const r = await threeFiles()
+    await r.agent.send("write")
+    writeFileSync(join(r.dir, "a.txt"), "mine a")
+    writeFileSync(join(r.dir, "b.txt"), "mine b")
+    let asked = 0
+    const rep = (await r.agent.undo(async (_p, _why, signal) => {
+      asked++
+      r.agent.interrupt()
+      expect(signal.aborted).toBe(true)
+      return true // tardía: ya no cuenta
+    }))!
+    expect(asked).toBe(1)
+    expect(rep.skipped.length).toBe(2)
+    expect(readFileSync(join(r.dir, "a.txt"), "utf8")).toBe("mine a")
+    expect(readFileSync(join(r.dir, "b.txt"), "utf8")).toBe("mine b")
+    expect(existsSync(join(r.dir, "c.txt"))).toBe(false)
+    await r.engine.quit()
+  })
+
+  test("redo re-applies only what undo restored, with the same checks", async () => {
+    const r = await threeFiles()
+    await r.agent.send("write")
+    writeFileSync(join(r.dir, "a.txt"), "mine")
+    const rep = (await r.agent.undo(async () => false))!
+    expect(rep.applied.length).toBe(2)
+    // redo nunca toca a.txt (el usuario lo conservó), aunque confirm diga que sí
+    const asked: string[] = []
+    writeFileSync(join(r.dir, "b.txt"), "changed after undo")
+    const rr = (await r.agent.redo(async (p, why) => {
+      asked.push(`${p.split("/").at(-1)}:${why}`)
+      return false
+    }))!
+    expect(asked).toEqual(["b.txt:it changed after /undo"])
+    expect(readFileSync(join(r.dir, "a.txt"), "utf8")).toBe("mine")
+    expect(readFileSync(join(r.dir, "b.txt"), "utf8")).toBe("changed after undo")
+    expect(readFileSync(join(r.dir, "c.txt"), "utf8")).toBe("C2")
+    expect(rr).toMatchObject({ created: 1, edited: 0, rewound: true })
+    expect(r.agent.checkpoints.length).toBe(1)
+    await r.engine.quit()
+  })
+
+  test("several /undo in a row go back several turns; the cache is the template after each one", async () => {
+    const r = await makeAgent({
+      responses: [
+        reply({ calls: [{ name: "write_file", arguments: { path: "n.txt", content: "1" } }] }),
+        reply({ text: "One." }),
+        reply({ text: "Just talk." }),
+        reply({ calls: [{ name: "write_file", arguments: { path: "n.txt", content: "2" } }] }),
+        reply({ text: "Two." }),
+      ],
+      snapshots: true,
+    })
+    await r.agent.send("first")
+    await r.agent.send("chat")
+    await r.agent.send("second")
+    expect(r.agent.checkpoints.length).toBe(2)
+    const one = (await r.agent.undo(yes))!
+    expect(one).toMatchObject({ rewound: true, turns: 1, edited: 1 })
+    expect(readFileSync(join(r.dir, "n.txt"), "utf8")).toBe("1")
+    expect(r.agent.messages.filter((m) => m.role === "user")).toHaveLength(2)
+    expect(await r.dump()).toBe(r.templateForNext())
+    // el turno sin cambios de archivos se va junto con el que sí los tuvo (lo que vino después del punto)
+    const two = (await r.agent.undo(yes))!
+    expect(two).toMatchObject({ rewound: true, turns: 2, created: 1 })
+    expect(summarize(two, "undo")).toContain("removed 2 turns (that one and the ones after it) from the conversation")
+    expect(existsSync(join(r.dir, "n.txt"))).toBe(false)
+    expect(r.agent.messages.map((m) => m.role)).toEqual(["system"])
+    expect(await r.dump()).toBe(r.templateForNext())
+    expect(r.events.filter((e) => e.type === "user-returned").map((e) => (e as { text: string }).text)).toEqual(["second", "first"])
+    expect(await r.agent.undo(yes)).toBeNull()
+    await r.engine.quit()
+  })
+})
+
+describe("the summary", () => {
+  const base: UndoReport = { edited: 0, created: 0, deleted: 0, skipped: [], missing: [], failed: [], uncovered: [], partial: false, rewound: true, turns: 1, applied: [] }
+
+  test("an uncovered path and a partially backed up turn are named", () => {
+    const s = summarize({ ...base, edited: 2, created: 1, uncovered: ["npm install (git is not installed)", "/tmp/x.txt (outside the project, not backed up)"], partial: true }, "undo")
+    expect(s).toBe(
+      [
+        "Undid 3 files (2 edited, 1 created) and removed the turn from the conversation; your message is back in the input.",
+        "This turn was only partially backed up; /undo did not cover:",
+        "  npm install (git is not installed)",
+        "  /tmp/x.txt (outside the project, not backed up)",
+      ].join("\n"),
+    )
+    expect(summarize({ ...base, uncovered: ["/tmp/x.txt (outside the project, not backed up)"] }, "undo")).toContain("Not covered by /undo:\n  /tmp/x.txt")
+    expect(summarize({ ...base, partial: true }, "undo")).toContain("This turn was only partially backed up.")
+    expect(summarize({ ...base, rewound: false, deleted: 1 }, "undo")).toContain("so it was not rewound: only the files were restored")
+    // /redo no repite lo que no cubre /undo
+    expect(summarize({ ...base, created: 1, uncovered: ["x (y)"], partial: true }, "redo")).toBe(
+      "Redid 1 file (1 created) and put the turn back in the conversation (read again before the next message).",
+    )
+    const many = summarize({ ...base, failed: Array.from({ length: 25 }, (_, i) => `/p/f${i} (no)`) }, "undo", "/p")
+    expect(many).toContain("Could not undo:\n  f0 (no)")
+    expect(many).toContain("  … and 5 more")
+  })
+
+  test.skipIf(!hasGit)("a mixed turn (edits, bash, a path outside the project) says what it restored and what it did not cover", async () => {
+    const outsideDir = tempDir()
+    const outside = join(outsideDir, "notes.txt")
+    const r = await makeAgent({
+      responses: [
+        reply({
+          calls: [
+            { name: "edit_file", arguments: { path: "README.md", old_string: "hello", new_string: "bye" } },
+            { name: "write_file", arguments: { path: "src/new.ts", content: "export {}\n" } },
+            { name: "bash", arguments: { command: "printf 'x' > built.txt && rm old.txt" } },
+            { name: "write_file", arguments: { path: outside, content: "outside\n" } },
+          ],
+        }),
+        reply({ text: "Done." }),
+      ],
+      snapshots: true,
+    })
+    writeFileSync(join(r.dir, "old.txt"), "old")
+    expect(await r.agent.send("mixed turn")).toBe("done")
+    const rep = (await r.agent.undo(yes))!
+    const text = summarize(rep, "undo", r.snapshots!.project)
+    if (process.env.CHIMP_UNDO_CAPTURE) writeFileSync(process.env.CHIMP_UNDO_CAPTURE, text + "\n")
+    expect(rep).toMatchObject({ edited: 1, created: 2, deleted: 1, failed: [], missing: [], skipped: [], rewound: true })
+    expect(rep.uncovered).toEqual([`${outside} (outside the project, not backed up)`])
+    expect(text).toContain("Undid 4 files (1 edited, 2 created, 1 deleted)")
+    expect(text).toContain(`Not covered by /undo:\n  ${outside} (outside the project, not backed up)`)
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("# demo\nhello\n")
+    expect(readFileSync(join(r.dir, "old.txt"), "utf8")).toBe("old")
+    expect(existsSync(join(r.dir, "built.txt"))).toBe(false)
+    expect(existsSync(join(r.dir, "src/new.ts"))).toBe(false)
+    // lo de fuera del proyecto no se toca
+    expect(readFileSync(outside, "utf8")).toBe("outside\n")
+    await r.engine.quit()
+  })
+})
+
+describe("store index and pruning", () => {
+  const H = 3_600_000
+  const DAY = 86_400_000
+  /** Un almacén con un objeto por texto, envejecidos `ageMs`. */
+  function storeWith(texts: string[], ageMs = 2 * H) {
+    const root = join(tempDir(), "snap")
+    const project = tempDir()
+    const store = new SnapshotStore(root, 1 << 20, project)
+    const shas = texts.map((t) => store.put(new TextEncoder().encode(t)))
+    const old = new Date(Date.now() - ageMs)
+    for (const s of shas) utimesSync(join(root, "objects", s.slice(0, 2), s), old, old)
+    return { root, store, shas, project }
+  }
+  const at = (now: number, agoMs: number) => new Date(now - agoMs).toISOString()
+
+  test("appendIndex records the objects of a checkpoint; readIndex drops bad entries", () => {
+    const { root, shas, project } = storeWith(["a", "b"])
+    const cp: Checkpoint = {
+      id: "c1",
+      at: new Date().toISOString(),
+      question: "q",
+      msgIndex: 1,
+      files: [{ path: join(project, "a"), before: shas[0]!, after: shas[1]!, modeBefore: 0o644, modeAfter: 0o644 }],
+      uncovered: [],
+    }
+    appendIndex(root, cp)
+    appendIndex(root, cp) // mismo id: una sola entrada
+    expect(readIndex(root)).toEqual([{ id: "c1", at: cp.at, shas: [shas[0]!, shas[1]!] }])
+    writeFileSync(join(root, "index.json"), JSON.stringify([{ id: "../x", at: "2026-01-01T00:00:00.000Z", shas: [] }, { id: "ok", at: "nope", shas: [] }, { id: "ok2", at: cp.at, shas: ["bad", shas[0]] }]))
+    expect(readIndex(root)).toEqual([{ id: "ok2", at: cp.at, shas: [shas[0]!] }])
+    writeFileSync(join(root, "index.json"), "{broken")
+    expect(readIndex(root)).toEqual([])
+    // sin objetos (solo cosas no cubiertas) no se anota ni se crea nada
+    const empty = join(tempDir(), "none")
+    appendIndex(empty, { ...cp, files: [] })
+    expect(existsSync(empty)).toBe(false)
+  })
+
+  test("keeps the last keepTurns or the last keepDays, plus live objects; old unused objects go, young ones stay (grace)", () => {
+    const now = Date.now()
+    const { root, store, shas } = storeWith(["old1", "old2", "recent", "turn", "live", "orphan"])
+    const young = store.put(new TextEncoder().encode("young orphan"))
+    const entries: StoreIndexEntry[] = [
+      { id: "e1", at: at(now, 40 * DAY), shas: [shas[0]!] },
+      { id: "e2", at: at(now, 30 * DAY), shas: [shas[1]!] },
+      { id: "e3", at: at(now, 20 * DAY), shas: [shas[3]!] },
+      { id: "e4", at: at(now, 1 * DAY), shas: [shas[2]!] },
+    ]
+    const removed = pruneStore(store, entries, { keepTurns: 2, keepDays: 14, maxStoreBytes: 1 << 30 }, now, { live: [shas[4]!] })
+    // e1 y e2 fuera (ni de los 2 últimos ni de los 14 días); el huérfano viejo fuera; el joven se queda (gracia)
+    expect(removed).toBe(3)
+    for (const [i, kept] of [false, false, true, true, true, false].entries()) expect([i, store.has(shas[i]!)]).toEqual([i, kept])
+    expect(store.has(young)).toBe(true)
+    expect(readIndex(root).map((e) => e.id)).toEqual(["e3", "e4"])
+  })
+
+  test("the size limit drops the oldest kept checkpoints first (at least the newest stays); a shared object survives", () => {
+    const now = Date.now()
+    const big = (c: string) => c.repeat(1000)
+    const { store, shas } = storeWith([big("a"), big("b"), big("c"), big("d")])
+    const entries: StoreIndexEntry[] = [
+      { id: "e1", at: at(now, 3 * H), shas: [shas[0]!, shas[3]!] },
+      { id: "e2", at: at(now, 2 * H), shas: [shas[1]!] },
+      { id: "e3", at: at(now, 1 * H), shas: [shas[2]!, shas[3]!] },
+    ]
+    pruneStore(store, entries, { keepTurns: 50, keepDays: 14, maxStoreBytes: 2500 }, now)
+    expect(shas.map((s) => store.has(s))).toEqual([false, false, true, true])
+    // con un tope imposible queda el más nuevo
+    pruneStore(store, entries, { keepTurns: 50, keepDays: 14, maxStoreBytes: 1 }, now)
+    expect(shas.map((s) => store.has(s))).toEqual([false, false, true, true])
+  })
+
+  test("the same checkpoint from index.json and from a session is counted once (newest date)", () => {
+    const now = Date.now()
+    const { store, shas } = storeWith(["x", "y"])
+    const entries: StoreIndexEntry[] = [
+      { id: "same", at: at(now, 30 * DAY), shas: [shas[0]!] },
+      { id: "other", at: at(now, 20 * DAY), shas: [shas[1]!] },
+      { id: "same", at: at(now, 1 * DAY), shas: [shas[0]!] },
+    ]
+    pruneStore(store, entries, { keepTurns: 1, keepDays: 14, maxStoreBytes: 1 << 30 }, now)
+    expect(shas.map((s) => store.has(s))).toEqual([true, false])
+  })
+})
+
+describe("undo through the controller", () => {
+  test("/undo, /undo list and /redo in the app; the session keeps what is left; old backups of other sessions are pruned at start but never live ones", async () => {
+    const dir = tempDir()
+    writeFileSync(join(dir, "README.md"), "# demo\nhello\n")
+    const sessions = join(tempDir(), "sessions")
+    const data = tempDir("chimp-data-")
+    const make = (responses: string[]) => {
+      const store = new UiStore(initialState({ cwd: dir, model: "m", theme: "tokyo-night", think: true, expectedLoadMs: 0 }))
+      const c = new Controller({
+        config: defaultConfig({ HOME: dir }),
+        cwd: dir,
+        engineCommand: fakeCommand({ responses, ctx: 32768 }),
+        store,
+        sessions: new SessionStore(sessions),
+        statePath: join(tempDir(), "state.json"),
+        dataDir: data,
+        protectedDirs: [join(dir, ".config", "chimp")],
+        onExit: () => {},
+      })
+      return { c, store }
+    }
+    const infos = (s: UiStore) => s.getState().items.filter((i) => i.kind === "notice").map((i) => (i as { text: string }).text)
+    const a = make([reply({ calls: [{ name: "write_file", arguments: { path: "out.txt", content: "o" } }] }), reply({ text: "Done." })])
+    await a.c.start()
+    a.c.submit("write it")
+    const until = Date.now() + 20000
+    while (Date.now() < until) {
+      if (a.store.getState().permission) a.c.answerPermission("once")
+      if (!a.c.busy && (a.c.agent?.checkpoints.length ?? 0) > 0) break
+      await Bun.sleep(10)
+    }
+    await a.c.command("undo", "list")
+    expect(infos(a.store).at(-1)).toMatch(/^Checkpoints \(newest last; \/undo undoes the last one\):\n {3}1\. \d{4}-\d\d-\d\d \d\d:\d\d {2}1 file {2}write it$/)
+    // out.txt cambió después del turno: el diálogo de permisos pregunta y "n" lo conserva
+    writeFileSync(join(dir, "out.txt"), "mine")
+    const undo = a.c.command("undo", "")
+    while (!a.store.getState().permission) await Bun.sleep(5)
+    expect(a.store.getState().permission!.note).toBe("/undo: out.txt: it changed after the turn. Overwrite it with the backup? (n keeps your version)")
+    a.c.answerPermission("deny")
+    await undo
+    expect(infos(a.store).at(-1)).toBe(
+      "Removed the turn from the conversation; your message is back in the input. No files were restored.\nKept your later changes (not overwritten):\n  out.txt",
+    )
+    expect(a.store.getState().inputRestore?.text).toBe("write it")
+    expect(readFileSync(join(dir, "out.txt"), "utf8")).toBe("mine")
+    const id = new SessionStore(sessions).list(dir)[0]!.id
+    // la sesión ya no guarda el turno deshecho ni su punto
+    const saved = new SessionStore(sessions).load(id)
+    expect(saved.messages.filter((m) => m.role === "user")).toHaveLength(0)
+    expect(saved.checkpoints).toEqual([])
+    await a.c.command("undo", "list")
+    expect(infos(a.store).at(-1)).toBe("No checkpoints in this session.\n/redo can redo 1 undone turn.")
+    await a.c.command("redo", "")
+    expect(infos(a.store).at(-1)).toBe("Put the turn back in the conversation (read again before the next message). No files were redone.")
+    expect(a.c.agent!.checkpoints).toHaveLength(1)
+    await a.c.command("undo", "everything")
+    expect(infos(a.store).at(-1)).toContain('Unknown argument "everything"')
+    await a.c.exit()
+
+    // otra sesión del mismo proyecto con un punto viejo (fuera de la política) y uno vivo: al arrancar se poda solo el viejo
+    const project = realpathSync(dir)
+    const sn = new SnapshotStore(SnapshotStore.rootFor(data, project), 10 << 20, project)
+    expect(existsSync(sn.root)).toBe(true)
+    const oldSha = sn.put(new TextEncoder().encode("old backup"))
+    // out.txt lo creó el turno: su único objeto es el "después"
+    const liveSha = new SessionStore(sessions).load(id).checkpoints![0]!.files[0]!.after!
+    const old = new Date(Date.now() - 400 * 86_400_000)
+    for (const s of [oldSha, liveSha]) utimesSync(join(sn.root, "objects", s.slice(0, 2), s), old, old)
+    writeFileSync(
+      join(sn.root, "index.json"),
+      JSON.stringify([
+        { id: "ancient1", at: old.toISOString(), shas: [oldSha] },
+        ...Array.from({ length: 60 }, (_, i) => ({ id: `n${i}`, at: new Date(Date.now() - (60 - i) * 1000).toISOString(), shas: [] })),
+      ]),
+    )
+    const b = make([])
+    await b.c.start()
+    await b.c.pruning
+    expect(sn.has(oldSha)).toBe(false)
+    // el objeto lo usa un punto de la sesión guardada (aunque sea viejo en disco y no esté en index.json)
+    expect(sn.has(liveSha)).toBe(true)
+    await b.c.exit()
+  }, 30000)
+})

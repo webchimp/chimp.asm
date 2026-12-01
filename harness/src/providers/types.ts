@@ -165,6 +165,10 @@ export interface ProviderSession {
   /** Resultados cortos que deben quedar pase lo que pase (llamadas omitidas o perdidas). */
   appendToolNotes(msgs: Msg[], opts?: { evenIfInterrupted?: boolean }): Promise<void>
   dropLast(): Promise<void>
+  /** Quita messages[index…] (/undo). Local: TRUNC a kvStart[index] o, si no se sabe, queda por reconstruir. */
+  truncateTo(index: number): Promise<void>
+  /** Vuelve a poner mensajes quitados por /undo (/redo). Local: quedan por reconstruir (se releen en el siguiente turno). */
+  appendRestored(msgs: Msg[]): Promise<void>
   compact(pending?: string[], opts?: { fromTranscript?: boolean; continueTask?: boolean }): Promise<void>
   interrupt(): void
   /** Al terminar cada operación ocupada (avisos de caché, medidor de contexto). */

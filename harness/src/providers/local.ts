@@ -787,6 +787,47 @@ export class LocalSession implements ProviderSession {
     else await this.rollbackTo(start)
   }
 
+  /**
+   * /undo: quita messages[index…] (index ≥ 1: el sistema nunca se quita) y, si estaban en la caché, también de ahí con
+   * un TRUNC al inicio del mensaje `index`. Así la caché queda como al terminar el turno anterior (igual a la plantilla
+   * para la siguiente pregunta). Si no se sabe dónde empieza (va dentro del pedazo de otro, o ya faltaba), lo que quede
+   * se reconstruye antes del siguiente mensaje.
+   */
+  async truncateTo(index: number): Promise<void> {
+    if (!Number.isInteger(index) || index < 1 || index >= this.messages.length) return
+    const start = this.kvStart[index]
+    const stale = this.staleFrom !== null && this.staleFrom <= index
+    this.messages.length = index
+    this.kvStart.length = index
+    this.thinkTokens.length = index
+    this.warned80 = false
+    if (stale) return // ya faltaba desde antes: se reconstruye
+    this.staleFrom = null
+    this.staleAt = undefined
+    if (start === undefined || !this.engine.alive) this.markStale(index)
+    else await this.rollbackTo(start)
+  }
+
+  /**
+   * /redo: vuelve a poner los mensajes que quitó /undo. No se alimentan ahora: quedan por reconstruir y se leen antes
+   * del siguiente mensaje (o /compact). Se avisa a la interfaz que la caché está a medias, sin el aviso de "no se pudo
+   * poner al día" (no es una falla).
+   */
+  async appendRestored(msgs: Msg[]): Promise<void> {
+    if (msgs.length === 0) return
+    const from = this.messages.length
+    for (const m of msgs) {
+      this.messages.push(m)
+      this.kvStart.push(undefined)
+      this.thinkTokens.push(0)
+    }
+    this.markStale(from)
+    if (!this.staleAnnounced && this.engine.alive) {
+      this.staleAnnounced = true
+      this.safeEmit({ type: "cache", valid: false })
+    }
+  }
+
   private warnIfFull() {
     if (!this.warned80 && this.pos > this.ctx * 0.8) {
       this.warned80 = true

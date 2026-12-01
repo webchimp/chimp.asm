@@ -608,6 +608,19 @@ export class SnapshotStore {
     return n
   }
 
+  /** Tamaño en bytes de cada objeto (sha256 → bytes), para la limpieza por tamaño. */
+  objectSizes(): Map<string, number> {
+    const out = new Map<string, number>()
+    this.eachObject((dir, name) => {
+      try {
+        out.set(name, lstatSync(join(dir, name)).size)
+      } catch {
+        // se borró entre tanto
+      }
+    })
+    return out
+  }
+
   /**
    * Borra los objetos que no están en `keep` y que nadie usó en `graceMs` (por omisión una hora: otra instancia de chimp
    * puede estar guardando o restaurando el mismo objeto); devuelve cuántos borró. Solo toca objetos (nunca otro archivo

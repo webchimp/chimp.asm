@@ -60,6 +60,12 @@ class ScriptedSession implements ProviderSession {
   async dropLast() {
     this.h.conv.messages.pop()
   }
+  async truncateTo(i: number) {
+    this.h.conv.messages.length = i
+  }
+  async appendRestored(m: Msg[]) {
+    this.h.conv.messages.push(...m)
+  }
   async compact() {}
   interrupt() {}
   settle() {}

@@ -11,14 +11,23 @@
 //   Las señales de EXIT_SIGNALS hacen lo mismo; un error no atrapado guarda, mata el motor y sale con 1.
 // - Sesiones: si para volver a leer la conversación (/resume, o tras una caída del motor) el agente tuvo que
 //   resumirla, se sigue en una sesión nueva y el archivo original conserva la transcripción completa.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { Agent, type PrefixStore } from "../agent/agent"
 import type { AgentEvent, PermissionReply, PermissionRequest } from "../agent/events"
 import { envNote, systemPrompt } from "../agent/prompt"
 import { dataDir, THEME_NAMES, type ChimpConfig, type ThemeName } from "../config"
-import { CheckpointRecorder, type Snapshots } from "../control/checkpoints"
+import {
+  CheckpointRecorder,
+  checkpointShas,
+  HARD_LINK_WHY,
+  pruneStore,
+  readIndex,
+  summarize,
+  type Snapshots,
+  type StoreIndexEntry,
+} from "../control/checkpoints"
 import { TreeSnapshotter } from "../control/snapshot-git"
 import { SnapshotStore } from "../control/snapshots"
 import { newestCheckpoints, type Checkpoint } from "../control/types"
@@ -126,6 +135,14 @@ export function checkpointsFor(cps: readonly Checkpoint[], messages: readonly Ms
   return newestCheckpoints(cps).map((c) => (intact && c.msgIndex >= 0 && messages[c.msgIndex]?.role === "user" ? c : { ...c, msgIndex: -1 }))
 }
 
+/** Fecha y hora locales (AAAA-MM-DD HH:MM) de una fecha ISO. */
+function localTime(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  const p = (n: number) => String(n).padStart(2, "0")
+  return `${localDate(d)} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
 /** Cuánto espera exit() a que el agente cierre el turno interrumpido antes de guardar. */
 const EXIT_SETTLE_MS = 2000
 /** Reinicios del motor permitidos en RESTART_WINDOW_MS. */
@@ -173,6 +190,11 @@ export class Controller implements AppActions {
   private turnText: { typed: string; sent: string } | null = null
   /** Hubo una compactación (el agente resumió la conversación) desde que se puso en false. */
   private sawCompacted = false
+  /** Los respaldos de /undo de esta corrida (undefined: apagados o no se pudieron preparar). */
+  private snapshots: Snapshots | undefined
+  /** La limpieza de respaldos del arranque (pruebas: esperar a que termine). */
+  pruning: Promise<void> = Promise.resolve()
+  private undoAsks = 0
 
   constructor(private o: ControllerOptions) {
     this.policy = new PermissionPolicy(o.config.permissions, o.cwd, o.protectedDirs ? { protectedDirs: o.protectedDirs } : {})
@@ -282,6 +304,8 @@ export class Controller implements AppActions {
     }
     if (this.exiting) return
     this.store.dispatch({ type: "ready", ctx: this.engine.ready.ctx })
+    this.snapshots = snapshots
+    if (snapshots) this.pruneInBackground(snapshots)
     if (this.o.resume !== undefined) await this.withAgent(() => this.doResume(this.o.resume!))
   }
 
@@ -309,6 +333,57 @@ export class Controller implements AppActions {
       this.info(`/undo backups are off for this session: ${errMsg(e)}`, "warn")
       return undefined
     }
+  }
+
+  /**
+   * Limpieza de respaldos viejos (spec §14.1), una vez al arrancar y en segundo plano (nunca bloquea la interfaz: las
+   * sesiones se leen de a una cediendo el turno entre ellas, y `gc --auto` del git aparte es un proceso aparte). Cuenta
+   * los puntos de index.json y de TODAS las sesiones del proyecto; los puntos en memoria (y la pila de /redo) nunca se
+   * limpian; forget() respeta la gracia de una hora (otra instancia puede estar usando un objeto).
+   */
+  private pruneInBackground(sn: Snapshots): void {
+    const cfg = this.o.config.snapshots
+    this.pruning = new Promise<void>((resolve) => setTimeout(resolve, 0)).then(async () => {
+      try {
+        if (!existsSync(sn.store.root)) return
+        const entries = [...readIndex(sn.store.root), ...(await this.projectCheckpoints(sn.project))]
+        if (this.exiting) return
+        pruneStore(sn.store, entries, { keepTurns: cfg.keepTurns, keepDays: cfg.keepDays, maxStoreBytes: cfg.maxStoreMB * 1048576 }, Date.now(), {
+          live: this.agent?.liveShas() ?? [],
+        })
+      } catch (e) {
+        if (!this.exiting) this.info(`Could not clean up old /undo backups: ${errMsg(e)}`, "warn")
+      }
+      try {
+        if (!this.exiting) await sn.tree?.gcAuto()
+      } catch {
+        // gc es solo limpieza
+      }
+    })
+  }
+
+  /** Los puntos de control de las sesiones guardadas de este proyecto (sus objetos dentro del proyecto). */
+  private async projectCheckpoints(project: string): Promise<StoreIndexEntry[]> {
+    const out: StoreIndexEntry[] = []
+    const inside = (p: string) => p === project || p.startsWith(project + "/")
+    for (const info of this.o.sessions.list()) {
+      let cwd = info.cwd
+      try {
+        cwd = realpathSync(info.cwd)
+      } catch {
+        // la carpeta ya no existe: se compara tal cual
+      }
+      if (!inside(cwd) && !inside(info.cwd)) continue
+      // una sesión por vuelta del ciclo de eventos
+      await new Promise((r) => setTimeout(r, 0))
+      if (this.exiting) break
+      try {
+        for (const c of this.o.sessions.load(info.id).checkpoints ?? []) out.push({ id: c.id, at: c.at, shas: checkpointShas(c, project) })
+      } catch {
+        // dañada: sus puntos tampoco se pueden usar con /resume
+      }
+    }
+    return out
   }
 
   private async onCrash(e: EngineCrashed): Promise<void> {
@@ -471,9 +546,12 @@ export class Controller implements AppActions {
     this.save()
   }
 
-  private save(): void {
+  /** Guarda la sesión. Sin mensajes del usuario no se guarda, salvo `evenIfEmpty` con un archivo ya guardado (/undo
+   * del único turno: el archivo no debe quedarse con el turno deshecho). */
+  private save(evenIfEmpty = false): void {
     const agent = this.agent
-    if (!agent || !agent.messages.some((m) => m.role === "user")) return
+    if (!agent) return
+    if (!agent.messages.some((m) => m.role === "user") && !(evenIfEmpty && existsSync(join(this.o.sessions.dir, `${this.sessionId}.json`)))) return
     try {
       this.o.sessions.save({
         version: 2,
@@ -517,8 +595,9 @@ export class Controller implements AppActions {
 
   async command(name: string, arg: string): Promise<void> {
     if (this.exiting) return
-    const needIdle = ["clear", "compact", "resume"]
-    if (needIdle.includes(name)) {
+    const needIdle = ["clear", "compact", "resume", "undo", "redo"]
+    // /undo list solo lee
+    if (needIdle.includes(name) && !(name === "undo" && arg.toLowerCase() === "list")) {
       if (!this.agent || this.store.getState().phase !== "ready") {
         this.info(`/${name} needs the engine to be ready.`, "warn")
         return
@@ -604,9 +683,104 @@ export class Controller implements AppActions {
       case "resume":
         await this.withAgent(() => this.doResume(arg || "latest"))
         return
+      case "undo":
+        if (arg.toLowerCase() === "list") {
+          this.info(this.checkpointList())
+          return
+        }
+        if (arg) {
+          this.info(`Unknown argument "${arg}". Use /undo to undo the last turn or /undo list to see the checkpoints.`, "warn")
+          return
+        }
+        await this.undoRedo("undo")
+        return
+      case "redo":
+        await this.undoRedo("redo")
+        return
       default:
         this.info(`Unknown command /${name}. /help lists them.`, "warn")
     }
+  }
+
+  /** Una ruta del proyecto como se muestra (relativa a la raíz del proyecto). */
+  private showPath(p: string): string {
+    const root = this.snapshots?.project
+    return root && p.startsWith(root + "/") ? p.slice(root.length + 1) : p
+  }
+
+  /** /undo list: los puntos de control de esta conversación (del más viejo al más nuevo). */
+  private checkpointList(): string {
+    if (!this.snapshots) return "/undo is off for this session (backups are disabled in the configuration or could not be prepared)."
+    const cps = this.agent?.checkpoints ?? []
+    const lines: string[] = []
+    if (!cps.length) lines.push("No checkpoints in this session.")
+    else {
+      lines.push("Checkpoints (newest last; /undo undoes the last one):")
+      cps.forEach((c, i) => {
+        const n = c.files.length
+        const tags = [
+          `${n} file${n === 1 ? "" : "s"}`,
+          ...(c.uncovered.length ? [`${c.uncovered.length} not covered`] : []),
+          ...(c.partial ? ["partial backup"] : []),
+          ...(c.msgIndex < 0 ? ["files only"] : []),
+        ]
+        const q = Array.from(c.question.replace(/\s+/g, " ").trim())
+        const question = q.length > 60 ? q.slice(0, 59).join("") + "…" : q.join("")
+        lines.push(`  ${String(i + 1).padStart(2)}. ${localTime(c.at)}  ${tags.join(", ")}  ${question || "(empty)"}`)
+      })
+    }
+    const redo = this.agent?.redoStack.length ?? 0
+    if (redo) lines.push(`/redo can redo ${redo} undone turn${redo === 1 ? "" : "s"}.`)
+    return lines.join("\n")
+  }
+
+  /** /undo y /redo: el diálogo de cada archivo, el resumen, la transcripción al día y la sesión guardada. */
+  private async undoRedo(dir: "undo" | "redo"): Promise<void> {
+    const sn = this.snapshots
+    if (!sn) {
+      this.info(`/${dir} is off for this session: /undo backups are disabled in the configuration or could not be prepared.`, "warn")
+      return
+    }
+    await this.withAgent(async (agent) => {
+      const confirm = (p: string, why: string, signal: AbortSignal) => this.confirmOverwrite(dir, p, why, signal)
+      let rep
+      try {
+        rep = dir === "undo" ? await agent.undo(confirm) : await agent.redo(confirm)
+      } catch (e) {
+        this.info(`/${dir} failed: ${errMsg(e)}`, "error")
+        return
+      }
+      if (!rep) {
+        this.info(dir === "undo" ? "Nothing to undo in this session." : "Nothing to redo (a new message empties /redo).", "warn")
+        return
+      }
+      this.store.dispatch({ type: "set-items", items: itemsFromMessages(agent.messages) })
+      this.info(summarize(rep, dir, sn.project), rep.failed.length || rep.missing.length ? "warn" : "info")
+      this.files.invalidate()
+      // también si /undo dejó la conversación vacía: el archivo de la sesión no debe conservar el turno deshecho
+      this.save(true)
+    })
+  }
+
+  /** Pregunta por un archivo que cambió después del turno, o que tiene otros enlaces duros (mismo diálogo que los permisos). */
+  private async confirmOverwrite(dir: "undo" | "redo", path: string, why: string, signal: AbortSignal): Promise<boolean> {
+    const hard = why === HARD_LINK_WHY
+    const shown = this.showPath(path)
+    const a = await this.ask(
+      {
+        id: `${dir}-${++this.undoAsks}`,
+        tool: dir,
+        icon: "↶",
+        summary: `${shown} (${hard ? "has other hard links" : why})`,
+        preview: { kind: "path", path: shown },
+        note: hard
+          ? `/${dir}: ${shown} ${why}. Restore it anyway? (n keeps it as it is)`
+          : `/${dir}: ${shown}: ${why}. Overwrite it with the backup? (n keeps your version)`,
+        rule: hard ? "breaking hard links" : "overwriting",
+      },
+      signal,
+    )
+    return a === "once" || a === "session"
   }
 
   /** /resume y --resume: carga la sesión (la más reciente de esta carpeta con "latest"). */

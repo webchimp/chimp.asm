@@ -13,16 +13,36 @@
 // preguntar para la MISMA clase de motivo (fuera del proyecto, demasiado grande, no es un archivo regular, error de
 // disco): aprobar uno nunca calla los otros. Una escritura fuera del proyecto que el usuario ya aprobó en el diálogo del
 // permiso (que lo avisa) no vuelve a preguntar: se anota como no cubierta.
+//
+// /undo y /redo (applyCheckpoint): restauran SOLO los archivos del punto, siempre con SnapshotStore.restore() sobre la
+// ruta real registrada (nunca a través de un enlace, nunca fuera del proyecto, nunca git checkout). Cada archivo va por
+// separado: una falla en uno se informa y los demás siguen. Si un archivo ya no está como lo dejó el turno (o /undo),
+// se pregunta antes de sobrescribirlo; un archivo con otros enlaces duros solo se restaura (rompiendo el enlace) si el
+// usuario lo acepta con un aviso que lo explica. Un respaldo que ya no está en el almacén se informa y el archivo no se
+// toca. Limpieza (pruneStore): se conservan los objetos de los puntos que quedan por la política (turnos, días, tamaño)
+// contando los de TODAS las sesiones del proyecto y los vivos en memoria, con la gracia de una hora de forget().
 import { randomBytes } from "node:crypto"
-import { lstatSync, realpathSync } from "node:fs"
-import { posix } from "node:path"
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs"
+import { join, posix } from "node:path"
 import type { PermissionReply } from "../agent/events"
 import type { Decision } from "../permissions"
 import type { GuardBefore, GuardCall, GuardCheck, ToolGuard } from "../core/tool-runner"
 import type { ToolOutput } from "../tools/types"
 import { isInside, targetIdentity } from "../tools/util"
 import type { BlobRead, TreeSnapshot, TreeSnapshotter } from "./snapshot-git"
-import { BackupFailed, OutsideProject, TooLarge, UnsafeTarget, type FileState, type SnapshotStore } from "./snapshots"
+import {
+  BackupFailed,
+  ensurePrivateDir,
+  FORGET_GRACE_MS,
+  HardLinked,
+  OutsideProject,
+  TargetChanged,
+  TooLarge,
+  UnsafeTarget,
+  writeBytesAtomic,
+  type FileState,
+  type SnapshotStore,
+} from "./snapshots"
 import { CHECKPOINT_LIMITS, isCleanAbsolutePath, type Checkpoint, type FileChange } from "./types"
 
 export interface Snapshots {
@@ -497,4 +517,320 @@ export class SnapshotGuard implements ToolGuard {
     }
     rec.noteTreeChange(abs, { sha, mode: bashBeforeMode(abs, b.mode === 0o755) })
   }
+}
+
+// ---------- /undo y /redo ----------
+
+export interface UndoReport {
+  edited: number
+  created: number
+  deleted: number
+  /** Rutas que el usuario decidió no sobrescribir (las cambió después del turno, o un Esc cerró la pregunta). */
+  skipped: string[]
+  /** Rutas cuyo respaldo ya no está en el almacén (limpieza) o nunca se guardó: no se tocaron. */
+  missing: string[]
+  /** Rutas que no se pudieron restaurar, con el motivo ("<ruta> (motivo)"): no se tocaron. */
+  failed: string[]
+  /** Lo que el turno hizo y /undo no cubre (comandos o rutas con su motivo; solo para mostrar). */
+  uncovered: string[]
+  /** Algún bash del turno quedó sin cubrir (todo o en parte): el turno solo se respaldó en parte. */
+  partial: boolean
+  /** El turno también se quitó de la conversación (/undo) o se volvió a poner (/redo). */
+  rewound: boolean
+  /** Turnos del usuario que se quitaron (o volvieron) a la conversación: el del punto y los que vinieron después. */
+  turns: number
+  /** Los archivos que quedaron como pedía la operación (/redo vuelve a aplicar solo estos). */
+  applied: FileChange[]
+}
+
+/** La pregunta al usuario por un archivo; `why` dice qué pasó ("it changed after the turn", enlaces duros…). */
+export type ConfirmOverwrite = (path: string, why: string) => Promise<boolean>
+
+/** Lo que dice la pregunta de un archivo con otros enlaces duros (la consecuencia de aceptar). */
+export const HARD_LINK_WHY =
+  "it has other hard links. Restoring it gives this name its own copy of the backup and breaks the link: the other names (maybe outside the project) keep their current content"
+
+const changedKind = (e: unknown) => e instanceof TargetChanged || e instanceof UnsafeTarget
+
+/** confirm() que lanza o contesta otra cosa que true cuenta como "no". */
+async function askUser(confirm: ConfirmOverwrite, path: string, why: string): Promise<boolean> {
+  try {
+    return (await confirm(path, why)) === true
+  } catch {
+    return false
+  }
+}
+
+/** Un archivo del punto (cada uno por separado: lo que pase aquí nunca corta el resto de la operación). */
+async function applyFile(store: SnapshotStore, f: FileChange, dir: "undo" | "redo", confirm: ConfirmOverwrite, rep: UndoReport): Promise<void> {
+  const undo = dir === "undo"
+  const expected = undo ? f.after : f.before
+  const target = undo ? f.before : f.after
+  const mode = undo ? f.modeBefore : f.modeAfter
+  const state: FileState | null = target === null ? null : { sha: target, mode: mode ?? 0o644 }
+  const since = undo ? "after the turn" : "after /undo"
+  const fail = (e: unknown) => rep.failed.push(`${f.path} (${clip(errMsg(e), 500)})`)
+  // sin el respaldo no hay nada que restaurar: se dice y el archivo no se toca (ni se pregunta por él)
+  if (target !== null && !store.has(target)) {
+    rep.missing.push(f.path)
+    return
+  }
+  /** El usuario ya aceptó sobrescribir lo que hay ahora. */
+  let approved = false
+  /** El usuario aceptó romper los enlaces duros (nunca sin preguntar). */
+  let breakLinks = false
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let now: string | null
+    try {
+      now = store.current(f.path)
+    } catch (e) {
+      if (!changedKind(e)) return void fail(e)
+      // ahora es un enlace, una carpeta de su camino cambió, ya no es un archivo regular…: cuenta como un cambio
+      // posterior; aunque el usuario acepte, restore() nunca escribe a través de eso (queda en `failed` con el motivo)
+      if (approved) return void fail(e)
+      if (!(await askUser(confirm, f.path, `it changed ${since} (${clip(errMsg(e), 300)})`))) return void rep.skipped.push(f.path)
+      approved = true
+      continue
+    }
+    // ya está como lo deja la operación: nada que perder, no se pregunta
+    if (now !== expected && now !== target && !approved) {
+      const why = now === null ? `it was deleted ${since}` : expected === null ? `it was created ${since}` : `it changed ${since}`
+      if (!(await askUser(confirm, f.path, why))) return void rep.skipped.push(f.path)
+      approved = true
+    }
+    try {
+      store.restore(f.path, state, now, breakLinks ? { breakLinks: true } : {})
+    } catch (e) {
+      if (e instanceof HardLinked && !breakLinks) {
+        if (!(await askUser(confirm, f.path, HARD_LINK_WHY))) return void rep.skipped.push(f.path)
+        breakLinks = true
+        continue
+      }
+      // cambió entre la revisión y la escritura (restore no tocó nada): se revisa y se pregunta otra vez
+      if (changedKind(e) && attempt < 2) {
+        approved = false
+        continue
+      }
+      return void fail(e)
+    }
+    if (f.before === null) rep.created++
+    else if (f.after === null) rep.deleted++
+    else rep.edited++
+    rep.applied.push(f)
+    return
+  }
+  fail(new Error(`it kept changing while /${dir} was restoring it`))
+}
+
+/**
+ * Restaura SOLO los archivos del punto de control: "undo" deja el estado `before`, "redo" el `after`. Si un archivo ya
+ * no está como lo dejó el turno (o como lo dejó /undo), pregunta antes de sobrescribirlo. Nunca usa git checkout ni
+ * toca archivos que el turno no tocó; cada archivo va por separado (una falla no corta los demás).
+ */
+export async function applyCheckpoint(store: SnapshotStore, cp: Checkpoint, dir: "undo" | "redo", confirm: ConfirmOverwrite): Promise<UndoReport> {
+  const rep: UndoReport = {
+    edited: 0,
+    created: 0,
+    deleted: 0,
+    skipped: [],
+    missing: [],
+    failed: [],
+    uncovered: [...cp.uncovered],
+    partial: cp.partial === true,
+    rewound: false,
+    turns: 0,
+    applied: [],
+  }
+  for (const f of cp.files) {
+    try {
+      await applyFile(store, f, dir, confirm, rep)
+    } catch (e) {
+      rep.failed.push(`${f.path} (${clip(errMsg(e), 500)})`)
+    }
+  }
+  return rep
+}
+
+/** Hasta `max` elementos y "… and N more". */
+function some(list: readonly string[], max: number): string[] {
+  return list.length > max ? [...list.slice(0, max), `… and ${list.length - max} more`] : [...list]
+}
+
+/**
+ * Lo que hizo /undo o /redo, para mostrar: "Undid 3 files (2 edited, 1 created) and removed the turn from the
+ * conversation." más, si hace falta, lo que no se sobrescribió, lo que no tenía respaldo, lo que falló y lo que /undo
+ * no cubre ("this turn was only partially backed up"). `base`: las rutas dentro de ella se muestran relativas.
+ */
+export function summarize(r: UndoReport, dir: "undo" | "redo", base?: string): string {
+  const show = (p: string) => (base && p.startsWith(base + "/") ? p.slice(base.length + 1) : p)
+  const n = r.edited + r.created + r.deleted
+  const parts = [r.edited ? `${r.edited} edited` : "", r.created ? `${r.created} created` : "", r.deleted ? `${r.deleted} deleted` : ""].filter(Boolean)
+  const files = `${n} file${n === 1 ? "" : "s"}${parts.length ? ` (${parts.join(", ")})` : ""}`
+  const turns = r.turns > 1 ? `${r.turns} turns (that one and the ones after it)` : "the turn"
+  const conv = dir === "undo" ? `removed ${turns} from the conversation; your message is back in the input` : `put ${turns} back in the conversation (read again before the next message)`
+  const none = `No files were ${dir === "undo" ? "restored" : "redone"}.`
+  const head =
+    n > 0
+      ? `${dir === "undo" ? "Undid" : "Redid"} ${files}${r.rewound ? ` and ${conv}` : ""}.`
+      : r.rewound
+        ? `${conv[0]!.toUpperCase()}${conv.slice(1)}. ${none}`
+        : none
+  const lines = [head]
+  if (dir === "undo" && !r.rewound) lines.push("The conversation was summarized or reloaded after that turn, so it was not rewound: only the files were restored.")
+  const list = (title: string, items: readonly string[]) => {
+    if (items.length) lines.push(title, ...some(items, 20).map((x) => `  ${x}`))
+  }
+  list(`Kept your later changes (not overwritten):`, r.skipped.map(show))
+  list(`No backup left (cleaned up or never saved), not touched:`, r.missing.map(show))
+  list(`Could not ${dir}:`, r.failed.map(show))
+  if (dir === "undo") {
+    if (r.partial) {
+      if (r.uncovered.length) list("This turn was only partially backed up; /undo did not cover:", r.uncovered)
+      else lines.push("This turn was only partially backed up.")
+    } else list("Not covered by /undo:", r.uncovered)
+  }
+  return lines.join("\n")
+}
+
+// ---------- índice del almacén y limpieza ----------
+
+export interface StoreIndexEntry {
+  id: string
+  /** ISO 8601. */
+  at: string
+  /** Objetos que usa el punto (antes y después de cada archivo). */
+  shas: string[]
+}
+
+const INDEX_FILE = "index.json"
+const INDEX_MAX_BYTES = 64 << 20
+const SHA_HEX = /^[0-9a-f]{64}$/
+const ENTRY_ID = /^[A-Za-z0-9_-]{1,100}$/
+const indexPath = (root: string) => join(root, INDEX_FILE)
+
+/** Los objetos que usa un punto (solo los de archivos dentro de `project`, si se da; las rutas ya son reales). */
+export function checkpointShas(cp: Checkpoint, project?: string): string[] {
+  const out = new Set<string>()
+  for (const f of cp.files) {
+    if (project !== undefined && f.path !== project && !f.path.startsWith(project.endsWith("/") ? project : project + "/")) continue
+    if (f.before !== null) out.add(f.before)
+    if (f.after !== null) out.add(f.after)
+  }
+  return [...out]
+}
+
+/** Lee el archivo regular `path` sin seguir un enlace (a lo más `max` bytes); null si no existe o no se puede. */
+function readPrivate(path: string, max: number): string | null {
+  let fd: number
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
+  } catch {
+    return null
+  }
+  try {
+    const st = fstatSync(fd)
+    if (!st.isFile() || st.size > max) return null
+    const buf = Buffer.alloc(st.size)
+    let off = 0
+    while (off < buf.length) {
+      const n = readSync(fd, buf, off, buf.length - off, null)
+      if (n <= 0) break
+      off += n
+    }
+    return buf.subarray(0, off).toString("utf8")
+  } catch {
+    return null
+  } finally {
+    closeSync(fd)
+  }
+}
+
+/** Las entradas bien formadas de `<root>/index.json` ([] si no hay o está dañado). */
+export function readIndex(root: string): StoreIndexEntry[] {
+  const text = readPrivate(indexPath(root), INDEX_MAX_BYTES)
+  if (text === null) return []
+  let v: unknown
+  try {
+    v = JSON.parse(text)
+  } catch {
+    return []
+  }
+  if (!Array.isArray(v)) return []
+  const out: StoreIndexEntry[] = []
+  for (const e of v) {
+    if (!e || typeof e !== "object") continue
+    const x = e as Record<string, unknown>
+    if (typeof x.id !== "string" || !ENTRY_ID.test(x.id) || typeof x.at !== "string" || Number.isNaN(Date.parse(x.at)) || !Array.isArray(x.shas)) continue
+    out.push({ id: x.id, at: x.at, shas: x.shas.filter((s): s is string => typeof s === "string" && SHA_HEX.test(s)) })
+  }
+  return out
+}
+
+function writeIndex(root: string, list: readonly StoreIndexEntry[]): void {
+  ensurePrivateDir(root)
+  writeBytesAtomic(indexPath(root), new TextEncoder().encode(JSON.stringify(list) + "\n"), 0o600)
+}
+
+/**
+ * Anota un punto de control en el índice del proyecto (para la limpieza). Uno sin objetos no se anota (no crea nada en
+ * disco). Varias instancias pueden pisarse al reescribirlo: por eso la limpieza también lee los puntos de las sesiones.
+ */
+export function appendIndex(root: string, cp: Checkpoint): void {
+  const shas = checkpointShas(cp)
+  if (shas.length === 0) return
+  const list = readIndex(root).filter((e) => e.id !== cp.id)
+  list.push({ id: cp.id, at: cp.at, shas })
+  writeIndex(root, list)
+}
+
+/**
+ * Limpieza (spec §14.1). `entries`: los puntos conocidos del proyecto (index.json más los de TODAS sus sesiones; un id
+ * repetido se junta). Se conservan los últimos `keepTurns` o los de los últimos `keepDays` días; luego se quitan los más
+ * viejos mientras los objetos que usan pasen de `maxStoreBytes` (queda al menos el más nuevo). Los objetos de `live`
+ * (puntos en memoria, la pila de /redo) nunca se borran. Los demás objetos se borran con forget(), que respeta la gracia
+ * de una hora (otra instancia puede estar usándolos). El índice queda con los puntos conservados (más los que otra
+ * instancia haya agregado entre tanto). Devuelve cuántos objetos borró.
+ */
+export function pruneStore(
+  store: SnapshotStore,
+  entries: readonly StoreIndexEntry[],
+  keep: { keepTurns: number; keepDays: number; maxStoreBytes: number },
+  now = Date.now(),
+  o: { live?: Iterable<string>; graceMs?: number } = {},
+): number {
+  const byId = new Map<string, StoreIndexEntry>()
+  for (const e of entries) {
+    const had = byId.get(e.id)
+    byId.set(e.id, had ? { id: e.id, at: had.at > e.at ? had.at : e.at, shas: [...new Set([...had.shas, ...e.shas])] } : { id: e.id, at: e.at, shas: [...e.shas] })
+  }
+  const all = [...byId.values()].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0))
+  const minAt = new Date(now - keep.keepDays * 86_400_000).toISOString()
+  const kept = all.filter((e, i) => i >= all.length - keep.keepTurns || e.at >= minAt)
+  const live = new Set(o.live ?? [])
+  // tamaño: cuenta de referencias de los puntos conservados; los objetos vivos cuentan siempre
+  const sizes = store.objectSizes()
+  const refs = new Map<string, number>()
+  let bytes = 0
+  for (const sha of live) bytes += sizes.get(sha) ?? 0
+  const add = (sha: string) => {
+    const r = refs.get(sha) ?? 0
+    refs.set(sha, r + 1)
+    if (r === 0 && !live.has(sha)) bytes += sizes.get(sha) ?? 0
+  }
+  const drop = (sha: string) => {
+    const r = refs.get(sha) ?? 0
+    if (r <= 1) {
+      refs.delete(sha)
+      if (r === 1 && !live.has(sha)) bytes -= sizes.get(sha) ?? 0
+    } else refs.set(sha, r - 1)
+  }
+  for (const e of kept) for (const s of e.shas) add(s)
+  while (kept.length > 1 && bytes > keep.maxStoreBytes) for (const s of kept.shift()!.shas) drop(s)
+  const keepSet = new Set<string>([...live, ...refs.keys()])
+  const removed = store.forget(keepSet, { graceMs: o.graceMs ?? FORGET_GRACE_MS })
+  // el índice: lo conservado y lo que otra instancia anotó mientras tanto
+  const considered = new Set(all.map((e) => e.id))
+  const fresh = readIndex(store.root).filter((e) => !considered.has(e.id))
+  if (existsSync(store.root)) writeIndex(store.root, [...kept, ...fresh])
+  return removed
 }
