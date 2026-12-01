@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>El agente chimp · chimp.asm</title>
-<meta name="description" content="chimp, un agente de programación con interfaz de terminal que corre todo en local sobre asm-moe: herramientas, permisos, contexto, sesiones y comandos.">
+<meta name="description" content="chimp, un agente de programación de terminal sobre asm-moe o modelos gratis de la nube: privacidad, ruteo, herramientas, skills, hooks y comandos.">
 <link rel="canonical" href="https://webchimp.github.io/chimp.asm/es/docs/guide/agent.html">
 <link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/agent.html">
 <link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/agent.html">
@@ -12,7 +12,7 @@
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="chimp.asm">
 <meta property="og:title" content="El agente chimp · chimp.asm">
-<meta property="og:description" content="chimp, un agente de programación con interfaz de terminal que corre todo en local sobre asm-moe: herramientas, permisos, contexto, sesiones y comandos.">
+<meta property="og:description" content="chimp, un agente de programación de terminal sobre asm-moe o modelos gratis de la nube: privacidad, ruteo, herramientas, skills, hooks y comandos.">
 <meta property="og:url" content="https://webchimp.github.io/chimp.asm/es/docs/guide/agent.html">
 <meta property="og:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta property="og:locale" content="es_MX">
@@ -98,11 +98,11 @@
     </nav>
     <article class="prose">
       <h1>El agente chimp</h1>
-      <p class="lead"><code>chimp</code> es un agente de programación con interfaz de terminal, al estilo de Claude Code, que corre completo en tu computadora: lanza <code>asm-moe --serve</code> y le habla por la entrada y la salida estándar. Lee y edita archivos, busca en el repositorio y corre comandos, siempre con tu permiso.</p>
+      <p class="lead"><code>chimp</code> es un agente de programación con interfaz de terminal, al estilo de Claude Code. Con el nivel de privacidad <code>local</code> corre completo en tu computadora: lanza <code>asm-moe --serve</code> y le habla por la entrada y la salida estándar. Con los niveles <code>no-train</code> o <code>any</code> usa además modelos gratis de la nube y elige el mejor disponible para cada paso. Lee y edita archivos, busca en el repositorio y en la web, corre comandos y revisa páginas con capturas, siempre con tu permiso.</p>
 
       <h2 id="what-it-is">Qué es<a class="anchor" href="#what-it-is" aria-label="Enlace a esta sección">#</a></h2>
-      <p>El motor sigue siendo ensamblador puro. El agente es un programa aparte en TypeScript, en <code>harness/</code> dentro del repositorio, hecho con <a href="https://bun.sh/">Bun</a> y <a href="https://opentui.com/">OpenTUI</a>. Arma todo el texto de la conversación con la plantilla de chat de Qwen3, declara sus siete herramientas en el mensaje de sistema y lee los bloques <code>&lt;tool_call&gt;</code> del modelo; el motor solo ofrece primitivas sobre su caché KV: alimentar texto, generar, truncar y tokenizar (<a href="cli.html#serve">Modo para programas</a>).</p>
-      <p>Nada sale de la máquina: no hay cuenta, ni API, ni telemetría, ni acceso a la red. El modelo es local, y las gramáticas extra de resaltado (Python, Bash, JSON, Rust y C) vienen con el agente en <code>harness/assets/grammars/</code>.</p>
+      <p>El motor sigue siendo ensamblador puro. El agente es un programa aparte en TypeScript, en <code>harness/</code> dentro del repositorio, hecho con <a href="https://bun.sh/">Bun</a> y <a href="https://opentui.com/">OpenTUI</a>. Con el motor local arma todo el texto de la conversación con la plantilla de chat de Qwen3, declara sus herramientas en el mensaje de sistema y lee los bloques <code>&lt;tool_call&gt;</code> del modelo; el motor solo ofrece primitivas sobre su caché KV: alimentar texto, generar, truncar y tokenizar (<a href="cli.html#serve">Modo para programas</a>). Con un modelo de la nube (OpenRouter, NVIDIA, Gemini, Groq, Cloudflare o un proveedor propio) habla la API de chat compatible con OpenAI, y puede cambiar de modelo a media conversación.</p>
+      <p>En el nivel <code>local</code> nada sale de la máquina: no hay cuenta, ni API, ni telemetría, ni un solo socket. Las gramáticas extra de resaltado (Python, Bash, JSON, Rust y C) y el catálogo de modelos vienen con el agente en <code>harness/assets/</code>. Fuera de <code>local</code>, todo el tráfico de <code>chimp</code> pasa por un solo punto de salida que revisa el nivel del proyecto y el consentimiento del proveedor antes de cada petición (<a href="#privacy">Privacidad</a>).</p>
       <p>Funciona de punta a punta con el modelo real. En la primera sesión con Qwen3-30B-A3B, sobre un proyecto chico de Python con un bug, <code>chimp</code> listó la carpeta, leyó los archivos, corrigió el bug con <code>edit_file</code>, corrió las pruebas con <code>bash</code> después de dos preguntas de permiso y explicó el cambio: cinco llamadas a herramientas, ninguna mal formada, y las pruebas pasaron. Lo que todavía duele es la velocidad: leer texto es tan lento como escribirlo (<a href="#first-session">Primera sesión</a>).</p>
 
       <h2 id="requirements">Requisitos<a class="anchor" href="#requirements" aria-label="Enlace a esta sección">#</a></h2>
@@ -111,6 +111,7 @@
         <li><code>build/asm-moe</code> compilado en el repositorio con <code>make</code>; el agente lo corre con <code>--serve</code>.</li>
         <li>Bun instalado dentro de Linux o de WSL (la versión probada es la 1.4.5). En WSL no sirve un Bun instalado en Windows (el motor es un binario de Linux), y el lanzador ignora todo lo que esté bajo <code>/mnt</code>.</li>
         <li>Una terminal con color verdadero. <code>rg</code> (ripgrep) es opcional: la herramienta <code>grep</code> lo usa si está instalado.</li>
+        <li>Opcional, para la nube: la llave gratuita de uno o más proveedores (<a href="#providers">Proveedores y llaves</a>). Opcional, para las capturas: un navegador sin ventana, como <code>chrome-headless-shell</code> (<a href="#vision">Capturas y visión</a>).</li>
       </ul>
 
       <h2 id="install">Instalación<a class="anchor" href="#install" aria-label="Enlace a esta sección">#</a></h2>
@@ -121,9 +122,10 @@
 <span class="p">$ </span><span class="k">install</span> -D -m 755 /tmp/bun/bun-linux-x64/bun ~/.bun/bin/bun
 <span class="p">$ </span><span class="k">cd</span> chimp.asm/harness &amp;&amp; ~/.bun/bin/bun install
 <span class="p">$ </span>~/.bun/bin/bun link   <span class="c"># crea ~/.bun/bin/chimp (~/.bun/bin debe estar en el PATH)</span>
-<span class="p">$ </span><span class="k">chimp</span> --doctor</code></pre>
+<span class="p">$ </span><span class="k">chimp</span> --doctor
+<span class="p">$ </span><span class="k">chimp</span> --set-key openrouter   <span class="c"># opcional: la llave de un proveedor, sin eco</span></code></pre>
       </figure>
-      <p>En lugar de <code>bun link</code> también sirve un enlace: <code>ln -sf "$PWD/bin/chimp" ~/.local/bin/chimp</code>. <code>chimp --doctor</code> muestra las rutas resueltas (configuración, datos, motor, modelo, Bun) y revisa, sin cargar nada, que el motor sea un archivo ejecutable y que el modelo tenga una cabecera <code>.asmbin</code> v3 válida, con el tamaño declarado igual al del archivo; si algo está mal, dice qué y sale con 1. <code>chimp --fake</code> abre la interfaz con un motor falso con guion, sin ningún modelo: la forma más rápida de conocerla.</p>
+      <p>En lugar de <code>bun link</code> también sirve un enlace: <code>ln -sf "$PWD/bin/chimp" ~/.local/bin/chimp</code>. <code>chimp --doctor</code> muestra las rutas resueltas (configuración, datos, motor, modelo, Bun) y revisa, sin cargar nada, que el motor sea un archivo ejecutable y que el modelo tenga una cabecera <code>.asmbin</code> v3 válida, con el tamaño declarado igual al del archivo; si algo está mal, dice qué y sale con 1. También dice, por proveedor, de dónde sale su llave (nunca la llave), si <code>/models</code> responde, cuántas peticiones gratis quedan y si diste tu consentimiento; además, el nivel de privacidad del proyecto, la cadena del buscador y el navegador encontrado o cómo instalarlo. <code>chimp --fake</code> abre la interfaz con un motor falso con guion, sin ningún modelo: la forma más rápida de conocerla.</p>
       <p>Por omisión <code>chimp</code> usa <code>build/asm-moe</code> del repositorio y el modelo de <code>$ASMBIN</code> (una ruta absoluta) o <code>~/models/qwen3-30b-a3b/qwen3-30b-a3b-q4km.asmbin</code>; <code>--engine</code> y <code>--model</code> los cambian. El lanzador, <code>bin/chimp</code>, corre Bun desde <code>harness/</code> con <code>--no-env-file --config=/dev/null</code> y nunca ejecuta un <code>bun</code> que esté dentro del proyecto, así que el <code>.env</code> o el <code>bunfig.toml</code> de un repositorio no pueden meterle variables ni código al agente.</p>
 
       <h2 id="first-session">Primera sesión<a class="anchor" href="#first-session" aria-label="Enlace a esta sección">#</a></h2>
@@ -132,7 +134,7 @@
         <pre data-copy><code><span class="p">$ </span><span class="k">cd</span> ~/mi-proyecto
 <span class="p">$ </span><span class="k">chimp</span></code></pre>
       </figure>
-      <p>La pantalla de arranque muestra el logo y la precarga del modelo. El motor no reporta su avance (lee los 18.6&nbsp;GB de una vez), así que la barra se estima con lo que tardó la precarga anterior; la primera vez solo va de un lado a otro. <code>chimp</code> espera el <code>READY</code> lo que sea mayor entre 120&nbsp;s, el modelo leído a 40&nbsp;MB/s (465&nbsp;s) y tres veces la precarga anterior; <code>--ready-timeout S</code> sube ese mínimo y <code>0</code> quita el límite.</p>
+      <p>La primera vez en un proyecto, <code>chimp</code> pregunta su nivel de privacidad, con <code>local</code> resaltado (<a href="#privacy">Privacidad</a>). Si el proyecto no es <code>local</code> y hay un modelo de la nube disponible, el motor no se carga al arrancar: la app queda lista en seguida y el motor se carga solo si hace falta (<a href="#models">Modelos y ruteo</a>). Con el motor local, la pantalla de arranque muestra el logo y la precarga del modelo. El motor no reporta su avance (lee los 18.6&nbsp;GB de una vez), así que la barra se estima con lo que tardó la precarga anterior; la primera vez solo va de un lado a otro. <code>chimp</code> espera el <code>READY</code> lo que sea mayor entre 120&nbsp;s, el modelo leído a 40&nbsp;MB/s (465&nbsp;s) y tres veces la precarga anterior; <code>--ready-timeout S</code> sube ese mínimo y <code>0</code> quita el límite.</p>
       <p>Cuando el modelo termina de cargar, la pantalla de arranque pasa a una segunda fase: la misma barra dice “reading the system prompt · 640 / 1,361 tokens · ~2 min left”, con los tokens leídos de verdad y una estimación del tiempo que falta. <code>chimp</code> queda listo solo cuando el prompt está en la caché. Esc salta esta fase: la app se abre de inmediato y el prompt se lee antes de tu primer mensaje (también con avance); Ctrl+C sale. Los 1,361 tokens (el prompt de sistema con las siete herramientas) se midieron en la primera sesión, antes de la regla de idioma de la respuesta que se describe en <a href="#limits">Límites</a>, que agrega unos 45 más. Después ya puedes escribir: pregunta por la carpeta, pide un cambio o un comando. Enter envía; Shift+Enter o Ctrl+J agregan una línea.</p>
       <div class="callout warn">
         <p>Hoy el prompt se procesa token por token: todavía no hay prefill por lotes, así que leer texto cuesta lo mismo que generarlo. En la primera sesión real, el prompt de sistema (entonces de 1,361 tokens) tardó 3.4 minutos (6.6&nbsp;tok/s, con otro trabajo pesado en el mismo CPU, así que es más lento que el motor solo) antes de la primera pregunta, y luego cada pregunta tardó entre 36&nbsp;s y 2.5 minutos, porque cada resultado de herramienta también se lee a esa velocidad. El prefill más rápido es el siguiente sub-proyecto. Mientras tanto, los resultados de las herramientas se recortan (12,000 caracteres, 400 líneas por lectura).</p>
@@ -187,10 +189,10 @@
         <figcaption>Un cuadro capturado de <code>chimp --fake</code> a 96 columnas: el turno tiene guion, pero las herramientas corrieron de verdad. El motor falso cuenta un token por byte, así que su medidor de contexto marca más que con el modelo. La interfaz está en inglés.</figcaption>
       </figure>
       <ul>
-        <li><strong>Encabezado:</strong> carpeta, modelo, un medidor del contexto (ámbar desde 60&nbsp;%, rojo desde 85&nbsp;%, con la sugerencia <code>/compact</code>), tok/s en vivo y el modo de pensamiento.</li>
+        <li><strong>Encabezado:</strong> carpeta, el nivel de privacidad como insignia (<code>local</code> verde, <code>no-train</code> azul, <code>any</code> ámbar) con el proveedor y el modelo que ven los datos ahora, el modo <code>plan</code> si está activo, un medidor del contexto (ámbar desde 60&nbsp;%, rojo desde 85&nbsp;%, con la sugerencia <code>/compact</code>), tok/s en vivo y el modo de pensamiento.</li>
         <li><strong>Transcripción:</strong> Markdown con código resaltado, el pensamiento del modelo plegado en una línea y una tarjeta por cada llamada a herramienta con sus argumentos, estado, duración y resultado. Las ediciones se ven como diff con colores. Ctrl+O expande el pensamiento y la salida completa de las herramientas.</li>
         <li><strong>Entrada:</strong> varias líneas, historial con ↑ y ↓ (se guarda entre sesiones), paleta de comandos con <code>/</code> y autocompletado de <code>@ruta</code>; el archivo mencionado se adjunta al mensaje.</li>
-        <li><strong>Pie:</strong> las teclas y lo que está haciendo el agente (leyendo, generando, corriendo una herramienta, esperándote). En una lectura larga, como un resultado grande de herramienta, la reconstrucción de la caché o una compactación, muestra el avance: “reading · 3,200 / 8,000 tokens”.</li>
+        <li><strong>Pie:</strong> las teclas y lo que está haciendo el agente (leyendo, generando, corriendo una herramienta, esperándote). En una lectura larga, como un resultado grande de herramienta, la reconstrucción de la caché o una compactación, muestra el avance: “reading · 3,200 / 8,000 tokens”. Con la nube muestra también la cuenta regresiva de una espera de cuota, la carga perezosa del motor y la cuota que queda de cada proveedor (“quota left …”).</li>
       </ul>
       <p>Están los cuatro temas de terminal de este sitio: Tokyo Night (por omisión), Dracula, Catppuccin Mocha y Gruvbox Dark. <code>/theme</code> los cambia y guarda la elección.</p>
 
@@ -206,10 +208,14 @@
             <tr><td><code>glob</code></td><td>Busca archivos por patrón, como <code>src/**/*.ts</code>.</td></tr>
             <tr><td><code>grep</code></td><td>Busca contenido con una expresión regular: con ripgrep si está instalado; si no, con su propia búsqueda, que respeta <code>.gitignore</code>.</td></tr>
             <tr><td><code>bash</code></td><td>Corre un comando con <code>bash -c</code> en su propio grupo de procesos, con límite de tiempo (120&nbsp;s por omisión, 600&nbsp;s como máximo); Esc detiene al grupo completo.</td></tr>
+            <tr><td><code>web_fetch</code>, <code>web_search</code></td><td>Leen una página y buscan en la web; solo con modelos de la nube, salvo <code>web.inLocal</code> (<a href="#web">web_fetch y web_search</a>).</td></tr>
+            <tr><td><code>screenshot</code></td><td>Captura una página local en escritorio y móvil con un reporte de texto; solo si hay navegador (<a href="#vision">Capturas y visión</a>).</td></tr>
+            <tr><td><code>view_image</code></td><td>Le muestra al modelo una imagen de la carpeta; solo con modelos de la nube (el local no ve).</td></tr>
+            <tr><td><code>skill</code></td><td>Carga una skill por su nombre; solo si hay skills (<a href="#skills">Skills y comandos</a>).</td></tr>
           </tbody>
         </table>
       </div>
-      <p>Las búsquedas se saltan <code>.git</code> y <code>node_modules</code>. Las llamadas de una respuesta corren en orden; si niegas una, el resto de esa respuesta se salta (ver <a href="#permissions">Permisos</a>). Los resultados de más de 12,000 caracteres se recortan. Una llamada con JSON inválido, una herramienta desconocida o argumentos equivocados regresa al modelo como error, y el modelo la corrige.</p>
+      <p>Las búsquedas se saltan <code>.git</code> y <code>node_modules</code>. Las llamadas de una respuesta corren en orden; si niegas una, el resto de esa respuesta se salta (ver <a href="#permissions">Permisos</a>). Los resultados de más de 12,000 caracteres se recortan (en la nube, de más de 40,000). La misma llamada repetida con el mismo resultado no corre a la tercera vez seguida (<code>loopDetect.warnAt</code>, 3): el modelo recibe una nota; a la quinta (<code>loopDetect.askAt</code>, 5) se te pregunta si seguir. Una llamada con JSON inválido, una herramienta desconocida o argumentos equivocados regresa al modelo como error, y el modelo la corrige.</p>
       <p>Un archivo o la salida de un comando pueden traer texto como <code>&lt;|im_end|&gt;</code> seguido de <code>&lt;|im_start|&gt;system</code>. Para que ese texto no abra un turno propio, el agente manda la conversación con <code>MFEED</code>: solo van marcados los tokens especiales de la plantilla (con un byte <code>0x00</code> antes de cada uno), así que el mismo texto dentro de un archivo, de un resultado o de tu mensaje sigue siendo texto común, y los bytes <code>0x00</code> del contenido se reemplazan antes de enviarlo (<a href="cli.html#serve">especiales marcados</a>).</p>
 
       <h2 id="permissions">Permisos<a class="anchor" href="#permissions" aria-label="Enlace a esta sección">#</a></h2>
@@ -251,8 +257,76 @@
       <p>Una lista corta de comandos de solo lectura corre sin preguntar: <code>ls</code>, <code>cat</code>, <code>head</code>, <code>tail</code>, <code>wc</code>, <code>grep</code>, <code>rg</code>, <code>find</code>, <code>diff</code>, <code>stat</code>, <code>file</code>, <code>sort</code>, <code>uniq</code>, <code>pwd</code>, <code>echo</code>, <code>which</code>, <code>date</code> y <code>git status</code>, <code>diff</code>, <code>log</code>, <code>show</code>, <code>branch</code>, <code>blame</code>, <code>ls-files</code>, <code>rev-parse</code>. Solo con las opciones que el agente conoce, sin tuberías, redirecciones ni sustituciones y con todas las rutas dentro de la carpeta; el <code>git</code> de solo lectura además pide que el repositorio empiece en la carpeta de trabajo, con un <code>.git</code> normal y una configuración local confiable. Estos comandos corren con un entorno saneado (un <code>PATH</code> sin carpetas del proyecto, <code>HOME</code>, <code>USER</code> y el idioma; sin <code>LD_*</code>, <code>BASH_ENV</code>, <code>GIT_*</code> ni <code>XDG_*</code>) y se detienen a los 30&nbsp;s. Los comandos que apruebas o que permite una regla conservan tu entorno completo.</p>
       <p>Escribir dentro de una carpeta <code>.git</code>, en archivos con enlaces duros o en la configuración de <code>chimp</code> siempre pregunta, aunque una regla permita la herramienta. Las reglas permanentes van en <code>permissions</code> de <code>config.json</code>: una herramienta (<code>edit_file</code>), <code>bash:&lt;prefijo&gt;</code> (palabras completas, sin comodines) o <code>bash=&lt;comando exacto&gt;</code>, como en <code>"allow": ["bash:make test"]</code> y <code>"deny": ["bash:git push"]</code>. Negar siempre gana. <code>/permissions</code> muestra todo esto.</p>
 
+      <h2 id="providers">Proveedores y llaves<a class="anchor" href="#providers" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Vienen cinco proveedores con capa gratuita: <code>openrouter</code>, <code>nvidia</code>, <code>gemini</code> y <code>groq</code> (encendidos por omisión: <code>providers.&lt;p&gt;.enabled</code> es <code>true</code>) y <code>cloudflare</code> (apagado por omisión; pide <code>providers.cloudflare.accountId</code>). Un proveedor propio compatible con OpenAI se declara con <code>kind: "openai-compatible"</code>, <code>baseUrl</code> (https; http solo a 127.0.0.1, ::1 o localhost), <code>keyEnv</code> (el nombre de la variable, nunca la llave), <code>dataPolicy</code> (<code>"no-train"</code> o <code>"trains"</code>) y <code>models</code>.</p>
+      <p>La llave de cada uno se busca en <code>CHIMP_&lt;P&gt;_API_KEY</code>, luego en la variable estándar (<code>OPENROUTER_API_KEY</code>, <code>NVIDIA_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>GROQ_API_KEY</code>) y luego en <code>~/.config/chimp/secrets.json</code>, que debe ser un archivo regular tuyo, con modo 0600 y de a lo más 64&nbsp;KiB. <code>chimp --set-key P</code> la escribe ahí leyéndola sin eco (no queda en el historial del shell); <code>--remove</code> la borra. Cloudflare solo acepta <code>CHIMP_CLOUDFLARE_AI_TOKEN</code> o <code>secrets.json</code>: <code>CLOUDFLARE_API_TOKEN</code> nunca se lee ni lo hereda ningún proceso hijo. La llave de Brave para <code>web_search</code> va igual (<code>chimp --set-key brave</code>).</p>
+      <p>Las llaves nunca llegan al modelo, a las herramientas (<code>bash</code>, los hooks y los scripts corren sin ellas), a las sesiones, a los logs ni a <code>--doctor</code>, y una clave con forma de llave en <code>config.json</code> es un error que dice dónde ponerla.</p>
+
+      <h2 id="privacy">Privacidad<a class="anchor" href="#privacy" aria-label="Enlace a esta sección">#</a></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Nivel</th><th scope="col">Quién ve los datos del proyecto</th></tr></thead>
+          <tbody>
+            <tr><td><code>local</code></td><td>Nadie: solo el motor local. <code>chimp</code> no abre ningún socket.</td></tr>
+            <tr><td><code>no-train</code></td><td>Proveedores que no entrenan con ellos: Groq, Cloudflare y OpenRouter con <code>data_collection: deny</code>.</td></tr>
+            <tr><td><code>any</code></td><td>Además NVIDIA build (graba entradas y salidas; solo evaluación), Gemini gratis (entrena) y OpenRouter sin filtro.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>El proyecto es la raíz de git (o la carpeta). <code>privacy.default</code> es <code>"ask"</code>: la primera vez en un proyecto un diálogo ofrece los tres niveles con <code>local</code> resaltado y guarda la respuesta en <code>privacy.projects</code> (rutas absolutas o globs; gana el patrón más largo); con Esc o sin terminal queda <code>local</code> sin guardar. Para mandar todo a la nube sin preguntar:</p>
+      <figure class="code-block">
+        <figcaption>~/.config/chimp/config.json</figcaption>
+        <pre data-copy><code>{ <span class="s">"privacy"</span>: { <span class="s">"default"</span>: <span class="s">"any"</span> } }</code></pre>
+      </figure>
+      <p><code>/privacy</code> dice el nivel, de dónde viene y quién ve los datos; <code>/privacy local|no-train|any</code> lo cambia para el proyecto. Aflojarlo pide confirmar con la lista de proveedores nuevos; endurecerlo aplica desde la siguiente petición (lo ya mandado, mandado está). Un <code>&lt;proyecto&gt;/.chimp/config.json</code> con <code>"privacy"</code> solo puede endurecer el nivel, nunca aflojarlo: un repositorio ajeno no decide mandar su código a la nube.</p>
+      <p>Además, la primera vez que los datos irían a un proveedor se pide tu consentimiento con su política en una línea; vale para todos los proyectos y se guarda en <code>~/.config/chimp/consent.json</code>. <code>/privacy consent &lt;proveedor|all&gt; [on|off]</code> o <code>chimp --consent all|P [--remove]</code> lo dan o lo retiran de una vez. En una sesión de la nube, leer <code>.env*</code>, <code>*.pem</code>, <code>*.key</code>, <code>id_*</code>, <code>*secret*</code>, <code>credentials*</code>, <code>.npmrc</code> o <code>.netrc</code> pregunta aunque esté dentro de la carpeta, y las llaves conocidas se redactan del cuerpo de cada petición. Límite: <code>bash</code> no está en una caja de arena, así que un comando aprobado sí puede usar la red.</p>
+
+      <h2 id="models">Modelos y ruteo<a class="anchor" href="#models" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Cada mensaje se clasifica sin gastar peticiones: <code>fast</code> si tiene a lo más 300 caracteres, sin <code>@adjuntos</code> ni skill, no pide trabajo (“haz”, “crea”, “make”, “build”…) y la petición cabe en 7,000 tokens; si no, <code>heavy</code>. Además están <code>aux</code> (los resúmenes al compactar) y <code>vision</code> (revisar imágenes). Cada clase tiene una cadena de modelos por nivel (<code>routing.chains</code> las reemplaza): se elige el primero con llave, consentimiento, cuota y ventana suficiente, y se queda pegado durante la tarea mientras no falle. Un 429 corto se espera con cuenta regresiva; uno largo, una cuota diaria o un error pasan al siguiente con un aviso, hasta <code>routing.maxAttempts</code> (6) intentos y <code>routing.maxWaitMs</code> (60,000) de espera; el motor local es el último recurso si el nivel lo permite. Una tarea <code>fast</code> escala a <code>heavy</code> tras 3 pasos con herramientas.</p>
+      <p>La salida de la nube tiene un tope de <code>routing.cloudMaxTokens</code> (32,768; 2,048 en <code>fast</code>), y una respuesta cortada en el tope sigue sola hasta 2 veces. Una puntuación de salud por modelo (éxitos, primeros tokens lentos, con decaimiento semanal) manda al final de su cadena a los que fallan seguido; <code>bun scripts/router-report.ts</code> (en <code>harness/</code>) imprime esa telemetría de <code>~/.local/share/chimp/router.json</code> para ajustar las cadenas.</p>
+      <p><code>/model</code> abre el selector: los modelos por proveedor con su estado, contexto, herramientas y visión; ↑/↓ mueven, Enter fija, <code>a</code> vuelve al ruteo automático, <code>/</code> filtra y Esc cierra. <code>/model proveedor:modelo</code>, <code>/model local</code> y <code>/model auto</code> lo hacen sin selector (<code>routing.pin</code>, <code>null</code> por omisión). <code>/usage</code> muestra peticiones y tokens por proveedor y la cuota que queda.</p>
+      <p>El motor local es perezoso (<code>engine.start</code>, <code>"auto"</code>): se carga al arrancar solo con el nivel <code>local</code>, con <code>/model local</code> fijado o sin ningún modelo de la nube disponible; si no, cuando hace falta, con su avance en la fila de estado. <code>"eager"</code> lo carga siempre y <code>"never"</code> solo con <code>/model local</code>. Antes de cargarlo avisa si otro <code>asm-moe --serve</code> tuyo ya corre: competirían por la CPU.</p>
+
+      <h2 id="skills">Skills y comandos<a class="anchor" href="#skills" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Las skills tienen el formato de Claude Code (una carpeta con <code>SKILL.md</code>) y se leen de su lugar, sin copiarlas: <code>~/.config/chimp/skills/</code>, <code>~/.claude/skills/</code>, <code>skills.extraDirs</code> (rutas absolutas, vacío por omisión; en WSL, por ejemplo, las de Windows en <code>/mnt/c/Users/&lt;tú&gt;/.claude/skills</code>) y, marcadas “del proyecto”, <code>&lt;proyecto&gt;/.claude/skills/</code> y <code>&lt;proyecto&gt;/.chimp/skills/</code>. El modelo ve la lista y las carga con la herramienta <code>skill</code>; tú, con <code>/nombre args</code> (o <code>/skill:nombre</code>). <code>/skills</code> las lista con su alcance, licencia, avisos y colisiones, y <code>/skills reload</code> busca nuevas; <code>skills.disabled</code> apaga algunas. Con el motor local, las de más de <code>skills.localMaxTokens</code> (1,500) no se listan y cargarlas pregunta.</p>
+      <p>Los comandos propios son Markdown: <code>review.md</code> es <code>/review</code> y <code>git/sync.md</code> es <code>/git:sync</code>. Salen de <code>~/.config/chimp/commands/</code>, <code>~/.claude/commands/</code>, la carpeta <code>commands</code> vecina de cada <code>skills.extraDirs</code> y, del proyecto, <code>.claude/commands/</code>, <code>.opencode/commands/</code> y <code>.chimp/commands/</code>, con <code>$ARGUMENTS</code>, <code>$1…</code>, <code>@archivo</code> y <code>!`cmd`</code> (que pasa por el permiso de <code>bash</code>). Los comandos de <code>chimp</code> ganan siempre.</p>
+      <p><code>allowed-tools</code> solo vale para skills y comandos personales, y solo en el turno en que están activos; <code>skills.allow</code> (vacío por omisión) da reglas permanentes por skill. Una skill o un comando del proyecto nunca se da permisos solo.</p>
+
+      <h2 id="hooks">Hooks<a class="anchor" href="#hooks" aria-label="Enlace a esta sección">#</a></h2>
+      <p><code>hooks.PostToolUse</code> y <code>hooks.Stop</code> tienen la forma de Claude Code: <code>matcher</code> (una expresión regular contra el nombre de <code>chimp</code> y el de Claude Code), <code>paths</code> (globs de las rutas tocadas), la entrada en JSON por stdin, exit 2 para que stderr llegue al modelo y <code>timeout</code> de 30&nbsp;s (hasta 120). Los de tu <code>~/.config/chimp/config.json</code> corren; los de <code>&lt;proyecto&gt;/.chimp/config.json</code> y los de Claude Code (<code>hooks.importClaude</code>, <code>false</code>) no corren hasta <code>/hooks trust</code>, que guarda su SHA-256: si cambian, se vuelve a pedir. <code>/hooks</code> los lista con su origen y estado.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Integrado (<code>hooks.builtin</code>)</th><th scope="col">Por omisión</th><th scope="col">Qué hace</th></tr></thead>
+          <tbody>
+            <tr><td><code>linkCheck</code></td><td><code>true</code></td><td>Tras editar HTML, CSS, JS, TS, Vue, Svelte, Astro o Markdown, revisa sus enlaces (locales siempre; remotos fuera de <code>local</code>) y le dice al modelo cuáles no existen.</td></tr>
+            <tr><td><code>verify</code></td><td><code>"auto"</code></td><td>Corre <code>tsc --noEmit</code>, <code>ruff check</code>, <code>cargo check</code> o <code>go vet</code> según la extensión, una vez por respuesta, preguntando la primera vez por comando; solo informa si falla. También acepta una lista propia (<code>[{ "ext": [".php"], "command": "php -l \"$FILE\"" }]</code>) o <code>false</code>.</td></tr>
+            <tr><td><code>format</code></td><td><code>false</code></td><td>Con <code>true</code> (o una lista), formatea con prettier, biome, <code>ruff format</code>, gofmt o rustfmt y avisa al modelo que vuelva a leer el archivo.</td></tr>
+            <tr><td><code>impeccable</code></td><td><code>"auto"</code></td><td>Corre el detector de la skill <code>impeccable</code> si es personal y su motor ya está bajado (corre una vez <code>impeccable context</code>); <code>/hooks impeccable on|off</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="web">web_fetch y web_search<a class="anchor" href="#web" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Las dos son solo para modelos de la nube, salvo <code>web.inLocal</code> (<code>false</code>). <code>web_fetch</code> hace un GET de http(s) con 15&nbsp;s, 5&nbsp;MiB y hasta 5 redirecciones, convierte el HTML a texto y regresa hasta 20,000 caracteres, marcados como contenido no confiable. Niega direcciones privadas y pregunta por dominio (regla <code>web_fetch:&lt;host&gt;</code>); localhost, solo con su propio permiso.</p>
+      <p><code>web_search</code> (regla <code>web_search</code>) solo manda la consulta. Con <code>web.search.provider</code> en <code>"auto"</code> prueba, en orden, un SearXNG propio (<code>web.search.searxng</code>, vacío por omisión), Brave si hay llave (<code>chimp --set-key brave</code>), DuckDuckGo (sin llave) y Mojeek, y dice quién contestó; <code>web.search.maxResults</code> es 8 (de 1 a 20).</p>
+
+      <h2 id="vision">Capturas y visión<a class="anchor" href="#vision" aria-label="Enlace a esta sección">#</a></h2>
+      <p><code>screenshot</code> abre una URL de localhost (o pública fuera de <code>local</code>) o un HTML de la carpeta en un navegador sin ventana, en escritorio (1440×900) y móvil (390×844); <code>full_page</code> llega a 4,000&nbsp;px. Regresa las imágenes y un reporte de texto que no necesita visión: imágenes rotas, errores de consola, peticiones fallidas, desbordamiento horizontal y fuentes sin cargar. En <code>local</code> todo lo remoto se bloquea. Pregunta antes, porque corre el JavaScript de la página. <code>view_image</code> le muestra al modelo una PNG, JPEG o WebP de la carpeta.</p>
+      <p>Si el modelo activo ve, la imagen va en línea; si no, un modelo de la cadena <code>vision</code> la describe en texto; sin ninguno permitido por el nivel, queda el reporte. <code>chimp</code> nunca baja un navegador: busca <code>browser.path</code> (<code>null</code>), <code>CHIMP_BROWSER</code>, <code>~/.cache/chimp/browser/chrome-headless-shell…</code> y <code>chromium</code> o <code>google-chrome</code> en el <code>PATH</code>, y <code>chimp --doctor</code> explica cómo instalar ahí <code>chrome-headless-shell</code> de Chrome for Testing. <code>browser.noSandbox</code> (<code>false</code>) lo lanza sin sandbox y <code>browser.allowWindows</code> (<code>false</code>) permite el Chrome de Windows desde WSL en modo reducido, sin reporte de consola ni de red.</p>
+
+      <h2 id="undo">Deshacer<a class="anchor" href="#undo" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Antes de que una herramienta toque un archivo se guarda su contenido en <code>~/.local/share/chimp/snapshots/</code>, sin necesitar git; para <code>bash</code> se usa un git aparte que nunca toca el del proyecto. <code>/undo</code> restaura solo los archivos del último turno (pregunta si alguno cambió desde entonces), quita el turno de la conversación y regresa tu pregunta a la entrada; <code>/redo</code> lo vuelve a aplicar y <code>/undo list</code> muestra los puntos guardados.</p>
+      <p>Claves de <code>snapshots</code>: <code>enabled</code> (<code>true</code>), <code>maxFileMB</code> (10), <code>maxTreeFiles</code> (20,000) y <code>maxTreeMB</code> (200; en árboles más grandes <code>bash</code> corre sin respaldo y el diálogo lo dice), <code>keepTurns</code> (50), <code>keepDays</code> (14) y <code>maxStoreMB</code> (1,024).</p>
+
+      <h2 id="modes">Modos<a class="anchor" href="#modes" aria-label="Enlace a esta sección">#</a></h2>
+      <p>Tab (sin una lista abierta), <code>/plan</code> y <code>/build</code> cambian de modo. En <code>plan</code> solo hay herramientas de lectura y los comandos de solo lectura, y <code>write_file</code> solo escribe en <code>.chimp/plans/</code>; lo demás se niega sin diálogo. Cada modo puede tener su modelo: <code>modes.plan</code> (<code>{ "class": "heavy" }</code>) y <code>modes.build</code> (<code>{ "class": "auto" }</code>), o <code>{ "model": "proveedor:modelo" }</code>, siempre dentro del nivel de privacidad.</p>
+
+      <h2 id="memory">Memoria<a class="anchor" href="#memory" aria-label="Enlace a esta sección">#</a></h2>
+      <p>El <code>AGENTS.md</code> (o, si no hay, <code>CLAUDE.md</code> o <code>.claude/CLAUDE.md</code>) de cada carpeta desde la raíz del proyecto hasta la actual, más el global <code>~/.config/chimp/AGENTS.md</code> (o <code>~/.claude/CLAUDE.md</code> si no existe), van con tu primer mensaje como instrucciones del proyecto; nunca cambian permisos ni privacidad. Topes: <code>memory.localMaxTokens</code> (1,000) y <code>memory.cloudMaxBytes</code> (32,768). Las <code>@importaciones</code> de Claude Code solo se siguen con <code>memory.followImports</code> (<code>false</code>). <code>/memory</code> muestra qué archivos van y a quién; <code>/init</code> le pide al modelo un <code>AGENTS.md</code> del repositorio.</p>
+
       <h2 id="context">Contexto y compactación<a class="anchor" href="#context" aria-label="Enlace a esta sección">#</a></h2>
       <p>El contexto es de 32,768 tokens, el nativo de Qwen3-30B-A3B, y se mide con el tokenizador del propio motor. Antes de cada respuesta el agente deja libre el 15&nbsp;% para contestar; si no cabe, primero compacta. Al 80&nbsp;% sugiere <code>/compact</code> y al 95&nbsp;% compacta solo: el modelo escribe un resumen (objetivos, decisiones, archivos, comandos, lo que falta), se vacía la caché y se vuelven a leer el prompt de sistema y el resumen.</p>
+      <p>En la nube el tamaño se estima a partir del <code>usage</code> de cada respuesta, y la compactación la hace un modelo auxiliar del mismo nivel de privacidad al 80&nbsp;% de la ventana efectiva del modelo: su contexto, acotado para que la compactación llegue antes de <code>routing.cloudCompactAtTokens</code> (96,000 por omisión).</p>
       <p>El pensamiento está activado por omisión con los valores de Qwen (temperatura 0.6, top-p 0.95); <code>/no_think</code> lo apaga (0.7 y 0.8). Como la plantilla de chat, el agente quita el razonamiento del turno anterior cuando llega una pregunta nueva, pero solo si volver a leer lo que le siguió cuesta 256 tokens o menos; si no, se queda en la caché. En la primera sesión real se quitó una vez (190 tokens por releer) y se quedó otra, cuando después venía la salida de las pruebas (más sobre la plantilla en <a href="chat.html#template">Chat y pensamiento</a>).</p>
 
       <h2 id="sessions">Sesiones<a class="anchor" href="#sessions" aria-label="Enlace a esta sección">#</a></h2>
@@ -271,6 +345,15 @@
             <tr><td><code>/theme [nombre]</code></td><td>El siguiente tema, o el indicado</td></tr>
             <tr><td><code>/permissions</code></td><td>Reglas vigentes</td></tr>
             <tr><td><code>/sessions</code>, <code>/resume [id]</code></td><td>Listar y retomar sesiones de esta carpeta</td></tr>
+            <tr><td><code>/undo [list]</code>, <code>/redo</code></td><td>Deshacer el último turno (o ver los puntos guardados) y rehacerlo</td></tr>
+            <tr><td><code>/memory</code>, <code>/init</code></td><td>Ver la memoria del proyecto y a quién va; pedir un <code>AGENTS.md</code></td></tr>
+            <tr><td><code>/model [proveedor:modelo | local | auto]</code></td><td>El selector de modelos, o fijar uno sin selector</td></tr>
+            <tr><td><code>/usage</code></td><td>Peticiones, tokens y cuota que queda por proveedor</td></tr>
+            <tr><td><code>/privacy [nivel | consent &lt;p|all&gt; [on|off]]</code></td><td>Ver o cambiar el nivel del proyecto; dar o retirar consentimiento</td></tr>
+            <tr><td><code>/plan</code>, <code>/build</code></td><td>Cambiar de modo</td></tr>
+            <tr><td><code>/skills [reload]</code></td><td>Listar las skills o buscar nuevas</td></tr>
+            <tr><td><code>/hooks [trust | impeccable on|off]</code></td><td>Listar los hooks, confiar en los del proyecto, encender o apagar el detector de <code>impeccable</code></td></tr>
+            <tr><td><code>/nombre [args]</code></td><td>Una skill o un comando propio</td></tr>
             <tr><td><code>/exit</code></td><td>Guardar y salir</td></tr>
           </tbody>
         </table>
@@ -282,6 +365,7 @@
             <tr><td>Enter</td><td>Enviar</td></tr>
             <tr><td>Shift+Enter, Ctrl+J</td><td>Línea nueva</td></tr>
             <tr><td>Esc</td><td>Interrumpir al modelo o al comando en curso; una pregunta que el modelo aún no empezaba a contestar regresa a la entrada</td></tr>
+            <tr><td>Tab</td><td>Alternar los modos <code>build</code> y <code>plan</code> (sin una lista abierta)</td></tr>
             <tr><td>Ctrl+O</td><td>Expandir el pensamiento y la salida de las herramientas</td></tr>
             <tr><td>RePág, AvPág</td><td>Desplazar la conversación</td></tr>
             <tr><td>↑, ↓</td><td>Historial de la entrada</td></tr>
@@ -321,13 +405,14 @@
           </tbody>
         </table>
       </div>
-      <p>Todas las claves son opcionales. El archivo también puede estar en <code>$XDG_CONFIG_HOME/chimp/</code>, y sus rutas relativas se resuelven contra su propia carpeta, nunca contra la actual. Una clave desconocida, un tipo equivocado o un valor fuera de rango detienen a <code>chimp</code> con un mensaje, para que un error de dedo no pase desapercibido. La línea de comandos manda sobre el archivo: <code>--model</code>, <code>--engine</code>, <code>-t</code>, <code>--ctx</code>, <code>--theme</code>, <code>--no-think</code>, <code>--ready-timeout</code>, <code>--resume [ID]</code>, <code>--fake [GUION]</code>, <code>--doctor</code> y <code>-h</code>.</p>
+      <p>Las secciones <code>providers</code>, <code>privacy</code>, <code>routing</code>, <code>engine</code>, <code>skills</code>, <code>hooks</code>, <code>web</code>, <code>browser</code>, <code>modes</code>, <code>memory</code>, <code>snapshots</code> y <code>loopDetect</code> se explican arriba, cada una con sus valores por omisión. Todas las claves son opcionales. El archivo también puede estar en <code>$XDG_CONFIG_HOME/chimp/</code>, y sus rutas relativas se resuelven contra su propia carpeta, nunca contra la actual. Una clave desconocida, un tipo equivocado o un valor fuera de rango detienen a <code>chimp</code> con un mensaje, para que un error de dedo no pase desapercibido. La línea de comandos manda sobre el archivo: <code>--model</code>, <code>--engine</code>, <code>-t</code>, <code>--ctx</code>, <code>--theme</code>, <code>--no-think</code>, <code>--ready-timeout</code>, <code>--resume [ID]</code>, <code>--fake [GUION]</code>, <code>--doctor</code>, <code>--set-key P [--remove]</code>, <code>--consent all|P [--remove]</code> y <code>-h</code>.</p>
 
       <h2 id="limits">Límites<a class="anchor" href="#limits" aria-label="Enlace a esta sección">#</a></h2>
       <ul>
-        <li>Leer es lento hasta que llegue el prefill por lotes: el prompt de sistema tarda minutos, igual que cada resultado grande de una herramienta, y las sesiones largas se resumen en vez de releerse (<a href="troubleshooting.html#long-prompts">Prompts muy largos</a>).</li>
+        <li>Con el motor local, leer es lento hasta que llegue el prefill por lotes: el prompt de sistema tarda minutos, igual que cada resultado grande de una herramienta, y las sesiones largas se resumen en vez de releerse (<a href="troubleshooting.html#long-prompts">Prompts muy largos</a>).</li>
         <li>Solo Linux x86-64 y WSL2, porque el motor es un binario de Linux.</li>
-        <li>Una conversación por ventana: el motor tiene una sola caché KV. Sin búsqueda web, sin imágenes y sin otros modelos.</li>
+        <li>Una conversación por ventana: el motor tiene una sola caché KV. El motor local no ve imágenes (esas van a la nube, si el nivel lo permite).</li>
+        <li>Las capas gratis de la nube cambian sin aviso: las cadenas son datos (<code>routing.chains</code>) y <code>chimp --doctor</code> dice qué responde. <code>bash</code> no está en una caja de arena: un comando aprobado puede usar la red en cualquier nivel.</li>
         <li>El modelo es de 30B con 3B de parámetros activos y tiene sus manías. Dos salieron en la primera sesión: contestó en inglés dos preguntas hechas en español, y pidió una edición y las pruebas en la misma respuesta, antes de saber si la edición había funcionado. Ambas se atendieron después, pero todavía no se revalidan con Qwen3-30B. El prompt de sistema ahora tiene una regla explícita cerca del inicio (responder en el idioma del último mensaje del usuario, aunque los archivos o la salida de las herramientas estén en inglés; agrega unos 45 tokens), y cuando niegas una llamada el resto de esa respuesta se salta, así que las pruebas no corren tras una edición negada. El modelo real todavía no ha corrido el prompt nuevo: toma ambas cosas como sin confirmar hasta la próxima sesión.</li>
         <li>La protección del lanzador cubre la carpeta desde la que lanzas <code>chimp</code> y todo lo que hay debajo, no las carpetas de arriba. Con un repositorio ajeno, lánzalo desde su raíz, ten Bun en <code>~/.bun/bin/bun</code> o fija <code>CHIMP_BUN</code>.</li>
       </ul>
@@ -348,6 +433,16 @@
       <li><a href="#interface">La interfaz</a></li>
       <li><a href="#tools">Herramientas</a></li>
       <li><a href="#permissions">Permisos</a></li>
+      <li><a href="#providers">Proveedores y llaves</a></li>
+      <li><a href="#privacy">Privacidad</a></li>
+      <li><a href="#models">Modelos y ruteo</a></li>
+      <li><a href="#skills">Skills y comandos</a></li>
+      <li><a href="#hooks">Hooks</a></li>
+      <li><a href="#web">web_fetch y web_search</a></li>
+      <li><a href="#vision">Capturas y visión</a></li>
+      <li><a href="#undo">Deshacer</a></li>
+      <li><a href="#modes">Modos</a></li>
+      <li><a href="#memory">Memoria</a></li>
       <li><a href="#context">Contexto y compactación</a></li>
       <li><a href="#sessions">Sesiones</a></li>
       <li><a href="#commands">Comandos y teclas</a></li>

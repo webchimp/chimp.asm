@@ -21,10 +21,12 @@ lanza el motor y le habla por entrada/salida estándar.
 | 1 | Modo para máquinas del motor (`--serve`) | NASM | Protocolo, tokens especiales, interrupción, caché KV f16, contexto 32k |
 | 2 | Núcleo del agente `chimp` | TypeScript + OpenTUI | TUI, ciclo del agente, herramientas, permisos, compactación, sesiones |
 | 3 | Prefill rápido | NASM + TypeScript | Prefill por lotes, caché de prefijo y especulación (spec propio) |
-| 4 | Búsqueda web | TypeScript | Herramientas `web_search` y `web_fetch` |
+| 4 | Búsqueda web | TypeScript | Extracción avanzada (PDFs, lector) y fuentes especializadas (Wikipedia, Stack Exchange, GitHub); `web_fetch` y `web_search` pasaron al 5 |
+| 5 | Multi-modelo | TypeScript | Modelos gratis de la nube junto al motor local, privacidad por proyecto, ruteo, skills, hooks, `web_fetch`/`web_search`, capturas y visión, `/undo`, modos, memoria (spec propio) |
 
 Cada uno tiene su plan, su ejecución con revisión por tarea y su revisión final. Este documento
-detalla 1 y 2; 3 y 4 se detallan al empezar (con mediciones reales del agente funcionando).
+detalla 1 y 2; 3, 4 y 5 se detallan al empezar (con mediciones reales del agente funcionando). El 5
+está en `2026-11-30-chimp-multimodel-design.md`.
 
 ## 3. Sub-proyecto 1: `asm-moe --serve`
 
@@ -188,14 +190,25 @@ sintético (rápido); pruebas de la TUI con el renderer de prueba de OpenTUI si 
 pruebas de componentes y capturas revisadas a mano); una sesión real con el modelo grande como
 prueba de humo pesada.
 
-## 5. Sub-proyectos 3 y 4 (resumen)
+## 5. Sub-proyectos 3, 4 y 5 (resumen)
 - **3. Prefill rápido:** prefill por lotes con equivalencia exacta al camino token por token (GEMM
   sobre Q4_K/Q6_K, MoE agrupado por experto, atención causal por bloque), caché de prefijo
   persistente (`SAVE`/`LOAD`) para el prompt de sistema del agente y, en un plan posterior,
   decodificación especulativa por n-gramas. Diseño: `2026-11-30-chimp-prefill-design.md`. Un BPE
   sin costo cuadrático no es parte de este sub-proyecto.
-- **4. Búsqueda web:** `web_search` (proveedor sin llave por omisión; con llave opcional) y
-  `web_fetch` (descarga y convierte a texto legible), con permisos y límites de tamaño.
+- **4. Búsqueda web:** `web_fetch` y `web_search` ya llegaron con el sub-proyecto 5: `web_fetch`
+  (GET de http(s), 15 s, 5 MiB, HTML a texto) y `web_search` (DuckDuckGo sin llave por omisión,
+  Brave con `chimp --set-key brave`, Mojeek de respaldo y un SearXNG propio opcional). Al 4 le quedan
+  la extracción avanzada (PDFs, modo lector) y las fuentes especializadas (Wikipedia, Stack
+  Exchange, GitHub).
+- **5. Multi-modelo:** el mismo agente con modelos gratis de la nube (OpenRouter, NVIDIA, Gemini,
+  Groq, Cloudflare y proveedores propios compatibles con OpenAI) además del motor local, con nivel
+  de privacidad por proyecto, consentimiento por proveedor y un solo punto de salida a la red;
+  ruteo por clase de tarea, skills y comandos compatibles con Claude Code, hooks, capturas del
+  navegador y visión, `/undo`/`/redo`, modos `plan`/`build` y memoria del proyecto. Diseño:
+  `2026-11-30-chimp-multimodel-design.md`.
 
 ## 6. No incluye
-GPU, otros modelos, servidor HTTP/OpenAI-compatible, IDE, multiagente, ejecución remota.
+GPU, servidor HTTP/OpenAI-compatible, IDE, multiagente, ejecución remota. (Otros modelos ya no
+están fuera: el sub-proyecto 5 agrega los de la nube; el modelo local sigue siendo solo
+Qwen3-30B-A3B.)

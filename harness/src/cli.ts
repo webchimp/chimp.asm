@@ -25,7 +25,7 @@ export interface CliArgs {
   consent?: { target: string; remove: boolean }
 }
 
-export const USAGE = `chimp — a coding agent on chimp.asm (Qwen3-30B-A3B, fully local)
+export const USAGE = `chimp — a coding agent on chimp.asm (Qwen3-30B-A3B on your CPU) or free cloud models
 
 usage: chimp [options]
   --model PATH      .asmbin model (default: config modelPath or $ASMBIN)

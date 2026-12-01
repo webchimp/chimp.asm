@@ -310,11 +310,15 @@ calcula `n` del búfer exacto que se manda.
 
 ## El agente `chimp`
 
-`chimp` es un agente de programación con interfaz de terminal, al estilo de Claude Code, que corre
-completo en local: lanza `build/asm-moe --serve` y le habla por entrada y salida estándar. Lee y
-edita archivos, busca en el repositorio y corre comandos, siempre con permiso. Vive en `harness/`
-(TypeScript + [Bun](https://bun.sh/) + [OpenTUI](https://opentui.com/)); el motor sigue siendo
-ensamblador puro. Funciona en Linux o WSL (el motor es un binario de Linux).
+`chimp` es un agente de programación con interfaz de terminal, al estilo de Claude Code. Lee y
+edita archivos, busca en el repositorio y en la web, corre comandos y revisa páginas con capturas,
+siempre con permiso. Con el nivel de privacidad `local` corre completo en tu CPU: lanza
+`build/asm-moe --serve` y le habla por entrada y salida estándar, sin abrir ni un socket. Con los
+niveles `no-train` o `any` usa además modelos gratis de la nube (OpenRouter, NVIDIA, Gemini, Groq,
+Cloudflare) y elige el mejor disponible para cada paso; nada sale de la máquina sin el nivel del
+proyecto y el consentimiento del proveedor. Vive en `harness/` (TypeScript +
+[Bun](https://bun.sh/) + [OpenTUI](https://opentui.com/)); el motor sigue siendo ensamblador puro.
+Funciona en Linux o WSL (el motor es un binario de Linux).
 
 ```bash
 # Bun dentro de WSL/Linux (sin sudo; el Bun de Windows no sirve: el motor es un binario de Linux)
@@ -327,15 +331,19 @@ cd harness && ~/.bun/bin/bun install
 cd ~/mi-proyecto && chimp                        # usa build/asm-moe y $ASMBIN
 chimp --doctor                                   # rutas resueltas y comprobación del motor y el modelo
 chimp --fake                                     # demostración con el motor falso (sin modelo)
+chimp --set-key openrouter                       # opcional: la llave de un proveedor de la nube (sin eco)
 ```
 
 Opciones: `--model RUTA`, `--engine RUTA`, `-t N`, `--ctx N`, `--theme NOMBRE`, `--no-think`,
-`--ready-timeout S`, `--resume [ID]`, `--fake [GUION]`, `--doctor`, `-h`. Solo las rutas
+`--ready-timeout S`, `--resume [ID]`, `--fake [GUION]`, `--doctor`, `--set-key P [--remove]`,
+`--consent all|P [--remove]`, `-h`. Solo las rutas
 relativas de estas opciones se resuelven contra la carpeta desde la que se lanza (las escribió el
 usuario ahí). `chimp --doctor`
 muestra las rutas y revisa, sin cargar nada, que el motor sea un archivo ejecutable y que el modelo
 tenga la cabecera `.asmbin` v3 (`ASML`, versión, tamaño declarado igual al del archivo, banderas);
-con algún problema lo dice y sale con 1.
+con algún problema lo dice y sale con 1. También muestra cada proveedor (de dónde sale su llave,
+nunca la llave; `/models`, peticiones gratis que quedan y consentimiento), el nivel de privacidad del
+proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o cómo instalarlo).
 
 - **Configuración** en `~/.config/chimp/config.json` (o `$XDG_CONFIG_HOME/chimp/`; una variable XDG
   relativa se ignora). Las rutas relativas de `config.json` (`enginePath`, `modelPath`) se resuelven
@@ -347,6 +355,10 @@ con algún problema lo dice y sale con 1.
   (`true` por omisión; con `false` el historial de la entrada queda solo en memoria y
   `~/.local/share/chimp/history` no se lee ni se escribe) y `permissions`. Una clave desconocida, un
   valor del tipo equivocado o fuera de rango es un error al arrancar. `/theme` guarda el tema elegido.
+  Las secciones `providers`, `privacy`, `routing`, `engine`, `skills`, `hooks`, `web`, `browser`,
+  `modes`, `memory`, `snapshots` y `loopDetect` se describen abajo, cada una con sus valores por
+  omisión; una clave que parezca una llave (`apiKey`, `token`, `secret`…) es un error que dice dónde
+  ponerla.
 
   ```json
   { "modelPath": "/home/yo/models/qwen3-30b-a3b-q4km.asmbin", "threads": 8, "theme": "dracula",
@@ -359,8 +371,13 @@ con algún problema lo dice y sale con 1.
   uno) y la pantalla de arranque muestra `reading the system prompt · N / M tokens · ~T left`
   (con el tiempo que falta) y su barra; se puede escribir cuando termina. Esc la salta: la app
   queda lista en seguida y el prompt de sistema se lee antes del primer mensaje (Ctrl+C sale en
-  cualquiera de las dos fases). Las lecturas largas de después (un mensaje o resultados grandes,
-  reconstruir la caché, compactar) muestran su avance en la fila de estado
+  cualquiera de las dos fases). El motor es perezoso (`engine.start`, `"auto"` por omisión): se
+  carga al arrancar solo con el nivel `local`, con `/model local` fijado o sin ningún modelo de la
+  nube disponible; si no, la app queda lista en seguida y el motor se carga cuando hace falta
+  (`/model local` o el último recurso del ruteo), con su avance en la fila de estado. `"eager"` lo
+  carga siempre y `"never"` solo con `/model local`. Antes de cargarlo avisa si otro
+  `asm-moe --serve` tuyo ya corre (competirían por la CPU). Las lecturas largas de después (un
+  mensaje o resultados grandes, reconstruir la caché, compactar) muestran su avance en la fila de estado
   (`reading · 3,200 / 8,000 tokens`). La espera del `READY` es la mayor entre `readyTimeoutMs` (120 s
   por omisión), el tamaño del modelo leído a 40 MB/s (465 s para 18.6 GB, para que la primera
   precarga desde un disco lento no se corte) y 3 × la precarga anterior; `chimp --ready-timeout S`
@@ -369,7 +386,10 @@ con algún problema lo dice y sale con 1.
   espera) y Ctrl+C sale. `chimp --doctor` muestra la espera calculada. `chimp --fake` no guarda la
   duración de su precarga (no dice nada del modelo real).
 - **Herramientas:** `read_file`, `write_file`, `edit_file` (reemplazo exacto y único, o
-  `replace_all`), `list_dir`, `glob`, `grep` (con `rg` si está) y `bash` (con límite de tiempo).
+  `replace_all`), `list_dir`, `glob`, `grep` (con `rg` si está) y `bash` (con límite de tiempo);
+  además `web_fetch` y `web_search` (solo con modelos de la nube salvo `web.inLocal`),
+  `screenshot` (si hay navegador), `view_image` (solo la nube: el modelo local no ve) y `skill` (si
+  hay skills). Ver abajo.
 - **Permisos:** leer dentro de la carpeta es libre. Leer fuera de ella, escribir, editar y `bash`
   preguntan con vista previa (diff o comando): `y` una vez, `a` siempre en esta sesión (por
   herramienta, por prefijo del comando o el comando exacto), `n`/Esc no. Las teclas del diálogo se
@@ -392,16 +412,22 @@ con algún problema lo dice y sale con 1.
 - **Teclas:** Enter envía, Shift+Enter o Ctrl+J agregan una línea, Esc interrumpe (y devuelve a la
   entrada una pregunta que el modelo aún no empezaba a contestar), Ctrl+O expande el pensamiento y
   los resultados, PgUp/PgDn desplazan, ↑/↓ recorren el historial (que se guarda entre sesiones),
-  Ctrl+C dos veces sale. Lo que se escribe mientras el modelo trabaja queda en cola. `/` abre la
-  paleta de comandos (`/help`, `/clear`, `/compact`, `/think`, `/no_think`, `/theme`,
-  `/permissions`, `/sessions`, `/resume`, `/exit`); un `/algo` que no es comando, `/` solo o `/ texto`
-  nunca se mandan al modelo (con un espacio antes, sí). `@ruta` adjunta un archivo (con
-  autocompletado). Un `SIGTERM`, `SIGHUP`, `SIGINT` (`kill -INT`), `SIGQUIT`, `SIGABRT`, `SIGPIPE`
+  Ctrl+C dos veces sale, Tab alterna los modos `build` y `plan` (sin una lista abierta). Lo que se
+  escribe mientras el modelo trabaja queda en cola. `/` abre la paleta de comandos (`/help`,
+  `/clear`, `/compact`, `/think`, `/no_think`, `/theme`, `/permissions`, `/sessions`, `/resume`,
+  `/undo`, `/redo`, `/memory`, `/init`, `/model`, `/usage`, `/privacy`, `/plan`, `/build`, `/skills`,
+  `/hooks`, `/exit`, más las skills y los comandos propios); un `/algo` que no es comando, `/` solo o
+  `/ texto` nunca se mandan al modelo (con un espacio antes, sí). `@ruta` adjunta un archivo (con
+  autocompletado; `@imagen.png` adjunta la imagen si el modelo ve). Un `SIGTERM`, `SIGHUP`, `SIGINT` (`kill -INT`), `SIGQUIT`, `SIGABRT`, `SIGPIPE`
   o `SIGBUS` cierra igual que `/exit` (guarda la sesión y detiene el motor); un error interno no
   atrapado restaura la terminal, guarda la sesión, mata el motor, escribe el error y sale con 1.
 - **Contexto:** 32,768 tokens medidos con el tokenizador del motor; aviso al 80 % y compactación
   automática al 95 % (el modelo resume, se vacía la caché y se lee sistema + resumen). Antes de cada
-  respuesta se deja libre una reserva para generar; si no cabe, se compacta primero.
+  respuesta se deja libre una reserva para generar; si no cabe, se compacta primero. En la nube el
+  tamaño se estima a partir del `usage` de cada respuesta y se compacta, con un modelo auxiliar del
+  mismo nivel de privacidad, al 80 % de la ventana efectiva del modelo: su contexto, acotado para
+  que la compactación llegue antes de `routing.cloudCompactAtTokens` (96,000 por omisión). Ahí los
+  resultados de las herramientas llegan hasta 40,000 caracteres (12,000 en local).
 - **Sesiones** en `~/.local/share/chimp/sessions/` (archivos 0600, escritos de forma atómica después
   de cada turno y al salir; `/sessions`, `/resume`, `chimp --resume`). Una sesión demasiado larga
   para volver a leerla (al retomarla o al reiniciar el motor tras una caída) sigue como resumen en
@@ -409,8 +435,123 @@ con algún problema lo dice y sale con 1.
   retoma sesiones de la carpeta actual (una de otra carpeta se rechaza con un aviso que dice cuál
   es). El historial de la entrada va en `~/.local/share/chimp/history` (`"history": false` en
   `config.json` lo deja solo en memoria).
-- **Sin red:** el modelo es local y las gramáticas de resaltado extra (Python, Bash, JSON, Rust, C;
-  versiones fijas) vienen en `harness/assets/grammars/` (`bun run fetch-grammars` las vuelve a bajar).
+- **Proveedores y llaves:** `openrouter`, `nvidia`, `gemini` y `groq` (`providers.<p>.enabled`,
+  `true` por omisión) y `cloudflare` (`false` por omisión; pide `providers.cloudflare.accountId`).
+  Un proveedor propio compatible con OpenAI se declara con `kind: "openai-compatible"`, `baseUrl`
+  (https; http solo a 127.0.0.1, ::1 o localhost), `keyEnv` (el nombre de la variable, nunca la
+  llave), `dataPolicy` (`"no-train"` o `"trains"`) y `models`. Las llaves se buscan en
+  `CHIMP_<P>_API_KEY`, luego en la variable estándar (`OPENROUTER_API_KEY`, `NVIDIA_API_KEY`,
+  `GEMINI_API_KEY`, `GROQ_API_KEY`) y luego en `~/.config/chimp/secrets.json` (archivo regular tuyo,
+  0600, a lo más 64 KiB). `chimp --set-key P` la escribe ahí sin eco (no queda en el historial del
+  shell) y `--remove` la borra. Cloudflare solo con `CHIMP_CLOUDFLARE_AI_TOKEN` o `secrets.json`:
+  **`CLOUDFLARE_API_TOKEN` nunca se lee** ni lo hereda ningún proceso hijo (es el token de DNS de
+  otra herramienta). Mejor `secrets.json` que exportar variables.
+- **Privacidad:** cada proyecto (la raíz de git, o la carpeta) tiene un nivel: `local` (nadie ve el
+  código: solo el motor, ningún socket), `no-train` (Groq, Cloudflare y OpenRouter con
+  `data_collection: deny`) o `any` (además NVIDIA build, que graba datos y es solo de evaluación, y
+  Gemini gratis, que entrena). `privacy.default` es `"ask"`: la primera vez en un proyecto un diálogo
+  ofrece los tres con `local` resaltado y guarda la respuesta en `privacy.projects` (rutas absolutas
+  o globs; gana el patrón más largo); Esc o sin terminal, `local` sin guardar. Para mandar todo a la
+  nube sin preguntar: `"privacy": { "default": "any" }`. `/privacy` dice el nivel, de dónde viene y
+  quién ve los datos; `/privacy local|no-train|any` lo cambia (aflojarlo pide confirmar con la lista
+  de proveedores nuevos; endurecerlo aplica desde la siguiente petición y lo ya mandado, mandado
+  está). Además, la primera vez que los datos irían a un proveedor se pide su consentimiento, que
+  vale para todos los proyectos (`~/.config/chimp/consent.json`); `/privacy consent <p|all> [on|off]`
+  o `chimp --consent all|P [--remove]` lo dan o lo retiran de una vez. Un `<proyecto>/.chimp/config.json`
+  con `"privacy"` solo puede endurecer el nivel, nunca aflojarlo. En una sesión de la nube, leer
+  `.env*`, `*.pem`, `*.key`, `id_*`, `*secret*`, `credentials*`, `.npmrc`, `.netrc`… pregunta aunque
+  esté dentro de la carpeta. Todo el tráfico de chimp sale por un solo punto que revisa nivel y
+  consentimiento antes de cada petición y redacta las llaves conocidas del cuerpo; las llaves nunca
+  llegan al modelo, a las herramientas (`bash`, hooks y scripts corren sin ellas), a las sesiones ni
+  a los logs. Límite: `bash` no está en una caja de arena, así que un comando aprobado sí puede usar
+  la red.
+- **Modelos y ruteo:** cada mensaje se clasifica sin gastar peticiones: `fast` si tiene a lo más 300
+  caracteres, sin `@adjuntos` ni skill, no pide trabajo ("haz", "crea", "make", "build"…) y la
+  petición cabe en 7,000 tokens; si no, `heavy` (`aux` resume al compactar y `vision` revisa
+  imágenes). Cada clase tiene una cadena por nivel (`routing.chains` las reemplaza); se elige el
+  primer modelo con cuota, llave, consentimiento y ventana suficiente, y se queda pegado durante la
+  tarea mientras no falle. Un 429 corto se espera con cuenta regresiva en la fila de estado; uno
+  largo, una cuota diaria o un error pasan al siguiente con un aviso, hasta `routing.maxAttempts` (6)
+  intentos y `routing.maxWaitMs` (60,000) de espera; el motor local es el último recurso si el nivel
+  lo permite. Una tarea `fast` escala a `heavy` tras 3 pasos con herramientas. La salida de la nube
+  tiene un tope de `routing.cloudMaxTokens` (32,768; 2,048 en `fast`) y una respuesta cortada sigue
+  sola hasta 2 veces. Una puntuación de salud por modelo (éxitos, primeros tokens lentos, con
+  decaimiento semanal) manda al final de su cadena a los que fallan seguido. `/model` abre el
+  selector (por proveedor, con estado, contexto, herramientas y visión; ↑/↓, Enter fija, `a` vuelve a
+  automático, `/` filtra, Esc cierra); `/model proveedor:modelo`, `/model local` y `/model auto` sin
+  selector (`routing.pin`, `null` por omisión). `/usage` muestra peticiones y tokens por proveedor y
+  la cuota que queda; la fila de estado lleva la línea `quota left …`. `bun scripts/router-report.ts`
+  (en `harness/`) imprime la telemetría de `~/.local/share/chimp/router.json` (peticiones, éxito,
+  primer token, tok/s, salud) para ajustar las cadenas.
+- **Skills y comandos:** skills con el formato de Claude Code (carpeta con `SKILL.md`) de
+  `~/.config/chimp/skills/`, `~/.claude/skills/`, `skills.extraDirs` (rutas absolutas, `[]`; en WSL,
+  p. ej. las de Windows en `/mnt/c/Users/<tú>/.claude/skills`) y, marcadas "del proyecto",
+  `<proyecto>/.claude/skills/` y `<proyecto>/.chimp/skills/`. Se leen de su lugar (nunca se copian);
+  el modelo ve la lista y las carga con la herramienta `skill`, y tú con `/nombre args` (o
+  `/skill:nombre`). `/skills` las lista (alcance, licencia, avisos, colisiones) y `/skills reload`
+  busca nuevas; `skills.disabled` (`[]`) apaga algunas. Con el motor local, las de más de
+  `skills.localMaxTokens` (1,500) no se listan y cargarlas pregunta. `allowed-tools` solo vale para
+  skills personales y solo en el turno en que están activas; `skills.allow` (`{}`) da reglas
+  permanentes por skill. Los comandos propios en Markdown (`review.md` → `/review`, `git/sync.md` →
+  `/git:sync`) salen de `~/.config/chimp/commands/`, `~/.claude/commands/`, la carpeta `commands`
+  vecina de cada `skills.extraDirs` y `<proyecto>/.claude/commands/`, `.opencode/commands/` y
+  `.chimp/commands/`, con `$ARGUMENTS`, `$1…`, `@archivo` y `` !`cmd` `` (este pasa por el permiso de
+  `bash`). Los de chimp ganan siempre; una skill o un comando del proyecto nunca se da permisos solo.
+- **Hooks:** `hooks.PostToolUse` y `hooks.Stop` con la forma de Claude Code (`matcher` contra el
+  nombre de chimp y el de Claude Code, `paths` de chimp, entrada JSON por stdin, exit 2 = stderr al
+  modelo, `timeout` de 30 s, hasta 120). Los de `~/.config/chimp/config.json` corren; los de
+  `<proyecto>/.chimp/config.json` y los de Claude Code (`hooks.importClaude`, `false`) no corren hasta
+  `/hooks trust`, que guarda su SHA-256 (si cambian, se vuelve a pedir). `/hooks` los lista. Los
+  integrados van en `hooks.builtin`: `linkCheck` (`true`) revisa los enlaces de cada HTML, CSS, JS,
+  TS, Vue, Svelte, Astro o Markdown editado (locales siempre; remotos fuera de `local`) y le dice al
+  modelo cuáles no existen; `verify` (`"auto"`) corre `tsc --noEmit`, `ruff check`, `cargo check` o
+  `go vet` según la extensión, una vez por respuesta, preguntando la primera vez por comando (o una
+  lista propia `[{ "ext": [".php"], "command": "php -l \"$FILE\"" }]`, o `false`), y solo informa si
+  falla; `format` (`false`) formatea con prettier, biome, `ruff format`, gofmt o rustfmt y avisa al
+  modelo que relea; `impeccable` (`"auto"`) corre el detector de la skill `impeccable` si es personal
+  y su motor ya está bajado (correr una vez `impeccable context`; `/hooks impeccable on|off`).
+- **`web_fetch` y `web_search`:** solo con modelos de la nube, salvo `web.inLocal` (`false`).
+  `web_fetch` hace GET de http(s) con 15 s, 5 MiB y hasta 5 redirecciones, convierte el HTML a
+  texto y regresa hasta 20,000 caracteres marcados como contenido no confiable; niega IPs privadas
+  y pregunta por dominio (`web_fetch:<host>`; localhost solo con su propio permiso).
+  `web_search` (regla `web_search`) manda solo la consulta: con `web.search.provider` `"auto"` prueba
+  un SearXNG propio (`web.search.searxng`, `""`), Brave si hay llave (`chimp --set-key brave`),
+  DuckDuckGo (sin llave) y Mojeek, y dice quién contestó; `web.search.maxResults` es 8 (1 a 20).
+- **Capturas y visión:** `screenshot` abre una URL de localhost (o pública fuera de `local`) o un
+  HTML de la carpeta en un navegador sin ventana, en escritorio 1440×900 y móvil 390×844
+  (`full_page` hasta 4,000 px), y regresa las imágenes más un reporte de texto (imágenes rotas,
+  errores de consola, peticiones fallidas, desbordamiento horizontal, fuentes sin cargar); en
+  `local`, todo lo remoto se bloquea. Pregunta antes (corre el JavaScript de la página).
+  `view_image` muestra al modelo una PNG, JPEG o WebP de la carpeta. Si el modelo activo ve, la
+  imagen va en línea; si no, un modelo de la cadena `vision` la describe; sin uno permitido, queda
+  el reporte de texto. chimp nunca baja un navegador: busca `browser.path` (`null`), `CHIMP_BROWSER`,
+  `~/.cache/chimp/browser/chrome-headless-shell…` y `chromium`/`google-chrome` del `PATH`, y
+  `chimp --doctor` explica cómo instalar `chrome-headless-shell` de Chrome for Testing ahí.
+  `browser.noSandbox` (`false`) lo lanza sin sandbox; `browser.allowWindows` (`false`) permite el
+  Chrome de Windows desde WSL en modo reducido (sin reporte de consola ni de red).
+- **Deshacer:** antes de que una herramienta toque un archivo se guarda su contenido (sin necesitar
+  git; `bash` usa un git aparte que nunca toca el del proyecto) en
+  `~/.local/share/chimp/snapshots/`. `/undo` restaura solo los archivos del último turno, pregunta si
+  alguno cambió desde entonces, quita el turno de la conversación y regresa la pregunta a la entrada;
+  `/redo` lo vuelve a aplicar y `/undo list` muestra los puntos. Claves de `snapshots`: `enabled`
+  (`true`), `maxFileMB` (10), `maxTreeFiles` (20,000), `maxTreeMB` (200; con árboles más grandes
+  `bash` corre sin respaldo y el diálogo lo dice), `keepTurns` (50), `keepDays` (14) y `maxStoreMB`
+  (1,024).
+- **Modos:** Tab, `/plan` y `/build`. En `plan` solo hay lectura (y los comandos de solo lectura) y
+  `write_file` solo escribe en `.chimp/plans/`; lo demás se niega sin diálogo. Cada modo puede tener
+  su modelo: `modes.plan` (`{ "class": "heavy" }`) y `modes.build` (`{ "class": "auto" }`), o
+  `{ "model": "proveedor:modelo" }`, siempre dentro del nivel de privacidad. La misma llamada repetida
+  con el mismo resultado se omite a la `loopDetect.warnAt` (3) y a la `loopDetect.askAt` (5) se te
+  pregunta.
+- **Memoria:** `AGENTS.md` (o, si no hay, `CLAUDE.md` o `.claude/CLAUDE.md`) de cada carpeta desde la
+  raíz del proyecto hasta la actual, más el global `~/.config/chimp/AGENTS.md` (o `~/.claude/CLAUDE.md`
+  si no existe), van con tu primer mensaje como instrucciones del proyecto (nunca cambian permisos
+  ni privacidad). Topes: `memory.localMaxTokens` (1,000) y `memory.cloudMaxBytes` (32,768); las
+  `@importaciones` de Claude Code solo con `memory.followImports` (`false`). `/memory` muestra qué
+  archivos van y a quién; `/init` le pide al modelo un `AGENTS.md` del repositorio.
+- **Nivel `local` sin red:** el modelo es local y las gramáticas de resaltado extra (Python, Bash,
+  JSON, Rust, C; versiones fijas) vienen en `harness/assets/grammars/` (`bun run fetch-grammars` las
+  vuelve a bajar); el catálogo de modelos viene empaquetado en `harness/assets/models.json`.
 - **Seguridad al arrancar:** Bun leería `.env*` y `bunfig.toml` (que puede precargar código) de la
   carpeta actual; un repositorio ajeno podría así meter variables o código en chimp. `bin/chimp`
   corre Bun desde `harness/` con `--no-env-file --config=/dev/null` y pasa la carpeta del usuario
@@ -439,10 +580,11 @@ con algún problema lo dice y sale con 1.
   `test/real-engine.test.ts` y la parte de motor real de `test/engine-marked.test.ts` (protocolo
   `--serve`, el ciclo del agente, la caché idéntica a la plantilla); falla si alguna prueba se
   salta. `bun run snapshot DIR` guarda capturas de la interfaz en texto y HTML.
-- **Límites actuales:** sin prefill por lotes, leer cuesta lo mismo que generar; por eso los
-  resultados de las herramientas se recortan (12,000 caracteres, 400 líneas por lectura) y retomar
-  una sesión larga (o reiniciar el motor tras una caída) la resume en lugar de volver a leerla. Una
-  sola conversación por ventana, sin búsqueda web y solo Linux/WSL. Si el motor se cae, chimp lo
+- **Límites actuales:** con el motor local, sin prefill por lotes, leer cuesta lo mismo que generar;
+  por eso ahí los resultados de las herramientas se recortan (12,000 caracteres, 400 líneas por
+  lectura) y retomar una sesión larga (o reiniciar el motor tras una caída) la resume en lugar de
+  volver a leerla. Una sola conversación por ventana y solo Linux/WSL. Las capas gratis de la nube
+  cambian sin aviso: las cadenas son datos y `--doctor` dice qué responde. Si el motor se cae, chimp lo
   reinicia hasta 3 veces en 5 minutos. Si chimp se lanza desde `/` (o desde una carpeta que
   contiene todo el `PATH`), el lanzador solo acepta `~/.bun/bin/bun`.
 

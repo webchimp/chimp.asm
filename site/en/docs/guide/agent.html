@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>The chimp agent · chimp.asm</title>
-<meta name="description" content="chimp, a coding agent with a terminal UI that runs fully locally on asm-moe: tools, permissions, context, sessions and commands.">
+<meta name="description" content="chimp, a terminal coding agent on asm-moe or free cloud models: privacy, routing, tools, skills, hooks and commands.">
 <link rel="canonical" href="https://webchimp.github.io/chimp.asm/en/docs/guide/agent.html">
 <link rel="alternate" hreflang="en" href="https://webchimp.github.io/chimp.asm/en/docs/guide/agent.html">
 <link rel="alternate" hreflang="es" href="https://webchimp.github.io/chimp.asm/es/docs/guide/agent.html">
@@ -12,7 +12,7 @@
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="chimp.asm">
 <meta property="og:title" content="The chimp agent · chimp.asm">
-<meta property="og:description" content="chimp, a coding agent with a terminal UI that runs fully locally on asm-moe: tools, permissions, context, sessions and commands.">
+<meta property="og:description" content="chimp, a terminal coding agent on asm-moe or free cloud models: privacy, routing, tools, skills, hooks and commands.">
 <meta property="og:url" content="https://webchimp.github.io/chimp.asm/en/docs/guide/agent.html">
 <meta property="og:image" content="https://webchimp.github.io/chimp.asm/assets/og.png">
 <meta property="og:locale" content="en_US">
@@ -98,11 +98,11 @@
     </nav>
     <article class="prose">
       <h1>The chimp agent</h1>
-      <p class="lead"><code>chimp</code> is a coding agent with a terminal interface, in the style of Claude Code, that runs entirely on your computer: it starts <code>asm-moe --serve</code> and talks to it over standard input and output. It reads and edits files, searches the repository and runs commands, always with your permission.</p>
+      <p class="lead"><code>chimp</code> is a coding agent with a terminal interface, in the style of Claude Code. At the <code>local</code> privacy level it runs entirely on your computer: it starts <code>asm-moe --serve</code> and talks to it over standard input and output. At the <code>no-train</code> or <code>any</code> levels it also uses free cloud models and picks the best one available for each step. It reads and edits files, searches the repository and the web, runs commands and checks pages with screenshots, always with your permission.</p>
 
       <h2 id="what-it-is">What it is<a class="anchor" href="#what-it-is" aria-label="Link to this section">#</a></h2>
-      <p>The engine stays pure assembly. The agent is a separate program in TypeScript, under <code>harness/</code> in the repository, built with <a href="https://bun.sh/">Bun</a> and <a href="https://opentui.com/">OpenTUI</a>. It builds the whole conversation text with the Qwen3 chat template, declares its seven tools in the system message and reads the model's <code>&lt;tool_call&gt;</code> blocks; the engine only offers primitives over its KV cache: feed text, generate, truncate and tokenize (<a href="cli.html#serve">Machine mode</a>).</p>
-      <p>Nothing leaves the machine: there is no account, no API, no telemetry and no network access. The model is local, and the extra highlighting grammars (Python, Bash, JSON, Rust and C) ship with the agent in <code>harness/assets/grammars/</code>.</p>
+      <p>The engine stays pure assembly. The agent is a separate program in TypeScript, under <code>harness/</code> in the repository, built with <a href="https://bun.sh/">Bun</a> and <a href="https://opentui.com/">OpenTUI</a>. With the local engine it builds the whole conversation text with the Qwen3 chat template, declares its tools in the system message and reads the model's <code>&lt;tool_call&gt;</code> blocks; the engine only offers primitives over its KV cache: feed text, generate, truncate and tokenize (<a href="cli.html#serve">Machine mode</a>). With a cloud model (OpenRouter, NVIDIA, Gemini, Groq, Cloudflare or a provider of your own) it speaks the OpenAI-compatible chat API, and it can switch models in the middle of a conversation.</p>
+      <p>At the <code>local</code> level nothing leaves the machine: there is no account, no API, no telemetry and not a single socket. The extra highlighting grammars (Python, Bash, JSON, Rust and C) and the model catalog ship with the agent in <code>harness/assets/</code>. Outside <code>local</code>, all of <code>chimp</code>'s traffic goes through a single exit point that checks the project's level and the provider's consent before every request (<a href="#privacy">Privacy</a>).</p>
       <p>It works end to end with the real model. In the first session with Qwen3-30B-A3B, on a small Python project with a bug, <code>chimp</code> listed the folder, read the files, fixed the bug with <code>edit_file</code>, ran the tests with <code>bash</code> after two permission prompts and explained the change: five tool calls, none malformed, and the tests passed. What still hurts is speed: reading text is as slow as writing it (<a href="#first-session">First session</a>).</p>
 
       <h2 id="requirements">Requirements<a class="anchor" href="#requirements" aria-label="Link to this section">#</a></h2>
@@ -111,6 +111,7 @@
         <li><code>build/asm-moe</code> built from the repository with <code>make</code>; the agent runs it with <code>--serve</code>.</li>
         <li>Bun installed inside Linux or WSL (1.4.5 is the tested version). Under WSL, a Bun installed on Windows does not work (the engine is a Linux binary), and the launcher ignores anything under <code>/mnt</code>.</li>
         <li>A terminal with true color. <code>rg</code> (ripgrep) is optional: the <code>grep</code> tool uses it when it is installed.</li>
+        <li>Optional, for the cloud: the free key of one or more providers (<a href="#providers">Providers and keys</a>). Optional, for screenshots: a headless browser such as <code>chrome-headless-shell</code> (<a href="#vision">Screenshots and vision</a>).</li>
       </ul>
 
       <h2 id="install">Installation<a class="anchor" href="#install" aria-label="Link to this section">#</a></h2>
@@ -121,9 +122,10 @@
 <span class="p">$ </span><span class="k">install</span> -D -m 755 /tmp/bun/bun-linux-x64/bun ~/.bun/bin/bun
 <span class="p">$ </span><span class="k">cd</span> chimp.asm/harness &amp;&amp; ~/.bun/bin/bun install
 <span class="p">$ </span>~/.bun/bin/bun link   <span class="c"># creates ~/.bun/bin/chimp (~/.bun/bin must be on the PATH)</span>
-<span class="p">$ </span><span class="k">chimp</span> --doctor</code></pre>
+<span class="p">$ </span><span class="k">chimp</span> --doctor
+<span class="p">$ </span><span class="k">chimp</span> --set-key openrouter   <span class="c"># optional: a provider's key, typed without echo</span></code></pre>
       </figure>
-      <p>Instead of <code>bun link</code>, a link also works: <code>ln -sf "$PWD/bin/chimp" ~/.local/bin/chimp</code>. <code>chimp --doctor</code> prints the resolved paths (configuration, data, engine, model, Bun) and checks, without loading anything, that the engine is an executable file and that the model has a valid <code>.asmbin</code> v3 header whose declared size matches the file; if something is wrong it says what and exits with 1. <code>chimp --fake</code> opens the interface with a scripted fake engine, with no model at all: the quickest way to look around.</p>
+      <p>Instead of <code>bun link</code>, a link also works: <code>ln -sf "$PWD/bin/chimp" ~/.local/bin/chimp</code>. <code>chimp --doctor</code> prints the resolved paths (configuration, data, engine, model, Bun) and checks, without loading anything, that the engine is an executable file and that the model has a valid <code>.asmbin</code> v3 header whose declared size matches the file; if something is wrong it says what and exits with 1. For each provider it also says where its key comes from (never the key), whether <code>/models</code> answers, how many free requests are left and whether you gave consent; plus the project's privacy level, the search chain and the browser it found or how to install one. <code>chimp --fake</code> opens the interface with a scripted fake engine, with no model at all: the quickest way to look around.</p>
       <p>By default <code>chimp</code> uses <code>build/asm-moe</code> from the repository and the model in <code>$ASMBIN</code> (an absolute path) or <code>~/models/qwen3-30b-a3b/qwen3-30b-a3b-q4km.asmbin</code>; <code>--engine</code> and <code>--model</code> change them. The launcher, <code>bin/chimp</code>, runs Bun from <code>harness/</code> with <code>--no-env-file --config=/dev/null</code> and never runs a <code>bun</code> found inside the project, so a repository's <code>.env</code> or <code>bunfig.toml</code> cannot slip variables or code into the agent.</p>
 
       <h2 id="first-session">First session<a class="anchor" href="#first-session" aria-label="Link to this section">#</a></h2>
@@ -132,7 +134,7 @@
         <pre data-copy><code><span class="p">$ </span><span class="k">cd</span> ~/my-project
 <span class="p">$ </span><span class="k">chimp</span></code></pre>
       </figure>
-      <p>The welcome screen shows the logo and the preload of the model. The engine does not report progress (it reads the 18.6&nbsp;GB in one go), so the bar is estimated from how long the previous preload took; the first time it only moves back and forth. <code>chimp</code> waits for <code>READY</code> for the longest of 120&nbsp;s, the model read at 40&nbsp;MB/s (465&nbsp;s) and three times the previous preload; <code>--ready-timeout S</code> raises that minimum and <code>0</code> removes the limit.</p>
+      <p>The first time in a project, <code>chimp</code> asks for its privacy level, with <code>local</code> highlighted (<a href="#privacy">Privacy</a>). If the project is not <code>local</code> and a cloud model is available, the engine is not loaded at startup: the app is ready at once and the engine loads only when needed (<a href="#models">Models and routing</a>). With the local engine, the welcome screen shows the logo and the preload of the model. The engine does not report progress (it reads the 18.6&nbsp;GB in one go), so the bar is estimated from how long the previous preload took; the first time it only moves back and forth. <code>chimp</code> waits for <code>READY</code> for the longest of 120&nbsp;s, the model read at 40&nbsp;MB/s (465&nbsp;s) and three times the previous preload; <code>--ready-timeout S</code> raises that minimum and <code>0</code> removes the limit.</p>
       <p>When the model is loaded, the splash moves to a second phase: the same bar now reads “reading the system prompt · 640 / 1,361 tokens · ~2 min left”, with the real number of tokens read and an estimate of the time left. <code>chimp</code> is ready only when the prompt is in the cache. Esc skips this phase: the app opens at once and the prompt is read before your first message instead (also with progress); Ctrl+C quits. The 1,361 tokens (the system prompt with the seven tools) were measured in the first session, before the answer-language rule described in <a href="#limits">Limits</a> added about 45 more. After that you can type: ask about the folder, ask for a change or for a command. Enter sends, Shift+Enter or Ctrl+J adds a line.</p>
       <div class="callout warn">
         <p>Prompt processing is token by token today: there is no batched prefill yet, so reading text costs as much as generating it. In the first real session the system prompt (1,361 tokens then) took 3.4 minutes (6.6&nbsp;tok/s, with another heavy job on the same CPU, so this is slower than the engine alone) before the first question, and each question then took between 36&nbsp;s and 2.5 minutes, because every tool result is read at that speed too. Faster prefill is the next sub-project. Until then tool results are cut short (12,000 characters, 400 lines per read).</p>
@@ -187,10 +189,10 @@
         <figcaption>A captured frame of <code>chimp --fake</code> at 96 columns: the turn is scripted, but the tools ran for real. The fake engine counts one token per byte, so its context meter reads higher than with the model.</figcaption>
       </figure>
       <ul>
-        <li><strong>Header:</strong> folder, model, a context meter (amber from 60&nbsp;%, red from 85&nbsp;%, with a <code>/compact</code> hint), live tok/s and the thinking mode.</li>
+        <li><strong>Header:</strong> folder, the privacy level as a badge (<code>local</code> green, <code>no-train</code> blue, <code>any</code> amber) with the provider and model that see the data right now, the <code>plan</code> mode when it is on, a context meter (amber from 60&nbsp;%, red from 85&nbsp;%, with a <code>/compact</code> hint), live tok/s and the thinking mode.</li>
         <li><strong>Transcript:</strong> Markdown with highlighted code, the model's thinking folded into one line, and a card for every tool call with its arguments, status, duration and result. Edits show as colored diffs. Ctrl+O expands the thinking and the full tool output.</li>
         <li><strong>Input:</strong> several lines, history with ↑ and ↓ (kept between sessions), a <code>/</code> palette of commands and <code>@path</code> completion; a mentioned file is attached to the message.</li>
-        <li><strong>Footer:</strong> the keys and what the agent is doing (reading, generating, running a tool, waiting for you). During a long read, such as a big tool result, a rebuild of the cache or a compaction, it shows the progress: “reading · 3,200 / 8,000 tokens”.</li>
+        <li><strong>Footer:</strong> the keys and what the agent is doing (reading, generating, running a tool, waiting for you). During a long read, such as a big tool result, a rebuild of the cache or a compaction, it shows the progress: “reading · 3,200 / 8,000 tokens”. With the cloud it also shows the countdown of a quota wait, the lazy load of the engine and the quota left for each provider (“quota left …”).</li>
       </ul>
       <p>The four terminal themes of this site are available: Tokyo Night (default), Dracula, Catppuccin Mocha and Gruvbox Dark. <code>/theme</code> switches them and saves the choice.</p>
 
@@ -206,10 +208,14 @@
             <tr><td><code>glob</code></td><td>Finds files by pattern, such as <code>src/**/*.ts</code>.</td></tr>
             <tr><td><code>grep</code></td><td>Searches contents with a regular expression: ripgrep if it is installed, otherwise its own search, which respects <code>.gitignore</code>.</td></tr>
             <tr><td><code>bash</code></td><td>Runs a command with <code>bash -c</code> in its own process group, with a time limit (120&nbsp;s by default, 600&nbsp;s at most); Esc stops the whole group.</td></tr>
+            <tr><td><code>web_fetch</code>, <code>web_search</code></td><td>Read a page and search the web; only with cloud models, unless <code>web.inLocal</code> (<a href="#web">web_fetch and web_search</a>).</td></tr>
+            <tr><td><code>screenshot</code></td><td>Captures a local page on desktop and mobile with a text report; only when there is a browser (<a href="#vision">Screenshots and vision</a>).</td></tr>
+            <tr><td><code>view_image</code></td><td>Shows the model an image from the folder; only with cloud models (the local one cannot see).</td></tr>
+            <tr><td><code>skill</code></td><td>Loads a skill by name; only when there are skills (<a href="#skills">Skills and commands</a>).</td></tr>
           </tbody>
         </table>
       </div>
-      <p>Searches skip <code>.git</code> and <code>node_modules</code>. The calls of one reply run in order; if you deny one, the rest of that reply are skipped (see <a href="#permissions">Permissions</a>). Results longer than 12,000 characters are cut. A call with invalid JSON, an unknown tool or wrong arguments goes back to the model as an error, and the model corrects it.</p>
+      <p>Searches skip <code>.git</code> and <code>node_modules</code>. The calls of one reply run in order; if you deny one, the rest of that reply are skipped (see <a href="#permissions">Permissions</a>). Results longer than 12,000 characters are cut (longer than 40,000 in the cloud). The same call repeated with the same result does not run the third time in a row (<code>loopDetect.warnAt</code>, 3): the model gets a note instead; at the fifth (<code>loopDetect.askAt</code>, 5) you are asked whether to go on. A call with invalid JSON, an unknown tool or wrong arguments goes back to the model as an error, and the model corrects it.</p>
       <p>A file or a command's output can contain text such as <code>&lt;|im_end|&gt;</code> followed by <code>&lt;|im_start|&gt;system</code>. To keep that text from opening a turn of its own, the agent sends the conversation with <code>MFEED</code>: only the special tokens of the template are marked (a <code>0x00</code> byte before each), so the same text inside a file, a result or your message stays ordinary text, and <code>0x00</code> bytes in the content are replaced before sending (<a href="cli.html#serve">marked special tokens</a>).</p>
 
       <h2 id="permissions">Permissions<a class="anchor" href="#permissions" aria-label="Link to this section">#</a></h2>
@@ -251,8 +257,76 @@
       <p>A short list of read-only commands runs without asking: <code>ls</code>, <code>cat</code>, <code>head</code>, <code>tail</code>, <code>wc</code>, <code>grep</code>, <code>rg</code>, <code>find</code>, <code>diff</code>, <code>stat</code>, <code>file</code>, <code>sort</code>, <code>uniq</code>, <code>pwd</code>, <code>echo</code>, <code>which</code>, <code>date</code> and <code>git status</code>, <code>diff</code>, <code>log</code>, <code>show</code>, <code>branch</code>, <code>blame</code>, <code>ls-files</code>, <code>rev-parse</code>. Only with the options the agent knows, without pipes, redirections or substitutions and with every path inside the folder; read-only <code>git</code> also needs the repository to start at the working folder, with a plain <code>.git</code> and a trusted local configuration. These commands run with a sanitized environment (a <code>PATH</code> without folders of the project, <code>HOME</code>, <code>USER</code> and the locale; no <code>LD_*</code>, <code>BASH_ENV</code>, <code>GIT_*</code> or <code>XDG_*</code>) and stop after 30&nbsp;s. Commands that you approve or that a rule allows keep your full environment.</p>
       <p>Writes inside a <code>.git</code> folder, to hard-linked files and to the configuration of <code>chimp</code> always ask, even with a rule that allows the tool. Permanent rules go in <code>permissions</code> in <code>config.json</code>: a tool (<code>edit_file</code>), <code>bash:&lt;prefix&gt;</code> (whole words, no wildcards) or <code>bash=&lt;exact command&gt;</code>, as in <code>"allow": ["bash:make test"]</code> and <code>"deny": ["bash:git push"]</code>. Deny always wins. <code>/permissions</code> shows all of it.</p>
 
+      <h2 id="providers">Providers and keys<a class="anchor" href="#providers" aria-label="Link to this section">#</a></h2>
+      <p>Five providers with a free tier are built in: <code>openrouter</code>, <code>nvidia</code>, <code>gemini</code> and <code>groq</code> (on by default: <code>providers.&lt;p&gt;.enabled</code> is <code>true</code>) and <code>cloudflare</code> (off by default; it needs <code>providers.cloudflare.accountId</code>). A provider of your own that is OpenAI-compatible is declared with <code>kind: "openai-compatible"</code>, <code>baseUrl</code> (https; http only to 127.0.0.1, ::1 or localhost), <code>keyEnv</code> (the name of the variable, never the key), <code>dataPolicy</code> (<code>"no-train"</code> or <code>"trains"</code>) and <code>models</code>.</p>
+      <p>Each key is looked up in <code>CHIMP_&lt;P&gt;_API_KEY</code>, then in the standard variable (<code>OPENROUTER_API_KEY</code>, <code>NVIDIA_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>GROQ_API_KEY</code>) and then in <code>~/.config/chimp/secrets.json</code>, which must be a regular file of yours, mode 0600, at most 64&nbsp;KiB. <code>chimp --set-key P</code> writes it there, reading it without echo (it never lands in the shell history); <code>--remove</code> deletes it. Cloudflare only takes <code>CHIMP_CLOUDFLARE_AI_TOKEN</code> or <code>secrets.json</code>: <code>CLOUDFLARE_API_TOKEN</code> is never read and no child process inherits it. The Brave key for <code>web_search</code> works the same way (<code>chimp --set-key brave</code>).</p>
+      <p>Keys never reach the model, the tools (<code>bash</code>, hooks and scripts run without them), the sessions, the logs or <code>--doctor</code>, and a key-looking entry in <code>config.json</code> is an error that says where to put it.</p>
+
+      <h2 id="privacy">Privacy<a class="anchor" href="#privacy" aria-label="Link to this section">#</a></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Level</th><th scope="col">Who sees the project's data</th></tr></thead>
+          <tbody>
+            <tr><td><code>local</code></td><td>Nobody: only the local engine. <code>chimp</code> opens no socket.</td></tr>
+            <tr><td><code>no-train</code></td><td>Providers that do not train on it: Groq, Cloudflare and OpenRouter with <code>data_collection: deny</code>.</td></tr>
+            <tr><td><code>any</code></td><td>Also NVIDIA build (records inputs and outputs; evaluation only), free Gemini (trains) and unfiltered OpenRouter.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The project is the git root (or the folder). <code>privacy.default</code> is <code>"ask"</code>: the first time in a project a dialog offers the three levels with <code>local</code> highlighted and saves the answer in <code>privacy.projects</code> (absolute paths or globs; the longest pattern wins); with Esc or without a terminal it stays <code>local</code>, unsaved. To send everything to the cloud without asking:</p>
+      <figure class="code-block">
+        <figcaption>~/.config/chimp/config.json</figcaption>
+        <pre data-copy><code>{ <span class="s">"privacy"</span>: { <span class="s">"default"</span>: <span class="s">"any"</span> } }</code></pre>
+      </figure>
+      <p><code>/privacy</code> tells the level, where it comes from and who sees the data; <code>/privacy local|no-train|any</code> changes it for the project. Loosening it asks for confirmation with the list of new providers; hardening it applies from the next request (what was already sent stays sent). A <code>&lt;project&gt;/.chimp/config.json</code> with <code>"privacy"</code> can only harden the level, never loosen it: someone else's repository does not get to send its code to the cloud.</p>
+      <p>On top of that, the first time data would go to a provider you are asked for consent, with its policy in one line; the answer holds for every project and is saved in <code>~/.config/chimp/consent.json</code>. <code>/privacy consent &lt;provider|all&gt; [on|off]</code> or <code>chimp --consent all|P [--remove]</code> give or withdraw it at once. In a cloud session, reading <code>.env*</code>, <code>*.pem</code>, <code>*.key</code>, <code>id_*</code>, <code>*secret*</code>, <code>credentials*</code>, <code>.npmrc</code> or <code>.netrc</code> asks even inside the folder, and known keys are redacted from every request body. Limit: <code>bash</code> is not sandboxed, so an approved command can still use the network.</p>
+
+      <h2 id="models">Models and routing<a class="anchor" href="#models" aria-label="Link to this section">#</a></h2>
+      <p>Every message is classified without spending a request: <code>fast</code> when it has at most 300 characters, no <code>@attachments</code> or skill, does not ask for work (“make”, “build”, “haz”, “crea”…) and the request fits in 7,000 tokens; otherwise <code>heavy</code>. There are also <code>aux</code> (summaries for compaction) and <code>vision</code> (reviewing images). Each class has a chain of models per level (<code>routing.chains</code> replaces them): the first one with a key, consent, quota and a large enough window is picked, and it sticks for the task as long as it does not fail. A short 429 is waited out with a countdown; a long one, a daily quota or an error moves on to the next with a notice, up to <code>routing.maxAttempts</code> (6) attempts and <code>routing.maxWaitMs</code> (60,000) of waiting; the local engine is the last resort when the level allows it. A <code>fast</code> task escalates to <code>heavy</code> after 3 tool steps.</p>
+      <p>Cloud output is capped at <code>routing.cloudMaxTokens</code> (32,768; 2,048 for <code>fast</code>), and a reply cut at the cap continues by itself up to 2 times. A health score per model (successes, slow first tokens, decaying weekly) moves the ones that keep failing to the end of their chain; <code>bun scripts/router-report.ts</code> (in <code>harness/</code>) prints that telemetry from <code>~/.local/share/chimp/router.json</code> to tune the chains.</p>
+      <p><code>/model</code> opens the picker: the models by provider with their state, context, tools and vision; ↑/↓ move, Enter pins, <code>a</code> goes back to automatic routing, <code>/</code> filters and Esc closes. <code>/model provider:model</code>, <code>/model local</code> and <code>/model auto</code> do it without the picker (<code>routing.pin</code>, <code>null</code> by default). <code>/usage</code> shows requests and tokens per provider and the quota left.</p>
+      <p>The local engine is lazy (<code>engine.start</code>, <code>"auto"</code>): it loads at startup only at the <code>local</code> level, with <code>/model local</code> pinned or with no cloud model available; otherwise when it is needed, with its progress in the status row. <code>"eager"</code> always loads it and <code>"never"</code> only with <code>/model local</code>. Before loading it, it warns if another <code>asm-moe --serve</code> of yours is already running: they would fight over the CPU.</p>
+
+      <h2 id="skills">Skills and commands<a class="anchor" href="#skills" aria-label="Link to this section">#</a></h2>
+      <p>Skills use the Claude Code format (a folder with <code>SKILL.md</code>) and are read in place, never copied: <code>~/.config/chimp/skills/</code>, <code>~/.claude/skills/</code>, <code>skills.extraDirs</code> (absolute paths, empty by default; under WSL, for example, the Windows ones in <code>/mnt/c/Users/&lt;you&gt;/.claude/skills</code>) and, marked “project”, <code>&lt;project&gt;/.claude/skills/</code> and <code>&lt;project&gt;/.chimp/skills/</code>. The model sees the list and loads them with the <code>skill</code> tool; you do it with <code>/name args</code> (or <code>/skill:name</code>). <code>/skills</code> lists them with scope, license, warnings and name collisions, and <code>/skills reload</code> looks for new ones; <code>skills.disabled</code> turns some off. With the local engine, skills larger than <code>skills.localMaxTokens</code> (1,500) are not listed and loading one asks first.</p>
+      <p>Custom commands are Markdown: <code>review.md</code> is <code>/review</code> and <code>git/sync.md</code> is <code>/git:sync</code>. They come from <code>~/.config/chimp/commands/</code>, <code>~/.claude/commands/</code>, the <code>commands</code> folder next to each <code>skills.extraDirs</code> and, from the project, <code>.claude/commands/</code>, <code>.opencode/commands/</code> and <code>.chimp/commands/</code>, with <code>$ARGUMENTS</code>, <code>$1…</code>, <code>@file</code> and <code>!`cmd`</code> (which goes through the <code>bash</code> permission). <code>chimp</code>'s own commands always win.</p>
+      <p><code>allowed-tools</code> only counts for personal skills and commands, and only during the turn they are active; <code>skills.allow</code> (empty by default) holds permanent rules per skill. A project skill or command can never grant itself permissions.</p>
+
+      <h2 id="hooks">Hooks<a class="anchor" href="#hooks" aria-label="Link to this section">#</a></h2>
+      <p><code>hooks.PostToolUse</code> and <code>hooks.Stop</code> take the Claude Code shape: <code>matcher</code> (a regular expression tested against the <code>chimp</code> name and the Claude Code name), <code>paths</code> (globs of the touched paths), JSON input on stdin, exit 2 to send stderr to the model and a <code>timeout</code> of 30&nbsp;s (up to 120). The ones in your <code>~/.config/chimp/config.json</code> run; those in <code>&lt;project&gt;/.chimp/config.json</code> and the Claude Code ones (<code>hooks.importClaude</code>, <code>false</code>) do not run until <code>/hooks trust</code>, which stores their SHA-256: if they change, trust is asked again. <code>/hooks</code> lists them with their source and state.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Built-in (<code>hooks.builtin</code>)</th><th scope="col">Default</th><th scope="col">What it does</th></tr></thead>
+          <tbody>
+            <tr><td><code>linkCheck</code></td><td><code>true</code></td><td>After an edit to HTML, CSS, JS, TS, Vue, Svelte, Astro or Markdown, checks its links (local ones always; remote ones outside <code>local</code>) and tells the model which do not exist.</td></tr>
+            <tr><td><code>verify</code></td><td><code>"auto"</code></td><td>Runs <code>tsc --noEmit</code>, <code>ruff check</code>, <code>cargo check</code> or <code>go vet</code> by extension, once per reply, asking the first time for each command; it only reports failures. It also takes a list of your own (<code>[{ "ext": [".php"], "command": "php -l \"$FILE\"" }]</code>) or <code>false</code>.</td></tr>
+            <tr><td><code>format</code></td><td><code>false</code></td><td>With <code>true</code> (or a list), formats with prettier, biome, <code>ruff format</code>, gofmt or rustfmt and tells the model to read the file again.</td></tr>
+            <tr><td><code>impeccable</code></td><td><code>"auto"</code></td><td>Runs the detector of the <code>impeccable</code> skill when it is personal and its engine is already downloaded (run <code>impeccable context</code> once); <code>/hooks impeccable on|off</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="web">web_fetch and web_search<a class="anchor" href="#web" aria-label="Link to this section">#</a></h2>
+      <p>Both are for cloud models only, unless <code>web.inLocal</code> (<code>false</code>). <code>web_fetch</code> does a GET of http(s) with 15&nbsp;s, 5&nbsp;MiB and up to 5 redirects, turns HTML into text and returns up to 20,000 characters, marked as untrusted content. It refuses private addresses and asks per domain (rule <code>web_fetch:&lt;host&gt;</code>); localhost only with its own permission.</p>
+      <p><code>web_search</code> (rule <code>web_search</code>) only sends the query. With <code>web.search.provider</code> set to <code>"auto"</code> it tries, in order, a SearXNG of your own (<code>web.search.searxng</code>, empty by default), Brave when there is a key (<code>chimp --set-key brave</code>), DuckDuckGo (no key) and Mojeek, and says which one answered; <code>web.search.maxResults</code> is 8 (1 to 20).</p>
+
+      <h2 id="vision">Screenshots and vision<a class="anchor" href="#vision" aria-label="Link to this section">#</a></h2>
+      <p><code>screenshot</code> opens a localhost URL (or a public one outside <code>local</code>) or an HTML file in the folder in a headless browser, on desktop (1440×900) and mobile (390×844); <code>full_page</code> goes up to 4,000&nbsp;px. It returns the images plus a text report that needs no vision: broken images, console errors, failed requests, horizontal overflow and fonts that did not load. At <code>local</code> everything remote is blocked. It asks first, because it runs the page's JavaScript. <code>view_image</code> shows the model a PNG, JPEG or WebP from the folder.</p>
+      <p>If the active model can see, the image goes inline; if not, a model from the <code>vision</code> chain describes it in text; with none allowed by the level, the report is what remains. <code>chimp</code> never downloads a browser: it looks for <code>browser.path</code> (<code>null</code>), <code>CHIMP_BROWSER</code>, <code>~/.cache/chimp/browser/chrome-headless-shell…</code> and <code>chromium</code> or <code>google-chrome</code> on the <code>PATH</code>, and <code>chimp --doctor</code> explains how to install Chrome for Testing's <code>chrome-headless-shell</code> there. <code>browser.noSandbox</code> (<code>false</code>) launches it without a sandbox and <code>browser.allowWindows</code> (<code>false</code>) allows the Windows Chrome from WSL in a reduced mode, without the console or network report.</p>
+
+      <h2 id="undo">Undo<a class="anchor" href="#undo" aria-label="Link to this section">#</a></h2>
+      <p>Before a tool touches a file, its content is saved in <code>~/.local/share/chimp/snapshots/</code>, no git needed; for <code>bash</code> a separate git is used that never touches the project's own. <code>/undo</code> restores only the files of the last turn (asking if any changed since), removes the turn from the conversation and puts your question back in the input; <code>/redo</code> applies it again and <code>/undo list</code> shows the saved points.</p>
+      <p><code>snapshots</code> keys: <code>enabled</code> (<code>true</code>), <code>maxFileMB</code> (10), <code>maxTreeFiles</code> (20,000) and <code>maxTreeMB</code> (200; on larger trees <code>bash</code> runs without a backup and the dialog says so), <code>keepTurns</code> (50), <code>keepDays</code> (14) and <code>maxStoreMB</code> (1,024).</p>
+
+      <h2 id="modes">Modes<a class="anchor" href="#modes" aria-label="Link to this section">#</a></h2>
+      <p>Tab (with no list open), <code>/plan</code> and <code>/build</code> switch modes. In <code>plan</code> there are only reading tools and the read-only commands, and <code>write_file</code> only writes in <code>.chimp/plans/</code>; everything else is refused without a dialog. Each mode can have its own model: <code>modes.plan</code> (<code>{ "class": "heavy" }</code>) and <code>modes.build</code> (<code>{ "class": "auto" }</code>), or <code>{ "model": "provider:model" }</code>, always within the privacy level.</p>
+
+      <h2 id="memory">Memory<a class="anchor" href="#memory" aria-label="Link to this section">#</a></h2>
+      <p>The <code>AGENTS.md</code> (or, if there is none, <code>CLAUDE.md</code> or <code>.claude/CLAUDE.md</code>) of every folder from the project root down to the current one, plus the global <code>~/.config/chimp/AGENTS.md</code> (or <code>~/.claude/CLAUDE.md</code> when it does not exist), go with your first message as project instructions; they never change permissions or privacy. Caps: <code>memory.localMaxTokens</code> (1,000) and <code>memory.cloudMaxBytes</code> (32,768). Claude Code <code>@imports</code> are only followed with <code>memory.followImports</code> (<code>false</code>). <code>/memory</code> shows which files go and to whom; <code>/init</code> asks the model for an <code>AGENTS.md</code> of the repository.</p>
+
       <h2 id="context">Context and compaction<a class="anchor" href="#context" aria-label="Link to this section">#</a></h2>
       <p>The context is 32,768 tokens, the native size of Qwen3-30B-A3B, measured with the engine's own tokenizer. Before every answer the agent keeps 15&nbsp;% of it free for the reply; if that does not fit, it compacts first. At 80&nbsp;% it suggests <code>/compact</code>, and at 95&nbsp;% it compacts by itself: the model writes a summary (goals, decisions, files, commands, what is left), the cache is emptied and the system prompt and the summary are read again.</p>
+      <p>In the cloud the size is estimated from the <code>usage</code> of each reply, and compaction is done by an auxiliary model of the same privacy level at 80&nbsp;% of the model's effective window: its context, bounded so that compaction comes before <code>routing.cloudCompactAtTokens</code> (96,000 by default).</p>
       <p>Thinking is on by default with Qwen's values (temperature 0.6, top-p 0.95); <code>/no_think</code> turns it off (0.7 and 0.8). Like the chat template, the agent removes the previous turn's reasoning when a new question arrives, but only if re-reading what came after it costs 256 tokens or less; otherwise it stays in the cache. In the first real session it was removed once (190 tokens to re-read) and kept once, when the test output came after it (more about the template in <a href="chat.html#template">Chat and thinking</a>).</p>
 
       <h2 id="sessions">Sessions<a class="anchor" href="#sessions" aria-label="Link to this section">#</a></h2>
@@ -271,6 +345,15 @@
             <tr><td><code>/theme [name]</code></td><td>Next theme, or the named one</td></tr>
             <tr><td><code>/permissions</code></td><td>Rules in force</td></tr>
             <tr><td><code>/sessions</code>, <code>/resume [id]</code></td><td>List and resume sessions of this folder</td></tr>
+            <tr><td><code>/undo [list]</code>, <code>/redo</code></td><td>Undo the last turn (or list the saved points) and redo it</td></tr>
+            <tr><td><code>/memory</code>, <code>/init</code></td><td>Show the project memory and who gets it; ask for an <code>AGENTS.md</code></td></tr>
+            <tr><td><code>/model [provider:model | local | auto]</code></td><td>The model picker, or pin one without it</td></tr>
+            <tr><td><code>/usage</code></td><td>Requests, tokens and quota left per provider</td></tr>
+            <tr><td><code>/privacy [level | consent &lt;p|all&gt; [on|off]]</code></td><td>Show or change the project's level; give or withdraw consent</td></tr>
+            <tr><td><code>/plan</code>, <code>/build</code></td><td>Switch modes</td></tr>
+            <tr><td><code>/skills [reload]</code></td><td>List the skills or look for new ones</td></tr>
+            <tr><td><code>/hooks [trust | impeccable on|off]</code></td><td>List the hooks, trust the project's ones, turn the <code>impeccable</code> detector on or off</td></tr>
+            <tr><td><code>/name [args]</code></td><td>A skill or a custom command</td></tr>
             <tr><td><code>/exit</code></td><td>Save and quit</td></tr>
           </tbody>
         </table>
@@ -282,6 +365,7 @@
             <tr><td>Enter</td><td>Send</td></tr>
             <tr><td>Shift+Enter, Ctrl+J</td><td>New line</td></tr>
             <tr><td>Esc</td><td>Interrupt the model or a running command; a question the model had not started on goes back to the input</td></tr>
+            <tr><td>Tab</td><td>Switch the <code>build</code> and <code>plan</code> modes (with no list open)</td></tr>
             <tr><td>Ctrl+O</td><td>Expand thinking and tool output</td></tr>
             <tr><td>PgUp, PgDn</td><td>Scroll the conversation</td></tr>
             <tr><td>↑, ↓</td><td>Input history</td></tr>
@@ -321,13 +405,14 @@
           </tbody>
         </table>
       </div>
-      <p>Every key is optional. The file can also live in <code>$XDG_CONFIG_HOME/chimp/</code>, and relative paths in it are resolved against its own folder, never against the current one. An unknown key, a wrong type or a value out of range stops <code>chimp</code> with a message, so a typo does not go unnoticed. The command line overrides the file: <code>--model</code>, <code>--engine</code>, <code>-t</code>, <code>--ctx</code>, <code>--theme</code>, <code>--no-think</code>, <code>--ready-timeout</code>, <code>--resume [ID]</code>, <code>--fake [SCRIPT]</code>, <code>--doctor</code> and <code>-h</code>.</p>
+      <p>The <code>providers</code>, <code>privacy</code>, <code>routing</code>, <code>engine</code>, <code>skills</code>, <code>hooks</code>, <code>web</code>, <code>browser</code>, <code>modes</code>, <code>memory</code>, <code>snapshots</code> and <code>loopDetect</code> sections are explained above, each with its defaults. Every key is optional. The file can also live in <code>$XDG_CONFIG_HOME/chimp/</code>, and relative paths in it are resolved against its own folder, never against the current one. An unknown key, a wrong type or a value out of range stops <code>chimp</code> with a message, so a typo does not go unnoticed. The command line overrides the file: <code>--model</code>, <code>--engine</code>, <code>-t</code>, <code>--ctx</code>, <code>--theme</code>, <code>--no-think</code>, <code>--ready-timeout</code>, <code>--resume [ID]</code>, <code>--fake [SCRIPT]</code>, <code>--doctor</code>, <code>--set-key P [--remove]</code>, <code>--consent all|P [--remove]</code> and <code>-h</code>.</p>
 
       <h2 id="limits">Limits<a class="anchor" href="#limits" aria-label="Link to this section">#</a></h2>
       <ul>
-        <li>Reading is slow until batched prefill arrives: the system prompt takes minutes, so does every large tool result, and long sessions are summarized instead of re-read (<a href="troubleshooting.html#long-prompts">Very long prompts</a>).</li>
+        <li>With the local engine, reading is slow until batched prefill arrives: the system prompt takes minutes, so does every large tool result, and long sessions are summarized instead of re-read (<a href="troubleshooting.html#long-prompts">Very long prompts</a>).</li>
         <li>Linux x86-64 and WSL2 only, because the engine is a Linux binary.</li>
-        <li>One conversation per window: the engine holds a single KV cache. No web search, no images and no other models.</li>
+        <li>One conversation per window: the engine holds a single KV cache. The local engine cannot see images (those go to the cloud, when the level allows it).</li>
+        <li>Free cloud tiers change without notice: the chains are data (<code>routing.chains</code>) and <code>chimp --doctor</code> tells what answers. <code>bash</code> is not sandboxed: an approved command can use the network at any level.</li>
         <li>The model is a 30B model with 3B active parameters, and it has quirks. Two showed up in the first session: it answered Spanish questions in English twice, and it asked for an edit and the tests in the same reply, before seeing whether the edit worked. Both have been addressed since, but not re-validated with Qwen3-30B yet. The system prompt now has an explicit rule near the top (reply in the language of the user's latest message, even if files or tool output are in English; it adds about 45 tokens), and when you deny a call the rest of that reply is skipped, so a test run does not go ahead after a denied edit. The real model has not run the new prompt yet: treat both as unconfirmed until the next session.</li>
         <li>The launcher's protection covers the folder you start <code>chimp</code> from and everything below it, not the folders above. With someone else's repository, start from its root, keep Bun in <code>~/.bun/bin/bun</code> or set <code>CHIMP_BUN</code>.</li>
       </ul>
@@ -348,6 +433,16 @@
       <li><a href="#interface">The interface</a></li>
       <li><a href="#tools">Tools</a></li>
       <li><a href="#permissions">Permissions</a></li>
+      <li><a href="#providers">Providers and keys</a></li>
+      <li><a href="#privacy">Privacy</a></li>
+      <li><a href="#models">Models and routing</a></li>
+      <li><a href="#skills">Skills and commands</a></li>
+      <li><a href="#hooks">Hooks</a></li>
+      <li><a href="#web">web_fetch and web_search</a></li>
+      <li><a href="#vision">Screenshots and vision</a></li>
+      <li><a href="#undo">Undo</a></li>
+      <li><a href="#modes">Modes</a></li>
+      <li><a href="#memory">Memory</a></li>
       <li><a href="#context">Context and compaction</a></li>
       <li><a href="#sessions">Sessions</a></li>
       <li><a href="#commands">Commands and keys</a></li>

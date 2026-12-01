@@ -19,7 +19,7 @@ function Welcome() {
         <span fg={t.accent}>
           <strong>◆ chimp</strong>
         </span>
-        {" — a coding agent running fully on your CPU"}
+        {" — a coding agent: local on your CPU or free cloud models"}
       </text>
       <text fg={t.muted}>Ask about this folder, request changes or run commands.</text>
       <text>
