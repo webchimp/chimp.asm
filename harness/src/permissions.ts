@@ -716,18 +716,22 @@ const MAX_PROBE_OUTPUT = 1 << 20
 /** Tope de lo que se guarda del error estándar (el resto se lee y se tira, para que el proceso no se trabe). */
 const MAX_BOUNDED_STDERR = 64 << 10
 
-/** Resultado de runBoundedRaw: el proceso terminó (con su código) o no se pudo lanzar, venció el tope o la salida pasó del suyo. */
-export type BoundedRun = { ok: true; code: number; stdout: Uint8Array; stderr: string } | { ok: false; why: "spawn" | "timeout" | "output" }
+/**
+ * Resultado de runBoundedRaw: el proceso terminó (con su código) o no se pudo lanzar, venció el tope, la salida pasó de
+ * su tope en bytes o de su tope de registros (`records`).
+ */
+export type BoundedRun = { ok: true; code: number; stdout: Uint8Array; stderr: string } | { ok: false; why: "spawn" | "timeout" | "output" | "records" }
 
 /**
  * Corre `argv` (ruta absoluta) sin entrada, con tope de tiempo y de salida (`maxOutput` bytes, 1 MiB por omisión), y
- * devuelve la salida en bytes, el código y, con `stderr: true`, hasta 64 KiB del error estándar. El proceso va en su
- * propio grupo (setsid): al vencer el tope o pasar la salida del suyo se mata el GRUPO entero y se deja de leer, así que
- * un nieto que se queda con la salida abierta no alarga la espera.
+ * devuelve la salida en bytes, el código y, con `stderr: true`, hasta 64 KiB del error estándar. Con `maxRecords`, la
+ * salida se cuenta al vuelo en registros terminados en NUL (`-z`) y pasar de ese número la corta (`records`), sin suponer
+ * cuánto mide cada uno. El proceso va en su propio grupo (setsid): al vencer el tope o pasar la salida del suyo se mata
+ * el GRUPO entero y se deja de leer, así que un nieto que se queda con la salida abierta no alarga la espera.
  */
 export async function runBoundedRaw(
   argv: string[],
-  o: { cwd: string; env: Record<string, string>; timeoutMs: number; maxOutput?: number; stderr?: boolean },
+  o: { cwd: string; env: Record<string, string>; timeoutMs: number; maxOutput?: number; maxRecords?: number; stderr?: boolean },
 ): Promise<BoundedRun> {
   const max = o.maxOutput ?? MAX_PROBE_OUTPUT
   const spawn = () => Bun.spawn(argv, { cwd: o.cwd, env: o.env, stdin: "ignore", stdout: "pipe", stderr: o.stderr ? "pipe" : "ignore", detached: true })
@@ -739,8 +743,8 @@ export async function runBoundedRaw(
   }
   const reader = proc.stdout.getReader()
   const errReader = o.stderr && proc.stderr instanceof ReadableStream ? proc.stderr.getReader() : null
-  let stopped: "timeout" | "output" | null = null
-  const stop = (why: "timeout" | "output") => {
+  let stopped: "timeout" | "output" | "records" | null = null
+  const stop = (why: "timeout" | "output" | "records") => {
     if (stopped) return
     stopped = why
     try {
@@ -775,6 +779,7 @@ export async function runBoundedRaw(
   try {
     const chunks: Uint8Array[] = []
     let total = 0
+    let records = 0
     for (;;) {
       const r = await reader.read()
       if (r.done || stopped) break
@@ -782,6 +787,13 @@ export async function runBoundedRaw(
       if (total > max) {
         stop("output")
         break
+      }
+      if (o.maxRecords !== undefined) {
+        for (let i = r.value.indexOf(0); i >= 0; i = r.value.indexOf(0, i + 1)) records++
+        if (records > o.maxRecords) {
+          stop("records")
+          break
+        }
       }
       chunks.push(r.value)
     }

@@ -38,7 +38,6 @@ import {
   realpathSync,
   renameSync,
   rmdirSync,
-  statSync,
   unlinkSync,
   writeSync,
   type Stats,
@@ -104,10 +103,17 @@ function lstatOrNull(p: string): Stats | null {
   }
 }
 
-/** Crea la carpeta (0700) o le cierra los permisos si ya existía más abierta. Falla si existe y no es carpeta. */
+/**
+ * Crea la carpeta (0700) o le cierra los permisos si ya existía más abierta. Falla si existe y no es carpeta, o si es un
+ * enlace simbólico (lstat): nunca se le cambian los permisos al destino de un enlace ni se guarda nada a través de él.
+ */
 export function ensurePrivateDir(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const st = statSync(dir)
+  let st = lstatOrNull(dir)
+  if (!st) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    st = lstatSync(dir)
+  }
+  if (st.isSymbolicLink()) throw new Error(`${dir} is a symbolic link`)
   if (!st.isDirectory()) throw new Error(`${dir} is not a folder`)
   if (process.platform !== "win32" && st.mode & 0o077) chmodSync(dir, 0o700)
 }
