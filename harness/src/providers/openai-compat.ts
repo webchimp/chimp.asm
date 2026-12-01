@@ -230,20 +230,22 @@ export class OpenAICompatProvider implements ModelProvider {
 
   private body(req: GenRequest): Record<string, unknown> {
     // los ids de la historia ya van traducidos; los de la respuesta nueva son del proveedor y se guardan tal cual.
-    // Con un modelo que ve, las imágenes de los dos últimos pasos van en línea (Task 47)
+    // Con un modelo que ve, las imágenes de los dos últimos pasos van en línea (Task 47); la sub-llamada de visión (clase
+    // vision, Task 50) siempre: el ruteo ya solo eligió modelos que ven. Su razonamiento, al mínimo como el de aux
     const { messages } = toOpenAIMessages(req.conv.messages, req.system, {
       key: `${this.id}:${req.model}`,
       ...(req.flatten ? { flatten: true } : {}),
       ...(this.o.profile.idFormat ? { idFormat: this.o.profile.idFormat } : {}),
-      vision: this.sees(req.model),
+      vision: req.class === "vision" || this.sees(req.model),
     })
+    const aux = req.class === "aux" || req.class === "vision"
     const b: Record<string, unknown> = {
       model: req.model,
       messages,
       stream: true,
       stream_options: { include_usage: true },
       max_tokens: req.maxTokens,
-      ...((req.class === "aux" ? this.o.profile.reasoning.aux?.(req.model) : undefined) ?? this.o.profile.reasoning.params?.(req.class === "aux" ? false : req.think, req.model) ?? {}),
+      ...((aux ? this.o.profile.reasoning.aux?.(req.model) : undefined) ?? this.o.profile.reasoning.params?.(aux ? false : req.think, req.model) ?? {}),
       ...(this.o.profile.requestExtras?.(req, this.o.level()) ?? {}),
     }
     if (req.tools.length) {

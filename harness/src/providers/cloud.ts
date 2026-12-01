@@ -147,6 +147,12 @@ export class CloudSession implements ProviderSession {
     const p = i > 0 ? this.o.router.provider(ref.slice(0, i)) : null
     return p ? (p.sees?.(ref.slice(i + 1)) ?? false) : true
   }
+  /** ¿El modelo activo (el pegado o fijado; sin él, el primero de la cadena) ve imágenes? Sin modelo o sin saberlo, no. */
+  seesImages(): boolean {
+    const c = this.active()
+    const p = c && !c.local ? this.o.router.provider(c.provider) : null
+    return p?.sees?.(c!.model) === true
+  }
   private systemFor(c: Candidate | null): string {
     return this.o.system(c ?? NO_CAND)
   }

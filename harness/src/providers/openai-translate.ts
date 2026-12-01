@@ -11,7 +11,8 @@
 //   `tool` de su paso ("Screenshots from call <id>"; los `tool` de chat/completions solo admiten texto); el resto, y todas
 //   sin `vision`, como marcador de texto con la ruta (el modelo puede volver a verlas con view_image). Una imagen que ya
 //   no se puede leer (borrada o alterada) va como "[image missing: <ruta>]". La elección (inlineImageIndices) la usa también el
-//   Estimator, para contar IMAGE_TOKENS solo por las imágenes que van en línea.
+//   Estimator, para contar IMAGE_TOKENS solo por las imágenes que van en línea. Un mensaje del usuario con imágenes
+//   (@imagen.png, la sub-llamada de visión: Task 50) es un paso por sí mismo y, en línea, lleva su texto y sus imágenes.
 import { assignCallIds, type AssistantMsg, type ImageRef, type Msg } from "../core/conversation"
 import { lastQueryIndex, type ToolSpec } from "../agent/template"
 import { dataUrl, imagesOf, withImageMarkers } from "../images"
@@ -50,6 +51,12 @@ export function inlineImageIndices(msgs: readonly Msg[]): Set<number> {
   const steps = new Map<number, number[]>()
   let step = -1
   msgs.forEach((m, i) => {
+    // un mensaje del usuario con imágenes (@imagen.png, la sub-llamada de visión: Task 50) es un paso por sí mismo
+    if (m.role === "user" && imagesOf(m).length > 0) {
+      step = i
+      steps.set(i, [i])
+      return
+    }
     if (m.role !== "tool") {
       step = i
       return
@@ -139,16 +146,18 @@ export function toOpenAIMessages(msgs0: Msg[], system: string, o: TranslateOptio
     if (id !== undefined && !shots.ids.includes(id)) shots.ids.push(id)
     shots.refs.push(...refs)
   }
+  /** Cada imagen como data URL; la que ya no se puede leer, como "[image missing: <ruta>]". */
+  const imageContent = (refs: ImageRef[]): OpenAIPart[] =>
+    refs.map((r): OpenAIPart => {
+      try {
+        return { type: "image_url", image_url: { url: dataUrl(r) } }
+      } catch {
+        return { type: "text", text: `[image missing: ${r.path}]` }
+      }
+    })
   const flushShots = () => {
     if (!shots) return
-    const content: OpenAIPart[] = [{ type: "text", text: shots.ids.length ? `Screenshots from call ${shots.ids.join(", ")}` : "Screenshots" }]
-    for (const r of shots.refs) {
-      try {
-        content.push({ type: "image_url", image_url: { url: dataUrl(r) } })
-      } catch {
-        content.push({ type: "text", text: `[image missing: ${r.path}]` })
-      }
-    }
+    const content: OpenAIPart[] = [{ type: "text", text: shots.ids.length ? `Screenshots from call ${shots.ids.join(", ")}` : "Screenshots" }, ...imageContent(shots.refs)]
     shots = null
     out.push({ role: "user", content })
   }
@@ -168,7 +177,8 @@ export function toOpenAIMessages(msgs0: Msg[], system: string, o: TranslateOptio
       out.push({ role: "user", content: `[note] ${m.content}` })
     } else if (m.role === "user") {
       close()
-      out.push({ role: "user", content: withMarkers(m) })
+      // sus imágenes en línea (un modelo que ve, entre los dos últimos pasos con imágenes) o como marcador
+      out.push({ role: "user", content: inline.has(i) ? [{ type: "text", text: m.content }, ...imageContent(imagesOf(m))] : withMarkers(m) })
     } else if (m.role === "assistant") {
       close()
       const ex = messageExtrasFor(m, o.key)

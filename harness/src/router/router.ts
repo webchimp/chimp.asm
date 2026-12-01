@@ -18,7 +18,7 @@ import type { Chains } from "../config-sections"
 import { Interrupted } from "../core/errors"
 import { effectiveWindow } from "../providers/estimate"
 import type { ProviderSet } from "../providers/registry"
-import { ProviderError, type ErrorClass, type GenRequest, type GenResult, type ModelProvider, type PrivacyLevel, type StreamEvent, type TaskClass } from "../providers/types"
+import { levelAllows, ProviderError, type ErrorClass, type GenRequest, type GenResult, type ModelProvider, type PrivacyLevel, type StreamEvent, type TaskClass } from "../providers/types"
 import type { Limiter } from "./limiter"
 import { candidates, expandChain, type Candidate } from "./select"
 import type { RouterState } from "./state"
@@ -214,6 +214,36 @@ export class Router {
       }
     return false
   }
+  /** ¿El modelo ve imágenes? (RouteDeps.vision: lista /models y catálogo; sin ella, lo que diga el proveedor). */
+  private seesImages(provider: string, model: string): boolean {
+    return this.d.vision ? this.d.vision(provider, model) === true : (this.d.set.get(provider)?.sees?.(model) ?? false) === true
+  }
+
+  /**
+   * ¿La cadena de la clase tiene algún modelo de la nube con llave que el nivel permita? (en la clase vision, además, que
+   * vea). Sin ninguno, la sub-llamada de visión no pide nada y deja la nota "no vision model is allowed at the <nivel>
+   * level" (spec §13.4). No mira cuotas ni cooldowns: eso lo dice el ruteo al intentarlo.
+   */
+  hasAllowed(cls: TaskClass): boolean {
+    const level = this.d.level()
+    if (level === "local") return false
+    const ok = (provider: string, model: string) => {
+      const p = this.d.set.get(provider)
+      return p !== null && levelAllows(level, p.dataPolicy(model)) && (cls !== "vision" || this.seesImages(provider, model))
+    }
+    for (const ref of expandChain(cls, level, this.d.chains())) {
+      const w = /^([a-z0-9-]+):\*(vision)?$/.exec(ref)
+      if (w) {
+        const id = w[1]!
+        for (const m of this.d.set.get(id)?.models() ?? []) if ((!w[2] || this.seesImages(id, m.id)) && ok(id, m.id)) return true
+        continue
+      }
+      const c = candidateOf(ref)
+      if (c && !c.local && ok(c.provider, c.model)) return true
+    }
+    return false
+  }
+
   /** Una tarea nueva (mensaje del usuario): sin modelo pegado. */
   startTask(cls: TaskClass): void {
     this.klass = cls
@@ -271,7 +301,8 @@ export class Router {
       hasKey: (p) => this.d.set.get(p) !== null,
       available: (p) => {
         const m = this.d.set.get(p)?.models() ?? []
-        return m.length ? m.filter((x) => x.tools).map((x) => x.id) : null
+        // la sub-llamada de visión no manda herramientas: un modelo que ve sin ellas también sirve
+        return m.length ? m.filter((x) => x.tools || this.klass === "vision").map((x) => x.id) : null
       },
       dataPolicy: (p, m) => this.d.set.get(p)?.dataPolicy(m) ?? "trains",
       consent: this.d.consent,
@@ -285,6 +316,15 @@ export class Router {
     const fits = (ref: string) => Math.min(this.windowOf(ref), this.d.state.windowCap(ref) ?? Infinity) >= need
     let quotaFits = false
     const why: string[] = []
+    // la clase vision: solo modelos que ven (una referencia explícita de la cadena también se revisa, no solo "*vision";
+    // un modelo ciego recibiría solo los marcadores de texto)
+    if (this.klass === "vision") {
+      const blind = r.ok.filter((c) => c.local || !this.seesImages(c.provider, c.model))
+      if (blind.length) {
+        r.ok = r.ok.filter((c) => !blind.includes(c))
+        for (const c of blind) why.push(`${c.ref}: cannot see images`)
+      }
+    }
     for (const s of r.skipped) {
       const f = s.why === "excluded for this request" ? R.failed.get(s.ref) : { why: s.why, quota: s.why.startsWith("daily quota") || s.why === "cooling down" }
       if (!f) continue
@@ -489,13 +529,20 @@ export class Router {
    * `route` ni avisos de fallback en la transcripción: un solo aviso corto con el modelo que contestó. `fallback`: si la
    * cadena aux no da un modelo de la nube que conteste (ninguno, solo el motor local, o la conversación no cabe en
    * ninguno), se prueba ese (el modelo activo de la tarea, que sí tiene la conversación). Sin ninguno: `none`.
+   * `cls: "vision"` (Task 50): la sub-llamada de visión, igual pero con la cadena vision (solo modelos que ven) y su aviso.
    */
-  async runAux(build: (c: Candidate, o: { flatten: boolean }) => GenRequest, need: number, signal: AbortSignal, o: { fallback?: Candidate | null } = {}): Promise<RouteResult> {
+  async runAux(
+    build: (c: Candidate, o: { flatten: boolean }) => GenRequest,
+    need: number,
+    signal: AbortSignal,
+    o: { fallback?: Candidate | null; cls?: "aux" | "vision" } = {},
+  ): Promise<RouteResult> {
+    const cls = o.cls ?? "aux"
     const saved = { klass: this.klass, stick: this.stick, fresh: this.fresh, pin: this.pin, muted: this.muted }
     let r: RouteResult
     try {
       this.muted = true
-      this.klass = "aux"
+      this.klass = cls
       this.stick = null
       this.fresh = true
       this.pin = null
@@ -513,9 +560,10 @@ export class Router {
       this.pin = saved.pin
       this.muted = saved.muted
     }
-    if (r.kind === "ok") this.say({ type: "notice", level: "info", text: `Summarized with ${label(r.cand)}.` })
-    // el motor local no resume para una sesión de la nube (su caché no tiene esta conversación)
-    return r.kind === "local" ? { kind: "none", why: "no cloud model of the aux chain can summarize the conversation right now" } : r
+    if (r.kind === "ok") this.say({ type: "notice", level: "info", text: cls === "vision" ? `Images reviewed by ${label(r.cand)}.` : `Summarized with ${label(r.cand)}.` })
+    // el motor local no resume para una sesión de la nube (su caché no tiene esta conversación) ni ve imágenes
+    if (r.kind === "local") return { kind: "none", why: cls === "vision" ? "no cloud vision model can review the images right now" : "no cloud model of the aux chain can summarize the conversation right now" }
+    return r
   }
 
   /** Una espera antes de mandar: la cuenta regresiva va en la fila de estado (provider-wait), no en la transcripción

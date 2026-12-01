@@ -1458,6 +1458,11 @@ export class LocalSession implements ProviderSession {
     this.engine?.interrupt()
   }
 
+  /** El motor local no ve imágenes (solo sus marcadores de texto): las nuevas las describe la sub-llamada de visión. */
+  seesImages(): boolean {
+    return false
+  }
+
   /** La parte del motor del cierre de cada operación ocupada (después de busy = false y antes del status idle). */
   settle(): void {
     // una operación que no pasó por ningún gancho (p. ej. /undo que solo restauró archivos) igual se pone al día

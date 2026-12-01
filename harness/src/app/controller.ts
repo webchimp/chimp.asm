@@ -35,7 +35,8 @@ import {
 import { TreeSnapshotter } from "../control/snapshot-git"
 import { SnapshotStore } from "../control/snapshots"
 import { newestCheckpoints, type Checkpoint } from "../control/types"
-import { LOCAL_ORIGIN, type Msg } from "../core/conversation"
+import { LOCAL_ORIGIN, type ContentPart, type Msg } from "../core/conversation"
+import { routerVision } from "../core/vision"
 import { EngineClient, type EngineCrashed } from "../engine/client"
 import { findOtherEngines } from "../engine/others"
 import { Browser } from "../browser/launch"
@@ -80,6 +81,7 @@ import { makeSkillTool } from "../tools/skill"
 import type { Tool, ToolContext } from "../tools/types"
 import { isInside } from "../tools/util"
 import { makeScreenshotTool } from "../tools/screenshot"
+import { makeViewImageTool } from "../tools/view-image"
 import { makeWebFetchTool } from "../tools/web-fetch"
 import { makeWebSearchTool, SEARCH_DEFAULTS } from "../tools/web-search"
 import type { AppActions } from "../ui/App"
@@ -89,7 +91,7 @@ import type { ChoiceRequest, UiStore } from "../ui/state"
 import { CommandRegistry, invocationMessage, reattachSkills, skillBody, skillsReport, type PaletteItem } from "./command-registry"
 import { COMMANDS, helpText, parseCommand } from "./commands"
 import { itemsFromMessages } from "./history"
-import { expandMentions, FileIndex } from "./mentions"
+import { expandMentions, expandMentionsWithImages, FileIndex } from "./mentions"
 
 export interface ControllerOptions {
   config: ChimpConfig
@@ -407,8 +409,10 @@ export class Controller implements AppActions {
           }),
         ]
       : []
-    this.baseTools = [...ALL_TOOLS, ...web, ...shot]
-    this.baseCloudOnly = o.config.web?.inLocal === true ? [] : ["web_fetch", "web_search"]
+    // view_image (Task 50): solo para la nube (el motor local no ve: nunca en su prompt ni en sus herramientas)
+    const view = makeViewImageTool({ imagesDir: imagesDir(), project: () => this.memoryRoot ?? o.cwd })
+    this.baseTools = [...ALL_TOOLS, ...web, ...shot, view]
+    this.baseCloudOnly = [...(o.config.web?.inLocal === true ? [] : ["web_fetch", "web_search"]), "view_image"]
     // screenshot en el local solo si el preámbulo sigue cabiendo en 1,500 tokens (con web.inLocal no cabe: solo la nube)
     if (shot.length > 0 && !localPreambleFits(new ToolRegistry(this.baseTools, { variant: "short", cloudOnly: this.baseCloudOnly }).specs())) {
       this.baseCloudOnly = [...this.baseCloudOnly, "screenshot"]
@@ -737,11 +741,18 @@ export class Controller implements AppActions {
           providers: this.o.config.providers ?? {},
         }),
       ],
+      // la sub-llamada de visión (Task 50): las imágenes nuevas, si el modelo activo no ve, con la cadena vision del nivel
+      // (en el nivel local, solo la nota); sin proveedores de la nube, la nota de por qué no hay revisión
+      level: () => this.level,
+      vision: router
+        ? routerVision(router, () => this.agent?.signal ?? NEVER_ABORTED)
+        : async () => {
+            throw new Error("no cloud provider has a key (chimp --set-key <provider>)")
+          },
       // ruteo (Task 29): cada mensaje elige la sesión (local si el nivel es local o el pin es "local") y el modelo
       ...(router
         ? {
             router,
-            level: () => this.level,
             // el modelo de cada modo (config modes) dentro del nivel
             modeRoute: (m: Mode) => this.modeRoute(m),
             cloud: (h) =>
@@ -2020,15 +2031,20 @@ export class Controller implements AppActions {
 
   private async runTurn(agent: Agent, typed: string): Promise<void> {
     let sent = typed
+    // @imagen.png (Task 50): las imágenes van aparte, en `parts` del mensaje (el núcleo pone su marcador y la revisión de
+    // visión si el modelo activo no ve)
+    let parts: ContentPart[] = []
     try {
-      sent = expandMentions(typed, this.o.cwd)
+      const x = expandMentionsWithImages(typed, this.o.cwd)
+      sent = x.text
+      parts = x.parts
     } catch (e) {
       this.info(`Could not attach the mentioned files: ${errMsg(e)}`, "warn")
     }
     this.turnText = { typed, sent }
     const lastCp = agent.checkpoints.at(-1)
     try {
-      await agent.send(sent, { mentions: sent !== typed })
+      await agent.send(sent, { mentions: sent !== typed || parts.length > 0, ...(parts.length ? { parts } : {}) })
       // /undo regresa a la entrada lo que escribió el usuario, no el texto con los archivos adjuntos
       const cp = agent.checkpoints.at(-1)
       if (cp && cp !== lastCp && cp.question === sent) cp.question = typed

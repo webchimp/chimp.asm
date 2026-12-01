@@ -2,8 +2,11 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs"
 import { readdir } from "node:fs/promises"
 import { join, relative, sep } from "node:path"
+import type { ContentPart, ImageRef } from "../core/conversation"
+import { imagesDir, storeImage } from "../images"
 import { SKIP_DIRS } from "../tools/fs"
 import { isBinary, isInside, resolvePath } from "../tools/util"
+import { isImagePath, readImageFile } from "../tools/view-image"
 
 /** Cuántos archivos junta el recorrido antes de parar, y cuántos se quedan en el índice tras ordenar por profundidad. */
 const MAX_SCAN = 50_000
@@ -176,6 +179,7 @@ export function replaceMention(text: string, path: string): string {
 }
 
 type Attach = { ok: true; abs: string; text: string; cut: boolean } | { ok: false; abs?: string; reason: string }
+type ImageAttach = ReturnType<typeof readAttachableImage>
 
 /**
  * Lee a lo más MAX_ATTACH+1 bytes de un archivo REGULAR dentro de cwd; si no se puede adjuntar, dice por qué.
@@ -274,6 +278,58 @@ function fenceFor(content: string): string {
  * cuando el mensaje va a la nube); queda la nota "Not attached" con ese motivo.
  */
 export function expandMentions(text: string, cwd: string, o: { skip?: (abs: string) => string | null } = {}): string {
+  return expand(text, cwd, o, null)
+}
+
+/**
+ * Como expandMentions, pero un @ruta con extensión .png, .jpg, .jpeg o .webp dentro de la carpeta no se adjunta como texto
+ * (sería "binary file"): se guarda en el almacén de imágenes (images.ts storeImage, por referencia) y se devuelve aparte,
+ * con su ruta como `alt` en `parts` (spec §13.1, Task 50). El controlador las manda en `parts` del mensaje del usuario; si
+ * el modelo activo no ve, el núcleo pone su marcador y la revisión de la sub-llamada de visión. Las mismas reglas que un
+ * archivo de texto: dentro de la carpeta (resolviendo enlaces), archivo regular, cuenta para el tope de menciones; además
+ * a lo más IMAGE_MAX_BYTES y el contenido tiene que ser PNG, JPEG o WebP (si no, la nota "Not attached").
+ */
+export function expandMentionsWithImages(
+  text: string,
+  cwd: string,
+  o: { skip?: (abs: string) => string | null; imagesDir?: string } = {},
+): { text: string; images: ImageRef[]; parts: ContentPart[] } {
+  const parts: ContentPart[] = []
+  const out = expand(text, cwd, o, { dir: o.imagesDir ?? imagesDir(), parts })
+  return { text: out, images: parts.flatMap((p) => (p.type === "image" ? [p.ref] : [])), parts }
+}
+
+/** Una imagen mencionada: dentro de cwd (también el destino de un enlace), regular, en el almacén. */
+function readAttachableImage(p: string, cwd: string, dir: string): { ok: true; abs: string; ref: ImageRef } | { ok: false; abs?: string; reason: string } {
+  if (p.startsWith("~")) return { ok: false, reason: "paths starting with ~ are not attached" }
+  const abs = resolvePath(p, cwd)
+  try {
+    if (!isInside(abs, cwd)) return { ok: false, abs, reason: "outside the working directory" }
+    let l
+    try {
+      l = lstatSync(abs)
+    } catch {
+      return { ok: false, reason: "file not found" }
+    }
+    if (!l.isFile() && !l.isSymbolicLink()) return { ok: false, abs, reason: "not a regular file" }
+    if (l.isSymbolicLink() && !isInside(realpathSync(abs), realpathSync(cwd))) return { ok: false, abs, reason: "outside the working directory" }
+    let bytes: Uint8Array
+    try {
+      bytes = readImageFile(abs)
+    } catch (e) {
+      return { ok: false, abs, reason: (e as Error).message }
+    }
+    try {
+      return { ok: true, abs, ref: storeImage(bytes, dir) }
+    } catch {
+      return { ok: false, abs, reason: "not a PNG, JPEG or WebP image" }
+    }
+  } catch {
+    return { ok: false, abs, reason: "unreadable" }
+  }
+}
+
+function expand(text: string, cwd: string, o: { skip?: (abs: string) => string | null }, img: { dir: string; parts: ContentPart[] } | null): string {
   const tokens = mentionTokens(text)
   const lines: string[] = []
   const seen = new Set<string>()
@@ -285,10 +341,10 @@ export function expandMentions(text: string, cwd: string, o: { skip?: (abs: stri
     if (!quoted) for (let c = raw; c.length > 1 && PUNCT.includes(c[c.length - 1]!); ) cands.push((c = c.slice(0, -1)))
     const bare = cands[cands.length - 1]!
     const pathLike = quoted || /[/.]/.test(bare)
-    let res: Attach | undefined
+    let res: Attach | ImageAttach | undefined
     let used = bare
     for (const c of cands) {
-      const r = readAttachable(c, cwd)
+      const r: Attach | ImageAttach = img && isImagePath(c) ? readAttachableImage(c, cwd, img.dir) : readAttachable(c, cwd)
       if (r.ok || (r.reason !== "file not found" && !r.reason.startsWith("paths starting with ~"))) {
         res = r
         used = c
@@ -323,6 +379,12 @@ export function expandMentions(text: string, cwd: string, o: { skip?: (abs: stri
     const why = o.skip?.(res.abs)
     if (why) {
       note(lines, used, why)
+      continue
+    }
+    if ("ref" in res) {
+      // una imagen: aparte, en `parts` (el texto solo dice que va adjunta)
+      img!.parts.push({ type: "image", ref: res.ref, alt: used })
+      lines.push(`Image: ${JSON.stringify(used)} (attached)`)
       continue
     }
     const fence = fenceFor(res.text)

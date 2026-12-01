@@ -46,7 +46,8 @@ export class SensitiveReadGuard implements ToolGuard {
     return { skipSensitive: true }
   }
   async check(c: GuardCall): Promise<GuardCheck | void> {
-    if (c.name !== "read_file" && c.name !== "grep") return
+    // view_image (Task 50): la imagen también viaja al proveedor
+    if (c.name !== "read_file" && c.name !== "grep" && c.name !== "view_image") return
     // grep sin "path" busca en la carpeta de trabajo: no es un archivo
     if (c.name === "grep" && typeof c.args.path !== "string") return
     const t = this.o.target()

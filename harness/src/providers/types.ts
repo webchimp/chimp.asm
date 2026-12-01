@@ -191,4 +191,8 @@ export interface ProviderSession {
   /** Caracteres de salida que se le dejan a cada herramienta (ToolContext.maxOutputChars) para la siguiente petición;
    * sin esto, config.toolOutputMaxChars (la sesión local). */
   toolOutputChars?(): number
+  /** ¿El modelo activo ve imágenes? (Task 50) Local: nunca; nube: ModelInfo.vision del modelo pegado (o del siguiente). Sin
+   * esto, no: las imágenes nuevas se describen con la sub-llamada de visión (core/vision.ts). Opcional solo para las
+   * sesiones de prueba; las dos de verdad lo implementan. */
+  seesImages?(): boolean
 }

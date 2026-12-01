@@ -25,10 +25,11 @@ import type { ToolRegistry } from "../tools/registry"
 import type { ToolContext } from "../tools/types"
 import { HooksGuard } from "../hooks/guard"
 import type { HookSpec } from "../hooks/runner"
-import { imagesDir } from "../images"
-import { cutNote, hookNote, isCutNote, isHookNote, LOCAL_ORIGIN, sanitizeMsg, type Conversation, type Msg, type ToolResultStatus } from "./conversation"
+import { imagesDir, withImageMarkers } from "../images"
+import { cutNote, hookNote, isCutNote, isHookNote, LOCAL_ORIGIN, sanitizeMsg, type ContentPart, type Conversation, type Msg, type ToolResultStatus } from "./conversation"
 import { EngineNotLoaded, errMsg, Interrupted, isInterrupt } from "./errors"
 import { SKIPPED_NOTE, ToolRunner, type ToolGuard } from "./tool-runner"
+import { describeImages, type VisionRun } from "./vision"
 
 export interface AgentOptions {
   /** null: motor perezoso (spec §8.8), sin cargar todavía; `loadEngine` lo carga cuando la sesión local hace falta. */
@@ -87,6 +88,13 @@ export interface AgentOptions {
   sessionId?: () => string
   /** La carpeta de imágenes (images.ts imagesDir()): restore() solo conserva las imágenes que viven ahí. */
   imagesDir?: string
+  /**
+   * Task 50: la sub-llamada de visión (core/vision.ts routerVision: la cadena vision del nivel con Router.runAux). Con
+   * ella, si el modelo activo no ve (ProviderSession.seesImages), las imágenes nuevas de un paso (resultados de
+   * screenshot/view_image, @imagen.png del usuario) se describen y el texto se agrega antes de que lleguen a la
+   * conversación; en el nivel local, solo la nota. Sin ella, nada se describe.
+   */
+  vision?: VisionRun
 }
 
 /** Opciones de un turno (send). */
@@ -106,6 +114,9 @@ export interface SendOptions {
    * nivel: va como pin solo en este turno (al terminar vuelve el que había). Se ignora con el nivel local, con el pin
    * "local" de /model o sin modelos de la nube. */
   pin?: string
+  /** Imágenes del mensaje (@imagen.png, Task 50): van en `parts` del mensaje del usuario; si el modelo activo no ve, el
+   * contenido lleva además su marcador y la revisión de la sub-llamada de visión (o la nota de por qué no la hay). */
+  parts?: ContentPart[]
 }
 
 /** La sesión de la nube vista desde el núcleo (providers/cloud.ts). */
@@ -655,9 +666,9 @@ export class Agent {
     try {
       let reason: TurnEndReason
       try {
-        this.routeTask(text, opts.mentions ?? /(^|\s)@[\w./~-]/.test(text), opts.expand !== undefined, opts.pin)
+        this.routeTask(text, opts.mentions ?? (/(^|\s)@[\w./~-]/.test(text) || (opts.parts?.length ?? 0) > 0), opts.expand !== undefined, opts.pin)
         const sent = opts.expand ? await this.expandTurn(opts.expand) : text
-        reason = sent === null ? "error" : await this.runTurn(noNul(sent), t, noNul(text))
+        reason = sent === null ? "error" : await this.runTurn(noNul(sent), t, noNul(text), opts.parts)
       } catch (e) {
         reason = await this.turnFailed(e)
       }
@@ -728,13 +739,26 @@ export class Agent {
     return r.text
   }
 
-  /** `text`: lo que recibe el modelo; `shown`: lo que muestra la transcripción (lo que escribió el usuario). */
-  private async runTurn(text: string, t: TurnQuestion, shown = text): Promise<TurnEndReason> {
+  /** `text`: lo que recibe el modelo; `shown`: lo que muestra la transcripción (lo que escribió el usuario); `parts`: sus
+   * imágenes (@imagen.png). */
+  private async runTurn(text: string, t: TurnQuestion, shown = text, parts?: ContentPart[]): Promise<TurnEndReason> {
     let s = this.active
     if (s === this.local) await this.needLocal()
-    const content = await s.admitUser(noNul(this.bodyFor(text)))
+    let body = noNul(this.bodyFor(text))
+    const imgs = parts?.length ? parts : undefined
+    // un modelo que no ve: el marcador de cada imagen y la revisión de la sub-llamada (o la nota) en el texto, antes de
+    // medirlo (la sesión local cuenta sus tokens en admitUser)
+    if (imgs && !(s.seesImages?.() ?? false)) {
+      body = withImageMarkers(body, imgs)
+      if (this.o.vision) {
+        const [d] = await describeImages({ results: [{ content: body, status: "ok", ran: false, parts: imgs }], run: this.o.vision, level: this.o.level?.() ?? "local", focusOf: () => "" })
+        body = noNul(d!.content)
+      }
+      this.checkInterrupt()
+    }
+    const content = await s.admitUser(body)
     if (content === null) return "error"
-    const msg: Msg = { role: "user", content }
+    const msg: Msg = { role: "user", content, ...(imgs ? { parts: imgs } : {}) }
     t.uid = this.id("u")
     t.msg = msg
     this.emit({ type: "user", id: t.uid, text: shown })
@@ -780,8 +804,23 @@ export class Agent {
         // Esc mientras corrían los hooks Stop: la respuesta ya está completa, pero el turno se cortó
         return this.turn.interrupted ? "interrupted" : "done"
       }
-      const results = await this.runner.run(g.calls)
+      let results = await this.runner.run(g.calls)
       this.turn.pendingResults = results
+      // imágenes nuevas y un modelo que no las ve: la sub-llamada de visión (Task 50) las describe antes de agregarlas;
+      // resultados nuevos, nunca cambiados en su lugar (Task 22). Un Esc a media sub-llamada deja la nota y sigue: los
+      // resultados se agregan y el turno termina como interrumpido
+      if (this.o.vision && results.some((r) => r.parts?.length) && !(s.seesImages?.() ?? false)) {
+        const calls = g.calls
+        const ran = results
+        // el foco es el argumento `focus` de la llamada screenshot que produjo cada resultado (misma posición: los
+        // resultados van en el orden de las llamadas de la respuesta)
+        const focusOf = (r: (typeof ran)[number]) => {
+          const c = calls[ran.indexOf(r)]
+          return c?.ok && typeof c.arguments.focus === "string" ? c.arguments.focus : ""
+        }
+        results = await describeImages({ results: ran, run: this.o.vision, level: this.o.level?.() ?? "local", focusOf })
+        this.turn.pendingResults = results
+      }
       await s.appendResults(results)
       if (this.turn.interrupted) return "interrupted"
       // las llamadas cortadas ya recibieron su error (con el mismo consejo que la nota)
