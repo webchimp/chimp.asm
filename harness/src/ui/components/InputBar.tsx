@@ -4,6 +4,7 @@
 import type { TextareaRenderable } from "@opentui/core"
 import { useKeyboard } from "@opentui/react"
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
+import type { PaletteItem } from "../../app/command-registry"
 import { matchCommands, parseCommand } from "../../app/commands"
 import { mentionQuery, replaceMention } from "../../app/mentions"
 import { useUi } from "../context"
@@ -24,19 +25,38 @@ export interface InputActions {
   history?: InputHistory
   /** Tab sin una lista abierta: alterna build / plan (spec §14.2). Sin ella, Tab no hace nada fuera de una lista. */
   toggleMode?(): void
+  /** La paleta "/" (Task 38: los de chimp, las skills con su argument-hint y los comandos propios); sin ella, los de chimp. */
+  palette?(prefix: string): PaletteItem[]
+  /** ¿Es un comando, una skill o un comando propio? (el aviso "unknown command"); sin ella, solo los de chimp. */
+  knownCommand?(name: string): boolean
 }
 
 export interface Suggestion {
   label: string
   detail: string
   value: string
+  /** Comandos: el nombre y la pista de argumentos por separado (se pintan distinto) y la etiqueta ("skill", "command"). */
+  name?: string
+  args?: string
+  tag?: string
 }
 
-/** Sugerencias para el texto: comandos si es "/algo" sin espacios; rutas (`ranked`, ya ordenadas para la consulta "@") si
- * termina en una mención; nada en otro caso. */
-export function suggestionsFor(text: string, ranked: string[]): { kind: "command" | "mention" | null; items: Suggestion[] } {
+/** Sugerencias para el texto: comandos si es "/algo" sin espacios (de `palette` si se da); rutas (`ranked`, ya ordenadas
+ * para la consulta "@") si termina en una mención; nada en otro caso. */
+export function suggestionsFor(text: string, ranked: string[], palette?: (prefix: string) => PaletteItem[]): { kind: "command" | "mention" | null; items: Suggestion[] } {
   const cmd = /^\/(\S*)$/.exec(text)
-  if (cmd) return { kind: "command", items: matchCommands(cmd[1]!).map((c) => ({ label: "/" + c.name + (c.args ? " " + c.args : ""), detail: c.help, value: "/" + c.name })) }
+  if (cmd) {
+    const list: PaletteItem[] = palette ? palette(cmd[1]!) : matchCommands(cmd[1]!)
+    return {
+      kind: "command",
+      items: list.map((c) => ({
+        label: "/" + c.name + (c.args ? " " + c.args : ""),
+        detail: c.help,
+        value: "/" + c.name,
+        ...(palette ? { name: "/" + c.name, ...(c.args ? { args: c.args } : {}), ...(c.tag ? { tag: c.tag } : {}) } : {}),
+      })),
+    }
+  }
   if (mentionQuery(text) !== null) return { kind: "mention", items: ranked.map((p) => ({ label: "@" + p, detail: "", value: p })) }
   return { kind: null, items: [] }
 }
@@ -59,6 +79,13 @@ function fitLabel(label: string, w: number): string {
     used += cw
   }
   return out + "…" + " ".repeat(Math.max(0, w - 1 - used))
+}
+
+/** La etiqueta de una fila de la paleta: las skills con "✦" (el ícono de la herramienta skill), los comandos propios con "⌘". */
+function tagParts(tag: string): { kind: "skill" | "command"; icon: string; label: string; text: string } {
+  const kind = tag.startsWith("skill") ? "skill" : "command"
+  const icon = kind === "skill" ? "✦" : "⌘"
+  return { kind, icon, label: tag, text: `${icon} ${tag}` }
 }
 
 /** Fila visual (de toda la entrada, no solo de lo visible) donde está el cursor, y cuántas hay. */
@@ -96,12 +123,18 @@ export const InputBar = memo(function InputBar({
   /** Lo que se estaba escribiendo al entrar al historial; vuelve al bajar más allá de la entrada más nueva. */
   const draft = useRef("")
   const query = mentionQuery(text)
-  const sugg = dismissed ? { kind: null, items: [] as Suggestion[] } : suggestionsFor(text, query !== null ? (files?.paths ?? []) : [])
-  const items = sugg.items.slice(0, MAX_LIST)
+  const palette = actions.palette ? (p: string) => actions.palette!(p) : undefined
+  const sugg = dismissed ? { kind: null, items: [] as Suggestion[] } : suggestionsFor(text, query !== null ? (files?.paths ?? []) : [], palette)
+  const all = sugg.items
+  const cur0 = Math.min(sel, Math.max(0, all.length - 1))
+  // una ventana de MAX_LIST que sigue al elegido (con muchas skills, ↓ baja más allá de las primeras diez)
+  const start = Math.max(0, cur0 - MAX_LIST + 1)
+  const items = all.slice(start, start + MAX_LIST)
   const open = items.length > 0 && !disabled
-  const cur = Math.min(sel, Math.max(0, items.length - 1))
+  const cur = cur0 - start
   const cmd = text.startsWith("/") ? parseCommand(text) : null
-  const unknown = cmd && !cmd.known && !open ? cmd.name : null
+  const known = cmd ? (actions.knownCommand ? actions.knownCommand(cmd.name) : cmd.known) : true
+  const unknown = cmd && !known && !open ? cmd.name : null
 
   // App lee esto antes de decidir si un Esc interrumpe (su manejador puede correr antes que el nuestro)
   useLayoutEffect(() => {
@@ -165,10 +198,10 @@ export const InputBar = memo(function InputBar({
     if (!ta) return
     if (open) {
       if (k.name === "up") {
-        setSel((cur + items.length - 1) % items.length)
+        setSel((cur0 + all.length - 1) % all.length)
         k.preventDefault()
       } else if (k.name === "down") {
-        setSel((cur + 1) % items.length)
+        setSel((cur0 + 1) % all.length)
         k.preventDefault()
       } else if (k.name === "tab") {
         complete()
@@ -232,27 +265,54 @@ export const InputBar = memo(function InputBar({
   // la columna de comandos no pasa de LABEL_MAX celdas: uno con argumentos largos (/privacy) se corta con "…" (las rutas
   // de "@" no se cortan)
   const labelWidth = Math.min(sugg.kind === "command" ? LABEL_MAX : Infinity, Math.max(0, ...items.map((s) => cellWidth(s.label))))
+  // la columna de etiquetas ("✦ skill", "⌘ command") solo si alguna fila la lleva: la paleta de siempre no cambia
+  const tagWidth = Math.max(0, ...items.map((s) => (s.tag ? cellWidth(tagParts(s.tag).text) : 0)))
   const accent = plan ? t.warn : busy ? t.hl : t.accent
+  const more = all.length > items.length ? ` · ${cur0 + 1}/${all.length}` : ""
   return (
     <box flexDirection="column" flexShrink={0}>
       {open ? (
         <box flexDirection="column" border borderStyle="rounded" borderColor={t.border} backgroundColor={t.panel} paddingLeft={1} paddingRight={1} flexShrink={0}>
-          {items.map((s, i) => (
-            <box key={s.value} flexDirection="row" gap={2} backgroundColor={i === cur ? t.selBg : t.panel}>
-              <text fg={i === cur ? t.accent : t.fg} wrapMode="none" flexShrink={0}>
-                {(i === cur ? "❯ " : "  ") + fitLabel(s.label, labelWidth)}
-              </text>
-              {s.detail ? (
-                <text fg={i === cur ? t.fg : t.muted} wrapMode="none" truncate flexShrink={1}>
-                  {s.detail}
+          {items.map((s, i) => {
+            const on = i === cur
+            const bg = on ? t.selBg : t.panel
+            // el nombre en su color y la pista de argumentos tenue, en la misma columna (cortada con "…" si no cabe; los
+            // nombres son ASCII: caracteres = celdas)
+            const label = fitLabel(s.label, labelWidth)
+            const cut = s.name !== undefined ? Math.min(s.name.length, label.length) : label.length
+            const tag = s.tag ? tagParts(s.tag) : null
+            return (
+              <box key={s.value} flexDirection="row" gap={2} backgroundColor={bg}>
+                <text fg={on ? t.accent : t.fg} wrapMode="none" flexShrink={0}>
+                  <span fg={on ? t.accent : t.fg} bg={bg}>
+                    {(on ? "❯ " : "  ") + label.slice(0, cut)}
+                  </span>
+                  <span fg={on ? t.muted : t.faint} bg={bg}>
+                    {label.slice(cut)}
+                  </span>
                 </text>
-              ) : null}
-            </box>
-          ))}
+                {tagWidth > 0 ? (
+                  <text fg={t.muted} wrapMode="none" flexShrink={0}>
+                    <span fg={tag ? (tag.kind === "skill" ? t.hl : t.ok) : t.faint} bg={bg}>
+                      {tag ? tag.icon + " " : ""}
+                    </span>
+                    <span fg={on ? t.fg : t.muted} bg={bg}>
+                      {(tag ? tag.label : "").padEnd(Math.max(0, tagWidth - (tag ? cellWidth(tag.icon + " ") : 0)))}
+                    </span>
+                  </text>
+                ) : null}
+                {s.detail ? (
+                  <text fg={on ? t.fg : t.muted} wrapMode="none" truncate flexShrink={1}>
+                    {s.detail}
+                  </text>
+                ) : null}
+              </box>
+            )
+          })}
           <text fg={t.faint} wrapMode="none" truncate>
             {sugg.kind === "command"
-              ? "↑↓ choose · tab complete · enter run · esc close"
-              : `↑↓ choose · tab/enter insert · esc close${files?.partial ? " · (partial list)" : ""}`}
+              ? `↑↓ choose · tab complete · enter run · esc close${more}`
+              : `↑↓ choose · tab/enter insert · esc close${files?.partial ? " · (partial list)" : ""}${more}`}
           </text>
         </box>
       ) : null}

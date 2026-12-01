@@ -419,6 +419,20 @@ export class LocalSession implements ProviderSession {
     return { role: "system", content: noNul(this.o.system) }
   }
 
+  /** El prompt de sistema que espera la siguiente conversación (/skills reload, Decisión 12); null: ninguno. */
+  private nextSystem: string | null = null
+  /** /skills reload: la lista nueva de skills del prompt local vale desde la siguiente conversación (/clear, /resume), nunca
+   * a media conversación (cambiar el prompt de sistema obligaría a releerla entera). */
+  setNextSystem(system: string): void {
+    this.nextSystem = system === this.o.system ? null : system
+  }
+  /** Una conversación nueva empieza (Agent.clear, Agent.restore de otra): toma el prompt pendiente, si hay. */
+  adoptNextSystem(): void {
+    if (this.nextSystem === null) return
+    this.o.system = this.nextSystem
+    this.nextSystem = null
+  }
+
   // ---------- caché por reconstruir ----------
 
   /** Los mensajes desde `from` ya no están (o no se sabe si están) en la caché. */
@@ -1233,6 +1247,10 @@ export class LocalSession implements ProviderSession {
       // vacía la caché; si falla o se interrumpe, `messages` queda intacta y por reconstruir
       summary = await this.summarizeFromTranscript()
     }
+    // Task 38: las skills activas, solo sus nombres, al final del resumen (determinista: la caché sigue igual a la plantilla)
+    const note = this.h.skillsNote?.() ?? ""
+    const shown = summary
+    if (note) summary = `${summary}\n\n${note}`
     const system = this.systemMsg()
     let next: Msg[]
     if (pending) {
@@ -1253,7 +1271,7 @@ export class LocalSession implements ProviderSession {
     try {
       await this.refeedFrom(0, 0)
     } finally {
-      this.safeEmit({ type: "compacted", before, after: this.pos, summary })
+      this.safeEmit({ type: "compacted", before, after: this.pos, summary: shown })
       this.safeEmit({ type: "context", pos: this.pos, ctx: this.ctx })
     }
   }

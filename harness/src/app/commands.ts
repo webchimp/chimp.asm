@@ -25,6 +25,7 @@ export const COMMANDS: CommandDef[] = [
   { name: "privacy", args: "[local|no-train|any | consent <provider|all> [on|off]]", help: "Show or change who can see this project's data; give provider consent once for all projects" },
   { name: "plan", help: "Plan mode: read and investigate; only plans in .chimp/plans/ are written (Tab switches)" },
   { name: "build", help: "Build mode: change files and run commands (the default)" },
+  { name: "skills", args: "[reload]", help: "List the skills (scope, license, warnings, name collisions); reload looks for new ones" },
   { name: "exit", help: "Quit chimp" },
 ]
 
@@ -53,12 +54,13 @@ export function matchCommands(prefix: string): CommandDef[] {
  * en COMMANDS: "/foo", o una ruta como "/etc/passwd explícame") NO debe enviarse al modelo ni ejecutarse: se muestra
  * un aviso "unknown command" (con matchCommands(name) como sugerencia). Para mandar un texto que empieza con "/" al
  * modelo, el usuario lo escribe con un espacio o un carácter antes.
+ * Con `registry` (Task 38: los de chimp, las skills y los comandos propios), `known` es lo que el registro resuelve.
  */
-export function parseCommand(text: string): { name: string; arg: string; known: boolean } | null {
+export function parseCommand(text: string, registry?: { resolve(name: string): unknown }): { name: string; arg: string; known: boolean } | null {
   const m = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim())
   if (!m) return null
   const name = m[1]!.toLowerCase()
-  return { name, arg: (m[2] ?? "").trim(), known: COMMANDS.some((c) => c.name === name) }
+  return { name, arg: (m[2] ?? "").trim(), known: registry ? registry.resolve(name) !== null : COMMANDS.some((c) => c.name === name) }
 }
 
 /** Ancho máximo de la columna de comandos de /help: uno más largo (/privacy con sus argumentos) lleva la ayuda en la

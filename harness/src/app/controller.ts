@@ -13,6 +13,7 @@
 //   Las señales de EXIT_SIGNALS hacen lo mismo; un error no atrapado guarda, mata el motor y sale con 1.
 // - Sesiones: si para volver a leer la conversación (/resume, o tras una caída del motor) el agente tuvo que
 //   resumirla, se sigue en una sesión nueva y el archivo original conserva la transcripción completa.
+import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
@@ -63,11 +64,11 @@ export function localDate(d = new Date()): string {
 }
 import { discoverSkills, skillRoots, type Skill } from "../skills/discover"
 import { translateAllowedTools } from "../skills/commands"
-import { CLOUD_LISTING_TOKENS, fitLocalSkills, skillsListing } from "../skills/listing"
+import { CLOUD_LISTING_TOKENS, fitLocalSkills, LOCAL_LISTING_TOKENS, skillsListing } from "../skills/listing"
 import { skillPrepare } from "../skills/prepare"
 import { ALL_TOOLS, ToolRegistry } from "../tools/registry"
 import { makeSkillTool } from "../tools/skill"
-import type { Tool } from "../tools/types"
+import type { Tool, ToolContext } from "../tools/types"
 import { isInside } from "../tools/util"
 import { makeWebFetchTool } from "../tools/web-fetch"
 import { makeWebSearchTool, SEARCH_DEFAULTS } from "../tools/web-search"
@@ -75,7 +76,8 @@ import type { AppActions } from "../ui/App"
 import type { FileMatches } from "../ui/components/InputBar"
 import type { InputHistory } from "../ui/history-store"
 import type { ChoiceRequest, UiStore } from "../ui/state"
-import { helpText, matchCommands, parseCommand } from "./commands"
+import { CommandRegistry, invocationMessage, reattachSkills, skillBody, skillsReport, type PaletteItem } from "./command-registry"
+import { COMMANDS, helpText, parseCommand } from "./commands"
 import { itemsFromMessages } from "./history"
 import { expandMentions, FileIndex } from "./mentions"
 
@@ -265,11 +267,25 @@ export class Controller implements AppActions {
   private skillsLoaded = new Set<string>()
   /** Las skills cargadas en esta conversación (Task 37): sus skills.allow valen mientras estén aquí (/clear y /resume las quitan). */
   private skillsActive = new Set<string>()
+  /** El cuerpo de cada skill activa tal como se entregó (con sus sustituciones y la salida de sus `!`): lo que se vuelve
+   * a adjuntar tras una compactación en la nube (Task 38). */
+  private skillBodies = new Map<string, string>()
+  /** Lo del descubrimiento que /skills muestra: los choques de nombres entre carpetas y lo que no se cargó. */
+  private skillCollisions: { name: string; kept: string; ignored: string }[] = []
+  private skillProblems: string[] = []
+  /** Lo que pasa al cargar una skill (skillPrepare: pesadas, `!` por permisos, allowed-tools del turno, skills.allow):
+   * lo comparten la herramienta skill y `/nombre` (Task 38). null sin skills. */
+  private prepareSkill: ReturnType<typeof skillPrepare> | null = null
+  /** La herramienta skill va en el preámbulo local (si no, solo la ve la nube o no existe). */
+  private localSkillTool = false
+  /** Los comandos "/": los de chimp, las skills y los comandos propios (Task 39; vacío por ahora). */
+  readonly registry: CommandRegistry = new CommandRegistry({ builtin: COMMANDS, skills: () => this.skills, custom: () => [] })
   private sessionId = newSessionId()
   private createdAt = new Date().toISOString()
   /** La petición de permiso abierta: contestarla (una sola vez) cierra el diálogo. */
   private pending: { id: string; answer: (a: PermissionReply) => void } | null = null
-  private queue: string[] = []
+  /** Los mensajes en espera: un texto, o una skill invocada con `/nombre args` (`typed`: lo que escribió el usuario). */
+  private queue: (string | { typed: string; skill: Skill; args: string })[] = []
   private draining = false
   /** Un comando que usa al agente (/clear, /compact, /resume) está corriendo. */
   private commandBusy = false
@@ -356,7 +372,7 @@ export class Controller implements AppActions {
     this.store.dispatch({ type: "info", level, text })
   }
   private dispatchQueue() {
-    this.store.dispatch({ type: "queue", queued: [...this.queue] })
+    this.store.dispatch({ type: "queue", queued: this.queue.map((q) => (typeof q === "string" ? q : q.typed)) })
   }
 
   /** Los eventos del agente van al store; una pregunta devuelta regresa como la escribió el usuario. El
@@ -575,6 +591,8 @@ export class Controller implements AppActions {
       ask: (r, signal) => this.ask(r, signal),
       emit: (e) => this.onAgentEvent(e),
       confirmHeavy: (skill, tokens, signal) => this.confirmHeavy(skill, tokens, signal),
+      // tras compactar con el motor local: los nombres de las skills activas al final del resumen (Task 38)
+      skillsNote: () => reattachSkills(this.activeSkillList(), true).note,
       prefixCache: this.o.prefixCache,
       ...(snapshots ? { snapshots } : {}),
       // la carpeta de planes del modo plan: la de la raíz del proyecto (y la de la carpeta de trabajo)
@@ -601,6 +619,9 @@ export class Controller implements AppActions {
                 router,
                 system: (c) => systemPrompt({ kind: "cloud", provider: c.provider, model: c.model, tools: names }, this.cloudSkillsText),
                 maxTokens: this.o.config.maxTokensPerTurn,
+                // tras compactar en la nube: los cuerpos de las skills activas, con el Estimator del modelo activo (Task 38)
+                afterCompact: ({ measure, room }) =>
+                  reattachSkills(this.activeSkillList(), false, { measure, total: room, body: (s) => this.skillBodies.get(s.name) ?? null }).msgs,
               })),
           }
         : {}),
@@ -678,22 +699,32 @@ export class Controller implements AppActions {
    * fuera); si en local no cabe ni un nombre, skill queda solo para la nube y el preámbulo local no cambia. Todo es
    * determinista (orden por nombre, sin fechas): el mismo proyecto con las mismas skills da el mismo prefijo local.
    */
-  private loadSkills(): void {
+  /** Descubre las skills (sin avisar nada todavía); null si no se pudieron leer (con el aviso). */
+  private discoverAll(): ReturnType<typeof discoverSkills> | null {
     const project = this.memoryRoot ?? this.o.cwd
     const home = this.o.memoryHome
     const cfg = this.o.config.skills
-    let found: ReturnType<typeof discoverSkills>
     try {
       const roots = skillRoots({ home: home ?? project, configDir: this.o.memoryConfigDir ?? join(home ?? project, ".config", "chimp"), extraDirs: cfg.extraDirs, project })
       // sin HOME: ni ~/.config/chimp/skills ni ~/.claude/skills (solo extraDirs y las del proyecto)
-      found = discoverSkills(home === undefined ? roots.filter((r) => !r.source.startsWith("~/")) : roots, { disabled: cfg.disabled })
+      return discoverSkills(home === undefined ? roots.filter((r) => !r.source.startsWith("~/")) : roots, { disabled: cfg.disabled })
     } catch (e) {
       this.info(`Could not read the skills: ${errMsg(e)}`, "warn")
-      return
+      return null
     }
-    for (const p of found.problems) this.info(`Skills: ${p}`, "warn")
-    for (const c of found.collisions) this.info(`Skills: "${c.name}" from ${c.ignored} is ignored; the one from ${c.kept} is used.`, "warn")
+  }
+
+  /** Toma una lista de skills descubierta: la lista, sus raíces de solo lectura y lo que /skills muestra. Con `warn`, avisa
+   * de los problemas y de los choques (los de carpetas y los de nombres con los comandos de chimp). */
+  private applySkills(found: ReturnType<typeof discoverSkills>, warn: boolean): void {
+    if (warn) {
+      for (const p of found.problems) this.info(`Skills: ${p}`, "warn")
+      for (const c of found.collisions) this.info(`Skills: "${c.name}" from ${c.ignored} is ignored; the one from ${c.kept} is used.`, "warn")
+    }
     this.skills = found.skills
+    this.skillCollisions = found.collisions
+    this.skillProblems = found.problems
+    if (warn) for (const c of this.registry.collisions()) this.info(`Skills: ${c}.`, "warn")
     // las raíces de solo lectura: las carpetas reales de las skills, salvo una que contenga HOME, la configuración o los
     // datos de chimp (una skill personal enlazada a ~ abriría ~/.ssh y secrets.json sin preguntar)
     let data = this.o.dataDir
@@ -702,8 +733,39 @@ export class Controller implements AppActions {
     } catch {
       // una ruta XDG inválida: sin esa guarda (las demás siguen)
     }
-    const guarded = [home ?? homedir(), this.o.memoryConfigDir, data].filter((d): d is string => typeof d === "string" && d !== "")
+    const guarded = [this.o.memoryHome ?? homedir(), this.o.memoryConfigDir, data].filter((d): d is string => typeof d === "string" && d !== "")
     this.skillReadRoots = found.skills.map((s) => s.dir).filter((d) => d !== "/" && !guarded.some((g) => isInside(g, d)))
+  }
+
+  /** Las skills activas de esta conversación, por nombre (determinista: el mismo conjunto da la misma nota y el mismo mensaje). */
+  private activeSkillList(): Skill[] {
+    return [...this.skillsActive]
+      .sort()
+      .map((n) => this.skills.find((s) => s.name === n))
+      .filter((s): s is Skill => s !== undefined)
+  }
+
+  private loadSkills(): void {
+    const project = this.memoryRoot ?? this.o.cwd
+    const cfg = this.o.config.skills
+    // `!` por permisos, allowed-tools (personales, solo el turno), skills.allow (solo de la configuración del usuario); el
+    // cuerpo entregado se guarda para volver a adjuntarlo tras una compactación en la nube
+    const prepare = skillPrepare({
+      policy: this.policy,
+      localMaxTokens: cfg.localMaxTokens,
+      allow: cfg.allow,
+      localActive: () => this.agent?.session.id === "local",
+      requestCloud: () => this.agent?.requestCloud(),
+      active: this.skillsActive,
+    })
+    this.prepareSkill = async (s, body, ctx) => {
+      const r = await prepare(s, body, ctx)
+      if (r.ok) this.skillBodies.set(s.name, r.body)
+      return r
+    }
+    const found = this.discoverAll()
+    if (!found) return
+    this.applySkills(found, true)
     this.warnSkillPermissions(found.skills)
     if (!found.skills.some((s) => s.modelInvocable)) return
     const localMax = cfg.localMaxTokens
@@ -713,15 +775,7 @@ export class Controller implements AppActions {
       projectDir: project,
       sessionId: () => this.sessionId,
       loaded: this.skillsLoaded,
-      // `!` por permisos, allowed-tools (personales, solo el turno), skills.allow (solo de la configuración del usuario)
-      prepare: skillPrepare({
-        policy: this.policy,
-        localMaxTokens: localMax,
-        allow: cfg.allow,
-        localActive: () => this.agent?.session.id === "local",
-        requestCloud: () => this.agent?.requestCloud(),
-        active: this.skillsActive,
-      }),
+      prepare: this.prepareSkill,
     })
     const registry = (local: boolean) =>
       new ToolRegistry([...this.baseTools, tool], { variant: "short", cloudOnly: local ? this.baseCloudOnly : [...this.baseCloudOnly, "skill"] })
@@ -731,6 +785,7 @@ export class Controller implements AppActions {
     }
     const fit = fitLocalSkills(this.skills, { localMaxTokens: localMax, maxChars: LOCAL_PREAMBLE_MAX_CHARS, preamble })
     this.tools = registry(fit.withTool)
+    this.localSkillTool = fit.withTool
     this.localSkillsText = fit.listing.text
     this.cloudSkillsText = skillsListing(this.skills, { budgetTokens: CLOUD_LISTING_TOKENS, local: false, localMaxTokens: localMax }).text
     const { heavy, omitted } = fit.listing
@@ -766,6 +821,45 @@ export class Controller implements AppActions {
   private forgetActiveSkills(): void {
     for (const n of this.skillsActive) this.policy.setSkillRules(n, null)
     this.skillsActive.clear()
+    this.skillBodies.clear()
+  }
+
+  /**
+   * /skills reload (Decisión 12): vuelve a descubrir las skills. La herramienta skill, `/nombre` y la lista de la nube usan la
+   * lista nueva desde ya; el prompt local (su lista es parte del prefijo en la caché) la toma en la siguiente conversación.
+   * El juego de herramientas no cambia a media corrida: si antes no había ninguna skill que el modelo pudiera cargar, la
+   * herramienta skill llega al reiniciar chimp.
+   */
+  private reloadSkills(): void {
+    const found = this.discoverAll()
+    if (!found) return
+    const before = new Set(this.skills.map((s) => s.name))
+    this.applySkills(found, true)
+    this.warnSkillPermissions(found.skills)
+    // las activas que ya no están dejan de valer (sus skills.allow también)
+    for (const n of [...this.skillsActive])
+      if (!found.skills.some((s) => s.name === n)) {
+        this.skillsActive.delete(n)
+        this.skillBodies.delete(n)
+        this.policy.setSkillRules(n, null)
+      }
+    const localMax = this.o.config.skills.localMaxTokens
+    const hasTool = this.tools.get("skill") !== undefined
+    this.cloudSkillsText = hasTool ? skillsListing(this.skills, { budgetTokens: CLOUD_LISTING_TOKENS, local: false, localMaxTokens: localMax }).text : ""
+    if (hasTool && this.localSkillTool) {
+      // la lista local con el mismo juego de herramientas: lo que quepa en el tope duro del preámbulo
+      const specs = this.tools.specs()
+      const room = LOCAL_PREAMBLE_MAX_CHARS - renderSystem(systemPrompt({ kind: "local", tools: specs.map((t) => t.name) }, ""), specs).length - 2
+      this.localSkillsText = skillsListing(this.skills, { budgetTokens: LOCAL_LISTING_TOKENS, local: true, localMaxTokens: localMax, maxChars: Math.max(0, room) }).text
+      this.agent?.local.setNextSystem(systemPrompt({ kind: "local", tools: specs.map((t) => t.name) }, this.localSkillsText))
+    }
+    const added = found.skills.filter((s) => !before.has(s.name)).map((s) => s.name)
+    const removed = [...before].filter((n) => !found.skills.some((s) => s.name === n))
+    const delta = [added.length ? `new: ${added.join(", ")}` : "", removed.length ? `gone: ${removed.join(", ")}` : ""].filter(Boolean).join("; ")
+    this.info(`${found.skills.length} skill${found.skills.length === 1 ? "" : "s"}${delta ? ` (${delta})` : ""}.`)
+    if (!hasTool && found.skills.some((s) => s.modelInvocable)) this.info("The model gets the skill tool when chimp starts again; /<name> works now.")
+    if (this.agent?.session.id === "local") this.info("Skills reloaded; the local engine uses the new list from the next conversation (/clear).")
+    else this.info("Skills reloaded; cloud models use the new list from the next message.")
   }
 
   /**
@@ -1496,11 +1590,15 @@ export class Controller implements AppActions {
   submit(text: string): void {
     if (this.exiting) return
     if (text.startsWith("/")) {
-      const cmd = parseCommand(text)
+      const cmd = parseCommand(text, this.registry)
       if (cmd?.known) void this.command(cmd.name, cmd.arg)
       else if (cmd) {
-        const near = matchCommands(cmd.name.slice(0, 2)).map((c) => "/" + c.name)
-        this.info(`Unknown command /${cmd.name}.${near.length ? ` Did you mean ${near.join(", ")}?` : ""} /help lists the commands; start with a space to send it as a message.`, "warn")
+        const near = this.registry
+          .palette(cmd.name.startsWith("skill:") ? "skill:" : cmd.name.slice(0, 2))
+          .slice(0, 6)
+          .map((c) => "/" + c.name)
+        const what = cmd.name.startsWith("skill:") ? `Unknown skill ${cmd.name.slice(6)}` : `Unknown command /${cmd.name}`
+        this.info(`${what}.${near.length ? ` Did you mean ${near.join(", ")}?` : ""} /help lists the commands and /skills the skills; start with a space to send it as a message.`, "warn")
       } else
         this.info(`Type a command name right after the "/" (for example /help). To send a message that starts with "/", begin it with a space.\n\n${helpText()}`, "warn")
       return
@@ -1520,7 +1618,8 @@ export class Controller implements AppActions {
       while (this.queue.length && !this.exiting && !this.restarting && this.agent && !this.agent.busy) {
         const next = this.queue.shift()!
         this.dispatchQueue()
-        await this.runTurn(this.agent, next)
+        if (typeof next === "string") await this.runTurn(this.agent, next)
+        else await this.runSkillTurn(this.agent, next)
       }
     } finally {
       this.draining = false
@@ -1548,11 +1647,80 @@ export class Controller implements AppActions {
     } finally {
       this.turnText = null
     }
-    // el turno pudo crear o borrar archivos
+    this.afterTurn()
+  }
+
+  /** Lo de después de cada turno: el turno pudo crear o borrar archivos; la sesión, router.json y la línea de cuotas. */
+  private afterTurn(): void {
     this.files.invalidate()
     this.save()
     this.saveRouterState()
     this.publishQuota()
+  }
+
+  /**
+   * `/nombre args` (Task 38): la skill entra como mensaje del usuario por el mismo camino que la herramienta skill, sin
+   * saltarse nada: se vuelve a leer con sus guardas, se sustituye y pasa por `prepare` DENTRO del turno (los `!` por el flujo
+   * de permisos de bash y las guardias del modo plan, sus allowed-tools como reglas de ese turno, la pregunta de las pesadas
+   * con el motor local); el modo plan, los guardianes y el ruteo (siempre heavy) son los de cualquier mensaje. La
+   * transcripción y /undo muestran lo que escribió el usuario; el modelo recibe la skill con su carpeta base. Las @menciones
+   * de los argumentos se adjuntan al final, como en un mensaje.
+   */
+  private async runSkillTurn(agent: Agent, q: { typed: string; skill: Skill; args: string }): Promise<void> {
+    const { skill: s, args } = q
+    const expand = async (ctx: ToolContext): Promise<{ ok: true; text: string } | { ok: false; error: string }> => {
+      let body: string
+      try {
+        body = skillBody(s, args, { projectDir: this.memoryRoot ?? this.o.cwd, sessionId: this.sessionId })
+      } catch (e) {
+        return { ok: false, error: `/${s.name}: ${errMsg(e)}` }
+      }
+      const prepare = this.prepareSkill
+      if (!prepare) return { ok: false, error: `/${s.name}: skills are not available in this run` }
+      const prepared = await prepare(s, body, ctx)
+      if (!prepared.ok) return { ok: false, error: `/${s.name}: ${prepared.error}` }
+      // la herramienta skill ya no la entrega otra vez entera en esta conversación (misma huella que la suya)
+      this.skillsLoaded.add(createHash("sha256").update(`Base directory for this skill: ${s.dir}\n\n${prepared.body}`).digest("hex"))
+      let attached = ""
+      if (args) {
+        try {
+          const x = expandMentions(args, this.o.cwd)
+          if (x.startsWith(args)) attached = x.slice(args.length)
+        } catch (e) {
+          this.info(`Could not attach the mentioned files: ${errMsg(e)}`, "warn")
+        }
+      }
+      return { ok: true, text: invocationMessage(s, prepared.body, args) + attached }
+    }
+    try {
+      await agent.send(q.typed, { expand })
+    } catch (e) {
+      // send() solo lanza si el agente ya estaba ocupado
+      this.info(`The message was not sent: ${errMsg(e)}`, "error")
+      this.store.dispatch({ type: "user-returned", text: q.typed })
+    }
+    this.afterTurn()
+  }
+
+  /** `/nombre args` de una skill: a la cola como un mensaje (corre cuando el agente queda libre). */
+  private invokeSkill(s: Skill, args: string, name: string): void {
+    if (!this.agent || this.store.getState().phase !== "ready") {
+      this.info(`/${name} needs the engine to be ready.`, "warn")
+      return
+    }
+    this.queue.push({ typed: `/${name}${args ? ` ${args}` : ""}`, skill: s, args })
+    if (this.busy) this.dispatchQueue()
+    void this.drain()
+  }
+
+  /** La paleta "/" de la entrada (InputBar): los de chimp, las skills con su argument-hint y los comandos propios. */
+  palette(prefix: string): PaletteItem[] {
+    return this.registry.palette(prefix)
+  }
+
+  /** ¿`name` (sin la "/") es un comando, una skill o un comando propio? (el aviso "unknown command" de la entrada) */
+  knownCommand(name: string): boolean {
+    return this.registry.resolve(name.toLowerCase()) !== null
   }
 
   /** Guarda la sesión. Sin mensajes del usuario no se guarda, salvo `evenIfEmpty` con un archivo ya guardado (/undo
@@ -1604,6 +1772,16 @@ export class Controller implements AppActions {
 
   async command(name: string, arg: string): Promise<void> {
     if (this.exiting) return
+    // chimp > skill > comando propio; /skill:<n> siempre la skill, /cmd:<n> el comando propio
+    const r = this.registry.resolve(name)
+    if (r?.kind === "skill") {
+      this.invokeSkill(r.skill, arg, name)
+      return
+    }
+    if (r?.kind === "custom") {
+      this.info(`/${name}: custom commands are not supported in this version yet.`, "warn")
+      return
+    }
     const needIdle = ["clear", "compact", "resume", "undo", "redo"]
     // /undo list solo lee
     if (needIdle.includes(name) && !(name === "undo" && arg.toLowerCase() === "list")) {
@@ -1617,9 +1795,11 @@ export class Controller implements AppActions {
       }
     }
     switch (name) {
-      case "help":
-        this.info(helpText())
+      case "help": {
+        const mine = this.skills.filter((s) => s.userInvocable).map((s) => (COMMANDS.some((c) => c.name === s.name) ? `/skill:${s.name}` : `/${s.name}`))
+        this.info(helpText() + (mine.length ? `\n\nSkills (/skills lists them)\n  ${mine.sort().join("  ")}` : ""))
         return
+      }
       case "exit":
         await this.exit()
         return
@@ -1731,6 +1911,11 @@ export class Controller implements AppActions {
       case "plan":
       case "build":
         this.setMode(name)
+        return
+      case "skills":
+        if (arg.toLowerCase() === "reload") this.reloadSkills()
+        else if (arg) this.info(`Unknown argument "${looksSecret(arg) ? "<argument hidden>" : arg}". Use /skills to list the skills or /skills reload to look for new ones.`, "warn")
+        else this.info(skillsReport({ skills: this.skills, collisions: this.skillCollisions, commandCollisions: this.registry.collisions(), problems: this.skillProblems }))
         return
       default:
         this.info(`Unknown command /${name}. /help lists them.`, "warn")

@@ -22,6 +22,7 @@ import type { AgentHost, CallResult, PrivacyLevel, ProviderSession, TaskClass, T
 import { classify } from "../router/classify"
 import type { Router } from "../router/router"
 import type { ToolRegistry } from "../tools/registry"
+import type { ToolContext } from "../tools/types"
 import { cutNote, isCutNote, LOCAL_ORIGIN, sanitizeMsg, type Conversation, type Msg, type ToolResultStatus } from "./conversation"
 import { EngineNotLoaded, errMsg, Interrupted, isInterrupt } from "./errors"
 import { SKIPPED_NOTE, ToolRunner, type ToolGuard } from "./tool-runner"
@@ -73,6 +74,21 @@ export interface AgentOptions {
   /** Una skill pesada con el motor local (spec §10.7, Task 37): cargarla, pasar la tarea a la nube o cancelar. Sin él, se
    * cancela. `signal` se aborta con Esc (la UI debe quitar el diálogo). */
   confirmHeavy?: (skill: string, tokens: number, signal: AbortSignal) => Promise<"load" | "cloud" | "cancel">
+  /** Task 38: la nota de las skills activas al final del resumen de una compactación local (AgentHost.skillsNote). */
+  skillsNote?: () => string
+}
+
+/** Opciones de un turno (send). */
+export interface SendOptions {
+  mentions?: boolean
+  /**
+   * `/nombre args` (Task 38): arma el mensaje DENTRO del turno, con el contexto de las herramientas del turno (ToolRunner.toolCtx:
+   * los `!` por el flujo de permisos de bash, el diálogo de las skills pesadas, Esc), después de elegir la sesión y de
+   * limpiar las reglas del turno anterior: las allowed-tools que active valen solo para este turno. Con él, `text` es lo
+   * que muestra la transcripción y lo que vuelve a la entrada (lo que escribió el usuario); el modelo recibe lo que
+   * devuelve. Un error termina el turno sin mandar nada (con el aviso).
+   */
+  expand?: (ctx: ToolContext) => Promise<{ ok: true; text: string } | { ok: false; error: string }>
 }
 
 /** La sesión de la nube vista desde el núcleo (providers/cloud.ts). */
@@ -273,6 +289,7 @@ export class Agent {
       safeEmit: (e) => self.safeEmit(e),
       id: (p) => self.id(p),
       answerLost: (r, why) => self.answerLost(r, why),
+      skillsNote: () => self.o.skillsNote?.() ?? "",
     }
   }
 
@@ -303,10 +320,10 @@ export class Agent {
   /**
    * Con ruteo: elige la sesión de esta tarea y la clasifica (spec §8.2, §8.5). Nivel local, pin "local" o ningún
    * proveedor de la nube con llave: el motor local (la privacidad decide antes que el ruteo). Si no, la nube: con pin, heavy; sin pin, fast o heavy según el
-   * mensaje (largo, @adjuntos, skill —ninguna hasta la Task 38— y la petición fast estimada: sistema, herramientas
+   * mensaje (largo, @adjuntos, skill —`/nombre`, Task 38: siempre heavy— y la petición fast estimada: sistema, herramientas
    * cortas, historial, mensaje y el max_tokens de fast, con el Estimator de la Task 30). Sin ruteo no hace nada.
    */
-  private routeTask(text: string, mentions: boolean): void {
+  private routeTask(text: string, mentions: boolean, skill = false): void {
     const router = this.o.router
     const cloud = this.cloudSession()
     if (!router || !cloud) return
@@ -336,8 +353,12 @@ export class Agent {
       router.startTask(m.class)
       return
     }
+    if (router.pin !== null || skill) {
+      router.startTask("heavy")
+      return
+    }
     const estimate = cloud.requestEstimate ? cloud.requestEstimate(text, "fast") : (cloud.estimate?.() ?? 0) + Math.ceil(text.length / 3.2)
-    router.startTask(router.pin !== null ? "heavy" : classify({ text, mentions, skill: false, estimate }))
+    router.startTask(classify({ text, mentions, skill, estimate }))
   }
 
   get messages(): Msg[] {
@@ -565,7 +586,7 @@ export class Agent {
    * (los avisa con `notice` + `turn-end`); solo si ya estaba ocupado. Si la pregunta no quedó contestada en
    * la conversación, emite `user-returned` con el texto (la UI lo regresa a la entrada).
    */
-  async send(text: string, opts: { mentions?: boolean } = {}): Promise<TurnEndReason> {
+  async send(text: string, opts: SendOptions = {}): Promise<TurnEndReason> {
     this.begin()
     // un mensaje nuevo: lo que deshizo /undo ya no se puede rehacer
     this.redoStack = []
@@ -576,8 +597,9 @@ export class Agent {
     try {
       let reason: TurnEndReason
       try {
-        this.routeTask(text, opts.mentions ?? /(^|\s)@[\w./~-]/.test(text))
-        reason = await this.runTurn(noNul(text), t)
+        this.routeTask(text, opts.mentions ?? /(^|\s)@[\w./~-]/.test(text), opts.expand !== undefined)
+        const sent = opts.expand ? await this.expandTurn(opts.expand) : text
+        reason = sent === null ? "error" : await this.runTurn(noNul(sent), t, noNul(text))
       } catch (e) {
         reason = await this.turnFailed(e)
       }
@@ -628,7 +650,26 @@ export class Agent {
     return withModeNote(false, text)
   }
 
-  private async runTurn(text: string, t: TurnQuestion): Promise<TurnEndReason> {
+  /**
+   * `/nombre args`: el mensaje se arma dentro del turno (SendOptions.expand). Si una skill pesada pidió la nube, el turno
+   * empieza ahí (el cuerpo grande nunca se lee en el motor local). null: no se pudo (con el aviso); Esc lanza Interrupted.
+   */
+  private async expandTurn(expand: NonNullable<SendOptions["expand"]>): Promise<string | null> {
+    const r = await expand(this.runner.toolCtx())
+    this.checkInterrupt()
+    if (!r.ok) {
+      this.notice("error", r.error)
+      return null
+    }
+    if (this.cloudRequested && this.active === this.local) {
+      this.cloudRequested = false
+      this.delegateToCloud()
+    }
+    return r.text
+  }
+
+  /** `text`: lo que recibe el modelo; `shown`: lo que muestra la transcripción (lo que escribió el usuario). */
+  private async runTurn(text: string, t: TurnQuestion, shown = text): Promise<TurnEndReason> {
     let s = this.active
     if (s === this.local) await this.needLocal()
     const content = await s.admitUser(noNul(this.bodyFor(text)))
@@ -636,7 +677,7 @@ export class Agent {
     const msg: Msg = { role: "user", content }
     t.uid = this.id("u")
     t.msg = msg
-    this.emit({ type: "user", id: t.uid, text })
+    this.emit({ type: "user", id: t.uid, text: shown })
     await s.appendUser(msg)
     t.added = true
     this.runner.turnStart(t.text, this.messages.lastIndexOf(msg))
@@ -984,6 +1025,8 @@ export class Agent {
     this.begin()
     // conversación nueva (aunque falle a medias): /redo ya no aplica
     this.redoStack = []
+    // /skills reload: el prompt local nuevo vale desde esta conversación (Decisión 12)
+    this.local.adoptNextSystem()
     try {
       if (this.active === this.local) await this.needLocal()
       await this.active.clear()
@@ -1009,7 +1052,11 @@ export class Agent {
   async restore(msgs: Msg[]): Promise<void> {
     this.begin()
     // otra conversación (/resume): /redo ya no aplica. La misma vuelta a leer (tras reiniciar el motor) lo conserva
-    if (msgs !== this.conv.messages) this.redoStack = []
+    if (msgs !== this.conv.messages) {
+      this.redoStack = []
+      // otra conversación: el prompt local de /skills reload vale desde aquí (Decisión 12)
+      this.local.adoptNextSystem()
+    }
     // cuántos mensajes llegan (antes de cargarlos: `msgs` puede ser el mismo arreglo que se reemplaza)
     const count = Array.isArray(msgs) ? msgs.length : 0
     try {

@@ -35,6 +35,21 @@ function statusOf(m: Msg & { role: "tool" }): ToolStatus {
   return "error"
 }
 
+const SKILL_CALL = /^Use the skill ([a-z0-9][a-z0-9:-]{0,63})\.\nBase directory for this skill: /
+const SKILLS_BACK = /^Skills that were active before the compaction\b/
+
+/** Lo que chimp mandó en nombre del usuario se muestra plegado (Task 38): `/nombre` de una skill (su cuerpo entero no
+ * sirve en la transcripción) y las skills que se volvieron a adjuntar tras una compactación en la nube. */
+function shownUser(text: string): string {
+  const call = SKILL_CALL.exec(text)
+  if (call) return `/${call[1]}`
+  if (SKILLS_BACK.test(text)) {
+    const names = [...text.matchAll(/^## ([a-z0-9][a-z0-9:-]{0,63})\nBase directory for this skill: /gm)].map((m) => m[1])
+    return `(skills re-attached after the compaction: ${names.join(", ")})`
+  }
+  return text
+}
+
 export function itemsFromMessages(msgs: Msg[]): Item[] {
   const items: Item[] = []
   let n = 0
@@ -43,7 +58,7 @@ export function itemsFromMessages(msgs: Msg[]): Item[] {
   for (const m of msgs) {
     if (m.role === "system") continue
     if (m.role === "user") {
-      items.push({ kind: "user", id: `h${++n}`, text: stripNotes(m.content, !seenUser) })
+      items.push({ kind: "user", id: `h${++n}`, text: shownUser(stripNotes(m.content, !seenUser)) })
       seenUser = true
     } else if (m.role === "assistant") {
       items.push({

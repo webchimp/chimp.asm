@@ -12,6 +12,8 @@ import { App, type AppActions } from "../src/ui/App"
 import { initialState, UiStore } from "../src/ui/state"
 import { reply } from "../test/agent-helpers"
 import { pickerScene } from "../test/fixtures/picker-scene"
+import { tempDir } from "../test/helpers"
+import { makeImpeccableLike, makeSkill } from "../test/skill-helpers"
 import { startUi, type UiRig } from "../test/ui-helpers"
 
 const out = process.argv[2]
@@ -146,6 +148,30 @@ for (const theme of THEME_NAMES) {
   await r.type("explain @READ")
   await r.until((f) => f.includes("@README.md"), "mention list")
   await save("06-mention", r.t)
+  await r.close()
+}
+
+// 4b. La paleta con skills (Task 38): "✦ skill" y la pista de argumentos tenue; una skill que se llama como un comando de
+// chimp aparece como /skill:<nombre>; con ↑ desde arriba, el final de la lista con la cuenta (los cuatro temas en "/re")
+for (const theme of THEME_NAMES) {
+  const dir = tempDir()
+  writeFileSync(join(dir, "README.md"), "# demo\nhello\n")
+  const sk = join(dir, ".claude", "skills")
+  makeImpeccableLike(sk)
+  makeSkill(sk, "review", { frontmatter: 'name: review\ndescription: "Review a pull request: correctness first, then the tests and the naming."\nargument-hint: "[pr number]"' })
+  makeSkill(sk, "release-notes", { frontmatter: "name: release-notes\ndescription: Write the release notes from the commits since the last tag." })
+  makeSkill(sk, "help", { frontmatter: "name: help\ndescription: The project's own onboarding guide for new contributors." })
+  const r = await startUi({ responses: [], dir, ...SIZE, config: { theme } })
+  await r.type("/re")
+  await r.until((f) => f.includes("/review [pr number]"), "skills palette")
+  await save(`05b-palette-skills-${theme}`, r.t)
+  if (theme === "tokyo-night") {
+    await r.key((m) => m.pressBackspace())
+    await r.key((m) => m.pressBackspace())
+    await r.key("up")
+    await r.until((f) => f.includes("/skill:help") && f.includes("24/24"), "palette end")
+    await save("05c-palette-skills-end", r.t)
+  }
   await r.close()
 }
 

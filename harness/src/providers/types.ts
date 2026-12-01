@@ -154,6 +154,8 @@ export interface AgentHost {
   id(prefix: string): string
   /** Contesta como perdidas las llamadas que ya pasaron por el ToolRunner (las que corrieron dicen que corrieron). */
   answerLost(results: CallResult[], reason: string): Promise<void>
+  /** Task 38: la nota de las skills activas que la sesión local pone al final del resumen al compactar ("" sin ninguna). */
+  skillsNote?: () => string
 }
 
 /** La sesión activa (Decisión 1). Cada método corre dentro de una operación ocupada del núcleo. */

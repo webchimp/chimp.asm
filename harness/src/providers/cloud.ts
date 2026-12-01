@@ -43,9 +43,15 @@ export interface CloudOptions {
   outputLimit?: (c: Candidate) => { chars: number; lines: number }
   /** Tokens que necesita la siguiente petición (estimación + max_tokens); por omisión estimate() + max_tokens de la clase. */
   need?: () => number
-  /** Tras una compactación, mensajes que se agregan al final (Task 38: vuelve a adjuntar las skills activas). */
-  afterCompact?: () => Msg[]
+  /**
+   * Tras una compactación, mensajes que se agregan al final (Task 38: vuelve a adjuntar las skills activas). `measure`:
+   * tokens de un texto con el Estimator del modelo activo; `room`: lo más que deberían sumar (un cuarto de la ventana
+   * efectiva del modelo activo: con una ventana chica, re-adjuntar 15,000 tokens obligaría a compactar otra vez).
+   */
+  afterCompact?: (o: { measure: (text: string) => number; room: number }) => Msg[]
 }
+/** Fracción de la ventana efectiva del modelo activo que pueden ocupar los mensajes de afterCompact. */
+export const AFTER_COMPACT_SHARE = 0.25
 export const CLOUD_OUTPUT_DEFAULT = { chars: 40000, lines: 2000 }
 /** Lo mínimo que se le deja a la salida de una herramienta aunque la ventana libre sea casi nula (se compacta antes del
  * siguiente paso de todos modos). */
@@ -440,8 +446,13 @@ export class CloudSession implements ProviderSession {
     if (pending) next = [system, { role: "user", content: env + SUMMARY_HEADER + summary + PENDING_RESULTS_HEADER + pending.join(PENDING_RESULTS_SEPARATOR) + CONTINUE_TASK }]
     else if (opts.continueTask) next = [system, { role: "user", content: env + SUMMARY_HEADER + summary + CONTINUE_TASK }]
     else next = [system, { role: "user", content: env + SUMMARY_HEADER + summary }, { role: "assistant", content: SUMMARY_ACK, reasoning: "" }]
-    // Task 38: las skills activas se vuelven a adjuntar al final
-    next.push(...(this.o.afterCompact?.() ?? []))
+    // Task 38: las skills activas se vuelven a adjuntar al final (mensajes nuevos: nada se cambia en su lugar)
+    if (this.o.afterCompact) {
+      const ref = act?.ref ?? ""
+      const w = act ? this.windowOf(act) : 0
+      const room = w > 0 ? Math.floor(AFTER_COMPACT_SHARE * w) : Infinity
+      next.push(...this.o.afterCompact({ measure: (text) => this.est.estimate(ref, [{ role: "user", content: text }], "", 0), room }))
+    }
     this.h.conv.messages = next
     this.h.turn.compactReplaced = true
     this.h.safeEmit({ type: "compacted", before, after: this.estimate(), summary })
