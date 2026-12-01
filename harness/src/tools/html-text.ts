@@ -28,7 +28,8 @@ const ENT: Record<string, string> = {
   trade: "™",
 }
 
-const decode = (s: string) =>
+/** Decodifica las entidades HTML (con nombre de la tabla ENT, decimales y hexadecimales). También la usa search/. */
+export const decodeEntities = (s: string) =>
   s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+\d*);/gi, (m, e: string) => {
     if (e[0] === "#") {
       const n = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10)
@@ -38,6 +39,7 @@ const decode = (s: string) =>
     }
     return ENT[e.toLowerCase()] ?? m
   })
+const decode = decodeEntities
 
 /** Valor de un atributo de una etiqueta (con comillas dobles, simples o sin comillas), sin decodificar. */
 function attr(tag: string, name: string): string | null {

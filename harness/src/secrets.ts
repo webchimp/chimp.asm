@@ -18,6 +18,8 @@ export const KEY_ENVS: Record<string, string[]> = {
   gemini: ["CHIMP_GEMINI_API_KEY", "GEMINI_API_KEY"],
   groq: ["CHIMP_GROQ_API_KEY", "GROQ_API_KEY"],
   cloudflare: ["CHIMP_CLOUDFLARE_AI_TOKEN"],
+  // no es un proveedor de modelos: la llave del buscador de web_search (solo viaja a api.search.brave.com, net/egress.ts)
+  brave: ["CHIMP_BRAVE_API_KEY", "BRAVE_API_KEY"],
 }
 export const SECRETS_MAX_BYTES = 64 * 1024
 

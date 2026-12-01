@@ -23,10 +23,10 @@ const WEB_MAX_CHARS = 200_000
 
 const USER_AGENT = "chimp/0.1 (+https://github.com/webchimp/chimp.asm)"
 
-class TooLarge extends Error {}
+export class TooLarge extends Error {}
 
-/** El cuerpo, hasta `max` bytes; si pasa, cancela la lectura y lanza TooLarge. */
-async function readCapped(res: Response, max: number): Promise<Uint8Array> {
+/** El cuerpo, hasta `max` bytes; si pasa, cancela la lectura y lanza TooLarge. También lo usa web_search. */
+export async function readCapped(res: Response, max: number): Promise<Uint8Array> {
   const reader = res.body?.getReader()
   if (!reader) return new Uint8Array(0)
   const parts: Uint8Array[] = []

@@ -38,12 +38,12 @@ fi
 # Presupuesto del prompt local con el tokenizador real (solo el vocabulario del GGUF; ligero)
 if [ -n "${GGUF:-}" ] && [ -x "${LLAMA_BIN:-}/llama-tokenize" ]; then
   bun "$HARNESS/scripts/prompt-budget.ts" "$SYNTH" > /dev/null
-  # el de siempre y el de web.inLocal (con web_fetch): los dos caben
+  # el de siempre y el de web.inLocal (con web_fetch y web_search): los dos caben
   for kind in "" "-web"; do
     # `|| true`: con set -e y pipefail, un llama-tokenize que falla abortaría aquí sin mensaje; así lo dice la guarda de abajo
     n=$(timeout 120 "$LLAMA_BIN/llama-tokenize" -m "$GGUF" --file "$SYNTH/local-preamble$kind.txt" --ids --log-disable 2>/dev/null | tail -1 | tr -cd ',' | wc -c || true)
     n=$((n + 1))
-    what="local preamble${kind:+ with web_fetch}"
+    what="local preamble${kind:+ with web_fetch and web_search}"
     # sin ids (llama-tokenize no leyó el GGUF) no hay medición: no es un verde
     if [ "$n" -lt 100 ]; then
       echo "run-real.sh: FAIL: llama-tokenize returned $n ids for the $what" >&2

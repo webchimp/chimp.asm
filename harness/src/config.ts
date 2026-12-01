@@ -223,8 +223,11 @@ const PREFIX_GLOB = /[*?[\]{}~]/
  * caracteres de control).
  */
 export function ruleProblem(r: string): string | null {
-  const generic = `expected a tool name — ${[...TOOL_NAMES, "web_fetch"].join(", ")} —, "bash:<command prefix>", "bash=<exact command>" or "web_fetch:<host>"`
+  const generic = `expected a tool name — ${[...TOOL_NAMES, "web_fetch", "web_search"].join(", ")} —, "bash:<command prefix>", "bash=<exact command>" or "web_fetch:<host>"`
   if (TOOL_NAMES.has(r)) return null
+  // web_search (tarea WS): solo la herramienta (la consulta no tiene host)
+  if (r === "web_search") return null
+  if (r.startsWith("web_search")) return `"web_search" rules have no host or query form: use "web_search"`
   // web_fetch (Task 42): la herramienta (todos los dominios salvo localhost) o un dominio, con puerto opcional
   if (r.startsWith("web_fetch")) return WEB_RULE.test(r) ? null : `"web_fetch" rules are "web_fetch" or "web_fetch:<host>" with an optional port, such as "web_fetch:docs.example.com" or "web_fetch:localhost:3000"`
   const m = /^bash([:=])([^]*)$/.exec(r)

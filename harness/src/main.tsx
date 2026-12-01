@@ -11,7 +11,7 @@ import { Controller, EXIT_SIGNALS, installProcessHandlers, readPersisted, readyT
 import { Catalog, catalogCacheDir } from "./catalog/models-dev"
 import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, prefixLine, USAGE, type Check, type CliArgs } from "./cli"
 import { appendDebug, cacheDir, configPath, ConfigError, dataDir, loadConfig, saveConfigPatch, type ChimpConfig } from "./config"
-import { privacyLine, providerLines } from "./doctor-providers"
+import { privacyLine, providerLines, searchLine } from "./doctor-providers"
 import { engineHasher, PrefixCache } from "./engine/prefix-cache"
 import { createEgress } from "./net/egress"
 import { ConsentStore, consentPath, consentProviders, PrivacyState, resolvePrivacy } from "./privacy"
@@ -108,7 +108,7 @@ async function doctor(cwd: string, config: ChimpConfig, secrets: Secrets): Promi
   const catalog = new Catalog({ bundledPath: join(HARNESS, "assets", "models.json"), cachePath: join(catalogCacheDir(), "models-dev.json"), egress, level: () => level })
   catalog.load()
   const set = new ProviderSet({ secrets, egress, level: () => level, catalog, config })
-  lines.push(...(await providerLines({ set, secrets, consent, config, level, probe: false })), privacyLine(resolved, project))
+  lines.push(...(await providerLines({ set, secrets, consent, config, level, probe: false })), privacyLine(resolved, project), searchLine({ secrets, config, level }))
   const problems = [
     ...(engine.ok ? [] : [`engine: ${engine.problem} (pass --engine or set enginePath)`]),
     ...(model.ok ? [] : [`model: ${model.problem} (pass --model or set modelPath / ASMBIN)`]),
@@ -262,6 +262,8 @@ async function main() {
       return (await controller?.askConsent(p)) === true
     },
     secretValues: () => secrets.values(),
+    // web_search: la única llave que puede ir en una petición de la web (egress solo la deja ir a api.search.brave.com)
+    keyFor: (p) => secrets.get(p),
     webInLocal: config.web.inLocal,
   })
   // el catálogo: la caché o la copia empaquetada ya; la descarga (models.dev, nunca en local) en segundo plano

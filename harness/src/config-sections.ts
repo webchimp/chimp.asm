@@ -32,7 +32,9 @@ export interface ExtCommand {
   ext: string[]
   command: string
 }
-export type ModeSpec = { class: "heavy" | "fast" | "auto" } | { model: string }
+/** El buscador de web_search: "auto" = Brave si hay llave de Brave, si no DuckDuckGo. */
+export type SearchProvider = "auto" | "duckduckgo" | "brave"
+export type ModeSpec ={ class: "heavy" | "fast" | "auto" } | { model: string }
 export type Chains = Record<TaskClass, Partial<Record<PrivacyLevel, string[]>>>
 
 export interface Sections {
@@ -47,7 +49,7 @@ export interface Sections {
     builtin: { linkCheck: boolean; impeccable: "auto" | boolean; verify: "auto" | false | ExtCommand[]; format: boolean | ExtCommand[] }
     importClaude: boolean
   }
-  web: { inLocal: boolean }
+  web: { inLocal: boolean; search: { provider: SearchProvider; maxResults: number } }
   browser: { path: string | null; allowWindows: boolean; noSandbox: boolean }
   modes: { plan: ModeSpec; build: ModeSpec }
   memory: { localMaxTokens: number; cloudMaxBytes: number; followImports: boolean }
@@ -66,7 +68,7 @@ export function defaultSections(): Sections {
     engine: { start: "auto" },
     skills: { extraDirs: [], disabled: [], localMaxTokens: 1500, allow: {} },
     hooks: { PostToolUse: [], Stop: [], builtin: { linkCheck: true, impeccable: "auto", verify: "auto", format: false }, importClaude: false },
-    web: { inLocal: false },
+    web: { inLocal: false, search: { provider: "auto", maxResults: 8 } },
     browser: { path: null, allowWindows: false, noSandbox: false },
     modes: { plan: { class: "heavy" }, build: { class: "auto" } },
     memory: { localMaxTokens: 1000, cloudMaxBytes: 32768, followImports: false },
@@ -178,7 +180,7 @@ const SPECS: Record<(typeof SECTION_NAMES)[number], S> = {
       importClaude: bool,
     },
   },
-  web: { k: "obj", f: { inLocal: bool } },
+  web: { k: "obj", f: { inLocal: bool, search: { k: "obj", f: { provider: one("auto", "duckduckgo", "brave"), maxResults: int(1, 20) } } } },
   browser: { k: "obj", f: { path: { k: "or", what: "an absolute path or null", of: [{ k: "str", abs: true }, { k: "null" }] }, allowWindows: bool, noSandbox: bool } },
   modes: { k: "obj", f: { plan: modeSpec, build: modeSpec } },
   memory: { k: "obj", f: { localMaxTokens: int(0, 100000), cloudMaxBytes: int(0, 1 << 20), followImports: bool } },

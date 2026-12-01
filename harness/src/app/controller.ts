@@ -62,6 +62,7 @@ export function localDate(d = new Date()): string {
 }
 import { ALL_TOOLS, ToolRegistry } from "../tools/registry"
 import { makeWebFetchTool } from "../tools/web-fetch"
+import { makeWebSearchTool, SEARCH_DEFAULTS } from "../tools/web-search"
 import type { AppActions } from "../ui/App"
 import type { FileMatches } from "../ui/components/InputBar"
 import type { InputHistory } from "../ui/history-store"
@@ -239,9 +240,9 @@ export class Controller implements AppActions {
   readonly files: FileIndex
   readonly history?: InputHistory
   private policy: PermissionPolicy
-  /** El motor local recibe las descripciones cortas (presupuesto del preámbulo, Task 13). web_fetch (Task 42) solo con la
-   * salida a la red (egress); sin web.inLocal la ven solo las sesiones de la nube (en el nivel local egress la niega y el
-   * preámbulo local no cambia). */
+  /** El motor local recibe las descripciones cortas (presupuesto del preámbulo, Task 13). web_fetch (Task 42) y web_search
+   * (tarea WS) solo con la salida a la red (egress); sin web.inLocal las ven solo las sesiones de la nube (en el nivel
+   * local egress las niega y el preámbulo local no cambia). */
   private tools: ToolRegistry
   private sessionId = newSessionId()
   private createdAt = new Date().toISOString()
@@ -306,9 +307,17 @@ export class Controller implements AppActions {
   private modeWarned = new Set<string>()
 
   constructor(private o: ControllerOptions) {
-    this.tools = new ToolRegistry([...ALL_TOOLS, ...(o.egress ? [makeWebFetchTool({ egress: o.egress })] : [])], {
+    const egress = o.egress
+    const web = egress
+      ? [
+          makeWebFetchTool({ egress }),
+          // web_search (tarea WS): la llave de Brave se pide en cada búsqueda (nunca se copia aquí)
+          makeWebSearchTool({ egress, braveKey: () => o.secrets?.get("brave"), settings: () => o.config.web?.search ?? SEARCH_DEFAULTS }),
+        ]
+      : []
+    this.tools = new ToolRegistry([...ALL_TOOLS, ...web], {
       variant: "short",
-      cloudOnly: o.config.web?.inLocal === true ? [] : ["web_fetch"],
+      cloudOnly: o.config.web?.inLocal === true ? [] : ["web_fetch", "web_search"],
     })
     this.policy = new PermissionPolicy(o.config.permissions, o.cwd, o.protectedDirs ? { protectedDirs: o.protectedDirs } : {})
     this.files = new FileIndex(o.cwd)
@@ -519,7 +528,7 @@ export class Controller implements AppActions {
     const gitRepo = existsSync(`${this.o.cwd}/.git`)
     const snapshots = await this.makeSnapshots()
     await this.loadProjectMemory(snapshots?.project)
-    // las herramientas que nombra el prompt de la nube (con web_fetch si hay salida a la red)
+    // las herramientas que nombra el prompt de la nube (con web_fetch y web_search si hay salida a la red)
     const names = this.tools.specs("full", { cloud: true }).map((s) => s.name)
     // la fecha se fija al arrancar (la nota es la misma en toda la corrida); la memoria, con el tope de la sesión activa
     const env = { cwd: this.o.cwd, date: localDate(), platform: `${process.platform} (${process.arch})`, gitRepo }

@@ -1538,6 +1538,7 @@ export class PermissionPolicy {
       `read-only git (${Object.keys(GIT_READ_ONLY).join("/")}) only when the repository's top level is the working directory itself (not a parent), with a plain .git directory (no symlinks, FIFOs or devices inside, no worktree/submodules/alternates) and a trusted local config; otherwise it asks`,
       "always asked: writes inside .git directories, to hard-linked files and to the chimp configuration",
       'web_fetch: asks per domain (rules "web_fetch" or "web_fetch:<host>"); localhost only with its own rule or your explicit approval',
+      'web_search: asks (rule "web_search"); only the query leaves the machine',
     ]
   }
 }

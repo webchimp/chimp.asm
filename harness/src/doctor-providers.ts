@@ -49,3 +49,22 @@ export async function providerLines(o: { set: ProviderSet; secrets: Secrets; con
 }
 
 export const privacyLine = (r: PrivacyResolution, project: string) => `privacy      this project (${project}): ${r.level} (${r.source})`
+
+/**
+ * El buscador de web_search (tarea WS): Brave con la llave (de dónde viene, nunca la llave) o DuckDuckGo sin llave. Sin
+ * contactar a nadie; en un proyecto local (sin web.inLocal) se dice que no se usa.
+ */
+export function searchLine(o: { secrets: Secrets; config: ChimpConfig; level: PrivacyLevel }): string {
+  const s = o.config.web.search
+  const key = o.secrets.get("brave") !== undefined
+  const what =
+    s.provider === "duckduckgo"
+      ? "duckduckgo (web.search.provider)"
+      : key
+        ? `brave ${o.secrets.describe("brave")}`
+        : s.provider === "brave"
+          ? `brave: ${o.secrets.describe("brave")}`
+          : "duckduckgo (no key; set a Brave key for reliability: chimp --set-key brave)"
+  const local = o.level === "local" && !o.config.web.inLocal ? " · not used (this project is local)" : ""
+  return `search       ${what}${local}`
+}

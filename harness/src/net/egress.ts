@@ -22,6 +22,17 @@
 //
 // El nivel de privacidad se vuelve a leer justo antes de cada fetch (después del consentimiento y de cada resolución
 // DNS): si el proyecto se endurece mientras se espera, la petición se niega.
+//
+// web_search (tarea WS): el mismo nivel que la web (negado en local salvo web.inLocal), solo https, sin localhost y con la
+// comprobación de direcciones privadas. Sin consentimiento por proveedor: lo único que sale es la consulta (decidido en
+// el brief). Dos formas:
+// - sin `provider` (DuckDuckGo): como web_fetch (sin llaves cargadas, redirecciones a mano revalidadas, ≤ MAX_REDIRECTS);
+// - con `provider` = SEARCH_PROVIDER (Brave): la ÚNICA petición de la web que puede llevar una llave, y solo la de Brave
+//   (ctx.keyFor("brave")), solo en el encabezado x-subscription-token, solo al host exacto api.search.brave.com por https
+//   y con redirect "error" (la llave nunca viaja a otro host). Cualquier otra llave cargada en la URL, otro encabezado o
+//   el cuerpo se niega como en el resto de la web.
+// Los cuerpos de la web (web_fetch, link_check, web_search) tienen que ser texto: uno binario esquivaría la búsqueda de
+// llaves cargadas.
 import type { DataPolicy, PrivacyLevel } from "../providers/types"
 import { levelAllows } from "../providers/types"
 import { LOADED_FRAGMENT_CHARS, PROVIDER_LOADED_MIN_CHARS, redactProviderKeys, redactSecrets } from "../secrets"
@@ -29,8 +40,13 @@ import { EgressDenied } from "./egress-error"
 import { checkPublicUrl, defaultResolver, isIpLiteral, isLoopbackHost, normalizeHost, type Resolver } from "./url-safety"
 
 export { EgressDenied }
-export type Purpose = "llm" | "catalog" | "web_fetch" | "link_check"
-const PURPOSES: readonly string[] = ["llm", "catalog", "web_fetch", "link_check"]
+export type Purpose = "llm" | "catalog" | "web_fetch" | "link_check" | "web_search"
+const PURPOSES: readonly string[] = ["llm", "catalog", "web_fetch", "link_check", "web_search"]
+
+/** El único buscador con llave: la llave solo viaja a este host exacto (por https, sin redirecciones). */
+export const SEARCH_PROVIDER: Readonly<EgressProvider> = Object.freeze({ id: "brave", host: "api.search.brave.com", dataPolicy: "no-train" })
+/** El encabezado que lleva la llave de Brave (el único lugar donde una petición de la web puede llevar una llave). */
+const SEARCH_KEY_HEADER = "x-subscription-token"
 
 export interface EgressProvider {
   id: string
@@ -57,6 +73,9 @@ export interface EgressContext {
   /** true si el usuario aceptó a ese proveedor; puede abrir el diálogo (la petición espera). */
   consent(provider: string): Promise<boolean>
   secretValues(): string[]
+  /** La llave cargada de un proveedor (solo se pide la de Brave, para web_search); sin ella, ninguna petición de
+   * búsqueda puede llevar una llave. */
+  keyFor?(provider: string): string | undefined
   webInLocal: boolean
   resolve?: Resolver
   fetchImpl?: typeof fetch
@@ -70,7 +89,7 @@ export type Egress = (req: EgressRequest, purpose: Purpose) => Promise<Response>
 export const MAX_REDIRECTS = 5
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308])
 
-const SENSITIVE_HEADERS = /^(?:authorization|proxy-authorization|x-api-key|api-key|x-goog-api-key|cookie|set-cookie)$/i
+const SENSITIVE_HEADERS = /^(?:authorization|proxy-authorization|x-api-key|api-key|x-goog-api-key|x-subscription-token|cookie|set-cookie)$/i
 /** Parámetros de la URL que pueden llevar una llave (?key= de Gemini, ?token=, ?sig=…): en el log van como [REDACTED]. */
 const SENSITIVE_PARAM = /key|token|secret|sig|auth|pass/i
 /**
@@ -177,7 +196,8 @@ function checkShape(url: URL, purpose: Purpose): void {
   if (url.username || url.password) throw new EgressDenied("URLs with credentials are not allowed")
   const web = purpose === "web_fetch" || purpose === "link_check"
   if (url.protocol === "https:") return
-  if (url.protocol === "http:" && (web || plainHttpOk(url))) return
+  // web_search: solo https (también en cada salto de una redirección)
+  if (url.protocol === "http:" && (web || (purpose !== "web_search" && plainHttpOk(url)))) return
   throw new EgressDenied(`only https is allowed (${url.protocol})`)
 }
 
@@ -336,11 +356,30 @@ export function createEgress(ctx: EgressContext): Egress {
       return send(url, { ...init, redirect: "error" }, purpose, p, req.onDispatch)
     }
     gate(purpose, undefined)
+    if (init.body !== undefined && init.body !== null && typeof init.body !== "string") throw new EgressDenied("web request bodies must be text")
+    // web_search con proveedor: solo Brave, al host exacto; su llave solo en x-subscription-token y solo la de Brave
+    const search = purpose === "web_search" && req.provider !== undefined
+    if (search) {
+      const p = req.provider!
+      if (p.id !== SEARCH_PROVIDER.id || p.host.toLowerCase() !== SEARCH_PROVIDER.host || url.host !== SEARCH_PROVIDER.host || url.protocol !== "https:")
+        throw new EgressDenied(`search requests with a key only go to https://${SEARCH_PROVIDER.host}`)
+    } else if (req.provider !== undefined) throw new EgressDenied(`${purpose} requests do not take a provider`)
     // una petición de la web nunca lleva una llave cargada de 16+ caracteres (ni en la URL, ni en un encabezado, ni en
-    // el cuerpo); un valor más corto ("ollama") es texto común y negarlo bloquearía ollama.com
+    // el cuerpo); un valor más corto ("ollama") es texto común y negarlo bloquearía ollama.com. La única excepción es la
+    // llave de Brave en su encabezado, en la petición de búsqueda de arriba.
     const values = ctx.secretValues().filter((v) => v.length >= PROVIDER_LOADED_MIN_CHARS)
-    const carried = [req.url, url.href, ...new Headers(init.headers).values(), typeof init.body === "string" ? init.body : ""]
+    const headers = [...new Headers(init.headers)]
+    const searchKey = search ? ctx.keyFor?.(SEARCH_PROVIDER.id) : undefined
+    for (const [k, v] of headers)
+      if (k === SEARCH_KEY_HEADER && search && (searchKey === undefined || v !== searchKey)) throw new EgressDenied(`the ${SEARCH_KEY_HEADER} header is not the loaded ${SEARCH_PROVIDER.id} key`)
+    const carried = [req.url, url.href, ...headers.filter(([k]) => !(search && k === SEARCH_KEY_HEADER)).map(([, v]) => v), typeof init.body === "string" ? init.body : ""]
     if (values.some((v) => carried.some((s) => s.includes(v)))) throw new EgressDenied("the request carries a loaded API key")
-    return web(url, init, req.allowLoopback === true, purpose)
+    if (search) {
+      // la dirección del host también tiene que ser pública; sin redirecciones (la llave no sigue a nadie)
+      await checkPublicUrl(url, { resolve, allowLoopback: false })
+      return send(url, { ...init, redirect: "error" }, purpose)
+    }
+    // web_search sin proveedor (DuckDuckGo) nunca a localhost
+    return web(url, init, purpose !== "web_search" && req.allowLoopback === true, purpose)
   }
 }
