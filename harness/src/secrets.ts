@@ -184,9 +184,10 @@ export function scrubEnv(env: Record<string, string | undefined>, names: readonl
 /** Patrones de llaves conocidas. `keep`: el grupo 1 (el nombre del encabezado o del parámetro) se conserva. Los
  * valores genéricos excluyen `[` y `]`: un [REDACTED:…] anterior no se vuelve a contar. `generic`: heurística por
  * contexto (Authorization:, Bearer, ?key=, api-key:) que solo se aplica a los logs, nunca a lo que se manda al
- * proveedor (redactProviderKeys): ahí cambiaría código y documentación sin ninguna llave real. */
+ * proveedor (redactProviderKeys): ahí cambiaría código y documentación sin ninguna llave real. El bloque PEM de llave
+ * privada no es un regex: lo busca redactPem en tiempo lineal (un `[\s\S]*?` entre BEGIN y END era cuadrático con
+ * muchos BEGIN sin END). */
 export const SECRET_PATTERNS: { type: string; re: RegExp; keep?: boolean; generic?: boolean }[] = [
-  { type: "private-key", re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g },
   { type: "openrouter", re: /\bsk-or-[A-Za-z0-9_-]{20,}/g },
   { type: "anthropic", re: /\bsk-ant-[A-Za-z0-9_-]{20,}/g },
   // sk-proj-, sk-svcacct-, sk-admin- y las de 48 caracteres de antes
@@ -267,10 +268,10 @@ function loadedRanges(text: string, values: string[], min = LOADED_MIN_CHARS): [
  * Un pedazo de en medio de un valor cargado no se detecta.
  */
 export function redactSecrets(text: string, values: string[]): { text: string; count: number } {
-  return redactWith(text, values, LOADED_MIN_CHARS, SECRET_PATTERNS)
+  return redactWith(text, values, LOADED_MIN_CHARS, SECRET_PATTERNS, false)
 }
 
-function redactWith(text: string, values: string[], min: number, patterns: typeof SECRET_PATTERNS): { text: string; count: number } {
+function redactWith(text: string, values: string[], min: number, patterns: typeof SECRET_PATTERNS, strictPem: boolean): { text: string; count: number } {
   let count = 0
   let out = ""
   let at = 0
@@ -280,6 +281,9 @@ function redactWith(text: string, values: string[], min: number, patterns: typeo
     count++
   }
   out += text.slice(at)
+  const pem = redactPem(out, strictPem)
+  out = pem.text
+  count += pem.count
   for (const p of patterns)
     out = out.replace(p.re, (_m: string, g1: unknown) => {
       count++
@@ -288,11 +292,62 @@ function redactWith(text: string, values: string[], min: number, patterns: typeo
   return { text: out, count }
 }
 
-/** Los patrones para lo que va al proveedor: el PEM exige un cuerpo de PEM; los demás son los prefijos conocidos. */
-const PROVIDER_PATTERNS: typeof SECRET_PATTERNS = [
-  { type: "private-key", re: /-----BEGIN ([A-Z0-9 ]*)PRIVATE KEY-----[A-Za-z0-9+/=\s:,.\\-]*?-----END \1PRIVATE KEY-----/g },
-  ...SECRET_PATTERNS.filter((p) => !p.generic && p.type !== "private-key"),
-]
+const PEM_BEGIN = /-----BEGIN ([A-Z0-9 ]*)PRIVATE KEY-----/g
+const PEM_END = /-----END ([A-Z0-9 ]*)PRIVATE KEY-----/g
+/** Lo que puede haber en el cuerpo de un PEM (base64, espacios, encabezados Proc-Type/DEK-Info y los `\` de un `\n` escapado). */
+const PEM_BODY = /[A-Za-z0-9+/=\s:,.\\-]/
+
+/**
+ * Cambia por [REDACTED:private-key] cada bloque `-----BEGIN … PRIVATE KEY-----` … `-----END … PRIVATE KEY-----`, con
+ * la semántica de `BEGIN[\s\S]*?END` (el primer END después de cada BEGIN; sin solaparse) o, con `strict` (lo que va
+ * al proveedor), de `BEGIN (X)PRIVATE KEY-----[cuerpo de PEM]*?-----END \1PRIVATE KEY-----` (el mismo tipo en los dos
+ * y solo caracteres de PEM en medio). En tiempo lineal: los END se buscan una sola vez y cada BEGIN avanza un puntero
+ * (por tipo, con `strict`); el primer carácter que no es de PEM se recuerda y solo se vuelve a buscar hacia adelante.
+ */
+export function redactPem(text: string, strict: boolean): { text: string; count: number } {
+  if (!text.includes("-----BEGIN ") || !text.includes("-----END ")) return { text, count: 0 }
+  const ends: { at: number; end: number }[] = []
+  const byType = new Map<string, { at: number; end: number }[]>()
+  for (const m of text.matchAll(PEM_END)) {
+    const e = { at: m.index, end: m.index + m[0].length }
+    ends.push(e)
+    const t = m[1]!
+    if (!byType.has(t)) byType.set(t, [])
+    byType.get(t)!.push(e)
+  }
+  if (ends.length === 0) return { text, count: 0 }
+  const ptr = new Map<unknown, number>()
+  let bad = -1 // primer carácter que no es de PEM en [bad, …) a partir del último cuerpo visto (con strict)
+  let out = ""
+  let last = 0
+  let count = 0
+  const re = new RegExp(PEM_BEGIN.source, "g")
+  for (let m = re.exec(text); m !== null; m = re.exec(text)) {
+    const bodyStart = m.index + m[0].length
+    const list = strict ? byType.get(m[1]!) : ends
+    if (list === undefined) continue
+    let k = ptr.get(list) ?? 0
+    while (k < list.length && list[k]!.at < bodyStart) k++
+    ptr.set(list, k)
+    if (k >= list.length) continue
+    const e = list[k]!
+    if (strict) {
+      if (bad < bodyStart) {
+        bad = bodyStart
+        while (bad < text.length && PEM_BODY.test(text[bad]!)) bad++
+      }
+      if (bad < e.at) continue
+    }
+    out += text.slice(last, m.index) + "[REDACTED:private-key]"
+    last = e.end
+    count++
+    re.lastIndex = e.end
+  }
+  return count === 0 ? { text, count: 0 } : { text: out + text.slice(last), count }
+}
+
+/** Los patrones para lo que va al proveedor (además del PEM estricto): los prefijos conocidos. */
+const PROVIDER_PATTERNS: typeof SECRET_PATTERNS = SECRET_PATTERNS.filter((p) => !p.generic)
 
 /**
  * Para lo que se manda al proveedor: solo los prefijos de llaves conocidas (sk-or-, sk-ant-, sk-proj-, nvapi-, gsk_,
@@ -303,7 +358,7 @@ const PROVIDER_PATTERNS: typeof SECRET_PATTERNS = [
  * serializado), así que un BEGIN de un mensaje y un END de otro nunca se juntan.
  */
 export function redactProviderKeys(text: string, values: string[]): { text: string; count: number } {
-  return redactWith(text, values, PROVIDER_LOADED_MIN_CHARS, PROVIDER_PATTERNS)
+  return redactWith(text, values, PROVIDER_LOADED_MIN_CHARS, PROVIDER_PATTERNS, true)
 }
 
 function readForRewrite(path: string): Record<string, unknown> {

@@ -551,9 +551,11 @@ describe("write_file and edit_file never write a new [REDACTED:…] placeholder"
     expect(edit.output).toContain("do not write it")
     // una "[REDACTED:" suelta (p. ej. en una plantilla) en un archivo nuevo también
     expect((await reg.run("write_file", { path: "r.ts", content: "const m = `[REDACTED:${t}]`\n" }, ctx)).ok).toBe(false)
-    // el mismo marcador ya estaba en el archivo (documentación, pruebas): se conserva y se puede repetir
+    // el mismo marcador ya estaba en el archivo (documentación, pruebas): se conserva, pero no se agrega otra copia
     writeFileSync(join(dir, "doc.md"), "Keys show up as [REDACTED:openrouter].\n")
-    const keep = await reg.run("edit_file", { path: "doc.md", old_string: "show up as", new_string: "appear as [REDACTED:openrouter] or" }, ctx)
+    const more = await reg.run("edit_file", { path: "doc.md", old_string: "show up as", new_string: "appear as [REDACTED:openrouter] or" }, ctx)
+    expect(more.ok).toBe(false)
+    const keep = await reg.run("edit_file", { path: "doc.md", old_string: "show up as [REDACTED:openrouter]", new_string: "appear as [REDACTED:openrouter]" }, ctx)
     expect(keep.ok).toBe(true)
     expect((await reg.run("write_file", { path: "doc.md", content: "Only [REDACTED:openrouter].\n" }, ctx)).ok).toBe(true)
     // otro tipo de marcador no estaba
@@ -562,5 +564,31 @@ describe("write_file and edit_file never write a new [REDACTED:…] placeholder"
     // la vista previa (el diálogo de permiso) muestra el mismo error
     const pv = await reg.get("write_file")!.preview!({ path: "n.txt", content: "[REDACTED:aws]" }, ctx)
     expect(pv).toMatchObject({ kind: "error", message: expect.stringContaining("redaction placeholder") })
+  })
+
+  test("fix 2: markers are counted (a file with one marker in its docs and a real key keeps the key)", async () => {
+    const key = "sk-or-v1-" + "0123456789abcdef".repeat(4)
+    const setup = `Keys show up as [REDACTED:openrouter].\n\nexport OPENROUTER_API_KEY=${key}\n`
+    writeFileSync(join(dir, "setup.md"), setup)
+    // el modelo ve dos marcadores (el de la documentación y la llave redactada) y reescribe el archivo tal cual lo vio
+    const seen = "Keys show up as [REDACTED:openrouter].\n\nexport OPENROUTER_API_KEY=[REDACTED:openrouter]\nexport X=1\n"
+    const w = await reg.run("write_file", { path: "setup.md", content: seen }, ctx)
+    expect(w.ok).toBe(false)
+    expect(w.output).toContain("[REDACTED:openrouter] is a redaction placeholder")
+    expect(readFileSync(join(dir, "setup.md"), "utf8")).toBe(setup)
+    // con edit_file: new_string no puede tener más marcadores que old_string
+    expect((await reg.run("edit_file", { path: "setup.md", old_string: "Keys show up as", new_string: "Keys ([REDACTED:openrouter]) show up as" }, ctx)).ok).toBe(false)
+    expect((await reg.run("edit_file", { path: "setup.md", old_string: "show up as [REDACTED:openrouter].", new_string: "appear as [REDACTED:openrouter] and [REDACTED:openrouter]." }, ctx)).ok).toBe(false)
+    // el mismo número pasa, y la llave real sigue ahí
+    expect((await reg.run("edit_file", { path: "setup.md", old_string: "show up as [REDACTED:openrouter].", new_string: "appear as [REDACTED:openrouter]." }, ctx)).ok).toBe(true)
+    expect((await reg.run("edit_file", { path: "setup.md", old_string: "export OPENROUTER", new_string: "export X=1\nexport OPENROUTER" }, ctx)).ok).toBe(true)
+    expect(readFileSync(join(dir, "setup.md"), "utf8")).toBe(`Keys appear as [REDACTED:openrouter].\n\nexport X=1\nexport OPENROUTER_API_KEY=${key}\n`)
+    // write_file con el mismo número de marcadores que el archivo (o menos) pasa
+    writeFileSync(join(dir, "doc2.md"), "A [REDACTED:openrouter] and B [REDACTED:openrouter].\n")
+    expect((await reg.run("write_file", { path: "doc2.md", content: "Only [REDACTED:openrouter] twice: [REDACTED:openrouter].\n" }, ctx)).ok).toBe(true)
+    expect((await reg.run("write_file", { path: "doc2.md", content: "x [REDACTED:openrouter] y [REDACTED:openrouter] z [REDACTED:openrouter]\n" }, ctx)).ok).toBe(false)
+    // un "[REDACTED:" suelto en el archivo no autoriza un marcador completo
+    writeFileSync(join(dir, "s.ts"), "const m = `[REDACTED:${t}]`\n")
+    expect((await reg.run("edit_file", { path: "s.ts", old_string: "const m", new_string: "// e.g. [REDACTED:openrouter]\nconst m" }, ctx)).ok).toBe(false)
   })
 })

@@ -219,17 +219,30 @@ function noteSuffix(d: Preview): string {
   return d.kind === "diff" && d.note ? ` ${d.note}` : ""
 }
 
+const MARKER = /\[REDACTED:[A-Za-z0-9_-]*\]?/g
+
+/** Cuántas veces aparece cada marcador (o un "[REDACTED:" suelto) en `text`. */
+function markerCounts(text: string): Map<string, number> {
+  const n = new Map<string, number>()
+  for (const m of text.match(MARKER) ?? []) n.set(m, (n.get(m) ?? 0) + 1)
+  return n
+}
+
 /**
  * El modelo ve [REDACTED:<tipo>] donde había una llave (net/egress.ts la quita de lo que se manda al proveedor). Si lo
- * copiara al escribir, el archivo perdería la llave real: se rechaza cualquier marcador (o un "[REDACTED:" suelto) que
- * no estuviera ya, tal cual, en el contenido anterior del archivo (nada, si el archivo es nuevo).
+ * copiara al escribir, el archivo perdería la llave real. Por eso, para cada marcador (o un "[REDACTED:" suelto), el
+ * texto nuevo no puede tenerlo más veces que el anterior: write_file compara el contenido con el archivo de antes (nada,
+ * si es nuevo) y edit_file compara new_string con old_string. Contar (y no solo ver si ya estaba) importa: un archivo
+ * que menciona el marcador en su documentación y además tiene una llave real se ve con dos marcadores, y reescribirlo
+ * tal cual lo ve el modelo cambiaría la llave por el marcador.
  */
 function checkRedactionMarkers(text: string, before: string, abs: string, ctx: ToolContext): void {
-  for (const m of new Set(text.match(/\[REDACTED:[A-Za-z0-9_-]*\]?/g) ?? []))
-    if (!before.includes(m))
+  const had = markerCounts(before)
+  for (const [m, k] of markerCounts(text))
+    if (k > (had.get(m) ?? 0))
       throw new ToolError(
         `${m} is a redaction placeholder (a secret was hidden from you there), not real text; do not write it to ${displayPath(abs, ctx.cwd)}. ` +
-          "Leave the lines that contain it unchanged (with edit_file, choose an old_string that does not include them) or ask the user to edit them",
+          "Leave the lines that contain it unchanged (with edit_file, choose an old_string that does not include them; prefer edit_file over rewriting the whole file) or ask the user to edit them",
       )
 }
 
@@ -302,7 +315,7 @@ function applyEdit(a: Args, ctx: ToolContext): { abs: string; before: string; af
   let newS = str(a, "new_string")
   if (oldS === "") throw new ToolError("old_string is empty; use write_file to create a file")
   if (oldS === newS) throw new ToolError("old_string and new_string are identical")
-  checkRedactionMarkers(newS, before, abs, ctx)
+  checkRedactionMarkers(newS, oldS, abs, ctx)
   // Archivo con CRLF: el modelo escribe LF; se adapta para que el reemplazo coincida y se conserve el CRLF.
   if (before.includes("\r\n")) {
     oldS = oldS.replace(/\r?\n/g, "\r\n")

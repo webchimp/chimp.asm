@@ -15,7 +15,7 @@
 // Cuerpos llm (desviación del brief y de spec §7.5.3, decidida en la revisión de la Task 16): el cuerpo tiene que ser
 // JSON (los proveedores hacen JSON.stringify; otro texto se niega). Nunca se pasan regex sobre el JSON serializado
 // (rompían el JSON con un `"` o un salto de línea, o juntaban un BEGIN de un mensaje con un END de otro): se recorre
-// cada cadena del JSON, se decodifica, se redacta con redactProviderKeys (solo prefijos de llaves conocidas, PEM dentro
+// cada cadena del JSON (valores y claves; un número largo que es un valor cargado pasa a ser la cadena del marcador), se decodifica, se redacta con redactProviderKeys (solo prefijos de llaves conocidas, PEM dentro
 // de una sola cadena y valores cargados de 16+ caracteres) y se vuelve a codificar. Las heurísticas genéricas
 // (?key=, api-key:, Authorization:, Bearer) solo valen para los logs: en el cuerpo cambiaban código y documentación
 // sin ninguna llave. Las herramientas que escriben archivos (tools/fs.ts) rechazan un [REDACTED:…] nuevo.
@@ -24,7 +24,7 @@
 // DNS): si el proyecto se endurece mientras se espera, la petición se niega.
 import type { DataPolicy, PrivacyLevel } from "../providers/types"
 import { levelAllows } from "../providers/types"
-import { PROVIDER_LOADED_MIN_CHARS, redactProviderKeys, redactSecrets } from "../secrets"
+import { LOADED_FRAGMENT_CHARS, PROVIDER_LOADED_MIN_CHARS, redactProviderKeys, redactSecrets } from "../secrets"
 import { EgressDenied } from "./egress-error"
 import { checkPublicUrl, defaultResolver, isIpLiteral, isLoopbackHost, normalizeHost, type Resolver } from "./url-safety"
 
@@ -75,10 +75,15 @@ const SENSITIVE_PARAM = /key|token|secret|sig|auth|pass/i
  * petición (con la llave) a la consola, y una opción nueva de una versión futura de Bun tampoco pasa sin revisarla.
  */
 const INIT_KEYS: ReadonlySet<string> = new Set(["method", "headers", "body", "signal", "redirect", "cache", "credentials", "integrity", "keepalive", "mode", "priority", "referrer", "referrerPolicy"])
-/** Hasta esta profundidad se entra en una cadena del cuerpo que es a su vez JSON (los arguments de tool_calls). */
-const MAX_JSON_NESTING = 4
-/** Profundidad máxima de `cause` / `errors` que se limpia en un error de fetch. */
-const MAX_CAUSE_DEPTH = 5
+/**
+ * Hasta esta profundidad se entra en una cadena del cuerpo que es a su vez JSON (los arguments de tool_calls, un
+ * read_file de un .json). En la práctica no hay tope: cada nivel de JSON.stringify duplica las diagonales, así que el
+ * nivel 32 necesitaría una cadena de gigabytes, y cada nivel cuesta una pasada lineal.
+ */
+const MAX_JSON_NESTING = 32
+/** El recorrido de un error de fetch (cause, errors, propiedades de objetos simples): profundidad y nodos máximos. */
+const MAX_SCRUB_DEPTH = 8
+const MAX_SCRUB_NODES = 256
 
 /** Copia de `init` con solo las opciones de INIT_KEYS; lanza EgressDenied si trae otra (con valor). */
 function cleanInit(init: RequestInit | undefined): RequestInit {
@@ -102,21 +107,23 @@ const isJson = (s: string): boolean => {
   }
 }
 
+const isNumberChar = (c: string) => (c >= "0" && c <= "9") || c === "." || c === "e" || c === "E" || c === "+" || c === "-"
+
 /**
- * Redacta cada cadena de un texto JSON válido (no las claves de los objetos) y deja todo lo demás byte a byte: solo
- * las cadenas que cambian se vuelven a codificar. Una cadena que también es JSON (objeto o arreglo) se recorre igual.
+ * Redacta cada cadena de un texto JSON válido (los valores y también las claves de los objetos: un archivo .json leído
+ * con read_file puede tener la llave como clave) y deja todo lo demás byte a byte: solo las cadenas que cambian se
+ * vuelven a codificar. Una cadena que también es JSON (objeto o arreglo) se recorre igual. Un número que es (o contiene)
+ * un valor cargado se cambia por la cadena del marcador, así el JSON sigue siendo válido.
  */
 function redactJsonText(json: string, values: string[], depth: number): { text: string; count: number } {
   let out = ""
   let at = 0
   let count = 0
   for (let i = 0; i < json.length; i++) {
-    if (json[i] !== '"') continue
-    let j = i + 1
-    while (j < json.length && json[j] !== '"') j += json[j] === "\\" ? 2 : 1
-    let k = j + 1
-    while (k < json.length && " \t\n\r".includes(json[k]!)) k++
-    if (json[k] !== ":") {
+    const c = json[i]!
+    if (c === '"') {
+      let j = i + 1
+      while (j < json.length && json[j] !== '"') j += json[j] === "\\" ? 2 : 1
       const s = JSON.parse(json.slice(i, j + 1)) as string
       const r = depth < MAX_JSON_NESTING && /^\s*[[{]/.test(s) && isJson(s) ? redactJsonText(s, values, depth + 1) : redactProviderKeys(s, values)
       if (r.count > 0) {
@@ -124,8 +131,21 @@ function redactJsonText(json: string, values: string[], depth: number): { text: 
         at = j + 1
         count += r.count
       }
+      i = j
+    } else if (c === "-" || (c >= "0" && c <= "9")) {
+      let j = i + 1
+      while (j < json.length && isNumberChar(json[j]!)) j++
+      // solo un número de 12+ caracteres puede ser un valor cargado (16+) o su principio/final truncado (12+)
+      if (j - i >= LOADED_FRAGMENT_CHARS) {
+        const r = redactProviderKeys(json.slice(i, j), values)
+        if (r.count > 0) {
+          out += json.slice(at, i) + JSON.stringify(r.text)
+          at = j
+          count += r.count
+        }
+      }
+      i = j - 1
     }
-    i = j
   }
   return { text: out + json.slice(at), count }
 }
@@ -170,42 +190,64 @@ function redirectInit(init: RequestInit, status: number, from: URL, to: URL): Re
 }
 
 /**
- * Quita llaves del mensaje (y de las demás cadenas propias, como `path` en los errores de Bun) de un error de fetch, sin
- * cambiar su clase ni su identidad (AbortError sigue siendo AbortError). La URL completa se cambia por la redactada.
- * También su `cause` y los `errors` de un AggregateError, recursivamente hasta MAX_CAUSE_DEPTH (y sin ciclos).
+ * Quita llaves de un error de fetch: de cada cadena propia (message, stack, `path` en los errores de Bun…) y, con un
+ * recorrido acotado (profundidad MAX_SCRUB_DEPTH, MAX_SCRUB_NODES valores), de su `cause`, de todos los `errors` de un
+ * AggregateError y de las propiedades de los objetos simples y arreglos que cuelgan de él (sin ciclos). Lo demás
+ * (Response, Map, instancias de otras clases) no se recorre. Cada objeto se arregla en su lugar, sin cambiar su clase
+ * ni su identidad (AbortError sigue siendo AbortError); si una propiedad no se deja cambiar (un objeto congelado), el
+ * objeto se reemplaza por una copia limpia: un Error nuevo con el mismo prototipo (misma clase y nombre) o un objeto
+ * nuevo, y quien lo contenía apunta a la copia. La URL completa se cambia por la redactada.
  */
-function scrubError(e: unknown, url: URL, values: string[], depth = 0, seen = new Set<object>()): unknown {
-  if (typeof e !== "object" || e === null || seen.has(e) || depth > MAX_CAUSE_DEPTH) return e
-  seen.add(e)
-  for (const k of ["cause", "errors"]) {
-    let v: unknown
-    try {
-      v = (e as Record<string, unknown>)[k]
-    } catch {
-      continue
-    }
-    if (Array.isArray(v)) for (const x of v.slice(0, 32)) scrubError(x, url, values, depth + 1, seen)
-    else scrubError(v, url, values, depth + 1, seen)
-  }
+function scrubError(e: unknown, url: URL, values: string[]): unknown {
   const clean = (s: string) => redactSecrets(s.split(url.href).join(redactUrl(url)), values).text
-  const keys = new Set([...Object.getOwnPropertyNames(e), "message", "stack"])
-  for (const k of keys) {
-    let v: unknown
-    try {
-      v = (e as Record<string, unknown>)[k]
-    } catch {
-      continue
-    }
-    if (typeof v !== "string") continue
-    const c = clean(v)
-    if (c === v) continue
-    try {
-      Object.defineProperty(e, k, { value: c, configurable: true, writable: true, enumerable: false })
-    } catch {
-      // propiedad no configurable: se deja (no se conoce ninguna así en los errores de fetch)
-    }
+  const done = new Map<object, unknown>()
+  let nodes = 0
+  const walkable = (x: object) => {
+    if (x instanceof Error || Array.isArray(x)) return true
+    const p = Object.getPrototypeOf(x)
+    return p === null || p === Object.prototype
   }
-  return e
+  const walk = (x: unknown, depth: number): unknown => {
+    if (typeof x === "string") return ++nodes > MAX_SCRUB_NODES ? x : clean(x)
+    if (typeof x !== "object" || x === null) return x
+    if (done.has(x)) return done.get(x)
+    if (depth > MAX_SCRUB_DEPTH || ++nodes > MAX_SCRUB_NODES || !walkable(x)) return x
+    done.set(x, x)
+    const changed = new Map<string, unknown>()
+    const vals = new Map<string, unknown>()
+    const keys = new Set(Reflect.ownKeys(x).filter((k): k is string => typeof k === "string"))
+    if (x instanceof Error) for (const k of ["message", "stack", "cause", "errors"]) if (k in x) keys.add(k)
+    for (const k of keys) {
+      if (nodes > MAX_SCRUB_NODES) break
+      let v: unknown
+      try {
+        v = (x as Record<string, unknown>)[k]
+      } catch {
+        continue
+      }
+      vals.set(k, v)
+      const c = walk(v, depth + 1)
+      if (c !== v) changed.set(k, c)
+    }
+    let frozen = false
+    for (const [k, c] of changed) {
+      const d = Object.getOwnPropertyDescriptor(x, k)
+      const desc = d && "value" in d ? { ...d, value: c } : { value: c, writable: true, configurable: true, enumerable: d?.enumerable ?? false }
+      if (!Reflect.defineProperty(x, k, desc)) frozen = true
+    }
+    if (!frozen) return x
+    // no se dejó cambiar: una copia limpia (un Error de verdad con el mismo prototipo, o un objeto con el mismo prototipo)
+    const copy: object = x instanceof Error ? new Error(String(changed.get("message") ?? (x as Error).message)) : Array.isArray(x) ? [] : Object.create(Object.getPrototypeOf(x) as object | null)
+    if (x instanceof Error) Object.setPrototypeOf(copy, Object.getPrototypeOf(x) as object | null)
+    for (const [k, v] of vals) {
+      const d = Object.getOwnPropertyDescriptor(x, k)
+      if (d === undefined && !changed.has(k)) continue // heredada (el prototipo de la copia ya la da)
+      Reflect.defineProperty(copy, k, { value: changed.has(k) ? changed.get(k) : v, writable: true, configurable: true, enumerable: d?.enumerable ?? false })
+    }
+    done.set(x, copy)
+    return copy
+  }
+  return walk(e, 0)
 }
 
 export function createEgress(ctx: EgressContext): Egress {

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { createEgress, EgressDenied, MAX_REDIRECTS, redactHeaders, type EgressContext } from "../src/net/egress"
 import { checkPublicUrl, isLoopbackHost, isPrivateAddress, parseIPv4, parseIPv6 } from "../src/net/url-safety"
+import { redactProviderKeys, redactSecrets } from "../src/secrets"
 
 const calls: { url: string; body?: string; headers: Record<string, string>; method?: string; redirect?: string }[] = []
 const fakeFetch = (async (url: string | URL, init?: RequestInit) => {
@@ -452,5 +453,130 @@ describe("egress fix 1: fetch options, error causes and a privacy level that har
     const web = createEgress({ ...base, resolve: async () => ((lvl = "local"), ["93.184.216.34"]) })
     expect(await denied(web({ url: "https://example.com/" }, "web_fetch"))).toContain("local")
     expect(calls.length).toBe(0)
+  })
+})
+
+/** Manda `body` tal cual (texto JSON) a openrouter y devuelve lo que llegó a fetch. */
+async function sentRaw(body: string, secretValues: string[] = []): Promise<string> {
+  const eg = createEgress({ ...ctx({ secretValues: () => secretValues }), fetchImpl: scripted(() => new Response("ok")) })
+  await eg({ url: "https://openrouter.ai/api/v1/chat/completions", init: { method: "POST", body }, provider: or }, "llm")
+  return calls.at(-1)!.body!
+}
+
+describe("egress fix 2: object keys, numbers, deep nesting, a linear PEM search and a bounded error walk", () => {
+  const KEY = "sk-or-v1-" + "0123456789abcdef".repeat(4)
+
+  test("object keys are redacted too, also inside a JSON string (a read_file of a .json); bodies without secrets keep their bytes", async () => {
+    const top = await sentRaw(`{"model":"m","x":{"${KEY}":1}}`)
+    expect(top).toBe('{"model":"m","x":{"[REDACTED:openrouter]":1}}')
+    // el archivo leído con read_file llega como una cadena con JSON dentro (con sangría)
+    const fileJson = JSON.stringify({ tokens: { [KEY]: "admin" } }, null, 2)
+    const body = await sentRaw(JSON.stringify({ model: "m", messages: [{ role: "tool", tool_call_id: "c", content: fileJson }] }))
+    expect(body).not.toContain(KEY)
+    const inner = JSON.parse((JSON.parse(body) as { messages: { content: string }[] }).messages[0]!.content) as { tokens: Record<string, string> }
+    expect(inner).toEqual({ tokens: { "[REDACTED:openrouter]": "admin" } })
+    // una clave escrita con escapes \u también
+    expect(await sentRaw(`{"\\u0073k-or-v1-${"0123456789abcdef".repeat(4)}":true}`)).toBe('{"[REDACTED:openrouter]":true}')
+    // sin llaves, el cuerpo sale idéntico (espacios, números no canónicos, claves raras)
+    for (const b of [`{\n  "a" :\t[ 1.0 , 1E5, -0 ] ,\r\n  "__proto__": {"": ""}, "x\\u0041": null }`, JSON.stringify({ messages: [{ role: "user", content: '{"k":"v","n":12345678901234567890}' }] })])
+      expect(await sentRaw(b, ["my-own-loaded-secret-value-1234"])).toBe(b)
+  })
+
+  test("JSON inside JSON strings is followed past the old 4 levels", async () => {
+    let inner = `{"k":"\\u0073k-or-v1-${"0123456789abcdef".repeat(4)}"}`
+    for (let d = 1; d <= 8; d++) {
+      const body = `{"c":${JSON.stringify(inner)}}`
+      const sent = await sentRaw(body)
+      let s: unknown = (JSON.parse(sent) as { c: string }).c
+      while (typeof s === "string" && s.startsWith("{")) s = Object.values(JSON.parse(s) as Record<string, unknown>)[0]
+      expect([d, s]).toEqual([d, "[REDACTED:openrouter]"])
+      inner = JSON.stringify({ c: inner })
+    }
+  })
+
+  test("a loaded value of 16+ digits as a JSON number becomes the marker string (the JSON stays valid)", async () => {
+    const num = "1234567890123456789"
+    const sent = await sentRaw(`{"a":${num},"b":"${num}","c":[-${num}.5e3, 42],"d":987654321098765432}`, [num])
+    expect(JSON.parse(sent)).toEqual({ a: "[REDACTED:loaded-key]", b: "[REDACTED:loaded-key]", c: ["-[REDACTED:loaded-key].5e3", 42], d: 987654321098765432 })
+    // su principio truncado (12+ cifras) también
+    expect(await sentRaw(`{"a":${num.slice(0, 13)}}`, [num])).toBe('{"a":"[REDACTED:loaded-key]"}')
+  })
+
+  test("many BEGIN lines without an END are searched in linear time (2 MB < 200 ms), in bodies and in logs", async () => {
+    const lines = ("-----BEGIN PRIVATE KEY-----\n" + "QUJD".repeat(20) + "\n").repeat(18_500)
+    expect(lines.length).toBeGreaterThan(2_000_000)
+    // un solo END al final: con el regex de antes, cada BEGIN recorría todo hasta él
+    for (const text of [lines, lines + "-----END RSA PRIVATE KEY-----", lines + "\"-----END PRIVATE KEY-----"]) {
+      let t = performance.now()
+      expect(redactProviderKeys(text, []).count).toBe(0)
+      expect(performance.now() - t).toBeLessThan(200)
+      t = performance.now()
+      const logs = redactSecrets(text, [])
+      expect(performance.now() - t).toBeLessThan(200)
+      expect(logs.count).toBe(text.includes("-----END") ? 1 : 0)
+    }
+    const t = performance.now()
+    await sentRaw(JSON.stringify({ c: lines }))
+    expect(performance.now() - t).toBeLessThan(400)
+    // la semántica no cambió: el mismo tipo en BEGIN y END y solo cuerpo de PEM en medio (estricto); cualquier END (logs)
+    const block = "-----BEGIN RSA PRIVATE KEY-----\nMIIEow==\n-----END RSA PRIVATE KEY-----"
+    expect(redactProviderKeys(`a ${block} b ${block}`, []).text).toBe("a [REDACTED:private-key] b [REDACTED:private-key]")
+    expect(redactProviderKeys("-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END EC PRIVATE KEY-----", []).count).toBe(0)
+    expect(redactProviderKeys('-----BEGIN PRIVATE KEY-----"; x("-----END PRIVATE KEY-----', []).count).toBe(0)
+    expect(redactSecrets('-----BEGIN PRIVATE KEY-----"; x("-----END RSA PRIVATE KEY----- tail', []).text).toBe("[REDACTED:private-key] tail")
+    // un BEGIN sin END antes de un bloque completo: se redacta el bloque, desde su propio BEGIN
+    expect(redactProviderKeys(`-----BEGIN RSA PRIVATE KEY-----"x" ${block}`, []).text).toBe('-----BEGIN RSA PRIVATE KEY-----"x" [REDACTED:private-key]')
+  })
+
+  test("fetch errors: every AggregateError entry, deep causes, plain objects and frozen errors are scrubbed (bounded walk)", async () => {
+    const key = "nvapi-" + "e5".repeat(30)
+    const nv = { id: "nvidia", host: "integrate.api.nvidia.com", dataPolicy: "no-train" as const }
+    const thrown = (x: unknown) =>
+      createEgress({ ...ctx({ secretValues: () => [key] }), fetchImpl: (async () => {
+        throw x
+      }) as unknown as typeof fetch })({ url: "https://integrate.api.nvidia.com/v1/x", init: { method: "POST", body: "{}" }, provider: nv }, "llm").catch((e: unknown) => e)
+    // 40 errores en un AggregateError (antes solo los primeros 32)
+    const many = Array.from({ length: 40 }, (_, i) => new Error(`e${i} ${key}`))
+    await thrown(new AggregateError(many, "agg"))
+    expect(many.filter((e) => e.message.includes(key)).length).toBe(0)
+    // una cadena de 9 causas (profundidades 0 a 8)
+    const chain: Error[] = []
+    for (let i = 8; i >= 0; i--) chain.unshift(new Error(`d${i} ${key}`, chain.length ? { cause: chain[0] } : undefined))
+    await thrown(chain[0])
+    expect(chain.filter((e) => e.message.includes(key)).length).toBe(0)
+    // causa de texto y objetos simples anidados
+    const sc = new Error("x", { cause: `string cause ${key}` })
+    expect(String(((await thrown(sc)) as Error).cause)).not.toContain(key)
+    const objCause = { code: "ECONNRESET", detail: `body ${key}`, nested: { s: `n ${key}`, list: [`l ${key}`] } }
+    await thrown(new TypeError("fetch failed", { cause: objCause }))
+    expect(JSON.stringify(objCause)).not.toContain(key)
+    expect(objCause.code).toBe("ECONNRESET")
+    // un error congelado se cambia por una copia limpia de la misma clase; quien lo contenía apunta a la copia
+    class ProxyError extends Error {
+      override name = "ProxyError"
+    }
+    const fr = Object.freeze(new ProxyError(`frozen ${key}`))
+    const outer = new TypeError("fetch failed", { cause: fr })
+    const got = (await thrown(outer)) as TypeError & { cause: Error }
+    expect(got as unknown).toBe(outer)
+    expect(got.cause).not.toBe(fr)
+    expect(got.cause).toBeInstanceOf(ProxyError)
+    expect(got.cause.name).toBe("ProxyError")
+    expect(got.cause.message).toBe("frozen [REDACTED:loaded-key]")
+    expect(String(got.cause.stack)).not.toContain(key)
+    // el error lanzado congelado también: lo que sale es la copia
+    const top = Object.freeze(new TypeError(`top ${key}`))
+    const out = (await thrown(top)) as Error
+    expect(out).toBeInstanceOf(TypeError)
+    expect(out.message).toBe("top [REDACTED:loaded-key]")
+    // un objeto simple congelado dentro de uno normal
+    const holder = { inner: Object.freeze({ s: `x ${key}` }) }
+    await thrown(new Error("e", { cause: holder }))
+    expect(holder.inner.s).toBe("x [REDACTED:loaded-key]")
+    // acotado: una lista enorme no se recorre entera (y no tarda)
+    const huge = new AggregateError(Array.from({ length: 100_000 }, () => new Error("plain")), "huge")
+    const t = performance.now()
+    await thrown(huge)
+    expect(performance.now() - t).toBeLessThan(500)
   })
 })
