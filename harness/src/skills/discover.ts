@@ -13,6 +13,9 @@ export interface SkillRoot {
   dir: string
   scope: SkillScope
   source: string
+  /** Las carpetas de las skills (su ruta real) deben quedar dentro de esta (las del proyecto: la raíz del proyecto). Una
+   * skill del proyecto es una raíz de solo lectura (Task 36): un enlace del repositorio a ~ o ~/.ssh no debe abrirla. */
+  within?: string
 }
 export interface Skill {
   name: string
@@ -48,9 +51,18 @@ export function skillRoots(o: { home: string; configDir: string; extraDirs: stri
     { dir: join(o.configDir, "skills"), scope: "personal", source: "~/.config/chimp/skills" },
     { dir: join(o.home, ".claude", "skills"), scope: "personal", source: "~/.claude/skills" },
     ...o.extraDirs.map((d) => ({ dir: d, scope: "personal" as const, source: d })),
-    { dir: join(o.project, ".claude", "skills"), scope: "project", source: "<project>/.claude/skills" },
-    { dir: join(o.project, ".chimp", "skills"), scope: "project", source: "<project>/.chimp/skills" },
+    { dir: join(o.project, ".claude", "skills"), scope: "project", source: "<project>/.claude/skills", within: o.project },
+    { dir: join(o.project, ".chimp", "skills"), scope: "project", source: "<project>/.chimp/skills", within: o.project },
   ]
+}
+
+/** La ruta real de `p` (o la misma si no existe). */
+function realOr(p: string): string {
+  try {
+    return realpathSync(p)
+  } catch {
+    return p
+  }
 }
 
 // eslint-disable-next-line no-control-regex
@@ -69,8 +81,9 @@ const list = (v: unknown): string[] =>
 /** Texto de un nombre de carpeta para los mensajes: sin controles y acotado. */
 const shown = (s: string) => s.replace(CONTROL, "?").slice(0, 80)
 
-/** Lee SKILL.md si es un archivo regular de la carpeta (un enlace que sale de ella se rechaza). */
-function readSkillFile(dir: string, file: string): { text: string } | { problem: string } | null {
+/** Lee SKILL.md si es un archivo regular de la carpeta (un enlace que sale de ella se rechaza). También la herramienta
+ * skill (Task 36), al cargarla. */
+export function readSkillFile(dir: string, file: string): { text: string } | { problem: string } | null {
   let l
   try {
     l = lstatSync(file)
@@ -126,6 +139,7 @@ export function discoverSkills(roots: SkillRoot[], o: { disabled: string[]; max?
     } catch {
       continue
     }
+    const within = root.within === undefined ? null : realOr(root.within)
     for (const e of entries) {
       if (skills.length >= max) {
         problems.push(`more than ${max} skills: the rest are ignored`)
@@ -136,6 +150,12 @@ export function discoverSkills(roots: SkillRoot[], o: { disabled: string[]; max?
         dir = realpathSync(join(root.dir, e))
         if (!statSync(dir).isDirectory()) continue
       } catch {
+        continue
+      }
+      // una skill del proyecto cuya carpeta real sale del proyecto (un enlace, o .claude/skills enlazada afuera) o es la
+      // raíz misma se salta
+      if (within !== null && !dir.startsWith(within + sep)) {
+        problems.push(`${shown(e)}: the skill folder is not inside the project (a link points elsewhere); skipped`)
         continue
       }
       // ciclos y la misma skill por dos enlaces

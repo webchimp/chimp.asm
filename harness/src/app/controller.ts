@@ -18,7 +18,8 @@ import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { Agent, type PrefixStore } from "../agent/agent"
 import type { AgentEvent, PermissionReply, PermissionRequest } from "../agent/events"
-import { envNote, systemPrompt } from "../agent/prompt"
+import { envNote, LOCAL_PREAMBLE_MAX_CHARS, systemPrompt } from "../agent/prompt"
+import { renderSystem } from "../agent/template"
 import { dataDir, THEME_NAMES, type ChimpConfig, type ThemeName } from "../config"
 import {
   CheckpointRecorder,
@@ -60,7 +61,12 @@ export function localDate(d = new Date()): string {
   const p = (n: number) => String(n).padStart(2, "0")
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
 }
+import { discoverSkills, skillRoots, type Skill } from "../skills/discover"
+import { CLOUD_LISTING_TOKENS, fitLocalSkills, skillsListing } from "../skills/listing"
 import { ALL_TOOLS, ToolRegistry } from "../tools/registry"
+import { makeSkillTool } from "../tools/skill"
+import type { Tool } from "../tools/types"
+import { isInside } from "../tools/util"
 import { makeWebFetchTool } from "../tools/web-fetch"
 import { makeWebSearchTool, SEARCH_DEFAULTS } from "../tools/web-search"
 import type { AppActions } from "../ui/App"
@@ -244,6 +250,17 @@ export class Controller implements AppActions {
    * (tarea WS) solo con la salida a la red (egress); sin web.inLocal las ven solo las sesiones de la nube (en el nivel
    * local egress las niega y el preámbulo local no cambia). */
   private tools: ToolRegistry
+  /** Las herramientas de siempre (con las de la web) y las que solo ve la nube: start() rehace el registro con skill. */
+  private baseTools: Tool[]
+  private baseCloudOnly: string[]
+  /** Las skills de esta corrida (Task 36), descubiertas al arrancar; sus carpetas reales son raíces de solo lectura. */
+  private skills: Skill[] = []
+  private skillReadRoots: string[] = []
+  /** Las listas de skills de los prompts de sistema: la local (cabe en el preámbulo local) y la de la nube. */
+  private localSkillsText = ""
+  private cloudSkillsText = ""
+  /** Huellas de los cuerpos de skills ya entregados en esta conversación (se vacía con /clear, /resume y al compactar). */
+  private skillsLoaded = new Set<string>()
   private sessionId = newSessionId()
   private createdAt = new Date().toISOString()
   /** La petición de permiso abierta: contestarla (una sola vez) cierra el diálogo. */
@@ -315,11 +332,13 @@ export class Controller implements AppActions {
           makeWebSearchTool({ egress, braveKey: () => o.secrets?.get("brave"), settings: () => o.config.web?.search ?? SEARCH_DEFAULTS }),
         ]
       : []
-    this.tools = new ToolRegistry([...ALL_TOOLS, ...web], {
-      variant: "short",
-      cloudOnly: o.config.web?.inLocal === true ? [] : ["web_fetch", "web_search"],
+    this.baseTools = [...ALL_TOOLS, ...web]
+    this.baseCloudOnly = o.config.web?.inLocal === true ? [] : ["web_fetch", "web_search"]
+    this.tools = new ToolRegistry(this.baseTools, { variant: "short", cloudOnly: this.baseCloudOnly })
+    this.policy = new PermissionPolicy(o.config.permissions, o.cwd, {
+      ...(o.protectedDirs ? { protectedDirs: o.protectedDirs } : {}),
+      readRoots: () => this.skillReadRoots,
     })
-    this.policy = new PermissionPolicy(o.config.permissions, o.cwd, o.protectedDirs ? { protectedDirs: o.protectedDirs } : {})
     this.files = new FileIndex(o.cwd)
     if (o.history) this.history = o.history
     this.privacy = o.privacy ?? new PrivacyState({ level: "local", source: "not resolved yet" })
@@ -341,7 +360,11 @@ export class Controller implements AppActions {
    * caída (y del reinicio), así que una caída da un solo aviso de error. */
   private onAgentEvent(e: AgentEvent) {
     if (e.type === "notice" && e.engineStopped) return
-    if (e.type === "compacted") this.sawCompacted = true
+    if (e.type === "compacted") {
+      this.sawCompacted = true
+      // el resumen ya no trae los cuerpos de las skills: la siguiente llamada los vuelve a entregar
+      this.skillsLoaded.clear()
+    }
     if (e.type === "user-returned" && this.turnText && e.text === this.turnText.sent) e = { ...e, text: this.turnText.typed }
     this.store.dispatch(e)
     // el ruteo cambió de modelo: la insignia dice quién ve los datos ahora
@@ -528,6 +551,8 @@ export class Controller implements AppActions {
     const gitRepo = existsSync(`${this.o.cwd}/.git`)
     const snapshots = await this.makeSnapshots()
     await this.loadProjectMemory(snapshots?.project)
+    // las skills (con la raíz del proyecto ya resuelta): la herramienta skill y las listas de los prompts de sistema
+    this.loadSkills()
     // las herramientas que nombra el prompt de la nube (con web_fetch y web_search si hay salida a la red)
     const names = this.tools.specs("full", { cloud: true }).map((s) => s.name)
     // la fecha se fija al arrancar (la nota es la misma en toda la corrida); la memoria, con el tope de la sesión activa
@@ -541,7 +566,7 @@ export class Controller implements AppActions {
       policy: this.policy,
       config: this.o.config,
       cwd: this.o.cwd,
-      system: systemPrompt({ kind: "local", tools: this.tools.specs().map((t) => t.name) }),
+      system: systemPrompt({ kind: "local", tools: this.tools.specs().map((t) => t.name) }, this.localSkillsText),
       envNote: () => envNote(env, this.cloudActive() ? this.cloudMemoryText() : (this.memory?.text ?? "")),
       ask: (r, signal) => this.ask(r, signal),
       emit: (e) => this.onAgentEvent(e),
@@ -569,7 +594,7 @@ export class Controller implements AppActions {
             cloud: (h) =>
               (this.cloud = new CloudSession(h, {
                 router,
-                system: (c) => systemPrompt({ kind: "cloud", provider: c.provider, model: c.model, tools: names }),
+                system: (c) => systemPrompt({ kind: "cloud", provider: c.provider, model: c.model, tools: names }, this.cloudSkillsText),
                 maxTokens: this.o.config.maxTokensPerTurn,
               })),
           }
@@ -638,6 +663,66 @@ export class Controller implements AppActions {
       this.memory = null
       this.info(`Could not read the project memory (AGENTS.md / CLAUDE.md): ${errMsg(e)}`, "warn")
     }
+  }
+
+  /**
+   * Las skills (Task 36, spec SP5 §10): descubre las de skills.extraDirs y las del proyecto y, con `memoryHome`, las de
+   * ~/.config/chimp/skills y ~/.claude/skills (sin él ninguna prueba lee las del usuario). Avisa una vez de los problemas
+   * y los choques de nombres. Con skills que el modelo puede usar, registra la herramienta skill y arma las listas: la de
+   * la nube (1,500 tokens) y la local, que cabe en el preámbulo local (≤ 1,500 tokens con las herramientas; las pesadas
+   * fuera); si en local no cabe ni un nombre, skill queda solo para la nube y el preámbulo local no cambia. Todo es
+   * determinista (orden por nombre, sin fechas): el mismo proyecto con las mismas skills da el mismo prefijo local.
+   */
+  private loadSkills(): void {
+    const project = this.memoryRoot ?? this.o.cwd
+    const home = this.o.memoryHome
+    const cfg = this.o.config.skills
+    let found: ReturnType<typeof discoverSkills>
+    try {
+      const roots = skillRoots({ home: home ?? project, configDir: this.o.memoryConfigDir ?? join(home ?? project, ".config", "chimp"), extraDirs: cfg.extraDirs, project })
+      // sin HOME: ni ~/.config/chimp/skills ni ~/.claude/skills (solo extraDirs y las del proyecto)
+      found = discoverSkills(home === undefined ? roots.filter((r) => !r.source.startsWith("~/")) : roots, { disabled: cfg.disabled })
+    } catch (e) {
+      this.info(`Could not read the skills: ${errMsg(e)}`, "warn")
+      return
+    }
+    for (const p of found.problems) this.info(`Skills: ${p}`, "warn")
+    for (const c of found.collisions) this.info(`Skills: "${c.name}" from ${c.ignored} is ignored; the one from ${c.kept} is used.`, "warn")
+    this.skills = found.skills
+    // las raíces de solo lectura: las carpetas reales de las skills, salvo una que contenga HOME, la configuración o los
+    // datos de chimp (una skill personal enlazada a ~ abriría ~/.ssh y secrets.json sin preguntar)
+    let data = this.o.dataDir
+    try {
+      data ??= dataDir()
+    } catch {
+      // una ruta XDG inválida: sin esa guarda (las demás siguen)
+    }
+    const guarded = [home ?? homedir(), this.o.memoryConfigDir, data].filter((d): d is string => typeof d === "string" && d !== "")
+    this.skillReadRoots = found.skills.map((s) => s.dir).filter((d) => d !== "/" && !guarded.some((g) => isInside(g, d)))
+    if (!found.skills.some((s) => s.modelInvocable)) return
+    const localMax = cfg.localMaxTokens
+    const tool = makeSkillTool({
+      // con el motor local, las pesadas no se cargan (no caben bien en su contexto)
+      skills: () => (this.cloudActive() ? this.skills : this.skills.filter((s) => s.estimatedTokens <= localMax)),
+      projectDir: project,
+      sessionId: () => this.sessionId,
+      loaded: this.skillsLoaded,
+    })
+    const registry = (local: boolean) =>
+      new ToolRegistry([...this.baseTools, tool], { variant: "short", cloudOnly: local ? this.baseCloudOnly : [...this.baseCloudOnly, "skill"] })
+    const preamble = (listing: string, withTool: boolean) => {
+      const specs = registry(withTool).specs()
+      return renderSystem(systemPrompt({ kind: "local", tools: specs.map((t) => t.name) }, listing), specs)
+    }
+    const fit = fitLocalSkills(this.skills, { localMaxTokens: localMax, maxChars: LOCAL_PREAMBLE_MAX_CHARS, preamble })
+    this.tools = registry(fit.withTool)
+    this.localSkillsText = fit.listing.text
+    this.cloudSkillsText = skillsListing(this.skills, { budgetTokens: CLOUD_LISTING_TOKENS, local: false, localMaxTokens: localMax }).text
+    const { heavy, omitted } = fit.listing
+    if (heavy.length > 0) this.info(`Skills larger than ${localMax} tokens are used only with cloud models: ${heavy.join(", ")}.`)
+    const light = this.skills.filter((s) => s.modelInvocable && !heavy.includes(s.name)).length
+    if (!fit.withTool && light > 0) this.info("The skills list does not fit in the local engine's prompt: skills are used only with cloud models.")
+    else if (omitted.length > 0) this.info(`The local engine's skills list has no room for: ${omitted.join(", ")} (cloud models see them).`)
   }
 
   /** El nivel de privacidad vigente ("local" hasta que se resuelve). */
@@ -1504,6 +1589,7 @@ export class Controller implements AppActions {
             return
           }
           this.newSession()
+          this.skillsLoaded.clear()
           this.files.invalidate()
           this.store.dispatch({ type: "clear-items" })
         })
@@ -1876,6 +1962,8 @@ export class Controller implements AppActions {
     this.store.dispatch({ type: "set-items", items: itemsFromMessages(s.messages) })
     this.info(`Resuming "${s.title}" (reading the conversation again…)`)
     this.sawCompacted = false
+    // otra conversación: las skills de la anterior ya no están en ella
+    this.skillsLoaded.clear()
     try {
       agent.think = s.think
       this.store.dispatch({ type: "set-think", think: s.think })

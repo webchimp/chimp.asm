@@ -1403,6 +1403,12 @@ function matchesBashRule(rule: string, args: Args): boolean {
 export interface PolicyOptions {
   /** Carpetas donde escribir siempre pregunta (por omisión, la de config.json de chimp). */
   protectedDirs?: string[]
+  /**
+   * Raíces de solo lectura (Task 36: las carpetas de las skills, ya con su ruta real): leer dentro no pregunta, escribir
+   * dentro siempre pregunta. Cada ruta se compara por su ruta real (isInside): un enlace o un `..` que sale de la raíz no
+   * cuenta como dentro. La guarda de archivos sensibles (control/sensitive.ts) sigue aplicando encima.
+   */
+  readRoots?: () => string[]
 }
 
 /** Resultado intermedio: un git de solo lectura que falta verificar (gitRepoTrusted). */
@@ -1411,12 +1417,14 @@ type Pending = { kind: "git"; dir: string; rule: string; env: GitEnv }
 export class PermissionPolicy {
   readonly sessionRules = new Set<string>()
   private protectedDirs: string[]
+  private readRoots: () => string[]
   constructor(
     private cfg: { allow: string[]; deny: string[] },
     private cwd: string,
     opts: PolicyOptions = {},
   ) {
     this.protectedDirs = opts.protectedDirs ?? [dirname(configPath())]
+    this.readRoots = opts.readRoots ?? (() => [])
   }
 
   /** Motivo por el que una escritura siempre pregunta (.git, configuración de chimp, enlace duro), o null. */
@@ -1427,6 +1435,7 @@ export class PermissionPolicy {
       const real = targetIdentity(p)
       if (hasGitComponent(p) || hasGitComponent(real)) return "writes inside a .git directory always ask"
       for (const d of this.protectedDirs) if (isInside(p, d)) return "writes to the chimp configuration always ask"
+      for (const r of this.readRoots()) if (isInside(p, r)) return "writes inside a skill folder always ask"
       try {
         // Un enlace duro puede ser .git/config u otro archivo protegido con otro nombre.
         const st = statSync(p)
@@ -1496,6 +1505,11 @@ export class PermissionPolicy {
       }
       // "enlace/.." se resuelve léxicamente aquí, pero físicamente si la ruta llega cruda a otro programa (rg).
       if (hasDotDot(rawPath)) return { kind: "ask", rule: name }
+      // raíces de solo lectura (las carpetas de las skills): por ruta real, sin `..` (arriba); sin rutas no cuenta
+      if (!inCwd && paths.length > 0) {
+        const roots = this.readRoots()
+        if (roots.length > 0 && paths.every((p) => roots.some((r) => isInside(p, r)))) return { kind: "allow", reason: "read inside a skill folder" }
+      }
       if (inCwd) return { kind: "allow", reason: "read inside the working directory" }
       return { kind: "ask", rule: name }
     }
@@ -1539,6 +1553,8 @@ export class PermissionPolicy {
       "always asked: writes inside .git directories, to hard-linked files and to the chimp configuration",
       'web_fetch: asks per domain (rules "web_fetch" or "web_fetch:<host>"); localhost only with its own rule or your explicit approval',
       'web_search: asks (rule "web_search"); only the query leaves the machine',
+      // solo con skills (así no cambia la lista de siempre)
+      ...(this.readRoots().length > 0 ? [`skill folders (${this.readRoots().length}): reads inside do not ask; writes inside always ask`] : []),
     ]
   }
 }
