@@ -4,6 +4,7 @@ import { testRender } from "@opentui/react/test-utils"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { act, createElement } from "react"
+import type { PermissionReply, PermissionRequest } from "../src/agent/events"
 import { renderConversation } from "../src/agent/template"
 import { Controller, shouldLoadAtStart } from "../src/app/controller"
 import { Catalog } from "../src/catalog/models-dev"
@@ -102,7 +103,7 @@ function make(o: {
     const a = c.agent!
     return renderConversation(localView(a.messages), (c as unknown as { tools: ToolRegistry }).tools.specs(), { addGenerationPrompt: false, think: a.think })
   }
-  return { c, store, server, log, notices, answers, template }
+  return { c, store, server, log, notices, answers, template, root }
 }
 
 /** Los estados del motor que vio la interfaz (acción engine). */
@@ -234,5 +235,84 @@ describe("lazy engine", () => {
     expect(existsSync(r.log)).toBe(true)
     const dump = await r.c.agent!.engine.dump()
     expect(dump).toBe(r.template())
+  })
+})
+
+describe("the cloud session does not depend on the local engine's health (I3)", () => {
+  const bashCall = (id: string, command: string): FakeStep => ({
+    kind: "sse",
+    events: [chunk({ tool_calls: [{ index: 0, id, function: { name: "bash", arguments: JSON.stringify({ command }) } }] }), chunk({}, "tool_calls"), DONE],
+  })
+  const idle = async (c: Controller) => {
+    const until = Date.now() + 15_000
+    while (c.busy && Date.now() < until) await Bun.sleep(10)
+  }
+  const waitFor = async (what: string, f: () => boolean) => {
+    const until = Date.now() + 15_000
+    while (!f()) {
+      if (Date.now() > until) throw new Error(`timed out waiting for ${what}`)
+      await Bun.sleep(10)
+    }
+  }
+  const kill = (c: Controller) => (c.engine as unknown as { proc: { kill(s: string): void } }).proc.kill("SIGKILL")
+
+  test("a crash keeps the cloud's permission dialog open; with the engine down for good the cloud still asks and runs", async () => {
+    const r = make({
+      level: "any",
+      cloud: [bashCall("c1", "echo one > one.txt"), ok("Done one."), bashCall("c2", "echo two > two.txt"), ok("Done two.")],
+      local: [],
+      config: { engine: { start: "eager" } },
+    })
+    await r.c.start()
+    expect(r.c.engine?.alive).toBe(true)
+    r.c.submit("write one")
+    await waitFor("the first dialog", () => r.store.getState().permission !== null)
+    expect(r.c.agent!.session).not.toBe(r.c.agent!.local)
+    kill(r.c)
+    await waitFor("the crash notice", () => r.notices().some((x) => x.startsWith("The local engine stopped")))
+    // el diálogo de la nube sigue abierto: la caída del motor local no lo cancela
+    expect(r.store.getState().permission).not.toBeNull()
+    r.c.answerPermission("once")
+    await idle(r.c)
+    expect(r.c.agent!.messages.at(-1)).toMatchObject({ content: "Done one." })
+    expect(readFileSync(join(r.root, "one.txt"), "utf8").trim()).toBe("one")
+    await waitFor("the restart notice", () => r.notices().some((x) => x.startsWith("Local engine restarted")))
+    expect(r.notices().join("\n")).not.toContain("the conversation was read again")
+    // tres caídas: el motor queda apagado; la nube sigue pidiendo permisos (antes: "cancelled" para siempre)
+    ;(r.c as unknown as { restarts: number[] }).restarts = [Date.now(), Date.now(), Date.now()]
+    kill(r.c)
+    await waitFor("the final crash notice", () => r.notices().some((x) => x.startsWith("The local engine stopped again")))
+    expect(r.c.engine?.alive).toBe(false)
+    r.c.submit("write two")
+    await waitFor("the second dialog", () => r.store.getState().permission !== null)
+    r.c.answerPermission("once")
+    await idle(r.c)
+    expect(r.c.agent!.messages.at(-1)).toMatchObject({ content: "Done two." })
+    expect(r.c.agent!.messages.filter((m) => m.role === "tool").map((m) => m.status)).toEqual(["ok", "ok"])
+  })
+})
+
+describe("Esc on a verifier's or formatter's dialog (m4)", () => {
+  test("Esc skips only this run (null, the check stays on); n turns it off (false); Esc on a tool's dialog is still a no", async () => {
+    const r = make({ level: "local", cloud: [], local: [] })
+    await r.c.start()
+    type AskVerify = (v: { label: string; argv: string[]; cwd: string; timeoutMs: number; rule: string }, toolId: string, kind?: "verify" | "format") => Promise<boolean | "session" | null>
+    const askVerify = (r.c as unknown as { askVerify: AskVerify }).askVerify.bind(r.c)
+    const v = { label: "tsc", argv: ["tsc", "--noEmit"], cwd: r.root, timeoutMs: 60_000, rule: "verify:tsc" }
+    for (const kind of ["verify", "format"] as const) {
+      let p = askVerify(v, "t1", kind)
+      expect(r.store.getState().permission).toMatchObject({ escSkips: true })
+      expect(r.store.getState().permission!.note).toContain("Esc skips only this time.")
+      r.c.answerPermission("esc")
+      expect(await p).toBeNull()
+      p = askVerify(v, "t2", kind)
+      r.c.answerPermission("deny")
+      expect(await p).toBe(false)
+    }
+    type Ask = (q: PermissionRequest, s: AbortSignal) => Promise<PermissionReply>
+    const ask = (r.c as unknown as { ask: Ask }).ask.bind(r.c)
+    const p = ask({ id: "b1", tool: "bash", icon: "❯", summary: "rm x", preview: { kind: "command", command: "rm x", cwd: r.root }, rule: "bash:rm" }, new AbortController().signal)
+    r.c.answerPermission("esc")
+    expect(await p).toBe("deny")
   })
 })

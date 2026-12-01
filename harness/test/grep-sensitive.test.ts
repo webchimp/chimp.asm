@@ -1,8 +1,10 @@
 // grep en carpeta durante una sesión en la nube: los archivos de nombre sensible no se buscan (y se avisa en una línea).
 import { beforeEach, describe, expect, test } from "bun:test"
-import { mkdirSync, writeFileSync } from "node:fs"
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { SensitiveReadGuard, SENSITIVE_GLOBS, sensitiveName } from "../src/control/sensitive"
+import { isSensitivePath, SensitiveReadGuard, SENSITIVE_GLOBS, sensitiveName } from "../src/control/sensitive"
+import { cloudReadRisk } from "../src/permissions"
+import { bash } from "../src/tools/bash"
 import { grep, grepFallback, SENSITIVE_NOTE } from "../src/tools/grep"
 import type { ToolContext } from "../src/tools/types"
 import { tempDir } from "./helpers"
@@ -47,6 +49,38 @@ describe("grep over a directory in a cloud session", () => {
   test("the exclusion list is the sensitive.ts one", () => {
     for (const g of SENSITIVE_GLOBS) expect(sensitiveName(g.replace(/\*/g, "x"))).toBe(true)
     expect(sensitiveName("a.ts")).toBe(false)
+  })
+})
+
+describe("read-only bash in a cloud session (I1)", () => {
+  const risk = (cmd: string) => cloudReadRisk(cmd, dir, isSensitivePath)
+  test("cloudReadRisk: a sensitive operand (case-insensitive, through a link, a git path, a pattern file) or a recursive read", () => {
+    writeFileSync(join(dir, "README.md"), "hi\n")
+    symlinkSync(join(dir, ".env"), join(dir, "notes.txt"))
+    for (const c of ["cat .env", "head -n 5 .env", "tail .env", "cat -- ./.ENV.local", "sort server.PEM", "diff src/a.ts .env", "grep -e KEY .env", "grep -f .env README.md", "cat notes.txt", "git show HEAD:.env", "git diff -- .env", `cat ${join(dir, ".env")}`])
+      expect([c, risk(c)?.kind]).toEqual([c, "sensitive"])
+    for (const c of ["grep -r PASSWORD .", "grep --recursive KEY src", "rg -uu PASSWORD", "rg KEY src", "rg --hidden KEY ."]) expect([c, risk(c)?.kind]).toEqual([c, "recursive"])
+    // opciones fuera de la lista (permitidas por una regla del usuario): se supone lo peor
+    for (const c of ["grep -R KEY", "grep -inR KEY src", "grep --dereference-recursive KEY", "rg -L KEY"]) expect([c, risk(c)?.kind]).toEqual([c, "recursive"])
+    expect(risk("cat -z .env")?.kind).toBe("sensitive")
+    // solo nombres, metadatos o cuentas; un archivo común; grep sobre un archivo; rg --files; fuera de la lista
+    for (const c of ["cat README.md", "grep -n KEY src/a.ts", "rg KEY src/a.ts", "grep -r KEY src/a.ts", "rg --files", "ls -la", "ls .env", "stat .env", "file .env", "wc -l .env", "find . -name .env", "git status", "grep .env README.md", "echo .env", "python3 x.py .env"])
+      expect([c, risk(c)]).toEqual([c, null])
+  })
+  test("the guard asks only with the cloud active; it also checks skill and command `!` lines (exec)", async () => {
+    let target: string | null = "openrouter · m"
+    const g = new SensitiveReadGuard({ cwd: dir, target: () => target })
+    expect(g.exec).toBe(true)
+    const check = (command: string, cwd?: string) => g.check({ id: "t", tool: bash, name: "bash", args: { command, ...(cwd ? { cwd } : {}) }, index: 0 })
+    expect(await check("cat .env")).toEqual({ kind: "ask", note: ".env looks like a sensitive file: its content would be sent to openrouter · m", rule: "bash=cat .env" })
+    expect(await check("grep -r PASSWORD .")).toEqual({ kind: "ask", note: "grep reads every file under the folder: it may send sensitive files such as .env to openrouter · m", rule: "bash=grep -r PASSWORD ." })
+    expect(await check("cat src/a.ts")).toBeUndefined()
+    // las rutas relativas se resuelven en el cwd de la llamada
+    expect(await check("cat a.ts", "src")).toBeUndefined()
+    expect(await check("cat ../.env", "src")).toMatchObject({ kind: "ask" })
+    target = null
+    expect(await check("cat .env")).toBeUndefined()
+    expect(await check("rg -uu PASSWORD")).toBeUndefined()
   })
 })
 

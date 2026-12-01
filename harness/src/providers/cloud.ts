@@ -363,7 +363,8 @@ export class CloudSession implements ProviderSession {
         await this.compact(undefined, { continueTask: true })
         return this.step(true)
       }
-      this.notice("error", r.why)
+      // un consentimiento negado no es un error: el usuario lo eligió (I4)
+      this.notice(r.refused ? "warn" : "error", r.why)
       return { kind: "error" }
     }
     const res = r.result

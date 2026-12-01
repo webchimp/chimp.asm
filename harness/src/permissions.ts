@@ -1106,6 +1106,75 @@ export function readOnlyCheck(command: string, cwd: string, dir: string = cwd): 
   }
 }
 
+/** Programas de la lista que muestran lo que leen (ls, stat, file, find, wc, which… solo dan nombres, metadatos o cuentas). */
+const CONTENT_READERS = new Set(["cat", "head", "tail", "grep", "rg", "sort", "uniq", "diff"])
+/** Subcomandos de git que muestran el contenido de los archivos que nombran (status, ls-files y branch solo dan nombres). */
+const GIT_CONTENT = new Set(["diff", "log", "show", "blame"])
+
+/** El tipo del valor de una opción ya analizada ("-f", "--file") en su lista; undefined si no lleva valor. */
+function optKind(spec: CmdSpec, name: string): Val | undefined {
+  if (name.startsWith("--")) {
+    const n = name.slice(2)
+    return (spec.longArg && Object.hasOwn(spec.longArg, n) ? spec.longArg[n] : undefined) ?? (spec.longOpt && Object.hasOwn(spec.longOpt, n) ? spec.longOpt[n] : undefined)
+  }
+  const c = name.slice(1)
+  return (spec.arg && Object.hasOwn(spec.arg, c) ? spec.arg[c] : undefined) ?? (spec.optArg && Object.hasOwn(spec.optArg, c) ? spec.optArg[c] : undefined)
+}
+
+/** Lo que un comando de solo lectura podría mandar a la nube: un archivo con nombre sensible, o todo lo de una carpeta. */
+export type CloudReadRisk = { kind: "sensitive"; path: string } | { kind: "recursive"; prog: string } | null
+
+/**
+ * I1 (revisión final SP5): con la sesión de la nube activa, la salida de un comando de solo lectura auto-permitido viaja al
+ * proveedor. ¿Muestra el contenido de un archivo sensible (`cat .env`, `head -n 5 .env`, `git show HEAD:.env`,
+ * `grep X .env`) o lee recursivamente una carpeta (`grep -r X .`, `rg X`, `rg -uu X dir`)? `dir` es la carpeta donde corre
+ * (las rutas relativas se resuelven ahí) y `sensitive` recibe la ruta absoluta (control/sensitive.ts: el nombre o el de su
+ * destino real). Los programas que solo dan nombres o metadatos (ls, stat, file, find, wc…) no cuentan. null: nada que
+ * preguntar (o no es un comando de la lista: la política ya pregunta).
+ */
+export function cloudReadRisk(command: string, dir: string, sensitive: (abs: string) => boolean): CloudReadRisk {
+  const parsed = parseCommand(command)
+  if (!parsed) return null
+  const [prog, ...rest] = parsed.words as [string, ...string[]]
+  let spec: CmdSpec
+  let args: string[]
+  if (prog === "git") {
+    let i = 0
+    while (i < rest.length && GIT_GLOBAL_OK.has(rest[i]!)) i++
+    const sub = rest[i]
+    if (!sub || !GIT_CONTENT.has(sub) || !Object.hasOwn(GIT_READ_ONLY, sub)) return null
+    spec = GIT_READ_ONLY[sub]!
+    args = rest.slice(i + 1)
+  } else if (CONTENT_READERS.has(prog) && Object.hasOwn(READ_ONLY, prog)) {
+    spec = READ_ONLY[prog]!
+    args = rest
+  } else return null
+  // git: "HEAD:.env" o "HEAD~1:config/.env" nombran un archivo después del último ":"
+  const named = (o: string) => (prog === "git" && o.includes(":") ? o.slice(o.lastIndexOf(":") + 1) : o)
+  const isSensitive = (o: string) => o !== "" && o !== "-" && (sensitive(resolve(dir, o)) || sensitive(resolvePath(o, dir)))
+  const p = parseOpts(spec, args, () => true)
+  if (!p) {
+    // opciones fuera de la lista (la política pregunta, pero una regla del usuario como "bash:grep" pudo permitirlo): sin
+    // saber qué es operando, se revisa cada palabra y se supone lo peor de grep -R/rg
+    for (const w of args) if (!w.startsWith("-") && isSensitive(named(w))) return { kind: "sensitive", path: w }
+    if (prog === "rg" || (prog === "grep" && args.some((w) => /^-[^-]*[rR]/.test(w) || w === "--recursive" || w === "--dereference-recursive"))) return { kind: "recursive", prog }
+    return null
+  }
+  const has = (...names: string[]) => p.opts.some((o) => names.includes(o.name))
+  // rg --files solo lista nombres
+  if (prog === "rg" && has("--files")) return null
+  let paths = p.operands
+  if (spec.operands === "pattern-paths" && !has("-e", "-f", "--regexp", "--file")) paths = paths.slice(1)
+  const valued = p.opts.filter((o) => o.value !== undefined && optKind(spec, o.name) === P).map((o) => o.value!)
+  // la ruta como se escribió (su nombre) y la física (el destino de un enlace también cuenta)
+  for (const o of [...paths.map(named), ...valued]) if (isSensitive(o)) return { kind: "sensitive", path: o }
+  // lecturas recursivas: grep -r/-R (sin rutas, la carpeta actual) y rg (siempre recursivo sobre carpetas o sin rutas)
+  const overDir = paths.length === 0 || paths.some((o) => isDir(resolvePath(o, dir)))
+  if (prog === "grep" && has("-r", "-R", "--recursive") && overDir) return { kind: "recursive", prog }
+  if (prog === "rg" && overDir) return { kind: "recursive", prog }
+  return null
+}
+
 /**
  * ¿Es un comando de solo lectura de la lista, sin rutas fuera de cwd, cuyo programa se encuentra fuera de cwd
  * en un PATH de solo entradas absolutas y, si es git, en un repositorio confiable?

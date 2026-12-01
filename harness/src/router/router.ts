@@ -57,7 +57,8 @@ export interface RouteDeps {
 }
 
 /** `local.why`: el fallo de la nube que llevó al motor local (para su único aviso), si hubo uno. */
-export type RouteResult = { kind: "ok"; result: GenResult; cand: Candidate } | { kind: "local"; why?: string } | { kind: "none"; why: string } | { kind: "compact" }
+/** `none.refused`: terminó porque el usuario negó el consentimiento (un aviso, no un error). */
+export type RouteResult = { kind: "ok"; result: GenResult; cand: Candidate } | { kind: "local"; why?: string } | { kind: "none"; why: string; refused?: true } | { kind: "compact" }
 
 /** Un fallo que todavía no se avisó: se avisa una vez, junto con el modelo que de verdad sigue (o al terminar). */
 interface Pending {
@@ -180,6 +181,12 @@ export class Router {
   private refreshed = new Set<string>()
   /** Durante runAux: sin eventos route ni avisos (say). */
   private muted = false
+  /**
+   * I4: proveedores cuyo consentimiento se negó en esta tarea ("no", que además queda guardado, o Esc, que no se guarda).
+   * Ningún otro modelo suyo se prueba (el diálogo no vuelve a salir) y el motor local no se carga por eso: sin otro modelo
+   * de la nube, la tarea termina con un aviso corto. Se vacía con la siguiente tarea (startTask).
+   */
+  private refused = new Set<string>()
 
   constructor(private d: RouteDeps) {}
 
@@ -249,6 +256,7 @@ export class Router {
     this.klass = cls
     this.stick = null
     this.fresh = true
+    this.refused.clear()
   }
   /** fast → heavy (3 pasos de herramientas, 413, contexto que ya no cabe). */
   escalate(why: string): void {
@@ -291,7 +299,7 @@ export class Router {
     if (this.pin !== null) {
       const c = candidateOf(this.pin)
       if (!c) return { ok: [], why: `the pinned model "${this.pin}" is not a provider:model reference`, tooSmall: false, quotaFits: false }
-      return { ok: R.exclude.has(c.ref) ? [] : [c], why: `pinned ${this.pin} failed`, tooSmall: false, quotaFits: false }
+      return { ok: R.exclude.has(c.ref) || this.refused.has(c.provider) ? [] : [c], why: `pinned ${this.pin} failed`, tooSmall: false, quotaFits: false }
     }
     const r = candidates({
       cls: this.klass,
@@ -317,6 +325,14 @@ export class Router {
     const fits = (ref: string) => Math.min(this.windowOf(ref), this.d.state.windowCap(ref) ?? Infinity) >= need
     let quotaFits = false
     const why: string[] = []
+    // I4: los modelos de un proveedor sin consentimiento en esta tarea no se vuelven a probar
+    if (this.refused.size) {
+      const out = r.ok.filter((c) => !c.local && this.refused.has(c.provider))
+      if (out.length) {
+        r.ok = r.ok.filter((c) => !out.includes(c))
+        for (const c of out) why.push(`${c.ref}: no consent`)
+      }
+    }
     // la clase vision: solo modelos que ven (una referencia explícita de la cadena también se revisa, no solo "*vision";
     // un modelo ciego recibiría solo los marcadores de texto)
     if (this.klass === "vision") {
@@ -410,7 +426,8 @@ export class Router {
             cand = best.c
             wait = best.w
           } else {
-            cand = ok.find((c) => c.local)
+            // I4: un consentimiento negado no carga el motor local (la tarea termina con un aviso en finish)
+            cand = this.refused.size ? undefined : ok.find((c) => c.local)
             if (!cand && best) return this.finish(R, `${label(best.c)}: busy for ${secs(best.w.ms)} s`)
           }
         }
@@ -463,8 +480,15 @@ export class Router {
       } catch (e) {
         if (signal.aborted) throw new Interrupted()
         if (!(e instanceof ProviderError)) throw e
-        this.d.state.recordFailure(c.ref)
         const cls = e.cls
+        if (cls.kind === "privacy" && cls.consent) {
+          // I4: sin consentimiento nada salió; no es un fallo del modelo (ni telemetría ni disabled): el proveedor entero
+          // queda fuera de esta tarea. Un "no" ya quedó guardado (consent.json) y lo salta en las siguientes
+          this.refused.add(c.provider)
+          this.drop(R, c, "no consent", false, { err: e })
+          continue
+        }
+        this.d.state.recordFailure(c.ref)
         const key = `${c.ref}|${cls.kind}`
         const n = R.retried.get(key) ?? 0
         if (e.visible) {
@@ -591,6 +615,17 @@ export class Router {
 
   /** Sin modelo de la nube: el motor local si está cargado; si no, el motivo (con pin, el error del modelo fijado). */
   private finish(R: RunState, why: string): RouteResult {
+    // I4: tras un consentimiento negado en esta tarea, ni el motor local (cargarlo tarda minutos y nadie lo pidió) ni otro
+    // diálogo: un aviso corto y la tarea termina
+    if (this.refused.size) {
+      R.pending = null
+      const ps = [...this.refused]
+      return {
+        kind: "none",
+        refused: true,
+        why: `No consent for ${ps.join(", ")}: nothing was sent to ${ps.length > 1 ? "them" : "it"}. /privacy consent ${ps[0]} on gives it; /model local uses the local engine.`,
+      }
+    }
     if (this.pin === null && this.d.level() !== "local" && this.d.localReady()) return this.toLocal(R)
     const p = R.pending
     R.pending = null

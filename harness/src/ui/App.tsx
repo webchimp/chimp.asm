@@ -2,7 +2,7 @@
 import type { ScrollBoxRenderable } from "@opentui/core"
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
 import { useEffect, useMemo, useRef } from "react"
-import type { PermissionAnswer } from "../permissions"
+import type { DialogAnswer } from "../agent/events"
 import { Footer } from "./components/Footer"
 import { Header } from "./components/Header"
 import { InputBar, type InputActions } from "./components/InputBar"
@@ -19,7 +19,8 @@ import { syntaxStyleFor, THEMES } from "./theme"
 export interface AppActions extends InputActions {
   submit(text: string): void
   interrupt(): void
-  answerPermission(a: PermissionAnswer): void
+  /** "esc": Esc en el diálogo (un "no", o con escSkips solo saltar esta vez). */
+  answerPermission(a: DialogAnswer): void
   /** La tecla elegida en el diálogo de opciones `id` (null: Esc). */
   answerChoice(id: string, key: string | null): void
   /** Lo elegido en el selector de modelo: una referencia ("proveedor:modelo" o "local"), "auto", o null (Esc: cerrar). */

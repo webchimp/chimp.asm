@@ -5,6 +5,7 @@ import type { AgentEvent, PermissionReply, PermissionRequest } from "../src/agen
 import { defaultConfig } from "../src/config"
 import { CANCELLED_NOTE, DENIED_SKIP_NOTE, GUARD_RULE_PREFIX, SKIPPED_NOTE, ToolRunner, type ToolGuard } from "../src/core/tool-runner"
 import * as agentMod from "../src/agent/agent"
+import { SensitiveReadGuard } from "../src/control/sensitive"
 import { AUTO_ALLOW_TIMEOUT_MS, PermissionPolicy, type Decision } from "../src/permissions"
 import type { RunCall } from "../src/providers/types"
 import { ToolRegistry } from "../src/tools/registry"
@@ -211,6 +212,33 @@ describe("ToolRunner guards that fail or misbehave", () => {
     expect(r.asks.length).toBe(1)
     expect(res).toMatchObject([{ status: "ok" }])
     expect(opts).toEqual([{ env: { PATH: "/usr/bin" }, timeoutMs: AUTO_ALLOW_TIMEOUT_MS }])
+  })
+
+  test("I1: in the cloud an auto-allowed `cat .env` or `grep -r` asks with the sensitive guard's note (command preview); locally it just runs", async () => {
+    const r = rig(() => "deny")
+    writeFileSync(join(r.dir, ".env"), "DB_PASSWORD=hunter2hunter2\n")
+    const allow: Decision = { kind: "allow", reason: "read-only command", env: { PATH: "/usr/bin:/bin" }, timeoutMs: AUTO_ALLOW_TIMEOUT_MS }
+    r.host.policy.decide = async () => allow
+    let target: string | null = "openrouter · m"
+    r.runner.guards.push(new SensitiveReadGuard({ cwd: r.dir, target: () => target }))
+    let res = await r.runner.run([call("bash", { command: "cat .env" })])
+    expect(r.asks.length).toBe(1)
+    expect(r.asks[0]!.preview).toMatchObject({ kind: "command", command: "cat .env" })
+    expect(r.asks[0]!.note).toBe(".env looks like a sensitive file: its content would be sent to openrouter · m")
+    expect(res[0]!.status).toBe("denied")
+    expect(res[0]!.content).not.toContain("hunter2")
+    await r.runner.run([call("bash", { command: "grep -r PASSWORD ." })])
+    expect(r.asks.length).toBe(2)
+    expect(r.asks[1]!.note).toContain("may send sensitive files such as .env to openrouter · m")
+    // un archivo común no pregunta
+    res = await r.runner.run([call("bash", { command: "cat a.txt" })])
+    expect(r.asks.length).toBe(2)
+    expect(res[0]!.content).toContain("hello")
+    // con el motor local, igual que antes
+    target = null
+    res = await r.runner.run([call("bash", { command: "cat .env" })])
+    expect(r.asks.length).toBe(2)
+    expect(res[0]!.content).toContain("hunter2hunter2")
   })
 
   test("a guard rule answered for the session is namespaced and never widens the policy", async () => {

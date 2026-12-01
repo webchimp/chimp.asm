@@ -18,7 +18,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync
 import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { Agent, type PrefixStore } from "../agent/agent"
-import type { AgentEvent, PermissionReply, PermissionRequest } from "../agent/events"
+import type { AgentEvent, DialogAnswer, PermissionReply, PermissionRequest } from "../agent/events"
 import { envNote, LOCAL_PREAMBLE_MAX_CHARS, localPreambleFits, systemPrompt } from "../agent/prompt"
 import { renderSystem } from "../agent/template"
 import { dataDir, THEME_NAMES, validRule, type ChimpConfig, type ThemeName } from "../config"
@@ -50,7 +50,7 @@ import { specsFrom, type HookSpec } from "../hooks/runner"
 import { hookSources, sourceJson, TrustStore, type HookSource } from "../hooks/trust"
 import { findMemoryFiles, fitMemory, initPrompt, loadMemory, memoryBlock, memoryTokens, type MemoryFile } from "../memory"
 import type { Egress } from "../net/egress"
-import { PermissionPolicy, trustedProgram, type PermissionAnswer } from "../permissions"
+import { PermissionPolicy, trustedProgram } from "../permissions"
 import { modelForMode, type Mode } from "../control/modes"
 import { isSensitivePath, SensitiveReadGuard } from "../control/sensitive"
 import { commandDirs, commandsReport, discoverCommandsReport, expandCommand, type CustomCommand } from "../commands/custom"
@@ -315,7 +315,7 @@ export class Controller implements AppActions {
   private sessionId = newSessionId()
   private createdAt = new Date().toISOString()
   /** La petición de permiso abierta: contestarla (una sola vez) cierra el diálogo. */
-  private pending: { id: string; answer: (a: PermissionReply) => void } | null = null
+  private pending: { id: string; esc: PermissionReply; answer: (a: PermissionReply) => void } | null = null
   /** Los mensajes en espera: un texto, o una skill o un comando propio invocado con `/nombre args` (`typed`: lo que escribió
    * el usuario; `name`: el nombre como se escribió, p. ej. `cmd:review`). */
   private queue: (string | { typed: string; skill: Skill; args: string } | { typed: string; cmd: CustomCommand; args: string; name: string })[] = []
@@ -1299,7 +1299,7 @@ export class Controller implements AppActions {
           title: "Privacy level for this project",
           lines: [
             root,
-            "local     nobody sees the code: only the local engine (no network at all)",
+            "local     only the local engine: chimp sends nothing to model providers (commands you approve can still use the network)",
             "no-train  providers that do not train on it: " + providersAllowed("no-train").join(", "),
             "any       also NVIDIA build (records data, evaluation only) and free Gemini (trains)",
             ...repoLine,
@@ -1425,7 +1425,9 @@ export class Controller implements AppActions {
         `Who can see this project's data: ${who}`,
         `Provider consent (all projects): ${consents}`,
         ...(repo ? [`This repository's .chimp/config.json allows at most ${repo}.`] : []),
-        ...(pv.level !== "local" ? ["Note: commands you approve still see your environment (minus API keys); the privacy level does not sandbox bash."] : []),
+        pv.level !== "local"
+          ? "Note: commands you approve still see your environment (minus API keys); the privacy level does not sandbox bash."
+          : `Note: chimp sends nothing to model providers; commands you approve can still use the network${this.o.config.web?.inLocal ? ", and so can web_fetch and web_search (web.inLocal is on)" : ""} (the privacy level does not sandbox bash).`,
         "Change it with /privacy local | no-train | any; consent with /privacy consent <provider|all> [on|off].",
       ]
       this.info(lines.join("\n"))
@@ -1863,18 +1865,25 @@ export class Controller implements AppActions {
     if (this.exiting || this.restarting) return
     const now = Date.now()
     this.restarts = this.restarts.filter((t) => now - t < RESTART_WINDOW_MS)
-    // un permiso abierto ya no sirve: el turno falla con el motor caído. Se cancela (la llamada queda
+    // I3: con la sesión de la nube activa la caída del motor local no toca su turno ni sus permisos
+    const cloud = this.cloudActive()
+    // un permiso abierto de la sesión local ya no sirve: el turno falla con el motor caído. Se cancela (la llamada queda
     // omitida), no se niega: el usuario no contestó
-    this.pending?.answer("cancelled")
+    if (!cloud) this.pending?.answer("cancelled")
     if (this.restarts.length >= MAX_RESTARTS) {
-      this.info(`The engine stopped again (${e.message}). Not restarting it: check the model and run chimp again.`, "error")
+      this.info(
+        cloud
+          ? `The local engine stopped again (${e.message}). Not restarting it; the cloud session continues (the local engine stays off until chimp runs again).`
+          : `The engine stopped again (${e.message}). Not restarting it: check the model and run chimp again.`,
+        "error",
+      )
       return
     }
     this.restarts.push(now)
     this.restarting = true
-    this.info(`The engine stopped (${e.message}). Restarting it…`, "error")
+    this.info(cloud ? `The local engine stopped (${e.message}). Restarting it; the cloud session continues…` : `The engine stopped (${e.message}). Restarting it…`, "error")
     try {
-      // el turno en curso termina solo (con error) al caerse el motor
+      // el turno en curso termina solo (con error) al caerse el motor; uno de la nube sigue y se espera a que termine
       while (this.agent?.busy && !this.exiting) await Bun.sleep(20)
       if (this.exiting) return
       const engine = await this.spawnEngine()
@@ -1884,10 +1893,12 @@ export class Controller implements AppActions {
       }
       this.engine = engine
       let summarized = false
+      // la nube activa: la sesión local lee la conversación cuando se vuelva a usar (setEngine la deja por cargar)
+      const reread = this.agent !== null && !this.cloudActive()
       if (this.agent) {
         this.agent.setEngine(engine)
         this.sawCompacted = false
-        await this.agent.restore(this.agent.messages)
+        if (reread) await this.agent.restore(this.agent.messages)
         summarized = this.sawCompacted
       }
       if (summarized) {
@@ -1895,7 +1906,9 @@ export class Controller implements AppActions {
         const old = this.sessionId
         this.newSession()
         this.info(`Engine restarted; the conversation was too long to read again, so it continues as a summary in session ${this.sessionId} (session ${old} keeps the full transcript).`)
-      } else this.info("Engine restarted; the conversation was read again.")
+      } else if (reread) this.info("Engine restarted; the conversation was read again.")
+      else if (this.agent) this.info("Local engine restarted; it reads the conversation again when it is used next.")
+      else this.info("Engine restarted.")
     } catch (err) {
       this.info(`Could not restart the engine: ${errMsg(err)}`, "error")
     } finally {
@@ -1910,13 +1923,16 @@ export class Controller implements AppActions {
    * motor está caído, Esc (el agente ya lo trata como interrupción) u otra petición lo reemplaza. */
   private ask(r: PermissionRequest, signal: AbortSignal): Promise<PermissionReply> {
     return new Promise((resolve) => {
-      // con el motor caído el turno va a fallar: no se pregunta por una llamada que no correría
-      if (signal.aborted || this.exiting || (this.engine !== null && !this.engine.alive)) {
+      // con el motor caído y la sesión local activa el turno va a fallar: no se pregunta por una llamada que no correría.
+      // Con la nube activa el motor local no importa (I3): la nube sigue pidiendo permisos
+      if (signal.aborted || this.exiting || (this.engine !== null && !this.engine.alive && !this.cloudActive())) {
         resolve("cancelled")
         return
       }
       const entry = {
         id: r.id,
+        /** Esc: un "no", o con escSkips (verificador, formateador) solo saltar esta vez (m4). */
+        esc: (r.escSkips ? "cancelled" : "deny") as PermissionReply,
         answer: (a: PermissionReply) => {
           if (this.pending !== entry) return
           this.pending = null
@@ -1954,9 +1970,11 @@ export class Controller implements AppActions {
         preview: { kind: "command", command: shownArgv(v.argv), cwd: v.cwd },
         note:
           kind === "format"
-            ? `chimp runs this formatter on each file after the model writes or edits it, with a minimal environment (no API keys) and a ${Math.round(v.timeoutMs / 1000)} s limit; it rewrites the file in place (/undo restores the version from before the edit) and the model is told to re-read it. Run it now (y), after every edit this session (a), or turn it off for this session (n)?`
-            : `chimp runs this check after the edits of a reply, with a minimal environment (no API keys) and a ${Math.round(v.timeoutMs / 1000)} s limit; its errors go to the model. Run it now (y), after every reply this session (a), or turn it off for this session (n)?`,
+            ? `chimp runs this formatter on each file after the model writes or edits it, with a minimal environment (no API keys) and a ${Math.round(v.timeoutMs / 1000)} s limit; it rewrites the file in place (/undo restores the version from before the edit) and the model is told to re-read it. Run it now (y), after every edit this session (a), or turn it off for this session (n)? Esc skips only this time.`
+            : `chimp runs this check after the edits of a reply, with a minimal environment (no API keys) and a ${Math.round(v.timeoutMs / 1000)} s limit; its errors go to the model. Run it now (y), after every reply this session (a), or turn it off for this session (n)? Esc skips only this time.`,
         rule: v.rule,
+        // m4: Esc salta esta corrida (null); solo "n" lo apaga para la sesión
+        escSkips: true,
       },
       signal,
     )
@@ -1966,12 +1984,12 @@ export class Controller implements AppActions {
 
   /** La respuesta del diálogo. Solo cuenta para la petición abierta: la que se muestra en la interfaz (y,
    * si se da, con ese `id`); una respuesta para otra petición (vieja o tardía) se ignora. */
-  answerPermission(a: PermissionAnswer, id?: string): void {
+  answerPermission(a: DialogAnswer, id?: string): void {
     const p = this.pending
     if (!p) return
     if (this.store.getState().permission?.id !== p.id) return
     if (id !== undefined && id !== p.id) return
-    p.answer(a)
+    p.answer(a === "esc" ? p.esc : a)
   }
 
   // ---------- turnos ----------

@@ -9,7 +9,7 @@
 // del diff se parten (con el hueco del número de línea), no se cortan. Los caracteres de control se ven ("␛", "␍").
 import { useKeyboard } from "@opentui/react"
 import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react"
-import type { PermissionRequest } from "../../agent/events"
+import type { DialogAnswer, PermissionRequest } from "../../agent/events"
 import type { PermissionAnswer } from "../../permissions"
 import { diffStats } from "../../tools/util"
 import type { Preview } from "../../tools/types"
@@ -17,7 +17,7 @@ import { useUi } from "../context"
 import { cellWidth, showControls, wrapSegments, type Seg } from "../text"
 import { THEMES, type Theme } from "../theme"
 
-export const CHOICES: { key: string; answer: PermissionAnswer; label: (rule: string) => string }[] = [
+export const CHOICES: { key: string; answer: PermissionAnswer; label: (rule: string, escSkips?: boolean) => string }[] = [
   { key: "y", answer: "once", label: () => "Allow once" },
   {
     key: "a",
@@ -29,7 +29,8 @@ export const CHOICES: { key: string; answer: PermissionAnswer; label: (rule: str
           ? "Always allow this exact command this session"
           : `Always allow ${rule} this session`,
   },
-  { key: "n", answer: "deny", label: () => "Deny (esc)" },
+  // con escSkips (verificador, formateador) Esc solo salta esta vez: no es el "no"
+  { key: "n", answer: "deny", label: (_rule, escSkips) => (escSkips ? "Deny (esc skips only this time)" : "Deny (esc)") },
 ]
 
 /** Milisegundos desde que aparece el diálogo durante los que y/a/n/Enter no contestan. */
@@ -112,6 +113,9 @@ export function previewLines(req: { summary: string; preview: Preview; note?: st
   } else if (p.kind === "command") {
     lines(p.command).forEach((l, i) => add(i === 0 ? [{ text: "$ ", fg: t.muted }, { text: l, fg: t.fg }] : [{ text: l, fg: t.fg }]))
     add([{ text: `in ${showControls(p.cwd)}`, fg: t.muted }])
+    // la nota de quien pregunta (un `!` de una skill o comando, el detector de repeticiones, la nube y un archivo
+    // sensible, lo que hace "n" en un verificador): se ve entera, como todo lo que se aprueba
+    if (req.note) for (const l of lines(req.note)) add([{ text: l, fg: t.warn }])
   } else if (p.kind === "path") {
     // con nota, la pregunta es de una guardia (p. ej. un archivo sensible que iría a la nube, /undo): la ruta y la nota;
     // sin ella, la política preguntó por una ruta fuera de la carpeta de trabajo
@@ -148,7 +152,8 @@ export function PermissionDialog({
   armMs = ARM_MS,
 }: {
   req: PermissionRequest
-  onAnswer: (a: PermissionAnswer) => void
+  /** "esc": Esc (el controlador decide si es un "no" o, con escSkips, solo saltar esta vez). */
+  onAnswer: (a: DialogAnswer) => void
   apiRef?: Ref<PermissionDialogApi>
   armMs?: number
 }) {
@@ -185,7 +190,7 @@ export function PermissionDialog({
 
   useKeyboard((k) => {
     if (k.ctrl || k.meta) return
-    if (k.name === "escape") return onAnswer("deny")
+    if (k.name === "escape") return onAnswer("esc")
     // ↑/↓ mueven la vista previa si no cabe; si cabe, eligen opción (como ←/→/Tab)
     if ((k.name === "up" || k.name === "down") && maxTop > 0) return scrollTo(at + (k.name === "up" ? -1 : 1))
     if (k.name === "left" || k.name === "up" || (k.name === "tab" && k.shift)) return setSel((x) => (x + CHOICES.length - 1) % CHOICES.length)
@@ -241,7 +246,7 @@ export function PermissionDialog({
               <text wrapMode="none" truncate flexGrow={1}>
                 <span fg={fgKey}>{on ? "❯ " : "  "}</span>
                 <span fg={fgKey}>{`[${c.key}] `}</span>
-                <span fg={fgLabel}>{c.label(req.rule)}</span>
+                <span fg={fgLabel}>{c.label(req.rule, req.escSkips)}</span>
               </text>
             </box>
           )

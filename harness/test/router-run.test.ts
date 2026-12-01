@@ -35,14 +35,14 @@ afterEach(() => {
 })
 const ok = (text: string): FakeStep => ({ kind: "sse", events: [chunk({ content: text }, "stop"), DONE] })
 
-function rig(nv: FakeStep[], gq: FakeStep[], o: { mid?: boolean; localReady?: boolean } = {}) {
+function rig(nv: FakeStep[], gq: FakeStep[], o: { mid?: boolean; localReady?: boolean; consent?: (p: string) => Promise<boolean>; chain?: string[] } = {}) {
   const a = startFakeOpenAI(nv)
   const b = startFakeOpenAI(gq)
   servers.push(a, b)
   const dir = tempDir()
   const config = defaultConfig({ HOME: dir })
   const { secrets } = Secrets.load({ env: { NVIDIA_API_KEY: "n".repeat(20), GROQ_API_KEY: "g".repeat(20) }, path: join(dir, "x.json"), providers: {} })
-  const egress = createEgress({ level: () => "any", consent: async () => true, secretValues: () => [], webInLocal: false })
+  const egress = createEgress({ level: () => "any", consent: o.consent ?? (async () => true), secretValues: () => [], webInLocal: false })
   const catalog = new Catalog({ bundledPath: join(dir, "b"), cachePath: join(dir, "c"), level: () => "any" })
   const set = new ProviderSet({ secrets, egress, level: () => "any", catalog, config, profiles: { nvidia: { ...nvidiaProfile, baseUrl: a.url }, groq: { ...groqProfile, baseUrl: b.url } } })
   let now = Date.UTC(2026, 10, 30, 12)
@@ -54,8 +54,8 @@ function rig(nv: FakeStep[], gq: FakeStep[], o: { mid?: boolean; localReady?: bo
     state,
     limiter: new Limiter(() => now),
     level: () => "any",
-    chains: () => ({ heavy: { any: ["nvidia:a", "groq:b", "local"] }, fast: {}, aux: {}, vision: {} }),
-    consent: () => true,
+    chains: () => ({ heavy: { any: o.chain ?? ["nvidia:a", "groq:b", "local"] }, fast: {}, aux: {}, vision: {} }),
+    consent: () => (o.consent ? undefined : true),
     localReady: () => o.localReady ?? false,
     now: () => now,
     sleep: async (ms) => {
@@ -145,6 +145,36 @@ describe("routing with fallback (spec §8.5, §8.6)", () => {
     expect((x as { why: string }).why).toContain("/model local")
   })
 
+  test("I4: a consent refusal (Esc or no) leaves out every model of that provider for the task: one dialog, no local engine, a short notice", async () => {
+    const asked: string[] = []
+    const refuse = async (p: string) => (asked.push(p), false)
+    // tres modelos de nvidia y el motor local cargado: antes, un diálogo por modelo y luego el motor local
+    let r = rig([ok("A")], [ok("B")], { consent: refuse, chain: ["nvidia:a", "nvidia:a2", "nvidia:a3", "local"], localReady: true })
+    let x = await r.run()
+    expect(asked).toEqual(["nvidia"])
+    expect(x).toMatchObject({ kind: "none", refused: true })
+    expect((x as { why: string }).why).toBe("No consent for nvidia: nothing was sent to it. /privacy consent nvidia on gives it; /model local uses the local engine.")
+    expect(r.a.requests.length).toBe(0)
+    // no es un fallo del modelo: ni disabled ni telemetría
+    expect(r.state.get("nvidia:a").kind).toBe("unknown")
+    expect(r.state.telemetry("nvidia:a")).toBeUndefined()
+    // otro paso de la misma tarea: sin otro diálogo
+    x = await r.run()
+    expect(asked).toEqual(["nvidia"])
+    expect(x.kind).toBe("none")
+    // una tarea nueva vuelve a preguntar (un Esc no se guarda)
+    r.router.startTask("heavy")
+    await r.run()
+    expect(asked).toEqual(["nvidia", "nvidia"])
+    // otro proveedor con consentimiento sigue: groq contesta, con un solo aviso del salto
+    asked.length = 0
+    r = rig([ok("A")], [ok("B")], { consent: async (p) => (asked.push(p), p === "groq"), chain: ["nvidia:a", "nvidia:a2", "groq:b", "local"], localReady: true })
+    x = await r.run()
+    expect(x).toMatchObject({ kind: "ok", cand: { ref: "groq:b" } })
+    expect(asked).toEqual(["nvidia", "groq"])
+    expect(r.events.filter((e) => e.type === "notice").map((e) => (e as { text: string }).text)).toEqual(["nvidia · a no consent → trying groq · b."])
+  })
+
   test("the pinned model is the only candidate", async () => {
     const r = rig([], [ok("B")])
     r.router.pin = "groq:b"
@@ -159,7 +189,7 @@ describe("routing with fallback (spec §8.5, §8.6)", () => {
 })
 
 /**
- * La configuración real de Rodrigo: solo una llave de OpenRouter, nivel any, las cadenas por omisión. El agente con el
+ * Una configuración típica: solo una llave de OpenRouter, nivel any, las cadenas por omisión. El agente con el
  * ruteo automático (AgentOptions.router/cloud/level) y el motor falso cargado como respaldo.
  */
 async function onlyOpenRouter(steps: FakeStep[], local: string[] = [], o: { noKey?: boolean } = {}) {

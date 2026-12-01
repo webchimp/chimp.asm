@@ -169,7 +169,7 @@ export class OpenAICompatProvider implements ModelProvider {
       try {
         r = await this.o.egress({ url: this.url(path), init: { method: "GET", headers: this.headers(), signal: ac.signal }, provider: this.egressProvider("") }, "catalog")
       } catch (e) {
-        if (e instanceof EgressDenied) throw new ProviderError({ kind: "privacy" }, e.message)
+        if (e instanceof EgressDenied) throw new ProviderError({ kind: "privacy", ...(e.consent ? { consent: true as const } : {}) }, e.message)
         throw fail("the connection failed")
       }
       if (!r.ok) {
@@ -301,7 +301,7 @@ export class OpenAICompatProvider implements ModelProvider {
           "llm",
         )
       } catch (e) {
-        if (e instanceof EgressDenied) throw new ProviderError({ kind: "privacy" }, e.message)
+        if (e instanceof EgressDenied) throw new ProviderError({ kind: "privacy", ...(e.consent ? { consent: true as const } : {}) }, e.message)
         throw e
       }
       // una salida sin onDispatch: el primer evento cuenta desde los encabezados

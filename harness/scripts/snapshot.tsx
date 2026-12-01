@@ -423,8 +423,9 @@ for (const theme of ["tokyo-night", "gruvbox-dark"] as const) {
         icon: "✓",
         summary: "tsc after edits",
         preview: { kind: "command", command: `${r.projectRoot}/node_modules/.bin/tsc --noEmit -p ${r.projectRoot}/tsconfig.json`, cwd: r.projectRoot },
-        note: "chimp runs this check after the edits of a reply, with a minimal environment (no API keys) and a 30 s limit; its errors go to the model. Run it now (y), after every reply this session (a), or turn it off for this session (n)?",
+        note: "chimp runs this check after the edits of a reply, with a minimal environment (no API keys) and a 30 s limit; its errors go to the model. Run it now (y), after every reply this session (a), or turn it off for this session (n)? Esc skips only this time.",
         rule: `verify:${r.projectRoot}/node_modules/.bin/tsc --noEmit`,
+        escSkips: true,
       },
     })
   })

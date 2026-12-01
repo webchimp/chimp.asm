@@ -3,9 +3,8 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { TextAttributes } from "@opentui/core"
 import { testRender } from "@opentui/react/test-utils"
 import { act } from "react"
-import type { PermissionRequest } from "../src/agent/events"
+import type { DialogAnswer, PermissionRequest } from "../src/agent/events"
 import { parseAssistant } from "../src/agent/parse"
-import type { PermissionAnswer } from "../src/permissions"
 import { unifiedDiff } from "../src/tools/util"
 import { App, type AppActions } from "../src/ui/App"
 import { Ticker } from "../src/ui/context"
@@ -41,7 +40,7 @@ afterEach(async () => {
 const FILES = ["README.md", "src/main.tsx", "src/ui/App.tsx", "my dir/a b.txt"]
 
 function fakeActions(o: { partial?: boolean; history?: InputHistory } = {}) {
-  const log = { submitted: [] as string[], answers: [] as PermissionAnswer[], interrupts: 0, exits: 0, queries: [] as string[] }
+  const log = { submitted: [] as string[], answers: [] as DialogAnswer[], interrupts: 0, exits: 0, queries: [] as string[] }
   const actions: AppActions = {
     submit: (t) => void log.submitted.push(t),
     interrupt: () => void log.interrupts++,
@@ -499,6 +498,35 @@ describe("TUI components", () => {
     await m.keys((k) => k.pressArrow("right"))
     await m.keys((k) => k.pressEnter())
     expect(m.log.answers).toEqual(["session", "deny"])
+  })
+
+  test("permission dialog: a command shows its note (I2); Esc answers esc; a verifier's dialog says Esc only skips (m4)", async () => {
+    const m = await mount()
+    const note = "requested by a skill or command\ncat looks at .env: its content would be sent to openrouter · m"
+    await m.send({
+      type: "permission",
+      request: { id: "t1", tool: "bash", icon: "❯", summary: "cat .env", preview: { kind: "command", command: "cat .env", cwd: "/home/u/proj" }, note, rule: "bash=cat .env" },
+    })
+    let f = await m.frame()
+    expect(f).toContain("$ cat .env")
+    expect(f).toContain("requested by a skill or command")
+    expect(f).toContain("its content would be sent to openrouter · m")
+    expect(f).toContain("[n] Deny (esc)")
+    // Esc llega con retraso (el lector de teclas espera por si es una secuencia)
+    await m.keys((k) => k.pressEscape())
+    await m.until(() => m.log.answers.length > 0)
+    expect(m.log.answers).toEqual(["esc"])
+    // las filas de la nota cuentan en el alto (el aviso "↓ N more lines" sigue exacto)
+    const req: PermissionRequest = { id: "x", tool: "bash", icon: "❯", summary: "x", preview: { kind: "command", command: "ls", cwd: "/" }, note: "a\nb", rule: "bash:ls" }
+    expect(previewLines(req, 80, THEMES["tokyo-night"]).length).toBe(4)
+    await m.send({ type: "permission", request: null })
+    await m.send({
+      type: "permission",
+      request: { id: "t2", tool: "verify", icon: "✓", summary: "tsc after edits", preview: { kind: "command", command: "tsc --noEmit", cwd: "/home/u/proj" }, note: "Esc skips only this time.", rule: "verify:tsc", escSkips: true },
+    })
+    f = await m.frame()
+    expect(f).toContain("Esc skips only this time.")
+    expect(f).toContain("[n] Deny (esc skips only this time)")
   })
 
   test("permission dialog: diff with its note; closing it (abort) gives the input back", async () => {
@@ -1303,7 +1331,7 @@ const PRIVACY_CHOICE: ChoiceRequest = {
   title: "Privacy level for this project",
   lines: [
     "/home/u/proj",
-    "local     nobody sees the code: only the local engine (no network at all)",
+    "local     only the local engine: chimp sends nothing to model providers (commands you approve can still use the network)",
     "no-train  providers that do not train on it: groq, cloudflare, openrouter (data_collection: deny)",
     "any       also NVIDIA build (records data, evaluation only) and free Gemini (trains)",
     "Saved for this project in ~/.config/chimp/config.json; change it later with /privacy.",

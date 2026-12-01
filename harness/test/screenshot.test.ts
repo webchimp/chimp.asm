@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdirSync, writeFileSync } from "node:fs"
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { localPreamble } from "../scripts/prompt-budget"
 import { LOCAL_PREAMBLE_MAX_CHARS } from "../src/agent/prompt"
@@ -38,6 +38,21 @@ describe("screenshot tool (fake browser)", () => {
     expect((await fetch(`${s.url}/.git/config`)).status).toBe(404)
     expect((await fetch(`${s.url}/../../etc/passwd`)).status).toBe(404)
     expect((await fetch(`${s.url}/index.html`, { method: "PUT", body: "x" })).status).toBe(405)
+  })
+
+  test("m2: sensitive names that do not start with a dot are not served either (credentials.json, *.pem, *secret*, id_*), also through a link", async () => {
+    const d = tempDir()
+    writeFileSync(join(d, "index.html"), "<h1>hi</h1>")
+    writeFileSync(join(d, "app.css"), "body{}")
+    for (const n of ["credentials.json", "server.PEM", "my-secret.txt", "id_ed25519", "tls.key"]) writeFileSync(join(d, n), "SECRET=1")
+    mkdirSync(join(d, "secrets"))
+    writeFileSync(join(d, "secrets", "page.html"), "x")
+    symlinkSync(join(d, "credentials.json"), join(d, "data.json"))
+    const s = serveFolder(d)
+    stops.push(s.stop)
+    for (const p of ["credentials.json", "server.PEM", "my-secret.txt", "id_ed25519", "tls.key", "secrets/page.html", "data.json", "CREDENTIALS.json"]) expect([p, (await fetch(`${s.url}/${p}`)).status]).toEqual([p, 404])
+    expect((await fetch(`${s.url}/app.css`)).status).toBe(200)
+    expect(await (await fetch(`${s.url}/`)).text()).toBe("<h1>hi</h1>")
   })
 
   test("report text without vision, images stored, both viewports by default, remote blocked at the local level", async () => {

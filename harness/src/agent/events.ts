@@ -102,7 +102,12 @@ export interface PermissionRequest {
   /** La regla que guardaría "permitir siempre en esta sesión": "edit_file", "bash:npm test" o, para
    * comandos que un prefijo no limitaría, el comando exacto "bash=<comando>". Mostrarla tal cual. */
   rule: string
+  /** Esc solo salta esta vez (no es un "no"): el permiso de un verificador o formateador, donde "n" lo apaga para la sesión. */
+  escSkips?: boolean
 }
+
+/** Lo que contesta el diálogo: una respuesta, o "esc" (el controlador decide si vale "no" o solo salta esta vez). */
+export type DialogAnswer = PermissionAnswer | "esc"
 
 /** Lo que devuelve `ask`: la respuesta del usuario, o "cancelled" si el diálogo se cerró sin que contestara
  * (el motor se cayó o chimp está saliendo). Una cancelación no cuenta como negación del usuario. */

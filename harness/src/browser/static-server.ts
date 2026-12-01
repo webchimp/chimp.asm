@@ -1,18 +1,22 @@
 // Servidor estático de solo lectura para capturar un HTML local (spec SP5 §13.2): 127.0.0.1, puerto aleatorio, nada fuera de
-// la carpeta, ni .git, .env* ni ocultos; vive lo que dura la captura. Es el único archivo de src/ que puede usar Bun.serve
+// la carpeta, ni .git, .env*, ocultos ni nombres sensibles (credentials.json, *.pem…); vive lo que dura la captura. Es el único archivo de src/ que puede usar Bun.serve
 // (test/architecture.test.ts).
 //
 // Invariantes:
 // - Solo GET y HEAD (otro método: 405); nunca escribe.
 // - Ningún segmento de la ruta pedida ni de la ruta real (después de seguir enlaces) empieza con "." (ocultos, .git, .env*,
-//   "..") y la ruta real queda dentro de la carpeta (un enlace hacia fuera da 404).
+//   "..") ni tiene nombre sensible (SENSITIVE_GLOBS de control/sensitive-names.ts), y la ruta real queda dentro de la carpeta (un
+//   enlace hacia fuera da 404).
 // - Sin listados de carpetas: una carpeta sirve su index.html o 404. Solo archivos regulares.
 // - El tipo lo pone Bun.file por la extensión; nosniff y sin caché.
 import { realpathSync, statSync } from "node:fs"
 import { join, normalize, relative, sep } from "node:path"
+import { sensitiveName } from "../control/sensitive-names"
 
 const NOT_FOUND = () => new Response("not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } })
-const hidden = (rel: string) => rel.split(/[\\/]/).some((seg) => seg.startsWith("."))
+/** Oculto (".algo", ".git", ".env*", "..") o de nombre sensible (credentials.json, *.pem, *secret*, id_*…: SENSITIVE_GLOBS),
+ * en cualquier segmento. */
+const hidden = (rel: string) => rel.split(/[\\/]/).some((seg) => seg.startsWith(".") || (seg !== "" && sensitiveName(seg)))
 
 export function serveFolder(root0: string): { url: string; stop(): void } {
   const root = realpathSync(root0)

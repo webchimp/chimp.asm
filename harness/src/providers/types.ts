@@ -87,7 +87,8 @@ export type ErrorClass =
   | { kind: "tool-call" }
   | { kind: "history" }
   | { kind: "transient" }
-  | { kind: "privacy" }
+  /** `consent`: el usuario negó (o cerró con Esc) el consentimiento del proveedor: fuera del turno, no un fallo del modelo. */
+  | { kind: "privacy"; consent?: true }
 
 /** Error de un proveedor ya clasificado. `visible`: ya había texto o llamadas en pantalla cuando falló. */
 export class ProviderError extends Error {
