@@ -38,6 +38,8 @@ export interface GenRequest {
   think: boolean
   class: TaskClass
   system: string
+  /** Aplanar el turno en curso (reintento tras un 400 de historial ajeno, spec §8.6). */
+  flatten?: boolean
 }
 
 export type StreamEvent =

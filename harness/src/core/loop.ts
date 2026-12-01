@@ -30,8 +30,9 @@ export interface AgentOptions {
   config: ChimpConfig
   cwd: string
   system: string
-  /** Nota de entorno (prompt.ts envNote): va al inicio del primer mensaje del usuario de cada conversación. */
-  envNote?: string
+  /** Nota de entorno (prompt.ts envNote): va al inicio del primer mensaje del usuario de cada conversación. Una función
+   * se llama cada vez que hace falta la nota (la memoria del proyecto tiene otro tope en la nube que en el motor local). */
+  envNote?: string | (() => string)
   /** `signal` se aborta con interrupt() (Esc): la UI debe cerrar el diálogo; la respuesta tardía se ignora.
    * "cancelled": el diálogo se cerró sin respuesta del usuario (motor caído, chimp saliendo). */
   ask: (req: PermissionRequest, signal: AbortSignal) => Promise<PermissionReply>
@@ -225,11 +226,16 @@ export class Agent {
   get session(): ProviderSession {
     return this.active
   }
-  /** Cambia la sesión activa entre operaciones (pruebas; /model desde la Task 21). */
+  /** Crea una sesión con el anfitrión de este agente y la activa (entre operaciones). */
   useSession(make: (h: AgentHost) => ProviderSession): ProviderSession {
     if (this.busy) throw new Error("the agent is busy")
     this.active = make(this.host())
     return this.active
+  }
+  /** Activa una sesión ya creada (la local o una de la nube) entre operaciones. */
+  setSession(s: ProviderSession): void {
+    if (this.busy) throw new Error("the agent is busy")
+    this.active = s
   }
 
   get messages(): Msg[] {
@@ -358,7 +364,8 @@ export class Agent {
     return `${prefix}${++this.seq}`
   }
   private get env(): string {
-    return noNul(this.o.envNote ?? "")
+    const e = this.o.envNote
+    return noNul(typeof e === "function" ? e() : (e ?? ""))
   }
   /** El contenido de una pregunta: con la nota de entorno si la conversación todavía no tiene mensajes del usuario. */
   private withEnvIfFirst(text: string): string {

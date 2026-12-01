@@ -5,10 +5,11 @@
 // La llave solo viaja en el encabezado Authorization y solo al host del perfil (egress lo comprueba y no sigue
 // redirecciones); ningún mensaje de error de este archivo incluye el cuerpo de la respuesta ni la llave.
 //
-// Pendiente (Task 21): spec §8.6 pide guardar `metadata.raw` y `provider_name` de los errores de OpenRouter en el log de
-// depuración; las opciones del proveedor todavía no tienen un log, así que hoy no se guardan.
+// Log de depuración (opción `log`, spec §8.6): de cada error HTTP o SSE se guardan el status, el código, el mensaje y lo que
+// OpenRouter agrega en `metadata` (`provider_name`, `raw`), recortados y redactados; nunca la llave ni el cuerpo de la petición.
 import { CALL_ID_RE, type AssistantMsg, type ToolCallRecord } from "../core/conversation"
 import { EgressDenied, type Egress } from "../net/egress"
+import { redactSecrets } from "../secrets"
 import { toOpenAIMessages, toOpenAITools } from "./openai-translate"
 import { errorBody, refusalNote } from "./profiles/common"
 import type { ProviderProfile } from "./profiles/types"
@@ -78,10 +79,34 @@ export class OpenAICompatProvider implements ModelProvider {
       now?: () => number
       /** Capacidades del catálogo (Task 20) para modelos que /models no describe. */
       info?: (model: string) => Partial<ModelInfo> | undefined
+      /** Log de depuración: una línea por error del proveedor (ver logError). */
+      log?: (line: string) => void
     },
   ) {
     this.id = o.profile.id
     this.base = new URL((o.baseUrl ?? o.profile.baseUrl).replace(/\/+$/, "") + "/")
+  }
+
+  /** Una línea del log de depuración con lo que dice un error (status, código, mensaje, provider_name y raw de
+   * OpenRouter), recortada y redactada. Un log que falla no cambia el error. */
+  private logError(where: string, status: number, body: unknown) {
+    if (!this.o.log) return
+    const clip = (v: unknown, n: number) => {
+      const s = typeof v === "string" ? v : JSON.stringify(v) ?? String(v)
+      return JSON.stringify(s.length > n ? s.slice(0, n) + "…" : s)
+    }
+    const e = errorBody(body)
+    const meta = typeof e.metadata === "object" && e.metadata !== null && !Array.isArray(e.metadata) ? (e.metadata as Record<string, unknown>) : {}
+    const parts = [`provider ${this.id} ${where}: HTTP ${status}`]
+    if (e.code !== undefined) parts.push(`code=${clip(e.code, 40)}`)
+    if (e.message) parts.push(`message=${clip(e.message, 300)}`)
+    if (meta.provider_name !== undefined) parts.push(`provider_name=${clip(meta.provider_name, 80)}`)
+    if (meta.raw !== undefined) parts.push(`raw=${clip(meta.raw, 500)}`)
+    try {
+      this.o.log(redactSecrets(parts.join(" "), [this.o.key]).text)
+    } catch {
+      // sin log
+    }
   }
 
   private now() {
@@ -120,6 +145,7 @@ export class OpenAICompatProvider implements ModelProvider {
       if (!r.ok) {
         const body = parseBody(await r.text().catch(() => ""))
         if (ac.signal.aborted) throw fail("the connection failed")
+        this.logError(path, r.status, body)
         throw new ProviderError(this.o.profile.parseError(r.status, r.headers, body, this.now()), `${this.id} ${path}: HTTP ${r.status}${refusalNote(r.status, body)}`, r.status)
       }
       try {
@@ -157,7 +183,7 @@ export class OpenAICompatProvider implements ModelProvider {
 
   private body(req: GenRequest): Record<string, unknown> {
     // los ids de la historia ya van traducidos; los de la respuesta nueva son del proveedor y se guardan tal cual
-    const { messages } = toOpenAIMessages(req.conv.messages, req.system, { key: `${this.id}:${req.model}`, ...(this.o.profile.idFormat ? { idFormat: this.o.profile.idFormat } : {}) })
+    const { messages } = toOpenAIMessages(req.conv.messages, req.system, { key: `${this.id}:${req.model}`, ...(req.flatten ? { flatten: true } : {}), ...(this.o.profile.idFormat ? { idFormat: this.o.profile.idFormat } : {}) })
     const b: Record<string, unknown> = {
       model: req.model,
       messages,
@@ -202,6 +228,7 @@ export class OpenAICompatProvider implements ModelProvider {
       extrasFields: this.o.profile.reasoning.extrasFields,
       onError: (b) => {
         const status = sseErrorStatus(b)
+        this.logError(`${req.model} (stream)`, status, b)
         return new ProviderError(this.o.profile.parseError(status, new Headers(), b, this.now()), `${this.id} ${req.model}: the model stopped with an error (${status})${refusalNote(status, b)}`, status, asm.visible)
       },
     })
@@ -227,6 +254,7 @@ export class OpenAICompatProvider implements ModelProvider {
       headers = Object.fromEntries([...res.headers.entries()].filter(([k]) => k.startsWith("x-ratelimit") || k === "retry-after"))
       if (!res.ok) {
         const parsed = parseBody(await res.text().catch(() => ""))
+        this.logError(req.model, res.status, parsed)
         throw new ProviderError(this.o.profile.parseError(res.status, res.headers, parsed, this.now()), `${this.id} ${req.model}: HTTP ${res.status}${refusalNote(res.status, parsed)}`, res.status)
       }
       if (!res.body) throw new ProviderError({ kind: "transient" }, `${this.id} ${req.model}: empty response`)

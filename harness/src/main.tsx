@@ -8,9 +8,13 @@ import { appendFileSync, existsSync, mkdirSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { Controller, EXIT_SIGNALS, installProcessHandlers, readPersisted, readyTimeoutFor } from "./app/controller"
+import { Catalog, catalogCacheDir } from "./catalog/models-dev"
 import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, prefixLine, USAGE, type Check, type CliArgs } from "./cli"
 import { cacheDir, configPath, ConfigError, dataDir, loadConfig, saveConfigPatch, type ChimpConfig } from "./config"
 import { engineHasher, PrefixCache } from "./engine/prefix-cache"
+import { createEgress } from "./net/egress"
+import { ConsentStore, consentPath, PrivacyState, resolvePrivacy } from "./privacy"
+import { projectRoot } from "./project"
 import { CHILD_ENV_DENY, checkKnownProvider, childScrubNames, readSecretInput, readSecretsFile, removeKey, scrubEnv, Secrets, secretsPath, setKey } from "./secrets"
 import { SessionStore } from "./sessions"
 import { App } from "./ui/App"
@@ -189,6 +193,33 @@ async function main() {
       prefixCache = undefined
     }
   }
+  // log de depuración (errores de los proveedores, ya redactados): <dataDir>/debug.log, 0600, hasta 1 MiB
+  const debugLog = (line: string) => {
+    try {
+      const f = join(dataDir(), "debug.log")
+      mkdirSync(dataDir(), { recursive: true, mode: 0o700 })
+      if (existsSync(f) && statSync(f).size > 1 << 20) return
+      appendFileSync(f, `${new Date().toISOString()} ${line}\n`, { mode: 0o600 })
+    } catch {
+      // sin registro
+    }
+  }
+  // privacidad del proyecto: "ask" queda en local hasta que exista el diálogo (Task 23)
+  let project = cwd
+  try {
+    project = await projectRoot(cwd)
+  } catch {
+    // sin raíz: la carpeta actual
+  }
+  const resolved = resolvePrivacy(config.privacy, project)
+  const privacy = new PrivacyState(resolved.level === "ask" ? { level: "local", source: `${resolved.source} (ask: local until chosen)` } : { level: resolved.level, source: resolved.source })
+  const consent = new ConsentStore(consentPath())
+  const secrets = loaded.secrets
+  const egress = createEgress({ level: () => privacy.level, consent: async (p) => consent.get(p) === true, secretValues: () => secrets.values(), webInLocal: config.web.inLocal })
+  // el catálogo: la caché o la copia empaquetada ya; la descarga (models.dev, nunca en local) en segundo plano
+  const catalog = new Catalog({ bundledPath: join(HARNESS, "assets", "models.json"), cachePath: join(catalogCacheDir(), "models-dev.json"), egress, level: () => privacy.level })
+  catalog.load()
+  void catalog.refresh()
   const controller = new Controller({
     config,
     cwd,
@@ -203,8 +234,14 @@ async function main() {
     recordLoadMs: !fake,
     prefixCache,
     // llaves de los proveedores (ya fuera de process.env) y los problemas de secrets.json, avisados al arrancar
-    secrets: loaded.secrets,
+    secrets,
     secretProblems: loaded.problems,
+    // privacidad, consentimiento, salida HTTP y catálogo: los proveedores de la nube de /model
+    privacy,
+    consent,
+    egress,
+    catalog,
+    debugLog,
     // memoria global (~/.config/chimp/AGENTS.md o ~/.claude/CLAUDE.md)
     memoryHome: process.env.HOME || homedir(),
     memoryConfigDir: dirname(configPath()),

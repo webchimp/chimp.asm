@@ -285,7 +285,13 @@ export class ToolRunner {
   ): Promise<"user-denied" | "cancelled" | void> {
     if (!c.ok) {
       this.h.emit({ type: "tool-start", id, name: "invalid", icon: "!", summary: c.raw.slice(0, 80), args: {} })
-      finish(false, `Error: ${c.error}. Write the call again as <tool_call>\n{"name": "<tool>", "arguments": {...}}\n</tool_call> with valid JSON.`)
+      // de la nube (trae el id del proveedor): llamadas nativas; del motor local: el formato <tool_call> de Qwen3
+      finish(
+        false,
+        c.callId !== undefined
+          ? `Error: ${c.error}. Call the tool again with valid JSON arguments.`
+          : `Error: ${c.error}. Write the call again as <tool_call>\n{"name": "<tool>", "arguments": {...}}\n</tool_call> with valid JSON.`,
+      )
       return
     }
     const tool = this.h.tools.get(c.name)

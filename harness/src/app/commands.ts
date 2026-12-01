@@ -20,6 +20,7 @@ export const COMMANDS: CommandDef[] = [
   { name: "redo", help: "Redo what /undo undid" },
   { name: "memory", help: "Show the project memory files (AGENTS.md / CLAUDE.md) and who receives them" },
   { name: "init", help: "Ask the model to write an AGENTS.md for this repository" },
+  { name: "model", args: "[provider:model | local]", help: "Show or pin the model (local engine or a cloud provider)" },
   { name: "exit", help: "Quit chimp" },
 ]
 

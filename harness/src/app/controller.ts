@@ -31,11 +31,17 @@ import {
 import { TreeSnapshotter } from "../control/snapshot-git"
 import { SnapshotStore } from "../control/snapshots"
 import { newestCheckpoints, type Checkpoint } from "../control/types"
-import type { Msg } from "../core/conversation"
+import { LOCAL_ORIGIN, type Msg } from "../core/conversation"
 import { EngineClient, type EngineCrashed } from "../engine/client"
-import { findMemoryFiles, fitMemory, initPrompt, loadMemory, memoryTokens, type MemoryFile } from "../memory"
+import type { Catalog } from "../catalog/models-dev"
+import { findMemoryFiles, fitMemory, initPrompt, loadMemory, memoryBlock, memoryTokens, type MemoryFile } from "../memory"
+import type { Egress } from "../net/egress"
 import { PermissionPolicy, type PermissionAnswer } from "../permissions"
+import type { ConsentStore, PrivacyState } from "../privacy"
 import { projectRoot } from "../project"
+import { CLOUD_OUTPUT_DEFAULT, CloudSession, type CloudTarget } from "../providers/cloud"
+import { parseModelRef, ProviderSet } from "../providers/registry"
+import { levelAllows } from "../providers/types"
 import type { Secrets } from "../secrets"
 import { newSessionId, titleOf, type SessionStore } from "../sessions"
 
@@ -92,6 +98,18 @@ export interface ControllerOptions {
   secrets?: Secrets
   /** Problemas al leer secrets.json (sin llaves): se avisan al arrancar. */
   secretProblems?: string[]
+  /** El nivel de privacidad de la sesión (privacy.ts); sin él, "local" (nada sale a la nube). */
+  privacy?: PrivacyState
+  /** El consentimiento por proveedor (consent.json). */
+  consent?: ConsentStore
+  /** El catálogo de modelos (capacidades y ventanas). */
+  catalog?: Catalog
+  /** El punto único de salida HTTP; sin él no hay proveedores de la nube (/model solo ofrece el motor local). */
+  egress?: Egress
+  /** Los proveedores de la nube (pruebas: con el servidor falso); por omisión se arman en start() con lo de arriba. */
+  providers?: ProviderSet
+  /** Log de depuración (errores de los proveedores, redactados). */
+  debugLog?: (line: string) => void
   /** Al terminar: código 0 en una salida normal; 1 y el error tras un error fatal (fatal()). */
   onExit: (code: number, error?: unknown) => void
 }
@@ -209,8 +227,16 @@ export class Controller implements AppActions {
   private undoAsks = 0
   /** La memoria del proyecto de esta corrida (se lee al arrancar; null antes o si no se pudo leer). */
   private memory: { files: MemoryFile[]; text: string; used: number; total: number; trimmed: boolean } | null = null
+  /** La memoria con el tope de la nube (memory.cloudMaxBytes, en bytes); se calcula la primera vez que hace falta. */
+  private cloudMemory: { text: string; used: number; total: number; trimmed: boolean } | null = null
   /** La raíz del proyecto que usó la búsqueda de memoria (para /init desde una subcarpeta). */
   private memoryRoot: string | null = null
+  /** Los proveedores de la nube con llave (null: esta corrida no tiene salida a la red). */
+  private providers: ProviderSet | null = null
+  /** La sesión de la nube fijada con /model (null: nunca se fijó una). */
+  private cloud: CloudSession | null = null
+  /** El modelo fijado con /model ("openrouter:modelo"); null: el motor local. */
+  private pinRef: string | null = null
 
   constructor(private o: ControllerOptions) {
     this.policy = new PermissionPolicy(o.config.permissions, o.cwd, o.protectedDirs ? { protectedDirs: o.protectedDirs } : {})
@@ -301,6 +327,20 @@ export class Controller implements AppActions {
     const gitRepo = existsSync(`${this.o.cwd}/.git`)
     const snapshots = await this.makeSnapshots()
     await this.loadProjectMemory(snapshots?.project)
+    this.providers =
+      this.o.providers ??
+      (this.o.egress && this.o.catalog && this.o.secrets
+        ? new ProviderSet({
+            secrets: this.o.secrets,
+            egress: this.o.egress,
+            level: () => this.level,
+            catalog: this.o.catalog,
+            config: this.o.config,
+            ...(this.o.debugLog ? { log: this.o.debugLog } : {}),
+          })
+        : null)
+    // la fecha se fija al arrancar (la nota es la misma en toda la corrida); la memoria, con el tope de la sesión activa
+    const env = { cwd: this.o.cwd, date: localDate(), platform: `${process.platform} (${process.arch})`, gitRepo }
     this.agent = new Agent({
       engine: this.engine,
       tools: this.tools,
@@ -308,7 +348,7 @@ export class Controller implements AppActions {
       config: this.o.config,
       cwd: this.o.cwd,
       system: systemPrompt({ kind: "local", tools: this.tools.specs().map((t) => t.name) }),
-      envNote: envNote({ cwd: this.o.cwd, date: localDate(), platform: `${process.platform} (${process.arch})`, gitRepo }, this.memory?.text ?? ""),
+      envNote: () => envNote(env, this.cloudTarget() ? this.cloudMemoryText() : (this.memory?.text ?? "")),
       ask: (r, signal) => this.ask(r, signal),
       emit: (e) => this.onAgentEvent(e),
       prefixCache: this.o.prefixCache,
@@ -344,6 +384,7 @@ export class Controller implements AppActions {
         }
       }
       this.memoryRoot = root
+      this.cloudMemory = null
       const home = this.o.memoryHome
       const paths = findMemoryFiles({
         cwd: this.o.cwd,
@@ -363,12 +404,42 @@ export class Controller implements AppActions {
     }
   }
 
+  /** El nivel de privacidad vigente ("local" si esta corrida no tiene uno). */
+  private get level() {
+    return this.o.privacy?.level ?? "local"
+  }
+
+  /** El modelo de la nube de la sesión activa; null si la activa es la del motor local. */
+  private cloudTarget(): CloudTarget | null {
+    const c = this.cloud
+    if (!c || !this.agent || this.agent.session !== c) return null
+    return c.lastTarget ?? this.cloudPin
+  }
+  /** El modelo que fijó el último /model de la nube. */
+  private cloudPin: CloudTarget | null = null
+
+  /** La memoria con el tope de la nube (memory.cloudMaxBytes, medido en bytes UTF-8 del bloque). */
+  private cloudMemoryFit(): { text: string; used: number; total: number; trimmed: boolean } {
+    if (!this.cloudMemory) {
+      const files = this.memory?.files ?? []
+      this.cloudMemory = fitMemory(files, { max: this.o.config.memory.cloudMaxBytes, measure: (s) => Buffer.byteLength(memoryBlock(s)) })
+    }
+    return this.cloudMemory
+  }
+  private cloudMemoryText(): string {
+    return this.cloudMemoryFit().text
+  }
+
   /** /memory: qué archivos, cuántos tokens y a quién se mandan. */
   private memoryReport(): string {
     const m = this.memory
     if (!m || m.files.length === 0) return "No project memory: create AGENTS.md (or CLAUDE.md) in the project, or ~/.config/chimp/AGENTS.md."
+    const t = this.cloudTarget()
+    const c = t ? this.cloudMemoryFit() : null
     return [
-      `Project memory (${m.used} of ${m.total} tokens, estimated${m.trimmed ? ", trimmed" : ""}); sent to: local engine`,
+      t && c
+        ? `Project memory (${c.used} of ${c.total} bytes${c.trimmed ? ", trimmed" : ""}); sent to: ${t.provider.id} (${t.model})`
+        : `Project memory (${m.used} of ${m.total} tokens, estimated${m.trimmed ? ", trimmed" : ""}); sent to: local engine`,
       ...m.files.map((f) => `  ${f.label}  ${Buffer.byteLength(f.text)} bytes`),
       "It goes with the first message of each conversation; changes to these files apply the next time chimp starts.",
       "@imports are " + (this.o.config.memory.followImports ? "followed (depth 3; from project files only inside the project)." : "not followed (memory.followImports)."),
@@ -628,8 +699,8 @@ export class Controller implements AppActions {
         updatedAt: new Date().toISOString(),
         think: agent.think,
         messages: agent.messages,
-        privacy: "local",
-        pin: null,
+        privacy: this.level,
+        pin: this.pinRef,
         mode: "build",
         activeSkills: [],
         checkpoints: checkpointsFor(agent.checkpoints, agent.messages),
@@ -774,9 +845,101 @@ export class Controller implements AppActions {
         }
         this.submit(initPrompt(this.subfolderRoot()))
         return
+      case "model":
+        await this.modelCommand(arg)
+        return
       default:
         this.info(`Unknown command /${name}. /help lists them.`, "warn")
     }
+  }
+
+  /**
+   * /model: sin argumento, el modelo activo y los proveedores configurados; `local` vuelve al motor local (relee la
+   * conversación; la Task 22 lo cambia por el delta); `<proveedor>:<modelo>` fija ese modelo de la nube para la sesión
+   * (la conversación sigue igual: el siguiente mensaje va completo a la nube). Cambiar necesita al agente quieto.
+   */
+  private async modelCommand(arg: string): Promise<void> {
+    if (!arg) {
+      const t = this.cloudTarget()
+      const lines = [`Active: ${t ? `${t.provider.id}:${t.model} (pinned)` : "local (Qwen3-30B-A3B)"} · privacy level ${this.level}`]
+      const ids = this.providers?.enabledIds() ?? []
+      if (ids.length) {
+        lines.push("Configured providers:")
+        for (const id of ids) lines.push(`  ${id.padEnd(11)} ${this.o.secrets?.describe(id) ?? "no key"}`)
+      } else lines.push("No cloud providers in this run.")
+      lines.push("Use /model <provider>:<model> or /model local.")
+      this.info(lines.join("\n"))
+      return
+    }
+    const agent = this.agent
+    if (!agent || this.store.getState().phase !== "ready") {
+      this.info("/model needs the engine to be ready.", "warn")
+      return
+    }
+    if (this.busy) {
+      this.info("/model needs the model to be idle (Esc interrupts it).", "warn")
+      return
+    }
+    if (arg.toLowerCase() === "local") {
+      if (agent.session === agent.local) {
+        this.info("Already using the local engine.")
+        return
+      }
+      await this.withAgent(async (a) => {
+        a.setSession(a.local)
+        this.pinRef = null
+        this.store.dispatch({ type: "route", provider: "local", model: LOCAL_ORIGIN.model, reason: "pinned with /model", class: "heavy" })
+        this.info("Using the local engine; reading the conversation again…")
+        this.sawCompacted = false
+        try {
+          await a.restore(a.messages)
+        } catch (e) {
+          this.info(`Could not read the conversation again: ${errMsg(e)}`, "error")
+          return
+        }
+        if (this.sawCompacted) {
+          // igual que /resume: el archivo de la sesión conserva la conversación completa y se sigue en una nueva
+          const old = this.sessionId
+          this.newSession()
+          this.info(`The conversation was too long for the local engine, so it continues as a summary in session ${this.sessionId} (session ${old} keeps the full transcript).`)
+        }
+      })
+      return
+    }
+    const ref = parseModelRef(arg)
+    const p = ref && this.providers ? this.providers.get(ref.provider) : null
+    if (!ref || !p) {
+      this.info(`Unknown or unavailable model "${arg}": the provider needs a key (chimp --set-key <provider>) and to be enabled. /model lists the configured providers.`, "warn")
+      return
+    }
+    const level = this.level
+    const policy = p.dataPolicy(ref.model)
+    if (level === "local" || !levelAllows(level, policy)) {
+      this.info(
+        level === "local"
+          ? `The privacy level of this project is local: nothing is sent to ${p.id}. Set "privacy" in ~/.config/chimp/config.json to use a cloud model here.`
+          : `${p.id} · ${ref.model} (${policy}) is not allowed at the ${level} privacy level of this project.`,
+        "warn",
+      )
+      return
+    }
+    const target: CloudTarget = { provider: p, model: ref.model }
+    const names = this.tools.specs().map((s) => s.name)
+    this.cloud = agent.useSession(
+      (h) =>
+        new CloudSession(h, {
+          pick: async () => target,
+          system: (t) => systemPrompt({ kind: "cloud", provider: t.provider.id, model: t.model, tools: names }),
+          maxTokens: this.o.config.maxTokensPerTurn,
+          outputLimit: () => CLOUD_OUTPUT_DEFAULT,
+        }),
+    ) as CloudSession
+    this.cloudPin = target
+    this.pinRef = `${p.id}:${ref.model}`
+    this.store.dispatch({ type: "route", provider: p.id, model: ref.model, reason: "pinned with /model", class: "heavy" })
+    this.cloud.settle()
+    const consent = this.o.consent?.get(p.id) === true ? "" : ` No consent for ${p.id} is recorded yet: its requests are refused until there is.`
+    this.info(`Using ${p.id} · ${ref.model} (pinned). Data of this project goes to ${p.id} at the ${level} level.${consent}`)
   }
 
   /** La raíz del proyecto si chimp corre en una subcarpeta de ella (si no, undefined: /init escribe en la carpeta). */
