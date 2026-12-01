@@ -77,4 +77,11 @@ export class Limiter {
     this.refill(x)
     return `${Math.floor(x.capacity - x.tokens)}/${x.capacity} rpm`
   }
+  /** Las peticiones que quedan en este minuto (0 mientras un encabezado lo bloquea) y el tope; undefined sin balde. */
+  remaining(ref: string): { left: number; capacity: number } | undefined {
+    const x = this.b.get(ref)
+    if (!x) return undefined
+    this.refill(x)
+    return { left: x.blockedUntil > this.now() ? 0 : Math.floor(x.tokens), capacity: x.capacity }
+  }
 }

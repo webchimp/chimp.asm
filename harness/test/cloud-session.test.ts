@@ -291,15 +291,20 @@ describe("/model", () => {
     expect(notices().at(-1)).toContain("Using openrouter · m:free (pinned)")
     expect(notices().at(-1)).not.toContain("No consent")
     expect(store.getState().route).toMatchObject({ provider: "openrouter", model: "m:free" })
+    // /model sin argumento abre el selector (Task 32): el activo, la llave de dónde viene (nunca la llave)
     await c.command("model", "")
-    expect(notices().at(-1)).toContain("Active: openrouter:m:free (pinned)")
-    expect(notices().at(-1)).toContain("openrouter  key: env OPENROUTER_API_KEY")
-    expect(notices().at(-1)).not.toContain(key)
+    const picker = store.getState().picker!
+    expect(picker.active).toBe("openrouter:m:free (pinned)")
+    expect(picker.current).toBe("openrouter:m:free")
+    expect(picker.notes?.openrouter).toContain("key: env OPENROUTER_API_KEY")
+    expect(JSON.stringify(picker)).not.toContain(key)
+    c.pickModel(null)
+    expect(store.getState().picker).toBeNull()
     await c.command("memory", "")
     expect(notices().at(-1)).toContain("sent to: openrouter (m:free)")
     c.submit("hola")
     await settle(1)
-    const body = server.requests[0]!.body
+    const body = chatRequests()[0]!.body
     expect(body.messages[0].content).toContain("the current model is m:free via openrouter")
     expect(body.messages[0].content).not.toContain("Working directory:")
     expect(body.messages[0].content).not.toContain("Mexican Spanish")
@@ -317,7 +322,7 @@ describe("/model", () => {
     c.submit("otra")
     await settle(2)
     expect(c.agent!.messages.at(-1)).toMatchObject({ content: "Local otra vez." })
-    expect(server.requests.length).toBe(1)
+    expect(chatRequests().length).toBe(1)
     await c.exit()
   })
 
@@ -413,8 +418,8 @@ describe("/model consent (choice dialog)", () => {
     expect(r.notices().at(-1)).not.toContain("No consent")
     r.c.submit("hola")
     const until = Date.now() + 10_000
-    while (server!.requests.length < 1 && Date.now() < until) await Bun.sleep(10)
-    expect(server!.requests.length).toBe(1)
+    while (chatRequests().length < 1 && Date.now() < until) await Bun.sleep(10)
+    expect(chatRequests().length).toBe(1)
     await r.c.exit()
   })
 

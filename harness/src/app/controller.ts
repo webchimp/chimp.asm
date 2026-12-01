@@ -48,7 +48,9 @@ import { parseModelRef, profilesFor, ProviderSet } from "../providers/registry"
 import { levelAllows, type PrivacyLevel } from "../providers/types"
 import { Limiter } from "../router/limiter"
 import { abortableSleep, Router } from "../router/router"
+import { expandChain } from "../router/select"
 import { RouterState, routerStatePath } from "../router/state"
+import { groupItems, LOCAL_ITEM_MODEL, pickerItems, quotaLine, usageText, type KeyInfo, type PickerItem, type SessionUsage } from "../router/usage"
 import { redactSecrets, type Secrets } from "../secrets"
 import { newSessionId, titleOf, type SessionStore } from "../sessions"
 
@@ -121,6 +123,8 @@ export interface ControllerOptions {
   egress?: Egress
   /** Los proveedores de la nube (pruebas: con el servidor falso); por omisión se arman en start() con lo de arriba. */
   providers?: ProviderSet
+  /** Carpeta de la caché de /models (6 h) de los proveedores que arma start(); sin ella, sin caché (pruebas). */
+  modelsCacheDir?: string
   /** Log de depuración (errores de los proveedores, redactados). */
   debugLog?: (line: string) => void
   /** Otros `asm-moe --serve` del mismo usuario (engine/others.ts), para avisar antes de lanzar el motor (pruebas: uno
@@ -272,6 +276,14 @@ export class Controller implements AppActions {
   router: Router | null = null
   /** Estado por modelo y telemetría (router.json, se guarda al terminar cada turno). */
   private routerState: RouterState | null = null
+  /** El limitador del cliente del ruteo (la línea de cuotas lee lo que queda en el minuto). */
+  private limiter: Limiter | null = null
+  /** Peticiones y tokens de esta sesión por modelo de la nube ("proveedor:modelo"), para /usage. */
+  private sessionUsage: SessionUsage = new Map()
+  /** Lo que dijo /key por proveedor y las peticiones de hoy que llevaba entonces (`at`). */
+  private keyInfos: Record<string, { rpdLimit?: number; rpdRemaining?: number; at: number }> = {}
+  /** Proveedores cuya lista /models y /key ya se pidieron en esta corrida. */
+  private listsAsked = new Set<string>()
   /** Los diálogos de opciones (choose) en orden de llegada: el primero es el abierto; al contestarlo se abre el siguiente. */
   private choices: { id: string; req: ChoiceRequest; resolve: (k: string | null) => void }[] = []
   /** El consentimiento que se está preguntando por proveedor: las peticiones simultáneas comparten el mismo diálogo. */
@@ -458,9 +470,12 @@ export class Controller implements AppActions {
             catalog: this.o.catalog,
             config: this.o.config,
             ...(this.o.debugLog ? { log: this.o.debugLog } : {}),
+            ...(this.o.modelsCacheDir ? { modelsCacheDir: this.o.modelsCacheDir } : {}),
           })
         : null)
     const router = this.providers ? this.makeRouter(this.providers) : null
+    // las listas /models (filtro por lista y comodines como "openrouter:*") y la cuota de /key, en segundo plano
+    this.refreshProviderLists()
     const start = this.o.config.engine.start
     // sin ningún modelo de la nube que pueda contestar, cada mensaje va al motor local: se carga ya (salvo "never")
     const eager = shouldLoadAtStart(start, this.level, router?.pin ?? this.o.config.routing.pin) || (start !== "never" && !router?.hasCloud())
@@ -487,6 +502,8 @@ export class Controller implements AppActions {
       await this.engine?.quit()
       return
     }
+    // un nivel "ask" contestado con no-train o any: ahora sí se piden las listas
+    this.refreshProviderLists()
     const gitRepo = existsSync(`${this.o.cwd}/.git`)
     const snapshots = await this.makeSnapshots()
     await this.loadProjectMemory(snapshots?.project)
@@ -787,6 +804,7 @@ export class Controller implements AppActions {
       }
       // lo deshabilitado por privacidad o consentimiento en esta sesión se vuelve a evaluar con la respuesta nueva
       for (const p of ids) this.routerState?.clearDisabled(["privacy", "consent"], p)
+      if (yes) this.refreshProviderLists()
       this.info(
         target === "all"
           ? yes
@@ -842,6 +860,9 @@ export class Controller implements AppActions {
     }
     const t = this.cloudTarget()
     this.store.dispatch({ type: "privacy", level, seenBy: t ? t.provider : "local" })
+    // otro nivel, otras cadenas: las listas (si ahora se puede salir a la red) y la línea de cuotas
+    this.refreshProviderLists()
+    this.publishQuota()
     const capped = level !== next ? ` (this repository's .chimp/config.json caps it at ${repo})` : ""
     // endurecer no recupera nada (spec §7.3): la UI lo dice
     const sent = RANKS[level] < RANKS[prev] ? " What was already sent stays sent." : ""
@@ -860,10 +881,20 @@ export class Controller implements AppActions {
     const state = new RouterState({ path, now: Date.now })
     this.routerState = state
     const profiles = profilesFor(this.o.config)
+    const limiter = new Limiter(Date.now)
+    this.limiter = limiter
     const r = new Router({
       set,
       state,
-      limiter: new Limiter(Date.now),
+      limiter,
+      // el uso de la sesión por modelo (/usage)
+      onResult: (c, res) => {
+        const u = this.sessionUsage.get(c.ref) ?? { requests: 0, prompt: 0, completion: 0 }
+        u.requests++
+        u.prompt += res.usage?.prompt ?? 0
+        u.completion += res.usage?.completion ?? 0
+        this.sessionUsage.set(c.ref, u)
+      },
       level: () => this.level,
       chains: () => this.o.config.routing.chains,
       consent: (p) => this.o.consent?.get(p),
@@ -882,6 +913,174 @@ export class Controller implements AppActions {
     r.pin = this.o.config.routing.pin
     this.router = r
     return r
+  }
+
+  /**
+   * Las listas /models de los proveedores con llave (una vez, en segundo plano; caché de 6 h con modelsCacheDir) y la
+   * cuota diaria de /key (OpenRouter). Nunca en el nivel local (egress tampoco lo dejaría) ni para un proveedor con un "no"
+   * guardado. Sin las listas, el filtro por lista no aplica y "openrouter:*" no da ningún modelo. Al llegar, se redibuja
+   * la línea de cuotas.
+   */
+  private refreshProviderLists(): void {
+    const set = this.providers
+    if (!set || this.level === "local" || this.exiting) return
+    const signal = this.startAbort.signal
+    for (const id of set.enabledIds()) {
+      const p = set.get(id)
+      if (!p || this.listsAsked.has(id) || this.o.consent?.get(id) === false) continue
+      this.listsAsked.add(id)
+      const fail = (what: string) => (e: unknown) => {
+        // se vuelve a intentar con el siguiente cambio de nivel o de consentimiento
+        this.listsAsked.delete(id)
+        this.o.debugLog?.(`${what}: ${id}: ${errMsg(e)}`)
+      }
+      if (!p.models().length) p.loadModels(signal).then(() => {}, fail("models"))
+      p.keyInfo(signal).then((k) => {
+        if (k.rpdLimit === undefined && k.rpdRemaining === undefined) return
+        this.keyInfos[id] = { ...k, at: this.dayRequestsOf(id) }
+        this.publishQuota()
+      }, fail("key"))
+    }
+  }
+
+  /** Las peticiones de hoy (telemetría) de un proveedor: para descontar de lo que dijo /key las que se hicieron después. */
+  private dayRequestsOf(provider: string): number {
+    const day = new Date().toISOString().slice(0, 10)
+    let n = 0
+    for (const [ref, t] of this.routerState?.all() ?? []) if (ref.startsWith(`${provider}:`) && t.day === day) n += t.dayRequests
+    return n
+  }
+
+  /** Lo que dijo /key de cada proveedor, con lo restante al día: menos las peticiones hechas desde que se preguntó. */
+  private keyInfo(): KeyInfo {
+    const out: KeyInfo = {}
+    for (const [p, k] of Object.entries(this.keyInfos)) {
+      const used = Math.max(0, this.dayRequestsOf(p) - k.at)
+      out[p] = { ...(k.rpdLimit !== undefined ? { rpdLimit: k.rpdLimit } : {}), ...(k.rpdRemaining !== undefined ? { rpdRemaining: Math.max(0, k.rpdRemaining - used) } : {}) }
+    }
+    return out
+  }
+
+  /** Las referencias de las cadenas de `levels` (todas las clases, sin repetir), con los comodines expandidos con las
+   * listas /models que ya se tengan, y el pin si no está en ellas. */
+  private chainRefs(levels: PrivacyLevel[]): string[] {
+    const out: string[] = []
+    const add = (r: string) => {
+      if (!out.includes(r)) out.push(r)
+    }
+    const chains = this.o.config.routing.chains
+    for (const level of levels)
+      for (const cls of ["heavy", "fast", "aux", "vision"] as const)
+        for (const r of expandChain(cls, level, chains)) {
+          const m = /^([a-z0-9-]+):\*(vision)?$/.exec(r)
+          if (!m) {
+            add(r)
+            continue
+          }
+          for (const x of this.providers?.get(m[1]!)?.models() ?? []) if (m[2] ? x.vision : x.tools) add(`${m[1]}:${x.id}`)
+        }
+    const pin = this.router?.pin
+    if (pin && pin !== "local") add(pin)
+    return out
+  }
+
+  /** La línea de cuotas de la fila de estado (tras cada turno y al llegar /key); vacía en el nivel local. */
+  private publishQuota(): void {
+    const state = this.routerState
+    const limiter = this.limiter
+    if (!state || !limiter) return
+    const text = this.level === "local" ? "" : quotaLine({ limiter, refs: this.chainRefs([this.level]), state, keyInfo: this.keyInfo(), now: Date.now() })
+    if ((this.store.getState().quotas["*"] ?? "") !== text) this.store.dispatch({ type: "quota", provider: "*", text })
+  }
+
+  /** /usage: lo de la sesión y del día por proveedor, la telemetría por modelo y lo que queda de cada cuota. */
+  private usageReport(): string {
+    const state = this.routerState
+    if (!state) return "Usage: this run has no cloud providers (the local engine has no quota)."
+    return usageText({
+      state,
+      session: this.sessionUsage,
+      keyInfo: this.keyInfo(),
+      ...(this.limiter ? { limiter: this.limiter } : {}),
+      refs: this.chainRefs([this.level]),
+      now: Date.now(),
+    })
+  }
+
+  /** Cómo se describe el modelo activo ("auto (last: groq:qwen/qwen3.8-27b)", "nvidia:x (pinned)", "local"). */
+  private activeModel(): string {
+    const pin = this.router?.pin ?? null
+    const last = this.cloudTarget()
+    if (pin !== null && pin !== "local") return `${pin} (pinned)`
+    if (this.router && pin === null && this.level !== "local") return `auto${last ? ` (last: ${last.provider}:${last.model})` : ""}`
+    return "local (Qwen3-30B-A3B)"
+  }
+
+  /** El selector de modelo (/model sin argumento): auto, local y los modelos de las cadenas con su estado. */
+  private openPicker(): void {
+    const set = this.providers
+    const state = this.routerState
+    const pin = this.router?.pin ?? null
+    const current = pin === "local" || !this.router ? "local" : (pin ?? "auto")
+    const levels: PrivacyLevel[] = [this.level, ...(["any", "no-train"] as const).filter((l) => l !== this.level)]
+    const now = Date.now()
+    const engineReady = this.engine?.alive === true
+    const loading = this.engineLoading !== null
+    let items: PickerItem[] = set && state
+      ? pickerItems({
+          set,
+          state,
+          level: this.level,
+          consent: (p) => this.o.consent?.get(p),
+          refs: this.chainRefs(levels),
+          localReady: engineReady,
+          localLoading: loading,
+          now,
+          compactAt: this.o.config.routing.cloudCompactAtTokens,
+        })
+      : [{ ref: "local", provider: "local", model: LOCAL_ITEM_MODEL, status: engineReady ? "ok" : loading ? "loading…" : "not loaded (loads on select)", context: 32768, window: 32768, vision: false, tools: true, selectable: true }]
+    if (this.o.config.engine.start === "never" && !engineReady && items[0]?.ref === "local") items[0] = { ...items[0], status: "off (loads on select)" }
+    if (this.router) {
+      const auto: PickerItem = {
+        ref: "auto",
+        provider: "auto",
+        model: this.level === "local" ? "local level: the local engine answers" : "first available model for each task",
+        status: this.level === "local" ? "local only" : this.router.hasCloud() || pin !== null ? "on" : "no cloud model",
+        context: 0,
+        vision: false,
+        tools: true,
+        selectable: true,
+      }
+      items = [auto, ...items]
+    }
+    items = groupItems(items)
+    // una nota por proveedor en su encabezado: sin llave (y cómo ponerla), sin consentimiento, o lo que queda de su cuota
+    // y de dónde viene la llave (describe() nunca muestra la llave)
+    const notes: Record<string, string> = {}
+    const keyInfo = this.keyInfo()
+    for (const p of new Set(items.map((i) => i.provider))) {
+      if (p === "auto" || p === "local") continue
+      const source = this.o.secrets?.describe(p)
+      if (!set?.get(p)) notes[p] = source && source.startsWith("no key") ? source : `no key · chimp --set-key ${p}`
+      else if (this.o.consent?.get(p) === false) notes[p] = `no consent · /privacy consent ${p} on`
+      else {
+        const q = state && this.limiter ? quotaLine({ limiter: this.limiter, refs: items.filter((i) => i.provider === p).map((i) => i.ref), state, keyInfo, now }) : ""
+        const left = q ? q.slice(p.length + 1).replace(/ today$/, " left today").replace(/ rpm$/, " rpm left") : ""
+        const note = [left, source ?? ""].filter(Boolean).join(" · ")
+        if (note) notes[p] = note
+      }
+    }
+    const at = items.findIndex((i) => i.ref === current && i.selectable)
+    const selected = at >= 0 ? at : Math.max(0, items.findIndex((i) => i.selectable))
+    this.store.dispatch({ type: "picker", picker: { items, selected, current, active: this.activeModel(), level: this.level, notes } })
+  }
+
+  /** Lo elegido en el selector: lo mismo que /model <ref>, /model auto o /model local; null (Esc) solo lo cierra. */
+  pickModel(ref: string | "auto" | null): void {
+    if (!this.store.getState().picker) return
+    this.store.dispatch({ type: "picker", picker: null })
+    if (ref === null || this.exiting) return
+    void this.modelCommand(ref)
   }
 
   /** Guarda router.json (al terminar cada turno). Un error no interrumpe nada: va al log de depuración. */
@@ -1169,6 +1368,7 @@ export class Controller implements AppActions {
     this.files.invalidate()
     this.save()
     this.saveRouterState()
+    this.publishQuota()
   }
 
   /** Guarda la sesión. Sin mensajes del usuario no se guarda, salvo `evenIfEmpty` con un archivo ya guardado (/undo
@@ -1336,6 +1536,9 @@ export class Controller implements AppActions {
       case "model":
         await this.modelCommand(arg)
         return
+      case "usage":
+        this.info(this.usageReport())
+        return
       case "privacy":
         await this.privacyCommand(arg)
         return
@@ -1345,7 +1548,7 @@ export class Controller implements AppActions {
   }
 
   /**
-   * /model: sin argumento, el modelo activo y los proveedores configurados; `local` vuelve al motor local (sin releer
+   * /model: sin argumento, el selector de modelo (openPicker); `local` vuelve al motor local (sin releer
    * la conversación: la sesión local lee ahora solo lo que cambió desde su último turno; si ya no cabe, la resume y se
    * sigue en una sesión nueva, como /resume); `<proveedor>:<modelo>` fija ese modelo de la nube para la sesión
    * (la conversación sigue igual: el siguiente mensaje va completo a la nube); `auto` quita el pin (ruteo automático:
@@ -1354,23 +1557,8 @@ export class Controller implements AppActions {
    */
   private async modelCommand(arg: string): Promise<void> {
     if (!arg) {
-      const pin = this.router?.pin ?? null
-      const last = this.cloudTarget()
-      const active =
-        pin !== null && pin !== "local"
-          ? `${pin} (pinned)`
-          : this.router && pin === null && this.level !== "local"
-            ? `auto${last ? ` (last: ${last.provider}:${last.model})` : ""}`
-            : "local (Qwen3-30B-A3B)"
-      const engine = this.engine?.alive ? "" : this.engineLoading ? " · local engine: loading" : " · local engine: not loaded"
-      const lines = [`Active: ${active} · privacy level ${this.level}${engine}`]
-      const ids = this.providers?.enabledIds() ?? []
-      if (ids.length) {
-        lines.push("Configured providers:")
-        for (const id of ids) lines.push(`  ${id.padEnd(11)} ${this.o.secrets?.describe(id) ?? "no key"}`)
-      } else lines.push("No cloud providers in this run.")
-      lines.push(this.router ? "Use /model <provider>:<model>, /model auto or /model local." : "Use /model <provider>:<model> or /model local.")
-      this.info(lines.join("\n"))
+      // el selector: auto, local y los modelos de las cadenas con su estado (Enter fija, a = auto, Esc cierra)
+      this.openPicker()
       return
     }
     const agent = this.agent

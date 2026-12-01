@@ -6,6 +6,7 @@ import type { ThemeName } from "../config"
 import type { ImageRef } from "../core/conversation"
 import type { EndReason } from "../engine/protocol"
 import type { PrivacyLevel, TaskClass } from "../providers/types"
+import type { PickerItem } from "../router/usage"
 import type { Preview } from "../tools/types"
 
 /** "skipped": la llamada no corrió porque el usuario interrumpió con Esc (distinto de un error). */
@@ -81,6 +82,19 @@ export interface ChoiceRequest {
   options: { key: string; label: string; highlight?: boolean; alias?: string[] }[]
 }
 
+/** El selector de modelo (/model sin argumento). `items` ya agrupados por proveedor ("auto" y "local" primero);
+ * `selected`: el índice con el cursor; `current`: la referencia activa ("auto", "local" o "proveedor:modelo");
+ * `active`: cómo se describe ("auto (last: groq:qwen/qwen3.8-27b)"); `notes`: una nota por proveedor para su encabezado
+ * (cuota que queda, "no key · chimp --set-key gemini"). */
+export interface PickerState {
+  items: PickerItem[]
+  selected: number
+  current: string
+  active?: string
+  level?: PrivacyLevel
+  notes?: Record<string, string>
+}
+
 export interface UiState {
   phase: "loading" | "ready" | "failed"
   /**
@@ -116,6 +130,8 @@ export interface UiState {
   permission: PermissionRequest | null
   /** El diálogo de opciones abierto, o null (el de permisos tiene prioridad si están los dos). */
   choice: ChoiceRequest | null
+  /** El selector de modelo abierto, o null (los diálogos de permiso y de opciones tienen prioridad). */
+  picker: PickerState | null
   expanded: boolean
   exitArmed: boolean
   queued: string[]
@@ -145,6 +161,7 @@ export type UiAction =
   | { type: "failed"; error: string }
   | { type: "permission"; request: PermissionRequest | null }
   | { type: "choice"; request: ChoiceRequest | null }
+  | { type: "picker"; picker: PickerState | null }
   | { type: "set-theme"; theme: ThemeName }
   | { type: "set-think"; think: boolean }
   | { type: "toggle-expanded" }
@@ -185,6 +202,7 @@ export function initialState(o: {
     theme: o.theme,
     permission: null,
     choice: null,
+    picker: null,
     expanded: false,
     exitArmed: false,
     queued: [],
@@ -435,6 +453,8 @@ export function reduce(s: UiState, a: UiAction): UiState {
       return { ...s, permission: a.request }
     case "choice":
       return { ...s, choice: a.request }
+    case "picker":
+      return a.picker === s.picker ? s : { ...s, picker: a.picker }
     case "set-theme":
       return { ...s, theme: a.theme }
     case "set-think":

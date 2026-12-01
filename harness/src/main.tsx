@@ -292,6 +292,8 @@ async function main() {
     consent,
     egress,
     catalog,
+    // /models de cada proveedor en caché 6 h (lo pide el controlador al arrancar, en segundo plano)
+    modelsCacheDir: catalogCacheDir(),
     debugLog,
     // memoria global (~/.config/chimp/AGENTS.md o ~/.claude/CLAUDE.md)
     memoryHome: process.env.HOME || homedir(),

@@ -157,9 +157,9 @@ describe("privacy and consent UI", () => {
     expect(req.tool).toBe("read_file")
     expect(req.note).toContain("the content will be sent to openrouter · m:free")
     c.answerPermission("deny")
-    await waitFor(() => !c.busy && server!.requests.length === 2, "the cloud turn to end")
+    await waitFor(() => !c.busy && server!.requests.filter((q) => q.method === "POST").length === 2, "the cloud turn to end")
     // nada del archivo viajó: la llamada se negó
-    expect(JSON.stringify(server.requests[1]!.body)).not.toContain("synthetic-value")
+    expect(JSON.stringify(server.requests.filter((q) => q.method === "POST")[1]!.body)).not.toContain("synthetic-value")
     await c.command("model", "local")
     let asked = false
     const unsub = store.subscribe(() => {

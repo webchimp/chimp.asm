@@ -52,6 +52,8 @@ export interface RouteDeps {
   rpm?: (provider: string) => number | undefined
   /** routing.cloudCompactAtTokens: tope de la ventana efectiva (§9, compactAt / 0.8); sin él, solo contexto y petición. */
   compactAt?: () => number
+  /** Cada respuesta de la nube (también la interrumpida): el uso de la sesión para /usage. */
+  onResult?: (c: Candidate, r: GenResult) => void
 }
 
 /** `local.why`: el fallo de la nube que llevó al motor local (para su único aviso), si hubo uno. */
@@ -413,6 +415,7 @@ export class Router {
         if (result.headers) this.d.limiter.adjust(c.ref, result.headers)
         if (result.finish !== "interrupted")
           this.d.state.recordSuccess(c.ref, { ttftMs: result.ttftMs, ms: result.ms, completion: result.usage?.completion ?? 0, prompt: result.usage?.prompt ?? 0 })
+        this.d.onResult?.(c, result)
         this.stick = c
         this.fresh = false
         return { kind: "ok", result, cand: c }
@@ -515,10 +518,10 @@ export class Router {
     return r.kind === "local" ? { kind: "none", why: "no cloud model of the aux chain can summarize the conversation right now" } : r
   }
 
+  /** Una espera antes de mandar: la cuenta regresiva va en la fila de estado (provider-wait), no en la transcripción
+   * (el único aviso es el del cambio de modelo). */
   private async waitWithCountdown(R: RunState, c: Candidate, w: Wait, signal: AbortSignal) {
     R.waited += w.ms
-    const text = w.kind === "busy" ? `${label(c)} is busy; waiting ${secs(w.ms)} s.` : `Pacing requests to ${label(c)}; ${secs(w.ms)} s.`
-    this.say({ type: "notice", level: "info", text })
     this.say({ type: "provider-wait", provider: c.provider, model: c.model, untilMs: this.d.now() + w.ms })
     try {
       await this.d.sleep(w.ms, signal)

@@ -11,6 +11,7 @@ import { THEME_NAMES } from "../src/config"
 import { App, type AppActions } from "../src/ui/App"
 import { initialState, UiStore } from "../src/ui/state"
 import { reply } from "../test/agent-helpers"
+import { pickerScene } from "../test/fixtures/picker-scene"
 import { startUi, type UiRig } from "../test/ui-helpers"
 
 const out = process.argv[2]
@@ -62,7 +63,7 @@ const SIZE = { width: 110, height: 34 }
       modelBytes: 18.6e9,
     }),
   )
-  const noop: AppActions = { submit() {}, interrupt() {}, answerPermission() {}, answerChoice() {}, exit: async () => {}, searchFiles: async () => ({ paths: [], partial: false }) }
+  const noop: AppActions = { submit() {}, interrupt() {}, answerPermission() {}, answerChoice() {}, pickModel() {}, exit: async () => {}, searchFiles: async () => ({ paths: [], partial: false }) }
   const t = await testRender(<App store={store} actions={noop} animate={false} />, { ...SIZE, exitOnCtrlC: false })
   await save("01-splash", t)
   await t.dispose()
@@ -82,7 +83,7 @@ const SIZE = { width: 110, height: 34 }
     modelBytes: 18.6e9,
   })
   const store = new UiStore({ ...s0, loading: { ...s0.loading, loadedMs: 204, prefill: { done: 640, total: 1361, startedAt: now - 98000, at: now - 2000 } } })
-  const noop: AppActions = { submit() {}, interrupt() {}, answerPermission() {}, answerChoice() {}, exit: async () => {}, searchFiles: async () => ({ paths: [], partial: false }) }
+  const noop: AppActions = { submit() {}, interrupt() {}, answerPermission() {}, answerChoice() {}, pickModel() {}, exit: async () => {}, searchFiles: async () => ({ paths: [], partial: false }) }
   const t = await testRender(<App store={store} actions={noop} animate={false} />, { width: 120, height: 40, exitOnCtrlC: false })
   await save("01b-splash-system-prompt", t)
   await t.dispose()
@@ -199,6 +200,69 @@ for (const [width, height] of [
   await r.until((f) => f.includes("Loosen the privacy level to any?"), "loosen dialog")
   await save("10-privacy-loosen", r.t)
   await r.key("escape")
+  await r.close()
+}
+
+// 8. Selector de modelo (/model): agrupado por proveedor, estado, contexto y capacidades; el activo con ◆ (los cuatro
+// temas a 120×40; 80×24 con la lista recortada alrededor del cursor; el filtro con "/")
+const cloudHeader = async (r: UiRig) => {
+  await act(async () => {
+    r.store.dispatch({ type: "route", provider: "nvidia", model: "moonshotai/kimi-k3.1-pro", reason: "pinned with /model", class: "heavy" })
+    r.store.dispatch({ type: "privacy", level: "any", seenBy: "nvidia" })
+  })
+}
+for (const theme of THEME_NAMES) {
+  const r = await startUi({ responses: [], width: 120, height: 40, config: { theme, privacy: { default: "any", projects: {} } } as never })
+  await cloudHeader(r)
+  await act(async () => r.store.dispatch({ type: "picker", picker: pickerScene() }))
+  await r.until((f) => f.includes("Choose a model"), "picker")
+  await save(`11-model-picker-${theme}`, r.t)
+  if (theme === "tokyo-night") {
+    await r.key((m) => m.pressKey("/"))
+    await r.type("vl")
+    await r.until((f) => f.includes("/ vl"), "picker filter")
+    await save("11c-model-picker-filter", r.t)
+  }
+  await r.close()
+}
+for (const theme of ["tokyo-night", "gruvbox-dark"] as const) {
+  const r = await startUi({ responses: [], width: 80, height: 24, config: { theme, privacy: { default: "any", projects: {} } } as never })
+  await cloudHeader(r)
+  await act(async () => r.store.dispatch({ type: "picker", picker: pickerScene() }))
+  await r.until((f) => f.includes("Choose a model"), "picker")
+  await save(`11b-model-picker-80x24-${theme}`, r.t)
+  await r.close()
+}
+
+// 9. Fila de estado: la cuenta regresiva de una espera del ruteo y la línea de cuotas (ocupado y en reposo); el pie
+// mientras el motor local carga
+for (const [width, height, theme] of [
+  [120, 40, "tokyo-night"],
+  [120, 40, "catppuccin-mocha"],
+  [80, 24, "dracula"],
+] as const) {
+  const r = await startUi({ responses: [], width, height, config: { theme, privacy: { default: "any", projects: {} } } as never })
+  await cloudHeader(r)
+  await act(async () => {
+    r.store.dispatch({ type: "user", id: "u1", text: "refactor the parser and run the tests" })
+    r.store.dispatch({ type: "status", status: "generating" })
+    r.store.dispatch({ type: "provider-wait", provider: "nvidia", model: "moonshotai/kimi-k3.1-pro", untilMs: Date.now() + 12_400 })
+    r.store.dispatch({ type: "quota", provider: "*", text: "nvidia 31/40 rpm · openrouter 37/50 today · gemini exhausted until 18:00" })
+  })
+  await r.until((f) => f.includes("waiting for nvidia"), "countdown")
+  await save(`12-status-wait-quota-${width}x${height}-${theme}`, r.t)
+  await act(async () => {
+    r.store.dispatch({ type: "provider-wait", provider: "nvidia", model: "moonshotai/kimi-k3.1-pro", untilMs: 0 })
+    r.store.dispatch({ type: "status", status: "idle" })
+  })
+  await r.until((f) => f.includes("quota left"), "idle quota")
+  await save(`12b-status-idle-quota-${width}x${height}-${theme}`, r.t)
+  if (width === 120) {
+    await act(async () => r.store.dispatch({ type: "engine", loaded: false, loading: true, startedAt: Date.now() - 9000 }))
+    await r.until((f) => f.includes("loading the local engine…"), "footer loading")
+    await save(`13-footer-engine-loading-${theme}`, r.t)
+    await act(async () => r.store.dispatch({ type: "engine", loaded: true, loading: false }))
+  }
   await r.close()
 }
 process.exit(0)

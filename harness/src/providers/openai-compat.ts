@@ -7,6 +7,7 @@
 //
 // Log de depuración (opción `log`, spec §8.6): de cada error HTTP o SSE se guardan el status, el código, el mensaje y lo que
 // OpenRouter agrega en `metadata` (`provider_name`, `raw`), recortados y redactados; nunca la llave ni el cuerpo de la petición.
+import { cachedJson } from "../catalog/models-dev"
 import { CALL_ID_RE, type AssistantMsg, type ToolCallRecord } from "../core/conversation"
 import { EgressDenied, type Egress } from "../net/egress"
 import { redactSecrets } from "../secrets"
@@ -20,6 +21,33 @@ export const FIRST_EVENT_MS = 120_000
 export const IDLE_MS = 90_000
 /** Tope de un GET de catálogo (/models, /key). */
 export const CATALOG_MS = 15_000
+
+/** Edad máxima de la lista /models en caché (spec §5.4). */
+export const MODELS_CACHE_MS = 6 * 3_600_000
+const MAX_MODELS = 5000
+
+/** Una lista de modelos leída de la caché, validada: solo entradas con id y los campos con su tipo (lo demás se descarta). */
+export function modelList(v: unknown): ModelInfo[] {
+  if (!Array.isArray(v)) return []
+  const out: ModelInfo[] = []
+  for (const m of v.slice(0, MAX_MODELS)) {
+    if (typeof m !== "object" || m === null || Array.isArray(m)) continue
+    const x = m as Record<string, unknown>
+    if (typeof x.id !== "string" || x.id.length === 0 || x.id.length > 300 || /[\x00-\x1f]/.test(x.id)) continue
+    const pos = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n > 0
+    out.push({
+      id: x.id,
+      tools: x.tools === true,
+      vision: x.vision === true,
+      reasoning: x.reasoning === true,
+      parallelCalls: x.parallelCalls !== false,
+      ...(pos(x.context) ? { context: Math.floor(x.context) } : {}),
+      maxOutput: pos(x.maxOutput) ? Math.floor(x.maxOutput) : 8192,
+      ...(x.deprecated === true ? { deprecated: true } : {}),
+    })
+  }
+  return out
+}
 
 /** El cuerpo de una respuesta de error: JSON si se puede, si no el texto. */
 const parseBody = (text: string): unknown => {
@@ -81,6 +109,8 @@ export class OpenAICompatProvider implements ModelProvider {
       info?: (model: string) => Partial<ModelInfo> | undefined
       /** Log de depuración: una línea por error del proveedor (ver logError). */
       log?: (line: string) => void
+      /** Caché de /models (cachedJson, 6 h); sin ella loadModels siempre va a la red. */
+      modelsCachePath?: string
     },
   ) {
     this.id = o.profile.id
@@ -159,8 +189,19 @@ export class OpenAICompatProvider implements ModelProvider {
     }
   }
 
+  /** Vuelve a pedir /models (tras un 404 del modelo): siempre a la red; con caché, también la reescribe. */
   async refreshModels(signal?: AbortSignal): Promise<ModelInfo[]> {
-    this.list = await this.o.profile.catalog((p) => this.getJson(p, signal))
+    return this.fetchModels(0, signal)
+  }
+  /** La lista al arrancar: de la caché si tiene menos de 6 h (MODELS_CACHE_MS); si no (o sin caché), de la red. */
+  async loadModels(signal?: AbortSignal): Promise<ModelInfo[]> {
+    return this.fetchModels(MODELS_CACHE_MS, signal)
+  }
+  private async fetchModels(maxAgeMs: number, signal?: AbortSignal): Promise<ModelInfo[]> {
+    const download = () => this.o.profile.catalog((p) => this.getJson(p, signal))
+    const path = this.o.modelsCachePath
+    // lo que viene de la caché no es de confianza (archivo del usuario): se valida campo por campo
+    this.list = path ? modelList(await cachedJson<unknown>(path, maxAgeMs, this.now(), download)) : await download()
     return this.list
   }
   models(): ModelInfo[] {

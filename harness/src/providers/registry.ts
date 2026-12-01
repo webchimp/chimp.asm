@@ -1,4 +1,5 @@
 // Los proveedores configurados con llave (spec SP5 §5.4, §6). Un OpenAICompatProvider por perfil habilitado y con llave.
+import { join } from "node:path"
 import type { Catalog } from "../catalog/models-dev"
 import type { ChimpConfig } from "../config"
 import type { Egress } from "../net/egress"
@@ -50,6 +51,8 @@ export class ProviderSet {
       baseUrls?: Record<string, string>
       /** Log de depuración de los errores de los proveedores. */
       log?: (line: string) => void
+      /** Carpeta de la caché de /models (6 h) de los proveedores fijos: `models-<id>.json`. Sin ella, sin caché. */
+      modelsCacheDir?: string
     },
   ) {}
   private profiles() {
@@ -84,6 +87,8 @@ export class ProviderSet {
       info: (m) => this.o.catalog.info(id, m),
       ...(baseUrl !== undefined ? { baseUrl } : {}),
       ...(this.o.log ? { log: this.o.log } : {}),
+      // solo los fijos: la lista de cloudflare y de los custom sale de la configuración (sin red, y cambia al editarla)
+      ...(this.o.modelsCacheDir && Object.hasOwn(PROFILES, id) ? { modelsCachePath: join(this.o.modelsCacheDir, `models-${id}.json`) } : {}),
     })
     this.made.set(id, p)
     return p

@@ -6,6 +6,7 @@ import { act } from "react"
 import { Controller } from "../src/app/controller"
 import { defaultConfig, saveConfigPatch, type ChimpConfig } from "../src/config"
 import { ConsentStore } from "../src/privacy"
+import type { ProviderSet } from "../src/providers/registry"
 import { SessionStore } from "../src/sessions"
 import { App } from "../src/ui/App"
 import { initialState, UiStore } from "../src/ui/state"
@@ -78,6 +79,10 @@ export async function startUi(o: {
   /** ControllerOptions.interactive (por omisión false: un nivel "ask" queda en local sin diálogo). Con true, startUi
    * espera hasta que start() termina o abre un diálogo de opciones. */
   interactive?: boolean
+  /** Proveedores de la nube (ControllerOptions.providers; pruebas: contra el servidor falso). */
+  providers?: ProviderSet
+  /** Antes de arrancar: p. ej. consentimientos guardados en el consent.json del rig. */
+  beforeStart?: (o: { consent: ConsentStore; dataDir: string }) => void
 }): Promise<UiRig> {
   const dir = o.dir ?? tempDir()
   if (!o.dir) await Bun.write(join(dir, "README.md"), "# demo\nhello\n")
@@ -89,6 +94,8 @@ export async function startUi(o: {
   const store = new UiStore(initialState({ cwd: dir, model: "fake-engine", theme: config.theme, think: config.think, expectedLoadMs: 1000, now: 0 }))
   const exits: { code: number; error?: unknown }[] = []
   const sessionsDir = o.sessionsDir ?? join(dir, ".sessions")
+  const dataDir = o.dataDir ?? tempDir("chimp-data-")
+  o.beforeStart?.({ consent, dataDir })
   const controller = new Controller({
     config,
     cwd: dir,
@@ -99,7 +106,8 @@ export async function startUi(o: {
     store,
     sessions: new SessionStore(sessionsDir),
     statePath: join(dir, STATE_FILE),
-    dataDir: o.dataDir ?? tempDir("chimp-data-"),
+    dataDir,
+    ...(o.providers ? { providers: o.providers } : {}),
     protectedDirs: [join(dir, ".config", "chimp")],
     ...(o.resume !== undefined ? { resume: o.resume } : {}),
     saveConfigPatch: o.saveConfigPatch ?? ((p) => saveConfigPatch(p, cfgPath)),

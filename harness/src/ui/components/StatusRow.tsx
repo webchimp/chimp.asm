@@ -3,11 +3,15 @@
 // agente trabaja; en reposo no ocupa nada. Mientras el motor local se carga después del arranque (motor perezoso, spec
 // §8.8), la precarga: "⠋ loading the local engine ██████░░░░ 42% · ~7.8 / 18.6 GB · 12s / ~29s", con la barra del
 // splash (mismo degradado), también con el agente en reposo (/model local).
+// Una espera del ruteo (evento provider-wait: cuota por minuto o el limitador del cliente) es una cuenta regresiva:
+// "⠋ waiting for nvidia: 12 s · moonshotai/kimi-k3.1-pro · esc to interrupt" (un reloj de 1 s mientras dura). La línea de
+// cuotas ("quota left nvidia 31/40 rpm · openrouter 37/50 today") va a la derecha; en reposo, si hay, es lo único de la fila.
 // Es su propio componente en memo: el spinner (12 fps) y el reloj solo redibujan esta fila.
-import { memo } from "react"
+import { memo, useEffect, useState, type ReactNode } from "react"
 import type { AgentStatus } from "../../agent/events"
 import { fmtElapsed, useFrame, useSpinner, useUi } from "../context"
 import type { Prefill } from "../state"
+import { cellWidth } from "../text"
 import type { Theme } from "../theme"
 import { NARROW, WIDE } from "./Header"
 import { gradient, progressBar } from "./Splash"
@@ -96,6 +100,94 @@ function EngineLoadingRow({ load, queued, width }: { load: EngineLoad; queued: n
   )
 }
 
+/** Una espera del ruteo (evento provider-wait): el proveedor, el modelo y hasta cuándo (Date.now()). */
+export interface ProviderWait {
+  provider: string
+  model: string
+  untilMs: number
+}
+
+/** "waiting for nvidia: 12 s" (segundos hacia arriba: nunca "0 s" mientras falte algo). */
+export function waitLabel(w: ProviderWait, now: number): string {
+  return `waiting for ${w.provider}: ${Math.max(0, Math.ceil((w.untilMs - now) / 1000))} s`
+}
+
+/** La hora para la cuenta regresiva: se mueve una vez por segundo (alineado al segundo que falta) mientras haya espera. */
+function useCountdownNow(w: ProviderWait | null): number {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!w) return
+    let id: ReturnType<typeof setTimeout> | undefined
+    const tick = () => {
+      const n = Date.now()
+      setNow(n)
+      const left = w.untilMs - n
+      if (left > 0) id = setTimeout(tick, Math.min(1000, left % 1000 || 1000))
+    }
+    tick()
+    return () => clearTimeout(id)
+  }, [w])
+  return now
+}
+
+/** Los tramos de la línea de cuotas: lo agotado (o en 0) en el color de aviso, el proveedor tenue y la cifra normal. */
+function QuotaSpans({ t, text }: { t: Theme; text: string }) {
+  const parts = text.split(" · ").filter(Boolean)
+  return (
+    <>
+      <span fg={t.faint}>{"quota left "}</span>
+      {parts.map((p, i) => {
+        const sp = p.indexOf(" ")
+        const name = sp > 0 ? p.slice(0, sp) : p
+        const rest = sp > 0 ? p.slice(sp) : ""
+        const out = /exhausted|(^|\s)~?0\//.test(rest)
+        return (
+          <span key={i}>
+            <span fg={t.faint}>{i ? " · " : ""}</span>
+            <span fg={out ? t.warn : t.muted}>{name}</span>
+            <span fg={out ? t.warn : t.fg}>{rest}</span>
+          </span>
+        )
+      })}
+    </>
+  )
+}
+
+/**
+ * Lo que cabe de la línea de cuotas en `room` celdas: los proveedores del principio que quepan enteros (con "quota left "
+ * delante); "" si ni el primero cabe. Nunca un proveedor a medias.
+ */
+export function fitQuota(quota: string, room: number): string {
+  const parts = quota.split(" · ").filter(Boolean)
+  for (let n = parts.length; n > 0; n--) {
+    const s = parts.slice(0, n).join(" · ")
+    if (cellWidth(`quota left ${s}`) <= room) return s
+  }
+  return ""
+}
+
+/** La fila con la línea de cuotas a la derecha: `left` (el texto de la izquierda, para medirlo) manda; de las cuotas va lo
+ * que quepa a dos celdas de él. */
+function WithQuota({ t, quota, width, left, children }: { t: Theme; quota: string; width: number; left: string; children: ReactNode }) {
+  // la fila va dentro de un padding de 1 a cada lado
+  const shown = width > NARROW ? fitQuota(quota, width - 2 - cellWidth(left) - 2) : ""
+  return (
+    <box height={1} flexShrink={0} flexDirection="row">
+      <text wrapMode="none" truncate flexShrink={1}>
+        {children}
+      </text>
+      {shown ? (
+        <>
+          <box flexGrow={1} minWidth={2} />
+          <text wrapMode="none" flexShrink={0}>
+            <QuotaSpans t={t} text={shown} />
+          </text>
+        </>
+      ) : null}
+    </box>
+  )
+}
+
 export const StatusRow = memo(function StatusRow({
   status,
   busySince,
@@ -104,6 +196,8 @@ export const StatusRow = memo(function StatusRow({
   width,
   prefill = null,
   engineLoad = null,
+  wait = null,
+  quota = "",
 }: {
   status: AgentStatus
   busySince: number
@@ -113,13 +207,18 @@ export const StatusRow = memo(function StatusRow({
   prefill?: Prefill | null
   /** El motor local se está cargando (motor perezoso): la fila muestra su precarga. */
   engineLoad?: EngineLoad | null
+  /** Una espera del ruteo (cuota por minuto, limitador): la cuenta regresiva. */
+  wait?: ProviderWait | null
+  /** Lo que queda de las cuotas conocidas ("nvidia 31/40 rpm · openrouter 37/50 today"); "" si no se sabe nada. */
+  quota?: string
 }) {
   const { theme: t } = useUi()
   const asking = status === "asking"
-  const spin = useSpinner(status !== "idle" && !asking && !engineLoad)
+  const now = useCountdownNow(wait)
+  const waiting = wait !== null && wait.untilMs > now
+  const spin = useSpinner((status !== "idle" || waiting) && !asking && !engineLoad)
   // un diálogo de permiso abierto manda: la precarga sigue y vuelve a verse al contestarlo
   if (engineLoad && !asking) return <EngineLoadingRow load={engineLoad} queued={queued} width={width} />
-  if (status === "idle") return null
   const q = queued > 0 ? ` · ${queued} queued` : ""
   if (asking) {
     return (
@@ -129,14 +228,42 @@ export const StatusRow = memo(function StatusRow({
       </text>
     )
   }
+  if (waiting) {
+    // la cuenta regresiva de una espera del ruteo (429 por minuto o el limitador del cliente): Esc la corta. Si las cuotas
+    // no caben junto con la pista de Esc, la pista se va primero
+    const head = `${spin} ${waitLabel(wait!, now)}`
+    const mid = width > NARROW ? ` · ${wait!.model}${q}` : q
+    const hint = width > NARROW ? " · esc to interrupt" : ""
+    const keepHint = !quota || fitQuota(quota, width - 4 - cellWidth(head + mid + hint)) === fitQuota(quota, width - 4 - cellWidth(head + mid))
+    return (
+      <WithQuota t={t} quota={quota} width={width} left={head + mid + (keepHint ? hint : "")}>
+        <span fg={t.warn}>{head}</span>
+        <span fg={t.muted}>{mid}</span>
+        <span fg={t.faint}>{keepHint ? hint : ""}</span>
+      </WithQuota>
+    )
+  }
+  if (status === "idle") {
+    const shown = width > NARROW ? fitQuota(quota, width - 2) : ""
+    if (!shown) return null
+    // en reposo, solo la línea de cuotas (a la derecha)
+    return (
+      <box height={1} flexShrink={0} flexDirection="row">
+        <box flexGrow={1} />
+        <text wrapMode="none" flexShrink={0}>
+          <QuotaSpans t={t} text={shown} />
+        </text>
+      </box>
+    )
+  }
   const label = statusLabel(status, cacheValid, prefill)
   const time = busySince > 0 ? ` · ${fmtElapsed(Date.now() - busySince)}` : ""
   const hint = status === "compacting" || width <= NARROW ? "" : " · esc to interrupt"
   return (
-    <text height={1} flexShrink={0} wrapMode="none" truncate>
+    <WithQuota t={t} quota={quota} width={width} left={`${spin} ${label}${time}${q}${hint}`}>
       <span fg={t.accent}>{`${spin} ${label}`}</span>
       <span fg={t.muted}>{`${time}${q}`}</span>
       <span fg={t.faint}>{hint}</span>
-    </text>
+    </WithQuota>
   )
 })

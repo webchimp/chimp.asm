@@ -295,7 +295,9 @@ describe("automatic routing with only an OpenRouter key (default chains, level a
     // la cuenta regresiva corre entre la primera respuesta (cerrada) y la segunda burbuja
     expect(ends[0]!).toBeLessThan(wait)
     expect(wait).toBeLessThan(starts[1]!)
-    expect(r.notices()).toContain(`openrouter · ${NEMOTRON} is busy; waiting 3 s.`)
+    // la espera es una cuenta regresiva de la fila de estado (provider-wait), no un aviso en la transcripción (Task 32)
+    expect(r.events[wait]).toMatchObject({ type: "provider-wait", provider: "openrouter", model: NEMOTRON })
+    expect(r.notices().some((n) => /waiting|Pacing/.test(n))).toBe(false)
     await r.engine.quit()
     r = await onlyOpenRouter([{ kind: "json", status: 503, body: "x" }, ok("A.")])
     expect(await r.agent.send("hi")).toBe("done")
@@ -359,28 +361,32 @@ describe("controller wiring", () => {
       const until = Date.now() + 10_000
       while ((c.busy || (c.agent?.messages.filter((m) => m.role === "assistant").length ?? 0) < n) && Date.now() < until) await Bun.sleep(10)
     }
+    // solo las peticiones de chat: al arrancar también van GET /models y /key (Task 32)
+    const chats = () => or.requests.filter((r) => r.path.endsWith("/chat/completions"))
     await c.start()
     c.submit("hola")
     await answers(1)
-    expect(or.requests[0]!.body.model).toBe(NEMOTRON)
+    expect(chats()[0]!.body.model).toBe(NEMOTRON)
     expect(store.getState().route).toMatchObject({ provider: "openrouter", model: NEMOTRON, class: "fast" })
     expect(store.getState().privacy).toMatchObject({ level: "any", seenBy: "openrouter" })
     expect(existsSync(join(data, "router.json"))).toBe(true)
     expect(JSON.parse(readFileSync(join(data, "router.json"), "utf8")).telemetry[`openrouter:${NEMOTRON}`].ok).toBe(1)
+    // /model sin argumento abre el selector (Task 32) con el activo
     await c.command("model", "")
-    expect(notices().at(-1)).toContain(`Active: auto (last: openrouter:${NEMOTRON})`)
+    expect(store.getState().picker?.active).toBe(`auto (last: openrouter:${NEMOTRON})`)
+    c.pickModel(null)
     await c.command("model", `openrouter:${PARTICLE}`)
     expect(c.router!.pin).toBe(`openrouter:${PARTICLE}`)
     c.submit("otra")
     await answers(2)
-    expect(or.requests[1]!.body.model).toBe(PARTICLE)
+    expect(chats()[1]!.body.model).toBe(PARTICLE)
     expect(sessions.load(sessions.list(root)[0]!.id).pin).toBe(`openrouter:${PARTICLE}`)
     await c.command("model", "auto")
     expect(c.router!.pin).toBeNull()
     expect(notices().at(-1)).toContain("Automatic routing")
     c.submit("y otra")
     await answers(3)
-    expect(or.requests[2]!.body.model).toBe(NEMOTRON)
+    expect(chats()[2]!.body.model).toBe(NEMOTRON)
     // lo negado por privacidad o consentimiento en esta sesión se vuelve a evaluar con un consentimiento o un nivel nuevo;
     // una llave rechazada no (se arregla con otra llave, que se lee al arrancar)
     const st = c["routerState"]!
@@ -616,7 +622,9 @@ describe("routing: waits, notices and retries (review probes of Task 29)", () =>
     })
     expect(await r.run()).toMatchObject({ cand: { ref: "p:a" } })
     expect(r.calls).toEqual(["p:a", "p:a"])
-    expect(r.notices()).toEqual(["Pacing requests to p · a; 10 s."])
+    // la espera del limitador va en la fila de estado (provider-wait de 10 s), sin aviso en la transcripción (Task 32)
+    expect(r.notices()).toEqual([])
+    expect(r.events.filter((e) => e.type === "provider-wait" && e.untilMs > 0).length).toBe(1)
     // 1 RPM: 60 s es demasiado; el cambio se avisa con quien sigue
     r = memRig({ "p:a": [fails(T), said("A")], "q:b": [said("B")] }, { rpm: 1 })
     expect(await r.run()).toMatchObject({ cand: { ref: "q:b" } })
@@ -655,13 +663,16 @@ describe("routing: waits, notices and retries (review probes of Task 29)", () =>
   })
 
   test("wait notices: the client limiter paces requests; a provider 429 is busy", async () => {
+    // desde la Task 32 las dos esperas son cuentas regresivas de la fila de estado (provider-wait): ningún aviso
     const r = memRig({ "p:a": [said("A1"), fails({ kind: "minute", retryAfterMs: 5000 }), said("A3"), said("A4")] })
+    const waits = () => r.events.flatMap((e) => (e.type === "provider-wait" ? [e.untilMs > 0 ? "start" : "end"] : []))
     await r.run()
     expect(await r.run()).toMatchObject({ cand: { ref: "p:a" } })
-    expect(r.notices()).toEqual(["p · a is busy; waiting 6 s."])
+    expect(waits()).toEqual(["start", "end"])
     r.limiter.adjust("p:a", { "x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "5s" })
     expect(await r.run()).toMatchObject({ cand: { ref: "p:a" } })
-    expect(r.notices().at(-1)).toBe("Pacing requests to p · a; 5 s.")
+    expect(waits()).toEqual(["start", "end", "start", "end"])
+    expect(r.notices()).toEqual([])
     expect(r.slept).toEqual([5125, 5000])
   })
 
