@@ -2,6 +2,7 @@
 // por timeout o por Esc. La salida se lee con tope de memoria (principio + final).
 import { statSync } from "node:fs"
 import { isAbsolute, join } from "node:path"
+import { allKeyEnvNames } from "../secrets"
 import { ToolError, type Tool } from "./types"
 import { int, isInside, resolvePath, str, userPath } from "./util"
 
@@ -136,8 +137,11 @@ export const bash: Tool = {
     const timeout = Math.min(asked, cap)
     /** El tiempo lo fijó el tope de la política (menor que lo pedido), no el modelo. */
     const capped = cap < asked
-    // Entorno: el del proceso, lo fijo de abajo y luego opts.env (una clave en undefined se quita).
-    const env: Record<string, string | undefined> = { ...process.env, TERM: "dumb", NO_COLOR: "1", PAGER: "cat", GIT_PAGER: "cat", ...opts?.env }
+    // Entorno: el del proceso sin las variables de llaves de los proveedores conocidos (main.tsx ya las quitó de
+    // process.env; esto es defensa extra si alguien las vuelve a poner), lo fijo de abajo y luego opts.env (una clave
+    // en undefined se quita). CLOUDFLARE_API_TOKEN no se toca ni se lee: no es de chimp.
+    const scrub = Object.fromEntries(allKeyEnvNames({}).map((n) => [n, undefined]))
+    const env: Record<string, string | undefined> = { ...process.env, ...scrub, TERM: "dumb", NO_COLOR: "1", PAGER: "cat", GIT_PAGER: "cat", ...opts?.env }
     for (const k of Object.keys(env)) if (env[k] === undefined) delete env[k]
     // El comando va como un único argumento de `bash -c`; nada del modelo se interpola en otra cadena de shell.
     // Los lanzadores (setsid, bash) se fijan a rutas absolutas fuera del proyecto; el comando sí usa el PATH del usuario.

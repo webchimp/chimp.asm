@@ -19,6 +19,8 @@ export interface CliArgs {
   resume?: string
   /** Guion del motor falso ("" = el de demostración, scripts/demo.json). */
   fake?: string
+  /** --set-key P [--remove]: guarda (o quita) la llave del proveedor P en secrets.json y sale. */
+  setKey?: { provider: string; remove: boolean }
 }
 
 export const USAGE = `chimp — a coding agent on chimp.asm (Qwen3-30B-A3B, fully local)
@@ -35,6 +37,7 @@ usage: chimp [options]
   --resume [ID]     resume the latest session of this folder (or ID)
   --fake [SCRIPT]   use the fake engine with a JSON script (demo script by default)
   --doctor          show the resolved paths and check the engine and the model
+  --set-key P [--remove]  save (or remove) the API key of provider P in ~/.config/chimp/secrets.json, typed without echo
   -h, --help        this help
 
 config: ~/.config/chimp/config.json · sessions: ~/.local/share/chimp/sessions/`
@@ -113,10 +116,17 @@ export function parseArgs(argv: string[]): CliArgs {
         if (v !== undefined) i++
         break
       }
+      case "--set-key":
+        a.setKey = { provider: need(i++, f), remove: a.setKey?.remove ?? false }
+        break
+      case "--remove":
+        a.setKey = { provider: a.setKey?.provider ?? "", remove: true }
+        break
       default:
         throw new CliError(`unknown option ${f} (chimp --help)`)
     }
   }
+  if (a.setKey && !a.setKey.provider) throw new CliError("--remove goes with --set-key PROVIDER")
   return a
 }
 

@@ -36,6 +36,7 @@ import { EngineClient, type EngineCrashed } from "../engine/client"
 import { findMemoryFiles, fitMemory, initPrompt, loadMemory, memoryTokens, type MemoryFile } from "../memory"
 import { PermissionPolicy, type PermissionAnswer } from "../permissions"
 import { projectRoot } from "../project"
+import type { Secrets } from "../secrets"
 import { newSessionId, titleOf, type SessionStore } from "../sessions"
 
 /** La fecha de HOY en el calendario local (AAAA-MM-DD), no la UTC: de noche en México ya sería "mañana". */
@@ -87,6 +88,10 @@ export interface ControllerOptions {
   memoryHome?: string
   /** Carpeta de `AGENTS.md` global (por omisión `<memoryHome>/.config/chimp`; main.tsx pasa la de config.json). */
   memoryConfigDir?: string
+  /** Llaves de los proveedores (secrets.ts), cargadas en main.tsx antes de quitarlas de process.env. */
+  secrets?: Secrets
+  /** Problemas al leer secrets.json (sin llaves): se avisan al arrancar. */
+  secretProblems?: string[]
   /** Al terminar: código 0 en una salida normal; 1 y el error tras un error fatal (fatal()). */
   onExit: (code: number, error?: unknown) => void
 }
@@ -280,6 +285,8 @@ export class Controller implements AppActions {
    */
   async start(): Promise<void> {
     const t0 = Date.now()
+    // secrets.json rechazado (permisos, dueño, enlace, tamaño o JSON): se sigue sin esas llaves y se dice por qué
+    for (const p of this.o.secretProblems ?? []) this.info(`API keys: ${p}`, "warn")
     try {
       this.engine = await this.spawnEngine()
     } catch (e) {

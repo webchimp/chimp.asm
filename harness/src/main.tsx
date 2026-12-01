@@ -11,6 +11,7 @@ import { Controller, EXIT_SIGNALS, installProcessHandlers, readPersisted, readyT
 import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, prefixLine, USAGE, type Check, type CliArgs } from "./cli"
 import { cacheDir, configPath, ConfigError, dataDir, loadConfig, saveConfigPatch, type ChimpConfig } from "./config"
 import { engineHasher, PrefixCache } from "./engine/prefix-cache"
+import { allKeyEnvNames, checkProviderName, readSecretInput, readSecretsFile, removeKey, scrubEnv, Secrets, secretsPath, setKey } from "./secrets"
 import { SessionStore } from "./sessions"
 import { App } from "./ui/App"
 import { HistoryFile } from "./ui/history-store"
@@ -108,6 +109,30 @@ async function main() {
     if (e instanceof CliError || e instanceof ConfigError) fail(e.message)
     throw e
   }
+  // chimp --set-key P [--remove]: la llave se escribe sin eco y va a secrets.json (0600, escritura atómica); nunca se muestra
+  if (args.setKey) {
+    const path = secretsPath()
+    try {
+      if (args.setKey.remove) {
+        console.log(removeKey(path, args.setKey.provider) ? `Removed the ${args.setKey.provider} key from ${path}.` : `No ${args.setKey.provider} key in ${path}.`)
+      } else {
+        // antes de pedir la llave: un nombre inválido o un secrets.json rechazado se dicen sin hacerla escribir
+        checkProviderName(args.setKey.provider)
+        const current = readSecretsFile(path)
+        if (current.kind === "refused") throw new Error(current.problem)
+        process.stderr.write(`API key for ${args.setKey.provider} (not shown): `)
+        const key = await readSecretInput(process.stdin as never, (s) => process.stderr.write(s))
+        setKey(path, args.setKey.provider, key)
+        console.log(`Saved the ${args.setKey.provider} key in ${path} (mode 0600).`)
+      }
+    } catch (e) {
+      fail((e as Error).message)
+    }
+    return
+  }
+  const loaded = Secrets.load({ env: process.env, path: secretsPath(), providers: config.providers })
+  // las llaves quedan en memoria; los procesos hijos (bash, hooks, scripts) ya no las heredan
+  scrubEnv(process.env, allKeyEnvNames(config.providers))
   if (args.doctor) process.exit(doctor(cwd, config))
   let command: string[]
   const fake = args.fake !== undefined
@@ -173,6 +198,9 @@ async function main() {
     // la precarga del motor falso no dice nada del modelo real: no se guarda
     recordLoadMs: !fake,
     prefixCache,
+    // llaves de los proveedores (ya fuera de process.env) y los problemas de secrets.json, avisados al arrancar
+    secrets: loaded.secrets,
+    secretProblems: loaded.problems,
     // memoria global (~/.config/chimp/AGENTS.md o ~/.claude/CLAUDE.md)
     memoryHome: process.env.HOME || homedir(),
     memoryConfigDir: dirname(configPath()),
