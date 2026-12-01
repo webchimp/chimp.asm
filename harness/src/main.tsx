@@ -11,10 +11,13 @@ import { Controller, EXIT_SIGNALS, installProcessHandlers, readPersisted, readyT
 import { Catalog, catalogCacheDir } from "./catalog/models-dev"
 import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, prefixLine, USAGE, type Check, type CliArgs } from "./cli"
 import { appendDebug, cacheDir, configPath, ConfigError, dataDir, loadConfig, saveConfigPatch, type ChimpConfig } from "./config"
+import { privacyLine, providerLines } from "./doctor-providers"
 import { engineHasher, PrefixCache } from "./engine/prefix-cache"
 import { createEgress } from "./net/egress"
 import { ConsentStore, consentPath, consentProviders, PrivacyState, resolvePrivacy } from "./privacy"
 import { projectRoot } from "./project"
+import { ProviderSet } from "./providers/registry"
+import type { PrivacyLevel } from "./providers/types"
 import { CHILD_ENV_DENY, checkKnownProvider, childScrubNames, readSecretInput, readSecretsFile, removeKey, scrubEnv, Secrets, secretsPath, setKey } from "./secrets"
 import { SessionStore } from "./sessions"
 import { App } from "./ui/App"
@@ -64,8 +67,10 @@ function fail(msg: string): never {
 }
 
 /** chimp --doctor: las rutas resueltas y las comprobaciones baratas (el motor se puede ejecutar, el modelo
- * tiene la cabecera de .asmbin v3 y su tamaño); no lanza el motor ni carga el modelo. 0 si todo está bien. */
-function doctor(cwd: string, config: ChimpConfig): number {
+ * tiene la cabecera de .asmbin v3 y su tamaño); no lanza el motor ni carga el modelo. 0 si todo está bien.
+ * Los proveedores: de dónde viene cada llave (nunca la llave), /models y /key (no gastan cuota) y el consentimiento;
+ * con el proyecto en local (o en "ask", que sin elegir es local) no se contacta a nadie. */
+async function doctor(cwd: string, config: ChimpConfig, secrets: Secrets): Promise<number> {
   const cfg = configPath()
   const engine = checkEngine(config.enginePath)
   const model = checkModel(config.modelPath)
@@ -89,6 +94,21 @@ function doctor(cwd: string, config: ChimpConfig): number {
     `  grammars  ${grammars}/${GRAMMARS.length} in ${GRAMMAR_DIR}${grammars < GRAMMARS.length ? " (bun run fetch-grammars)" : ""}`,
     `  bun       ${Bun.version} (${process.execPath})`,
   ]
+  // los proveedores se arman como en el arranque, sin TUI: el consentimiento es solo lo guardado (sin diálogo)
+  let project = cwd
+  try {
+    project = await projectRoot(cwd)
+  } catch {
+    // sin raíz: la carpeta actual
+  }
+  const resolved = resolvePrivacy(config.privacy, project)
+  const level: PrivacyLevel = resolved.level === "ask" ? "local" : resolved.level
+  const consent = new ConsentStore(consentPath())
+  const egress = createEgress({ level: () => level, consent: async (p) => consent.get(p) === true, secretValues: () => secrets.values(), webInLocal: false })
+  const catalog = new Catalog({ bundledPath: join(HARNESS, "assets", "models.json"), cachePath: join(catalogCacheDir(), "models-dev.json"), egress, level: () => level })
+  catalog.load()
+  const set = new ProviderSet({ secrets, egress, level: () => level, catalog, config })
+  lines.push(...(await providerLines({ set, secrets, consent, config, level, probe: false })), privacyLine(resolved, project))
   const problems = [
     ...(engine.ok ? [] : [`engine: ${engine.problem} (pass --engine or set enginePath)`]),
     ...(model.ok ? [] : [`model: ${model.problem} (pass --model or set modelPath / ASMBIN)`]),
@@ -159,7 +179,7 @@ async function main() {
   // las llaves quedan en memoria; los procesos hijos (motor, git, bash, hooks, scripts) ya no las heredan, ni
   // CLOUDFLARE_API_TOKEN. Antes de esto no se lanza ningún proceso.
   scrubEnv(process.env, childScrubNames(config.providers))
-  if (args.doctor) process.exit(doctor(cwd, config))
+  if (args.doctor) process.exit(await doctor(cwd, config, loaded.secrets))
   let command: string[]
   const fake = args.fake !== undefined
   if (fake) {
