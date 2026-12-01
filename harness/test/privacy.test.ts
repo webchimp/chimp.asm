@@ -1,18 +1,57 @@
 import { describe, expect, test } from "bun:test"
 import { mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { ConsentStore, consentPath, globToRegExp, harden, matchProject, providersAllowed, readRepoLevel, resolvePrivacy } from "../src/privacy"
+import { ConsentStore, consentPath, globMatch, harden, matchProject, providersAllowed, readRepoLevel, resolvePrivacy } from "../src/privacy"
 import { tempDir } from "./helpers"
 
 describe("privacy levels", () => {
   test("globs and the longest matching pattern", () => {
-    expect(globToRegExp("/mnt/d/Work/**").test("/mnt/d/Work/cliente/app")).toBe(true)
-    expect(globToRegExp("/mnt/d/Work/**").test("/mnt/d/Work")).toBe(true)
-    expect(globToRegExp("/mnt/d/Work/*").test("/mnt/d/Work/a/b")).toBe(false)
+    expect(globMatch("/mnt/d/Work/**", "/mnt/d/Work/cliente/app")).toBe(true)
+    expect(globMatch("/mnt/d/Work/**", "/mnt/d/Work")).toBe(true)
+    expect(globMatch("/mnt/d/Work/*", "/mnt/d/Work/a/b")).toBe(false)
     const projects = { "/mnt/d/Work/**": "local" as const, "/mnt/d/Work/llm-asm-moe": "any" as const }
     expect(matchProject(projects, "/mnt/d/Work/llm-asm-moe")).toEqual({ pattern: "/mnt/d/Work/llm-asm-moe", level: "any" })
     expect(matchProject(projects, "/mnt/d/Work/client-site")).toEqual({ pattern: "/mnt/d/Work/**", level: "local" })
     expect(matchProject(projects, "/home/x")).toBeNull()
+  })
+
+  test("glob matching is linear (no ReDoS) and handles zero-segment, trailing slash and newlines", () => {
+    let t = performance.now()
+    expect(globMatch("/**/**/**/**/**/x", "/" + "a/".repeat(150) + "y")).toBe(false)
+    expect(performance.now() - t).toBeLessThan(50)
+    t = performance.now()
+    expect(globMatch("/" + "**/".repeat(20) + "x", "/" + "a/".repeat(5000) + "y")).toBe(false)
+    expect(globMatch("/" + "**/".repeat(9) + "x", "/" + "a/".repeat(5000) + "x")).toBe(true)
+    expect(globMatch("/a*a*a*a*a*a*a*a*b", "/" + "a".repeat(5000))).toBe(false)
+    expect(performance.now() - t).toBeLessThan(500)
+    expect(globMatch("/a/**/b", "/a/b")).toBe(true)
+    expect(globMatch("/a/**/b", "/a/x/y/b")).toBe(true)
+    expect(globMatch("/a/", "/a")).toBe(true)
+    expect(globMatch("/a/", "/a/")).toBe(true)
+    expect(globMatch("/a/*", "/a/b\nc")).toBe(true)
+    expect(globMatch("/a/**", "/a/b\nc/d")).toBe(true)
+    expect(globMatch("/a/?", "/a/\n")).toBe(true)
+    expect(globMatch("/a/*", "/a/b/c")).toBe(false)
+  })
+
+  test("ties between patterns of the same length pick the stricter level; an unknown level is the strictest", () => {
+    expect(matchProject({ "/a/x*": "any", "/a/*y": "local" }, "/a/xy")).toEqual({ pattern: "/a/*y", level: "local" })
+    expect(matchProject({ "/a/*y": "local", "/a/x*": "any" }, "/a/xy")?.level).toBe("local")
+    expect(harden("bogus" as never, "any")).toBe("local")
+    expect(harden("any", "bogus" as never)).toBe("local")
+  })
+
+  test("consent works for __proto__ and constructor provider names", () => {
+    const path = join(tempDir(), "chimp", "consent.json")
+    const c = new ConsentStore(path)
+    expect(c.get("__proto__")).toBeUndefined()
+    expect(c.get("constructor")).toBeUndefined()
+    c.set("__proto__", true)
+    c.set("constructor", false)
+    const r = new ConsentStore(path)
+    expect(r.get("__proto__")).toBe(true)
+    expect(r.get("constructor")).toBe(false)
+    expect(Object.getOwnPropertyNames(r.all()).sort()).toEqual(["__proto__", "constructor"])
   })
 
   test("a repository file can only harden the level", () => {

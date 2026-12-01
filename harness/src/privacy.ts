@@ -8,29 +8,62 @@ import type { PrivacyLevel } from "./providers/types"
 import { chimpConfigDir } from "./xdg"
 
 const RANK: Record<PrivacyLevel, number> = { local: 0, "no-train": 1, any: 2 }
-export const harden = (a: PrivacyLevel, b: PrivacyLevel): PrivacyLevel => (RANK[a] <= RANK[b] ? a : b)
-
-export function globToRegExp(pattern: string): RegExp {
-  let re = ""
-  for (let i = 0; i < pattern.length; i++) {
-    const c = pattern[i]!
-    if (c === "*" && pattern[i + 1] === "*") {
-      // "/**" al final también vale para la carpeta misma
-      if (re.endsWith("/") && i + 2 === pattern.length) re = re.slice(0, -1) + "(?:/.*)?"
-      else re += ".*"
-      i++
-    } else if (c === "*") re += "[^/]*"
-    else if (c === "?") re += "[^/]"
-    else re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&")
-  }
-  return new RegExp(`^${re}$`)
+/** El más estricto de dos niveles. Un nivel desconocido (dato corrupto) cuenta como el más estricto ("local"), nunca se elige el otro. */
+export const harden = (a: PrivacyLevel, b: PrivacyLevel): PrivacyLevel => {
+  const ra = RANK[a], rb = RANK[b]
+  if (ra === undefined || rb === undefined) return "local"
+  return ra <= rb ? a : b
 }
 
+/** Un segmento (sin "/") con "*" (cualquier cosa) y "?" (un carácter); un "**" dentro de un segmento vale como "*". Voraz, sin retroceso exponencial. */
+function segMatch(pat: string, s: string): boolean {
+  let p = 0, i = 0, star = -1, mark = 0
+  while (i < s.length) {
+    if (p < pat.length && (pat[p] === "?" || pat[p] === s[i])) { p++; i++ }
+    else if (p < pat.length && pat[p] === "*") { star = p++; mark = i }
+    else if (star >= 0) { p = star + 1; i = ++mark }
+    else return false
+  }
+  while (p < pat.length && pat[p] === "*") p++
+  return p === pat.length
+}
+
+/** Glob por segmentos: "*" y "?" no cruzan "/", un segmento "**" vale por cero o más segmentos
+ * (así que un patrón con ese segmento en medio casa también sin él); una "/" final del patrón se ignora. Programación dinámica O(segmentos del patrón x segmentos de la ruta): sin ReDoS. */
+export function globMatch(pattern: string, path: string): boolean {
+  const split = (x: string) => {
+    const r = x.split("/")
+    if (r.length > 1 && r[r.length - 1] === "") r.pop()
+    return r
+  }
+  const P = split(pattern).filter((x, i, a) => !(x === "**" && a[i - 1] === "**"))
+  const S = split(path)
+  const w = S.length + 1
+  // ok[i*w+j]: P[i..] casa con S[j..]
+  const ok = new Uint8Array((P.length + 1) * w)
+  ok[P.length * w + S.length] = 1
+  for (let i = P.length - 1; i >= 0; i--) {
+    const dstar = P[i] === "**"
+    for (let j = S.length; j >= 0; j--) {
+      let r = false
+      if (dstar) r = ok[(i + 1) * w + j] === 1 || (j < S.length && ok[i * w + j + 1] === 1)
+      else r = j < S.length && ok[(i + 1) * w + j + 1] === 1 && segMatch(P[i]!, S[j]!)
+      ok[i * w + j] = r ? 1 : 0
+    }
+  }
+  return ok[0] === 1
+}
+
+/** La coincidencia más larga gana; a igual longitud, el nivel más estricto. */
 export function matchProject(projects: Record<string, PrivacyLevel>, project: string): { pattern: string; level: PrivacyLevel } | null {
   let best: { pattern: string; level: PrivacyLevel } | null = null
   for (const [pattern, level] of Object.entries(projects)) {
-    const hit = pattern === project || globToRegExp(pattern).test(project)
-    if (hit && (!best || pattern.length > best.pattern.length)) best = { pattern, level }
+    if (!(pattern === project || globMatch(pattern, project))) continue
+    if (!best || pattern.length > best.pattern.length) best = { pattern, level }
+    else if (pattern.length === best.pattern.length) {
+      const h = harden(best.level, level)
+      if (h !== best.level) best = { pattern, level: h }
+    }
   }
   return best
 }
@@ -111,13 +144,14 @@ export function consentPath(env: Record<string, string | undefined> = process.en
 
 export class ConsentStore {
   constructor(private path: string) {}
+  // objeto sin prototipo: "__proto__" y "constructor" son nombres de proveedor como cualquier otro
   private read(): Record<string, { consent: boolean; at: string }> {
+    const out: Record<string, { consent: boolean; at: string }> = Object.create(null)
     try {
       const v = JSON.parse(readFileSync(this.path, "utf8"))
-      return v && typeof v === "object" && !Array.isArray(v) ? v : {}
-    } catch {
-      return {}
-    }
+      if (v && typeof v === "object" && !Array.isArray(v)) for (const k of Object.keys(v)) out[k] = v[k]
+    } catch {}
+    return out
   }
   get(provider: string): boolean | undefined {
     const e = this.read()[provider]
