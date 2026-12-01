@@ -6,7 +6,7 @@ import type { PermissionAnswer } from "../permissions"
 import { Footer } from "./components/Footer"
 import { Header } from "./components/Header"
 import { InputBar, type InputActions } from "./components/InputBar"
-import { ChoiceDialog } from "./components/ChoiceDialog"
+import { ChoiceDialog, choiceDialogRows } from "./components/ChoiceDialog"
 import { ARM_MS, PermissionDialog, type PermissionDialogApi } from "./components/PermissionDialog"
 import { Splash } from "./components/Splash"
 import { StatusRow } from "./components/StatusRow"
@@ -107,7 +107,8 @@ export function App({
       <box flexDirection="column" width="100%" height="100%" backgroundColor={theme.bg}>
         {s.phase !== "ready" ? (
           <>
-            <Splash s={s} />
+            {/* el logo se achica (o el arranque pasa a dos filas) para que el diálogo no lo tape */}
+            <Splash s={s} reserve={s.choice ? choiceDialogRows(s.choice, width, theme) : 0} />
             {/* el nivel de privacidad se pregunta mientras el motor carga el modelo */}
             {s.choice ? (
               <box flexShrink={0} flexDirection="column" paddingLeft={1} paddingRight={1}>

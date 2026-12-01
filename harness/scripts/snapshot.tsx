@@ -157,12 +157,24 @@ for (const theme of THEME_NAMES) {
   await r.ready()
   await r.close()
 }
+// 5b. El mismo diálogo en terminales bajas: el logo se achica o el arranque pasa a dos filas, sin encimarse
+for (const [width, height] of [
+  [80, 24],
+  [60, 20],
+] as const) {
+  const r = await startUi({ responses: [], width, height, interactive: true, config: { privacy: { default: "ask", projects: {} } } as never })
+  await r.until((f) => f.includes("Privacy level for this project") && f.includes("[a] any"), "privacy dialog")
+  await save(`07b-privacy-dialog-${width}x${height}`, r.t)
+  await r.key("escape")
+  await r.ready()
+  await r.close()
+}
 
 // 6. Diálogo de consentimiento de un proveedor (la primera vez que los datos irían a él)
 {
   const r = await startUi({ responses: [], ...SIZE, config: { privacy: { default: "any", projects: {} } } as never })
   const answer = r.controller.askConsent("nvidia")
-  await r.until((f) => f.includes("Send this project's data to nvidia?"), "consent dialog")
+  await r.until((f) => f.includes("Send conversations and files to nvidia? (all projects)"), "consent dialog")
   await save("08-consent-dialog", r.t)
   await r.key("escape")
   await answer

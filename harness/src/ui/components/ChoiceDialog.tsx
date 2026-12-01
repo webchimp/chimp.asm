@@ -97,25 +97,58 @@ export function wrapRuns(runs: Run[], cols: number, indent = 0): Run[][] {
   return rows
 }
 
-export function ChoiceDialog({ req, onAnswer, armMs = ARM_MS }: { req: ChoiceRequest; onAnswer: (key: string | null) => void; armMs?: number }) {
+/** El reloj del armado (las pruebas pasan uno falso para medir la demora sin depender del tiempo real). */
+export interface ArmClock {
+  now(): number
+  setTimeout(f: () => void, ms: number): unknown
+  clearTimeout(id: unknown): void
+}
+const REAL_CLOCK: ArmClock = {
+  now: () => Date.now(),
+  setTimeout: (f, ms) => setTimeout(f, ms),
+  clearTimeout: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
+}
+
+/** Filas que ocupa el diálogo a `termWidth` columnas (bordes, cuerpo partido, opciones y pie): el arranque lo usa para
+ * decidir si el logo grande cabe encima. */
+export function choiceDialogRows(req: ChoiceRequest, termWidth: number, t: Theme): number {
+  const cols = dialogCols(termWidth)
+  const body = req.lines.reduce((n, l) => {
+    const { runs, indent } = lineRuns(l, t)
+    return n + wrapRuns(runs, cols, indent).length
+  }, 0)
+  return 2 + body + (body ? 1 : 0) + req.options.length + 1
+}
+
+export function ChoiceDialog({
+  req,
+  onAnswer,
+  armMs = ARM_MS,
+  clock = REAL_CLOCK,
+}: {
+  req: ChoiceRequest
+  onAnswer: (key: string | null) => void
+  armMs?: number
+  clock?: ArmClock
+}) {
   const { theme: t, width } = useUi()
   const first = req.options.findIndex((o) => o.highlight)
   const [sel, setSel] = useState(first)
-  const mountedAt = useRef(Date.now())
+  const mountedAt = useRef(clock.now())
   const [armed, setArmed] = useState(armMs <= 0)
-  // armado = escucha (como en PermissionDialog: el temporizador puede llegar 1 ms antes de lo que mide Date.now())
+  // armado = escucha (como en PermissionDialog: el temporizador puede llegar 1 ms antes de lo que mide el reloj)
   const armedRef = useRef(armMs <= 0)
   useEffect(() => {
     if (armed) return
-    const id = setTimeout(
+    const id = clock.setTimeout(
       () => {
         armedRef.current = true
         setArmed(true)
       },
-      Math.max(0, armMs - (Date.now() - mountedAt.current)),
+      Math.max(0, armMs - (clock.now() - mountedAt.current)),
     )
-    return () => clearTimeout(id)
-  }, [armed, armMs])
+    return () => clock.clearTimeout(id)
+  }, [armed, armMs, clock])
   const n = req.options.length
 
   useKeyboard((k) => {
@@ -123,10 +156,10 @@ export function ChoiceDialog({ req, onAnswer, armMs = ARM_MS }: { req: ChoiceReq
     if (k.name === "escape") return onAnswer(null)
     if (k.name === "up" || k.name === "left" || (k.name === "tab" && k.shift)) return setSel((x) => (x <= 0 ? n - 1 : x - 1))
     if (k.name === "down" || k.name === "right" || k.name === "tab") return setSel((x) => (x + 1) % n)
-    const byKey = req.options.find((o) => o.key === k.name)
+    const byKey = req.options.find((o) => o.key === k.name || o.alias?.includes(k.name))
     if (!byKey && !(k.name === "return" && sel >= 0)) return
     // teclas que venían de antes (en cola o escritas al aparecer el diálogo): no contestan
-    if (!armedRef.current && Date.now() - mountedAt.current < armMs) return
+    if (!armedRef.current && clock.now() - mountedAt.current < armMs) return
     onAnswer(byKey ? byKey.key : req.options[sel]!.key)
   })
 

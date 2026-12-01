@@ -25,6 +25,9 @@ import { ARM_MS, dialogCols, previewLines } from "../src/ui/components/Permissio
 import { showControls, wrapSegments } from "../src/ui/text"
 import { join } from "node:path"
 import { tempDir as sharedTempDir } from "./helpers"
+import { ChoiceDialog, type ArmClock } from "../src/ui/components/ChoiceDialog"
+import { UiContext } from "../src/ui/context"
+import type { ChoiceRequest } from "../src/ui/state"
 
 const tempDir = () => sharedTempDir("chimp-ui-")
 
@@ -1291,5 +1294,146 @@ describe("fix round 2", () => {
       expect(hex(sp.find((s) => s.text.includes("✗") && !s.text.includes("ms"))!.fg)).toBe(th.err)
       expect(contrast(th.errText, th.bg)).toBeGreaterThanOrEqual(4.5)
     }
+  })
+})
+
+const PRIVACY_CHOICE: ChoiceRequest = {
+  id: "c1",
+  title: "Privacy level for this project",
+  lines: [
+    "/home/u/proj",
+    "local     nobody sees the code: only the local engine (no network at all)",
+    "no-train  providers that do not train on it: groq, cloudflare, openrouter (data_collection: deny)",
+    "any       also NVIDIA build (records data, evaluation only) and free Gemini (trains)",
+    "Saved for this project in ~/.config/chimp/config.json; change it later with /privacy.",
+  ],
+  options: [
+    { key: "l", label: "local", highlight: true },
+    { key: "n", label: "no-train" },
+    { key: "a", label: "any" },
+  ],
+}
+
+describe("choice dialog over the splash and its arm delay", () => {
+  /** El arranque a los 17 s de una precarga de ~42 s (41 %), con o sin el diálogo del nivel abierto. */
+  async function splash(width: number, height: number, withChoice: boolean) {
+    const store = new UiStore(
+      initialState({ cwd: "/p", model: "m", theme: "tokyo-night", think: true, expectedLoadMs: 42000, now: Date.now() - 17000, engine: "engine 38 KB · 8 threads", modelBytes: 18.6e9 }),
+    )
+    const t = await testRender(<App store={store} actions={fakeActions().actions} animate={false} />, { width, height, exitOnCtrlC: false })
+    open.push(t)
+    await act(async () => {
+      if (withChoice) store.dispatch({ type: "choice", request: PRIVACY_CHOICE })
+      await t.renderOnce()
+    })
+    return t.captureCharFrame().split("\n")
+  }
+  const top = (lines: string[]) => lines.findIndex((l) => l.includes("╭─ ◆ Privacy level for this project"))
+  const row = (lines: string[], s: string) => lines.findIndex((l) => l.includes(s))
+
+  test("a short terminal hides the big logo: name and progress on one line above the dialog, nothing overlaps", async () => {
+    for (const [w, h] of [
+      [80, 24],
+      [60, 20],
+    ] as const) {
+      const lines = await splash(w, h, true)
+      const f = lines.join("\n")
+      expect(f).not.toContain("██████╗")
+      expect(f).not.toContain("Qwen3-30B-A3B")
+      // el nombre y el avance juntos, enteros, arriba del diálogo
+      const name = row(lines, "chimp.asm")
+      expect(name).toBeGreaterThanOrEqual(0)
+      expect(lines[name]).toMatch(/chimp\.asm {2}[█░]+ \d+%/)
+      expect(name).toBeLessThan(top(lines))
+      const cap = row(lines, "loading m into memory")
+      expect(cap).toBe(name + 1)
+      expect(cap).toBeLessThan(top(lines))
+      // el diálogo entero
+      expect(f).toContain("[a] any")
+      expect(f).toContain("esc cancel")
+    }
+  })
+
+  test("a tall terminal keeps the big logo, tagline, engine and progress intact above the dialog", async () => {
+    const lines = await splash(120, 40, true)
+    const f = lines.join("\n")
+    expect(f).toContain("██████╗")
+    for (const s of ["Qwen3-30B-A3B · pure NASM · fully local", "engine 38 KB · 8 threads", "loading m into memory"]) {
+      expect(row(lines, s)).toBeGreaterThanOrEqual(0)
+      expect(row(lines, s)).toBeLessThan(top(lines))
+    }
+    expect(lines.findLastIndex((l) => l.includes("╚═════╝"))).toBeLessThan(row(lines, "Qwen3-30B-A3B"))
+  })
+
+  test("without a dialog the splash is the full one at every size", async () => {
+    for (const [w, h] of [
+      [80, 24],
+      [60, 20],
+      [120, 40],
+    ] as const) {
+      const f = (await splash(w, h, false)).join("\n")
+      expect(f).toContain("Qwen3-30B-A3B · pure NASM · fully local")
+      expect(f).toContain("loading m into memory")
+      expect(f).not.toContain("Privacy level")
+    }
+  })
+
+  test("keys before the 400 ms arm delay are ignored, after it they answer (deterministic clock)", async () => {
+    let now = 1_000
+    const timers: { at: number; f: () => void; id: number }[] = []
+    let nextId = 0
+    const clock: ArmClock = {
+      now: () => now,
+      setTimeout: (f, ms) => {
+        timers.push({ at: now + ms, f, id: ++nextId })
+        return nextId
+      },
+      clearTimeout: (id) => {
+        const i = timers.findIndex((x) => x.id === id)
+        if (i >= 0) timers.splice(i, 1)
+      },
+    }
+    const answers: (string | null)[] = []
+    const req: ChoiceRequest = { id: "c", title: "Send conversations and files to nvidia? (all projects)", lines: ["x"], options: [{ key: "y", label: "yes (always)", alias: ["s"] }, { key: "n", label: "no" }] }
+    const ctx = { theme: THEMES["tokyo-night"], syntax: null as never, animate: false, ticker: new Ticker(), input: { listOpen: false }, width: 80, height: 24 }
+    const t = await testRender(
+      <UiContext.Provider value={ctx}>
+        <ChoiceDialog req={req} onAnswer={(k) => void answers.push(k)} armMs={ARM_MS} clock={clock} />
+      </UiContext.Provider>,
+      { width: 80, height: 24, exitOnCtrlC: false },
+    )
+    open.push(t)
+    const advance = async (ms: number) => {
+      await act(async () => {
+        now += ms
+        for (const x of timers.filter((x) => x.at <= now)) {
+          timers.splice(timers.indexOf(x), 1)
+          x.f()
+        }
+        await t.renderOnce()
+      })
+    }
+    const type = async (s: string) => {
+      await act(async () => {
+        await t.mockInput.typeText(s)
+        t.mockInput.pressEnter()
+        await t.renderOnce()
+      })
+    }
+    await advance(0)
+    expect(timers.map((x) => x.at)).toEqual([1_000 + ARM_MS])
+    await type("y")
+    expect(answers).toEqual([])
+    await advance(ARM_MS - 1)
+    await type("ys")
+    // todavía no se arma: ni la tecla, ni su alias, ni el Enter (sin opción resaltada) cuentan
+    expect(answers).toEqual([])
+    await advance(1)
+    await type("s")
+    expect(answers).toEqual(["y"])
+    await type("n")
+    expect(answers).toEqual(["y", "n"])
+    // el pie muestra la tecla de la interfaz en inglés (el alias no)
+    expect(t.captureCharFrame()).toContain("y / n answer")
   })
 })

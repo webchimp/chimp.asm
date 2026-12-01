@@ -45,18 +45,75 @@ function cutTo(s: string, w: number): string {
   return out + "…"
 }
 
+/** `s` en `w` celdas como mucho: cortada a la mitad con "…" (se ven el principio y el final, p. ej. de un id de modelo). */
+export function midCut(s: string, w: number): string {
+  if (cellWidth(s) <= w) return s
+  if (w <= 1) return "…".slice(0, Math.max(0, w))
+  const chars = [...s]
+  const headW = Math.ceil((w - 1) / 2)
+  const tailW = w - 1 - headW
+  let head = ""
+  let used = 0
+  for (const ch of chars) {
+    const cw = cellWidth(ch)
+    if (used + cw > headW) break
+    head += ch
+    used += cw
+  }
+  let tail = ""
+  used = 0
+  for (let i = chars.length - 1; i >= 0; i--) {
+    const cw = cellWidth(chars[i]!)
+    if (used + cw > tailW) break
+    tail = chars[i]! + tail
+    used += cw
+  }
+  return head + "…" + tail
+}
+
 /**
- * Lo que cabe de "proveedor · modelo" en `avail` celdas: entero; el modelo cortado (el proveedor nunca: es quién ve los
- * datos); solo el proveedor; o, en angosto, solo el modelo corto (spec: insignia y modelo corto).
+ * La carpeta en `w` celdas: entera; "…/" con los últimos segmentos que quepan; o el último segmento (cortado a la mitad
+ * si ni él cabe). Nunca se pierde el nombre de la carpeta por mostrar el principio de la ruta.
+ */
+export function fitPath(p: string, w: number): string {
+  if (cellWidth(p) <= w) return p
+  const segs = p.split("/").filter(Boolean)
+  const last = segs.at(-1) ?? p
+  let tail = last
+  for (let i = segs.length - 2; i >= 0; i--) {
+    const next = segs[i] + "/" + tail
+    if (cellWidth("…/" + next) > w) break
+    tail = next
+  }
+  if (tail !== p && cellWidth("…/" + tail) <= w) return "…/" + tail
+  return midCut(last, w)
+}
+
+/** Lo mínimo que se le deja al nombre de la carpeta frente al modelo de la nube. */
+const DIR_KEEP = 24
+/** Lo mínimo del modelo para mostrarlo junto al proveedor (con menos, solo el proveedor). */
+const MODEL_MIN = 10
+
+/**
+ * Lo que cabe de "proveedor · modelo" en `avail` celdas: entero; el proveedor (cortado al final si es muy largo) y el
+ * modelo cortado a la mitad; solo el proveedor (es quién ve los datos); o, en angosto, solo el modelo corto (spec:
+ * insignia y modelo corto).
  */
 export function cloudLabel(provider: string, model: string, avail: number, narrow: boolean): { provider?: string; model?: string } {
   const short = shortModel(model)
-  if (narrow) return { model: cutTo(short, Math.max(6, avail)) }
+  if (narrow) return { model: midCut(short, Math.max(6, avail)) }
   if (cellWidth(provider) + 3 + cellWidth(short) <= avail) return { provider, model: short }
-  const room = avail - cellWidth(provider) - 3
-  if (room >= 8) return { provider, model: cutTo(short, room) }
+  const provRoom = avail - 3 - Math.min(cellWidth(short), MODEL_MIN)
+  if (provRoom >= Math.min(cellWidth(provider), 8)) {
+    const prov = cutTo(provider, provRoom)
+    return { provider: prov, model: midCut(short, avail - 3 - cellWidth(prov)) }
+  }
   return { provider: cutTo(provider, Math.max(4, avail)) }
 }
+
+/** El ancho de lo que dibuja cloudLabel. */
+const labelWidth = (l: { provider?: string; model?: string }) =>
+  (l.provider ? cellWidth(l.provider) : 0) + (l.provider && l.model ? 3 : 0) + (l.model ? cellWidth(l.model) : 0)
 
 export function Header({ s }: { s: UiState }) {
   const { theme: t, width } = useUi()
@@ -79,12 +136,19 @@ export function Header({ s }: { s: UiState }) {
     narrow ? "" : `${s.tokPerSec > 0 ? s.tokPerSec.toFixed(1) : "–"} tok/s · `,
     s.think ? "● think" : "○ no_think",
   ]
-  // quién ve los datos: el proveedor de la nube y su modelo (lo que quepa, sin cortes a la mitad), o el modelo local
+  // quién ve los datos: el proveedor de la nube y su modelo, o el modelo local
   const cloud = s.route && s.route.provider !== "local" ? s.route : null
   const dirMin = Math.min(cellWidth(dir), cloud ? 6 : 12)
   const children = 4 + (level ? 1 : 0)
-  const avail = width - 2 - cellWidth("◆ chimp") - dirMin - cellWidth(badge) - cellWidth(ctxParts.join("")) - 2 * (children - 1)
-  const cl = cloud ? cloudLabel(cloud.provider, cloud.model, avail, narrow) : null
+  // con la nube, el lugar de la carpeta y del modelo se reparte aquí: primero se cortan modelo y proveedor, y la carpeta
+  // conserva al menos su último segmento (hasta DIR_KEEP celdas; en angosto, lo que deje el modelo corto)
+  const room = width - 2 - cellWidth("◆ chimp") - cellWidth(badge) - cellWidth(ctxParts.join("")) - 2 * (children - 1)
+  const lastSeg = basename(s.cwd) || s.cwd
+  const dirKeep = narrow
+    ? Math.min(cellWidth(lastSeg), Math.max(6, room - Math.min(cellWidth(shortModel(cloud?.model ?? "")), MODEL_MIN)))
+    : Math.min(cellWidth(lastSeg), DIR_KEEP)
+  const cl = cloud ? cloudLabel(cloud.provider, cloud.model, room - dirKeep, narrow) : null
+  const dirText = cl ? fitPath(dir, Math.max(1, room - labelWidth(cl))) : dir
   return (
     <box flexDirection="row" height={1} flexShrink={0} backgroundColor={t.panel} paddingLeft={1} paddingRight={1} gap={2}>
       <text flexShrink={0} wrapMode="none">
@@ -93,8 +157,8 @@ export function Header({ s }: { s: UiState }) {
         </span>
       </text>
       {/* el directorio cede espacio primero (en angosto, solo su nombre) pero no desaparece; luego el modelo */}
-      <text fg={t.muted} flexShrink={1} flexGrow={narrow && !cloud ? 1 : 0} minWidth={dirMin} wrapMode="none" truncate>
-        {dir}
+      <text fg={t.muted} flexShrink={cl ? 0 : 1} flexGrow={narrow && !cloud ? 1 : 0} {...(cl ? {} : { minWidth: dirMin })} wrapMode="none" truncate>
+        {dirText}
       </text>
       {/* la insignia del nivel de privacidad: nunca se corta */}
       {level ? (
@@ -105,7 +169,7 @@ export function Header({ s }: { s: UiState }) {
         </text>
       ) : null}
       {cl ? (
-        // ya medido: no se corta aquí (el directorio cede lo que falte)
+        // ya medido con la carpeta: ninguno de los dos se corta aquí
         <text flexShrink={0} flexGrow={1} wrapMode="none">
           {cl.provider ? (
             <span fg={levelFg}>

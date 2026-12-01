@@ -76,8 +76,9 @@ export interface ChoiceRequest {
   id: string
   title: string
   lines: string[]
-  /** `highlight`: la opción recomendada (acento y negrita); Enter la elige mientras el cursor no se mueva. */
-  options: { key: string; label: string; highlight?: boolean }[]
+  /** `highlight`: la opción recomendada (acento y negrita); Enter la elige mientras el cursor no se mueva. `alias`: otras
+   * teclas que la eligen sin mostrarse (la respuesta es siempre `key`; p. ej. "s" de "sí" para "y"). */
+  options: { key: string; label: string; highlight?: boolean; alias?: string[] }[]
 }
 
 export interface UiState {

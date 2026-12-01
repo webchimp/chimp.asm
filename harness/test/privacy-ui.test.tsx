@@ -1,10 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { writeFileSync } from "node:fs"
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { act } from "react"
 import { Controller } from "../src/app/controller"
 import { Catalog } from "../src/catalog/models-dev"
 import { parseArgs } from "../src/cli"
 import { defaultConfig } from "../src/config"
+import { isSensitivePath, SensitiveReadGuard } from "../src/control/sensitive"
+import { readFile } from "../src/tools/fs"
+import { grep } from "../src/tools/grep"
+import type { Tool } from "../src/tools/types"
+import { cloudLabel, fitPath, midCut } from "../src/ui/components/Header"
 import { createEgress } from "../src/net/egress"
 import { ConsentStore, PrivacyState } from "../src/privacy"
 import { ProviderSet } from "../src/providers/registry"
@@ -21,6 +27,18 @@ afterEach(() => {
   server?.stop()
   server = null
 })
+
+type Rig = Awaited<ReturnType<typeof startUi>>
+const notices = (u: Rig) => u.store.getState().items.flatMap((i) => (i.kind === "notice" ? [i.text] : []))
+/** Espera un aviso que contenga `s` (los avisos largos se parten en el cuadro: se mira el estado). */
+async function waitNotice(u: Rig, s: string): Promise<string> {
+  for (let i = 0; i < 500; i++) {
+    const n = notices(u).find((x) => x.includes(s))
+    if (n) return n
+    await act(async () => void (await Bun.sleep(10)))
+  }
+  throw new Error(`timed out waiting for a notice with "${s}"; notices: ${JSON.stringify(notices(u))}`)
+}
 
 describe("privacy and consent UI", () => {
   test("first run in an unknown project asks the level with local highlighted; the answer is saved", async () => {
@@ -153,5 +171,136 @@ describe("privacy and consent UI", () => {
     expect(asked).toBe(false)
     expect(c.agent!.messages.some((m) => m.role === "tool" && String(m.content).includes("synthetic-value"))).toBe(true)
     await c.exit()
+  })
+
+  test("two concurrent consent requests for the same provider share one dialog and its answer; s works as yes", async () => {
+    const u = await startUi({ responses: [], config: { privacy: { default: "any", projects: {} } } as never })
+    await u.ready()
+    const shown = new Set<string>()
+    const unsub = u.store.subscribe(() => {
+      const c = u.store.getState().choice
+      if (c) shown.add(c.id)
+    })
+    const p1 = u.controller.askConsent("nvidia")
+    const p2 = u.controller.askConsent("nvidia")
+    const f = await u.until((s) => s.includes("Send conversations and files to nvidia? (all projects)"), "consent dialog")
+    expect(f).toContain("[y] yes (always)")
+    expect(f).toContain("y / n answer")
+    // la tecla de la spec (s, sí) también contesta que sí
+    await u.type("s")
+    expect([await p1, await p2]).toEqual([true, true])
+    unsub()
+    expect(shown.size).toBe(1)
+    expect(u.store.getState().choice).toBeNull()
+    expect(u.consent().get("nvidia")).toBe(true)
+    await u.stop()
+  })
+
+  test("a consent request while /privacy's dialog is open waits its turn instead of cancelling it; loosening lists only new providers", async () => {
+    const u = await startUi({ responses: [], config: { privacy: { default: "no-train", projects: {} } } as never })
+    await u.ready()
+    u.controller.submit("/privacy any")
+    await u.until((s) => s.includes("Loosen the privacy level to any?"), "loosen dialog")
+    const loosen = u.store.getState().choice!
+    // openrouter (data_collection: deny) ya estaba permitido en no-train: no es nuevo
+    expect(loosen.lines[0]).toBe("This sends the project's data to: nvidia, gemini.")
+    expect(loosen.lines[1]).toContain("openrouter (already allowed) is no longer limited to data_collection: deny")
+    const consent = u.controller.askConsent("groq")
+    await act(async () => void (await Bun.sleep(50)))
+    // el de /privacy sigue abierto; el del consentimiento espera
+    expect(u.store.getState().choice!.id).toBe(loosen.id)
+    u.controller.answerChoice(loosen.id, "y")
+    await u.until((s) => s.includes("Send conversations and files to groq? (all projects)"), "consent after the loosen dialog")
+    await waitNotice(u, "Privacy level: any for")
+    expect(notices(u).some((n) => n.includes("Privacy level unchanged"))).toBe(false)
+    expect(u.store.getState().privacy?.level).toBe("any")
+    u.controller.answerChoice(u.store.getState().choice!.id, "y")
+    expect(await consent).toBe(true)
+    expect(u.store.getState().choice).toBeNull()
+    await u.stop()
+  })
+
+  test("exiting cancels the open dialog and the queued ones", async () => {
+    const u = await startUi({ responses: [], config: { privacy: { default: "any", projects: {} } } as never })
+    await u.ready()
+    const a = u.controller.askConsent("nvidia")
+    const b = u.controller.askConsent("gemini")
+    await u.until((s) => s.includes("Send conversations and files to nvidia?"), "first dialog")
+    await u.stop()
+    expect([await a, await b]).toEqual([null, null])
+    expect(u.consent().all()).toEqual({})
+  })
+
+  test("hardening mid-session says that what was already sent stays sent", async () => {
+    const u = await startUi({ responses: [], config: { privacy: { default: "any", projects: {} } } as never })
+    await u.ready()
+    u.controller.submit("/privacy no-train")
+    const n = await waitNotice(u, "Privacy level: no-train for")
+    expect(n).toContain("it applies from the next request. What was already sent stays sent.")
+    // aflojar (con su confirmación) no lo dice en el aviso final
+    u.controller.submit("/privacy any")
+    await u.until((s) => s.includes("Loosen the privacy level to any?"), "loosen dialog")
+    u.controller.answerChoice(u.store.getState().choice!.id, "y")
+    expect(await waitNotice(u, "Privacy level: any for")).not.toContain("stays sent")
+    await u.stop()
+  })
+
+  test("sensitive paths: a symlink to .env counts, .git-credentials and .pgpass too; grep of a single sensitive file asks in a cloud session", async () => {
+    const dir = tempDir()
+    writeFileSync(join(dir, ".env"), "X=1\n")
+    symlinkSync(join(dir, ".env"), join(dir, "notes.txt"))
+    writeFileSync(join(dir, "README.md"), "# x\n")
+    mkdirSync(join(dir, "src"))
+    expect(isSensitivePath(join(dir, "notes.txt"))).toBe(true)
+    expect(isSensitivePath(join(dir, "README.md"))).toBe(false)
+    expect(isSensitivePath(join(dir, "missing.txt"))).toBe(false)
+    for (const n of [".git-credentials", ".pgpass", ".env.local", ".envrc", "id_ed25519", "server.key", "cert.PEM", "credentials.json", ".npmrc", ".netrc", "my-secret.txt"])
+      expect([n, isSensitivePath(join(dir, n))]).toEqual([n, true])
+    let target: string | null = "openrouter · m:free"
+    const g = new SensitiveReadGuard({ cwd: dir, target: () => target })
+    const call = (tool: Tool, args: Record<string, unknown>) => g.check({ id: "t", tool, name: tool.spec.name, args, index: 0 })
+    const ask = { kind: "ask", note: "the content will be sent to openrouter · m:free" }
+    expect(await call(readFile, { path: "notes.txt" })).toMatchObject(ask)
+    expect(await call(grep, { pattern: "X", path: "notes.txt" })).toMatchObject(ask)
+    expect(await call(grep, { pattern: "X", path: ".env" })).toMatchObject({ ...ask, rule: `grep=${join(dir, ".env")}` })
+    // una carpeta, la carpeta de trabajo o un archivo cualquiera: sin pregunta
+    expect(await call(grep, { pattern: "X" })).toBeUndefined()
+    expect(await call(grep, { pattern: "X", path: "src" })).toBeUndefined()
+    expect(await call(grep, { pattern: "X", path: "README.md" })).toBeUndefined()
+    // con el motor local nada viaja: no pregunta
+    target = null
+    expect(await call(readFile, { path: "notes.txt" })).toBeUndefined()
+    expect(await call(grep, { pattern: "X", path: ".env" })).toBeUndefined()
+  })
+
+  test("header with a cloud model: provider and model are cut first (middle ellipsis on the model), the folder stays legible", async () => {
+    expect(midCut("llama-3.1-nemotron-ultra-253b-v1-instruct-preview", 10)).toBe("llama…view")
+    expect(midCut("short", 10)).toBe("short")
+    expect(fitPath("~/work/client/my-project", 30)).toBe("~/work/client/my-project")
+    expect(fitPath("/home/u/work/client/my-project", 20)).toBe("…/client/my-project")
+    expect(fitPath("/home/u/work/client/my-project", 14)).toBe("…/my-project")
+    expect(fitPath("/home/u/work/client/my-project", 10)).toBe("my-project")
+    expect(cloudLabel("openrouter", "meta-llama/llama-3.3-70b-instruct:free", 60, false)).toEqual({ provider: "openrouter", model: "llama-3.3-70b-instruct" })
+    expect(cloudLabel("my-company-custom-gateway", "nvidia/llama-3.1-nemotron-ultra-253b-v1-instruct-preview:free", 28, false)).toEqual({ provider: "my-company-cus…", model: "llama…view" })
+    // sin lugar para 10 celdas del modelo: solo el proveedor (quién ve los datos)
+    expect(cloudLabel("my-company-custom-gateway", "x/a-very-long-model-name", 18, false)).toEqual({ provider: "my-company-custom…" })
+    expect(cloudLabel("my-company-custom-gateway", "x/model", 18, false)).toEqual({ provider: "my-compan…", model: "model" })
+    const base = tempDir()
+    const dir = join(base, "my-project")
+    mkdirSync(dir)
+    writeFileSync(join(dir, "README.md"), "# x\n")
+    for (const width of [100, 110]) {
+      const u = await startUi({ responses: [], dir, width, height: 24, config: { privacy: { default: "no-train", projects: {} } } as never })
+      await act(async () => {
+        u.store.dispatch({ type: "route", provider: "my-company-custom-gateway", model: "nvidia/llama-3.1-nemotron-ultra-253b-v1-instruct-preview:free", reason: "x", class: "heavy" })
+      })
+      const head = (await u.until((s) => s.includes("[no-train]") && s.includes("my-company"), "header")).split("\n")[0]!
+      expect(head).toContain(" my-project ")
+      expect(head).toContain("[no-train]")
+      expect(head).toContain("● think")
+      if (width === 110) expect(head).toMatch(/my-company-\S*… · \S+…\S+ /)
+      else expect(head).toMatch(/my-company-\S*… /)
+      await u.stop()
+    }
   })
 })

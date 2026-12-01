@@ -246,8 +246,10 @@ export class Controller implements AppActions {
   private cloud: CloudSession | null = null
   /** El modelo fijado con /model ("openrouter:modelo"); null: el motor local. */
   private pinRef: string | null = null
-  /** El diálogo de opciones abierto (choose): contestarlo (una sola vez) lo cierra. */
-  private pendingChoice: { id: string; resolve: (k: string | null) => void } | null = null
+  /** Los diálogos de opciones (choose) en orden de llegada: el primero es el abierto; al contestarlo se abre el siguiente. */
+  private choices: { id: string; req: ChoiceRequest; resolve: (k: string | null) => void }[] = []
+  /** El consentimiento que se está preguntando por proveedor: las peticiones simultáneas comparten el mismo diálogo. */
+  private consentAsks = new Map<string, Promise<boolean | null>>()
   /** El nivel de privacidad vigente (el de main.tsx, que egress lee en cada petición, o uno propio). */
   readonly privacy: PrivacyState
   /** La raíz del proyecto (la clave de privacy.projects); la carpeta de trabajo hasta que start() la resuelve. */
@@ -336,7 +338,7 @@ export class Controller implements AppActions {
       this.engine = await this.spawnEngine()
     } catch (e) {
       // el arranque falló: un diálogo de privacidad abierto se cierra (local en esta sesión, sin guardar)
-      this.pendingChoice?.resolve(null)
+      this.cancelChoices()
       await privacyReady
       if (!this.exiting) this.store.dispatch({ type: "failed", error: errMsg(e) })
       return
@@ -519,47 +521,65 @@ export class Controller implements AppActions {
     }
   }
 
-  /** Abre un diálogo de opciones y espera la tecla (null = Esc, otro diálogo lo reemplazó o chimp saliendo). */
+  /**
+   * Abre un diálogo de opciones y espera la tecla (null = Esc o chimp saliendo). Con otro diálogo abierto, este espera en
+   * la cola (en orden de llegada) y se muestra cuando aquel se contesta: un diálogo nunca cancela a otro.
+   */
   choose(req: Omit<ChoiceRequest, "id">): Promise<string | null> {
     if (this.exiting) return Promise.resolve(null)
     return new Promise((resolve) => {
       const id = `choice-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-      this.pendingChoice?.resolve(null)
-      const entry = {
-        id,
-        resolve: (k: string | null) => {
-          if (this.pendingChoice !== entry) return
-          this.pendingChoice = null
-          this.store.dispatch({ type: "choice", request: null })
-          resolve(k)
-        },
-      }
-      this.pendingChoice = entry
-      this.store.dispatch({ type: "choice", request: { ...req, id } })
+      this.choices.push({ id, req: { ...req, id }, resolve })
+      if (this.choices.length === 1) this.store.dispatch({ type: "choice", request: this.choices[0]!.req })
     })
   }
 
-  /** La respuesta del diálogo de opciones: solo cuenta para el abierto (una respuesta vieja se ignora). */
+  /** La respuesta del diálogo de opciones: solo cuenta para el abierto (una respuesta vieja se ignora); abre el siguiente. */
   answerChoice(id: string, key: string | null): void {
-    if (this.pendingChoice?.id === id) this.pendingChoice.resolve(key)
+    const open = this.choices[0]
+    if (!open || open.id !== id) return
+    this.choices.shift()
+    this.store.dispatch({ type: "choice", request: this.choices[0]?.req ?? null })
+    open.resolve(key)
+  }
+
+  /** Cierra el diálogo abierto y los de la cola sin respuesta (null): arranque fallido o chimp saliendo. */
+  private cancelChoices(): void {
+    const all = this.choices
+    if (!all.length) return
+    this.choices = []
+    this.store.dispatch({ type: "choice", request: null })
+    for (const c of all) c.resolve(null)
   }
 
   /**
    * El diálogo de consentimiento de un proveedor (la primera vez que los datos irían a él, o /model con un "no"
-   * guardado). Guarda la respuesta en consent.json (vale para todos los proyectos); null: Esc, nada se guarda.
+   * guardado). Guarda la respuesta en consent.json (vale para todos los proyectos); null: Esc, nada se guarda. Las
+   * peticiones simultáneas por el mismo proveedor comparten un solo diálogo y su respuesta.
    */
-  async askConsent(provider: string): Promise<boolean | null> {
+  askConsent(provider: string): Promise<boolean | null> {
+    const asking = this.consentAsks.get(provider)
+    if (asking) return asking
+    const p = this.askConsentOnce(provider).finally(() => {
+      if (this.consentAsks.get(provider) === p) this.consentAsks.delete(provider)
+    })
+    this.consentAsks.set(provider, p)
+    return p
+  }
+
+  private async askConsentOnce(provider: string): Promise<boolean | null> {
     const t = PROVIDER_TERMS[provider] ?? { line: `${provider} is a custom provider; its data policy is the one declared in config.json.`, url: "" }
     const k = await this.choose({
-      title: `Send this project's data to ${provider}?`,
-      lines: [t.line, t.url, `The answer applies to every project; /privacy consent ${provider} off withdraws it.`].filter(Boolean),
+      title: `Send conversations and files to ${provider}? (all projects)`,
+      lines: [t.line, t.url, `The answer is saved for every project; /privacy consent ${provider} off withdraws it.`].filter(Boolean),
       options: [
-        { key: "s", label: "yes (always)" },
+        // "s" (sí) también contesta que sí: la tecla de la spec §7.4
+        { key: "y", label: "yes (always)", alias: ["s"] },
         { key: "n", label: "no (exclude it; reversible with /privacy)" },
       ],
     })
     if (k === null) return null
-    const yes = k === "s"
+    const yes = k === "y" || k === "s"
     try {
       this.o.consent?.set(provider, yes)
     } catch (e) {
@@ -623,11 +643,21 @@ export class Controller implements AppActions {
       return
     }
     const RANKS: Record<PrivacyLevel, number> = { local: 0, "no-train": 1, any: 2 }
-    if (RANKS[next] > RANKS[pv.level]) {
-      const added = providersAllowed(next).filter((p) => !providersAllowed(pv.level).includes(p))
+    const prev = pv.level
+    if (RANKS[next] > RANKS[prev]) {
+      // solo los proveedores nuevos: "openrouter (data_collection: deny)" ya estaba en no-train (en any cambia su filtro)
+      const id = (p: string) => p.replace(/\s*\(.*\)$/, "")
+      const before = providersAllowed(prev)
+      const added = providersAllowed(next).filter((p) => !before.some((b) => id(b) === id(p)))
+      const widened = providersAllowed(next).filter((p) => before.some((b) => id(b) === id(p) && b !== p))
       const k = await this.choose({
         title: `Loosen the privacy level to ${next}?`,
-        lines: [`This sends the project's data to: ${added.join(", ")}.`, "What was already sent stays sent.", root],
+        lines: [
+          `This sends the project's data to: ${added.join(", ")}.`,
+          ...widened.map((p) => `${p} (already allowed) is no longer limited to data_collection: deny; its free endpoints may log or train.`),
+          "What was already sent stays sent.",
+          root,
+        ],
         options: [
           { key: "y", label: "yes" },
           { key: "n", label: "no", highlight: true },
@@ -652,8 +682,10 @@ export class Controller implements AppActions {
     const t = this.cloudTarget()
     this.store.dispatch({ type: "privacy", level, seenBy: t ? t.provider.id : "local" })
     const capped = level !== next ? ` (this repository's .chimp/config.json caps it at ${repo})` : ""
+    // endurecer no recupera nada (spec §7.3): la UI lo dice
+    const sent = RANKS[level] < RANKS[prev] ? " What was already sent stays sent." : ""
     const blocked = t && (level === "local" || !levelAllows(level, t.provider.dataPolicy(t.model))) ? `\n${t.provider.id} · ${t.model} is not allowed at this level: its requests are refused; /model local goes back to the local engine.` : ""
-    if (saved) this.info(`Privacy level: ${level}${capped} for ${root}; it applies from the next request.${blocked}`, blocked ? "warn" : "info")
+    if (saved) this.info(`Privacy level: ${level}${capped} for ${root}; it applies from the next request.${sent}${blocked}`, blocked ? "warn" : "info")
   }
 
   /** El modelo de la nube de la sesión activa; null si la activa es la del motor local. */
@@ -1382,8 +1414,9 @@ export class Controller implements AppActions {
     this.exitPromise = (async () => {
       try {
         this.queue = []
-        // un diálogo de opciones abierto se cierra sin respuesta (nivel: local sin guardar; consentimiento: no)
-        this.pendingChoice?.resolve(null)
+        // los diálogos de opciones (el abierto y los en cola) se cierran sin respuesta (nivel: local sin guardar;
+        // consentimiento: no)
+        this.cancelChoices()
         if (this.pending) {
           this.pending.answer("cancelled")
           // que el agente reciba la cancelación antes que el Esc de abajo (con el Esc primero la llamada
@@ -1426,7 +1459,7 @@ export class Controller implements AppActions {
       // seguir
     }
     try {
-      this.pendingChoice?.resolve(null)
+      this.cancelChoices()
     } catch {
       // seguir
     }

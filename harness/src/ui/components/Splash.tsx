@@ -63,14 +63,39 @@ export function gradient(t: Theme, n: number): string[] {
   })
 }
 
-/** La letra más grande que cabe en `width` columnas, o null (solo texto). */
-function logoFont(width: number): ASCIIFontName | null {
-  for (const font of ["block", "tiny"] as const) if (measureText({ text: LOGO, font }).width + 4 <= width) return font
+/** La letra más grande que cabe en `width` columnas (y, con `rows`, en esa altura), o null (solo texto). */
+function logoFont(width: number, rows = Infinity): ASCIIFontName | null {
+  for (const font of ["block", "tiny"] as const) {
+    const m = measureText({ text: LOGO, font })
+    if (m.width + 4 <= width && m.height <= rows) return font
+  }
   return null
 }
 
-function Logo({ t, width }: { t: Theme; width: number }) {
-  const font = logoFont(width)
+/** Filas del arranque completo sin el logo: espacio, lema, motor, espacio, barra, leyenda y pie. */
+function infoRows(s: UiState): number {
+  return 1 + 1 + (s.loading.engine ? 1 : 0) + 1 + 3
+}
+
+/**
+ * La forma del arranque con `reserve` filas ocupadas abajo (un diálogo de opciones): con el logo de bloques más grande
+ * que deja una fila de aire sobre el diálogo, o "compact" (nombre y avance en una línea, la leyenda debajo si cabe)
+ * cuando ninguno cabe: nada se encima. Sin diálogo, siempre el completo.
+ */
+export function splashLayout(s: UiState, width: number, height: number, reserve: number): { kind: "full"; font: ASCIIFontName | null } | { kind: "compact" } {
+  if (reserve <= 0 || s.phase === "failed") return { kind: "full", font: logoFont(width) }
+  const font = logoFont(width, height - reserve - 1 - infoRows(s))
+  return font ? { kind: "full", font } : { kind: "compact" }
+}
+
+/** La barra de 40 celdas llevada a `n` (muestreo: sirve para la llena y para la que va y viene). */
+function resample(bar: string, n: number): string {
+  const cells = [...bar]
+  return Array.from({ length: n }, (_, i) => cells[Math.min(cells.length - 1, Math.floor(((i + 0.5) * cells.length) / n))]).join("")
+}
+
+function Logo({ t, width, font: forced }: { t: Theme; width: number; font?: ASCIIFontName | null }) {
+  const font = forced === undefined ? logoFont(width) : forced
   const colors = gradient(t, LOGO.length)
   if (!font)
     return (
@@ -94,7 +119,7 @@ function Logo({ t, width }: { t: Theme; width: number }) {
 
 /** La barra: cada celda llena con su color del degradado (el mismo del logo), las vacías en el color de los bordes. */
 function barSpans(t: Theme, bar: string) {
-  const colors = gradient(t, BAR)
+  const colors = gradient(t, [...bar].length)
   const runs: { fg: string; text: string }[] = []
   ;[...bar].forEach((ch, i) => {
     const fg = ch === "█" ? colors[i]! : t.border
@@ -109,8 +134,36 @@ function barSpans(t: Theme, bar: string) {
   ))
 }
 
-export function Splash({ s, now }: { s: UiState; now?: number }) {
-  const { theme: t, width } = useUi()
+/** El arranque en dos filas (con un diálogo abierto en una terminal baja): "chimp.asm  ██████░░░░ 41% · ~7.5 / 18.6 GB"
+ * y la leyenda debajo si queda lugar. La barra se ajusta al ancho; sin lugar ni para 10 celdas, sin los GB. */
+function CompactSplash({ t, width, rows, bar, label, caption }: { t: Theme; width: number; rows: number; bar: string; label: string; caption: string }) {
+  const colors = gradient(t, LOGO.length)
+  const free = (lbl: string) => width - 4 - LOGO.length - 2 - (lbl ? 1 + lbl.length : 0)
+  const lbl = free(label) >= 10 ? label : (label.split(" · ")[0] ?? "")
+  const n = Math.max(6, Math.min(28, free(lbl)))
+  return (
+    <box flexDirection="column" alignItems="center" justifyContent="center" flexGrow={1} backgroundColor={t.bg}>
+      <text wrapMode="none">
+        {[...LOGO].map((ch, i) => (
+          <span key={i} fg={colors[i]}>
+            <strong>{ch}</strong>
+          </span>
+        ))}
+        {"  "}
+        {barSpans(t, resample(bar, n))}
+        <span fg={t.fg}>{lbl ? ` ${lbl}` : ""}</span>
+      </text>
+      {rows >= 2 ? (
+        <text fg={t.muted} wrapMode="none" truncate>
+          {caption}
+        </text>
+      ) : null}
+    </box>
+  )
+}
+
+export function Splash({ s, now, reserve = 0 }: { s: UiState; now?: number; reserve?: number }) {
+  const { theme: t, width, height } = useUi()
   const frame = useFrame(s.phase === "loading", 15)
   const nowMs = now ?? Date.now()
   const elapsed = Math.max(0, nowMs - s.loading.startedAt)
@@ -122,9 +175,13 @@ export function Splash({ s, now }: { s: UiState; now?: number }) {
   const pb = pp ?? progressBar(elapsed, s.loading.expectedMs, frame, s.loading.modelBytes)
   const caption = pp ? pp.caption : `loading ${s.model} into memory · ${secs} s${exp}`
   const foot = loaded !== undefined ? `model loaded in ${(loaded / 1000).toFixed(1)} s · esc skips · ctrl+c quits` : (s.loading.lines.at(-1) ?? " ")
+  // con un diálogo abierto abajo: el logo que quepa sin encimarse, o la forma compacta
+  const layout = splashLayout(s, width, height, reserve)
+  if (layout.kind === "compact")
+    return <CompactSplash t={t} width={width} rows={height - reserve} bar={pb.bar} label={pb.label} caption={caption} />
   return (
     <box flexDirection="column" alignItems="center" justifyContent="center" flexGrow={1} backgroundColor={t.bg}>
-      <Logo t={t} width={width} />
+      <Logo t={t} width={width} font={layout.font} />
       <box height={1} />
       <text>
         <span fg={t.fg}>Qwen3-30B-A3B</span>
