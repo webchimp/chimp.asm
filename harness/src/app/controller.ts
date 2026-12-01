@@ -856,8 +856,9 @@ export class Controller implements AppActions {
   }
 
   /**
-   * /model: sin argumento, el modelo activo y los proveedores configurados; `local` vuelve al motor local (relee la
-   * conversación; la Task 22 lo cambia por el delta); `<proveedor>:<modelo>` fija ese modelo de la nube para la sesión
+   * /model: sin argumento, el modelo activo y los proveedores configurados; `local` vuelve al motor local (sin releer
+   * la conversación: la sesión local lee ahora solo lo que cambió desde su último turno; si ya no cabe, la resume y se
+   * sigue en una sesión nueva, como /resume); `<proveedor>:<modelo>` fija ese modelo de la nube para la sesión
    * (la conversación sigue igual: el siguiente mensaje va completo a la nube). Cambiar necesita al agente quieto.
    */
   private async modelCommand(arg: string): Promise<void> {
@@ -891,12 +892,13 @@ export class Controller implements AppActions {
         a.setSession(a.local)
         this.pinRef = null
         this.store.dispatch({ type: "route", provider: "local", model: LOCAL_ORIGIN.model, reason: "pinned with /model", class: "heavy" })
-        this.info("Using the local engine; reading the conversation again…")
+        this.info("Using the local engine; reading what changed in the conversation…")
         this.sawCompacted = false
         try {
-          await a.restore(a.messages)
+          // sin restore: la sesión local hace TRUNC al prefijo que ya tiene y lee solo los mensajes nuevos
+          await a.catchUp()
         } catch (e) {
-          this.info(`Could not read the conversation again: ${errMsg(e)}`, "error")
+          this.info(`Could not read the new messages: ${errMsg(e)}; they are read before the next message.`, "error")
           return
         }
         if (this.sawCompacted) {

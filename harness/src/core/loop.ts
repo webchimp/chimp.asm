@@ -584,6 +584,23 @@ export class Agent {
     }
   }
 
+  /**
+   * Pone al día la sesión activa sin mandar nada (tras /model local: la sesión local relee solo lo que cambió otra
+   * sesión, o lo resume si ya no cabe). true si resumió. Esc la detiene sin lanzar: lo que falte se lee antes del
+   * siguiente mensaje.
+   */
+  async catchUp(): Promise<boolean> {
+    this.begin()
+    try {
+      return await this.active.prepare()
+    } catch (e) {
+      if (isInterrupt(e)) return false
+      throw e
+    } finally {
+      this.finish()
+    }
+  }
+
   // ---------- /undo y /redo ----------
 
   /** La pregunta de /undo con Esc: el Esc cierra el diálogo abierto (cuenta como "no") y ya no se pregunta más. */

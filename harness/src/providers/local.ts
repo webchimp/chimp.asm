@@ -41,9 +41,15 @@
 //   nota de entorno (`envNote`) va al inicio del primer mensaje del usuario de cada conversación: la primera
 //   pregunta, el resumen tras compactar y el primer mensaje del usuario de una sesión restaurada que no la
 //   tenga. Es parte del contenido guardado; los eventos (`user`, `user-returned`) llevan el texto sin ella.
+// - Cambio de proveedor (SP5 Task 22): otra sesión (la nube) puede cambiar `messages` entre operaciones. `synced` son
+//   los objetos de mensaje que esta sesión conocía al terminar su último gancho (la misma identidad: nunca se compara el
+//   contenido); al empezar cada gancho, syncFromConversation() busca el primero distinto y marca por reconstruir desde
+//   ahí (TRUNC al prefijo común y solo se alimenta lo nuevo). Lo que escribió otro origen se ve con localView(): sin
+//   razonamiento ni formas marcadas. El primer mensaje del usuario que escribió otra sesión recibe la nota de entorno
+//   de esta (como restore()), así el motor ve siempre una sola nota, la local.
 import type { AgentEvent, AgentStatus } from "../agent/events"
 import { parseAssistant, parseAssistantTokens, type ParsedAssistant } from "../agent/parse"
-import { CONTINUE_TASK, PENDING_RESULTS_HEADER, PENDING_RESULTS_SEPARATOR, SUMMARY_ACK, SUMMARY_HEADER, SUMMARY_REQUEST } from "../agent/prompt"
+import { CONTINUE_TASK, PENDING_RESULTS_HEADER, PENDING_RESULTS_SEPARATOR, stripEnvNote, SUMMARY_ACK, SUMMARY_HEADER, SUMMARY_REQUEST } from "../agent/prompt"
 import {
   MARK,
   PREAMBLE,
@@ -65,6 +71,12 @@ import { ContextFull, Interrupted, errMsg, isInt } from "../core/errors"
 import { EngineCrashed, EngineError, type EngineClient, type GenResult } from "../engine/client"
 import type { EndReason } from "../engine/protocol"
 import type { AgentHost, CallResult, ProviderSession, StepOutcome } from "./types"
+
+/** La conversación como la ve el motor local: los asistentes de otro origen sin razonamiento (spec §4.4: el razonamiento de
+ * la nube se descarta) ni formas marcadas (solo valen las que generó este motor). */
+export function localView(msgs: Msg[]): Msg[] {
+  return msgs.map((m) => (m.role === "assistant" && m.origin && m.origin.provider !== "local" ? { role: "assistant", content: m.content, reasoning: "", ...(m.toolCalls ? { toolCalls: m.toolCalls.map(({ rawArguments: _a, rawArgumentsMarked: _b, invalidRawMarked: _c, ...c }) => c) } : {}) } : m))
+}
 
 /** Avisos de PrefixStore.load para la UI. */
 export interface PrefixLoadHooks {
@@ -299,6 +311,9 @@ export class LocalSession implements ProviderSession {
   private reading: { start: number; total: number; cached?: boolean; cachedTokens?: number } | null = null
   /** Ya se avisó "prefix cache disabled: …" en esta sesión. */
   private prefixWarned = false
+  /** Los objetos de mensaje tal como los dejó el último gancho de esta sesión (kvStart, thinkTokens y staleFrom hablan
+   * de estos). Si `messages` ya no empieza con ellos, otra sesión cambió la conversación (syncFromConversation). */
+  private synced: Msg[] = []
 
   constructor(
     private h: AgentHost,
@@ -428,13 +443,93 @@ export class LocalSession implements ProviderSession {
     this.warned80 = false
     this.staleFrom = 0
     this.staleAt = undefined
+    this.synced = []
+  }
+
+  /**
+   * Si otra sesión cambió la conversación entre operaciones (agregó mensajes, compactó, deshizo, la reemplazó), marca por
+   * reconstruir desde el primer mensaje que ya no es el mismo objeto: el siguiente rebuild() hace TRUNC al final del
+   * prefijo común y alimenta solo lo nuevo (o resume, si ya no cabe). Además:
+   * - un grupo de resultados es un solo pedazo: se empieza en su primer resultado;
+   * - si el último turno de esta sesión deja de ser el último (hay una pregunta nueva después), su razonamiento sale de
+   *   la caché como lo haría stripPreviousThinking (con la misma cota de costo);
+   * - el primer mensaje del usuario escrito por otra sesión lleva la nota de entorno de esta (la memoria local), como
+   *   restore(); y el mensaje de sistema siempre es el local.
+   */
+  private syncFromConversation() {
+    const msgs = this.messages
+    const synced = this.synced
+    let i = 0
+    while (i < synced.length && i < msgs.length && synced[i] === msgs[i]) i++
+    if (i === synced.length && i === msgs.length) return
+    let from = i
+    // el mensaje de sistema es el local (otra sesión pudo crear uno vacío)
+    const sys = this.systemMsg()
+    if (msgs[0]?.role === "system" && msgs[0].content !== sys.content) {
+      msgs[0] = sys
+      from = 0
+    }
+    // la nota de entorno local en el primer mensaje del usuario que escribió otra sesión
+    const env = this.env
+    const first = msgs.findIndex((m) => m.role === "user")
+    if (env && first >= from) {
+      const m = msgs[first]!
+      const content = env + stripEnvNote(m.content)
+      if (content !== m.content) msgs[first] = { ...m, content } as Msg
+    }
+    // un grupo de resultados de herramientas es un solo pedazo de la caché
+    while (from > 0 && msgs[from - 1]?.role === "tool" && (msgs[from]?.role === "tool" || synced[from]?.role === "tool")) from--
+    // dónde empieza el mensaje `from` en la caché (el final del prefijo común), si se sabe
+    let end: number | undefined
+    if (this.staleFrom === null || from < this.staleFrom) end = from < synced.length ? this.kvStart[from] : this.staleFrom === null ? this.pos : undefined
+    // el último turno de esta sesión pasa al historial: sin su razonamiento si re-leerlo es barato (stripPreviousThinking)
+    const q0 = lastQueryIndex(msgs.slice(0, from))
+    if (end !== undefined && q0 > 0 && msgs[q0]!.role === "user" && lastQueryIndex(msgs) >= from) {
+      let k = -1
+      let saved = 0
+      for (let j = q0 + 1; j < from; j++) {
+        if (msgs[j]!.role !== "assistant") continue
+        if (k < 0) k = j
+        saved += this.thinkTokens[j] ?? 0
+      }
+      const start = k >= 0 ? this.kvStart[k] : undefined
+      if (start !== undefined && saved > 0 && end - start - saved <= this.h.config.stripThinkingMaxRefeed) {
+        from = k
+        end = start
+      }
+    }
+    this.kvStart.length = Math.min(this.kvStart.length, msgs.length)
+    this.thinkTokens.length = Math.min(this.thinkTokens.length, msgs.length)
+    while (this.kvStart.length < msgs.length) this.kvStart.push(undefined)
+    while (this.thinkTokens.length < msgs.length) this.thinkTokens.push(0)
+    for (let j = from; j < msgs.length; j++) this.thinkTokens[j] = 0
+    const before = this.staleFrom
+    this.markStale(from)
+    if (from > 0 && end !== undefined && this.staleFrom === Math.min(from, msgs.length) && (before === null || from < before)) this.staleAt = end
+    this.warned80 = false
+    // como /redo: la interfaz sabe que la caché está a medias, sin el aviso de falla (no lo es)
+    if (!this.staleAnnounced && this.engine.alive) {
+      this.staleAnnounced = true
+      this.safeEmit({ type: "cache", valid: false })
+    }
+  }
+
+  /** Un gancho de ProviderSession: primero se pone al día con lo que cambió otra sesión (salvo `replaces`: init, clear y
+   * restore reemplazan la conversación); al final, pase lo que pase, recuerda los mensajes que conoce. */
+  private async hook<T>(f: () => Promise<T>, replaces = false): Promise<T> {
+    if (!replaces) this.syncFromConversation()
+    try {
+      return await f()
+    } finally {
+      this.synced = [...this.messages]
+    }
   }
 
   /** Los pedazos (forma para el motor) de la plantilla desde el mensaje k, en la forma que tendrán cuando
    * llegue la siguiente pregunta (sin razonamiento en el historial). El pedazo PREAMBLE cuenta como el 0. */
   private nextChunks(k: number): Chunk[] {
     const n = this.messages.length
-    return renderChunks([...this.messages, { role: "user", content: "" }], this.h.tools.specs(), this.wire).filter((c) => {
+    return renderChunks(localView([...this.messages, { role: "user", content: "" }]), this.h.tools.specs(), this.wire).filter((c) => {
       const i = c.index === PREAMBLE ? 0 : c.index
       return i >= k && i < n
     })
@@ -772,7 +867,10 @@ export class LocalSession implements ProviderSession {
   }
 
   /** Quita el último mensaje de la conversación y, si estaba en la caché, también de ahí. */
-  async dropLast(): Promise<void> {
+  dropLast(): Promise<void> {
+    return this.hook(() => this.doDropLast())
+  }
+  private async doDropLast(): Promise<void> {
     const i = this.messages.length - 1
     if (i < 0) return
     const start = this.kvStart[i]
@@ -793,7 +891,10 @@ export class LocalSession implements ProviderSession {
    * para la siguiente pregunta). Si no se sabe dónde empieza (va dentro del pedazo de otro, o ya faltaba), lo que quede
    * se reconstruye antes del siguiente mensaje.
    */
-  async truncateTo(index: number): Promise<void> {
+  truncateTo(index: number): Promise<void> {
+    return this.hook(() => this.doTruncateTo(index))
+  }
+  private async doTruncateTo(index: number): Promise<void> {
     if (!Number.isInteger(index) || index < 1 || index >= this.messages.length) return
     const start = this.kvStart[index]
     const stale = this.staleFrom !== null && this.staleFrom <= index
@@ -813,7 +914,10 @@ export class LocalSession implements ProviderSession {
    * del siguiente mensaje (o /compact). Se avisa a la interfaz que la caché está a medias, sin el aviso de "no se pudo
    * poner al día" (no es una falla).
    */
-  async appendRestored(msgs: Msg[]): Promise<void> {
+  appendRestored(msgs: Msg[]): Promise<void> {
+    return this.hook(() => this.doAppendRestored(msgs))
+  }
+  private async doAppendRestored(msgs: Msg[]): Promise<void> {
     if (msgs.length === 0) return
     const from = this.messages.length
     for (const m of msgs) {
@@ -1186,28 +1290,40 @@ export class LocalSession implements ProviderSession {
 
   // ---------- ganchos de ProviderSession (envoltura del código movido) ----------
 
-  async init(): Promise<void> {
-    await this.loadSpecials()
-    this.setConversation([this.systemMsg()])
-    await this.rebuild()
+  // Cada gancho pasa por hook(): se pone al día con lo que cambió otra sesión y al final recuerda los mensajes (synced).
+
+  init(): Promise<void> {
+    return this.hook(async () => {
+      await this.loadSpecials()
+      this.setConversation([this.systemMsg()])
+      await this.rebuild()
+    }, true)
   }
 
   prepare(): Promise<boolean> {
-    return this.rebuild()
+    return this.hook(() => this.rebuild())
   }
 
-  async clear(): Promise<void> {
-    this.setConversation([this.systemMsg()])
-    await this.rebuild()
+  clear(): Promise<void> {
+    return this.hook(async () => {
+      this.setConversation([this.systemMsg()])
+      await this.rebuild()
+    }, true)
   }
 
-  async restore(body: Msg[]): Promise<void> {
-    this.setConversation([this.systemMsg(), ...body])
-    await this.rebuild()
+  restore(body: Msg[]): Promise<void> {
+    return this.hook(async () => {
+      this.setConversation([this.systemMsg(), ...body])
+      await this.rebuild()
+    }, true)
+  }
+
+  admitUser(text: string): Promise<string | null> {
+    return this.hook(() => this.doAdmitUser(text))
   }
 
   /** El principio del turno de antes, hasta antes de crear el mensaje (mismos avisos, mismo orden). */
-  async admitUser(text: string): Promise<string | null> {
+  private async doAdmitUser(text: string): Promise<string | null> {
     this.status("reading")
     await this.rebuild()
     this.checkInterrupt()
@@ -1233,17 +1349,23 @@ export class LocalSession implements ProviderSession {
     return this.withEnvIfFirst(text)
   }
 
-  async appendUser(msg: Msg): Promise<void> {
-    await this.append(msg, renderUser(msg.content, this.wire))
-    // la pregunta ya está en la conversación (como antes, antes del evento context: si ese evento lanza, send() la
-    // quita de la conversación y la devuelve a la entrada)
-    const q = this.turnQ
-    if (q?.msg === msg) q.added = true
-    this.emitContext()
+  appendUser(msg: Msg): Promise<void> {
+    return this.hook(async () => {
+      await this.append(msg, renderUser(msg.content, this.wire))
+      // la pregunta ya está en la conversación (como antes, antes del evento context: si ese evento lanza, send() la
+      // quita de la conversación y la devuelve a la entrada)
+      const q = this.turnQ
+      if (q?.msg === msg) q.added = true
+      this.emitContext()
+    })
+  }
+
+  generateStep(): Promise<StepOutcome> {
+    return this.hook(() => this.doGenerateStep())
   }
 
   /** El cuerpo del ciclo del turno de antes, hasta la decisión sobre las llamadas. */
-  async generateStep(): Promise<StepOutcome> {
+  private async doGenerateStep(): Promise<StepOutcome> {
     // antes de cada GEN (también el primero): sin la reserva libre se compacta primero, si sirve
     if (this.needsRoomForGen() && this.canCompactForRoom()) {
       await this.compactForRoom()
@@ -1271,15 +1393,15 @@ export class LocalSession implements ProviderSession {
   }
 
   appendResults(results: CallResult[]): Promise<void> {
-    return this.feedToolResults(results)
+    return this.hook(() => this.feedToolResults(results))
   }
 
   appendToolNotes(msgs: Msg[], opts: { evenIfInterrupted?: boolean } = {}): Promise<void> {
-    return this.appendKeep(msgs, renderToolGroup(msgs.map((m) => m.content), this.wire), opts)
+    return this.hook(() => this.appendKeep(msgs, renderToolGroup(msgs.map((m) => m.content), this.wire), opts))
   }
 
   compact(pending?: string[], opts: { fromTranscript?: boolean; continueTask?: boolean } = {}): Promise<void> {
-    return this.doCompact(pending, opts)
+    return this.hook(() => this.doCompact(pending, opts))
   }
 
   interrupt(): void {
@@ -1288,6 +1410,8 @@ export class LocalSession implements ProviderSession {
 
   /** La parte del motor del cierre de cada operación ocupada (después de busy = false y antes del status idle). */
   settle(): void {
+    // una operación que no pasó por ningún gancho (p. ej. /undo que solo restauró archivos) igual se pone al día
+    this.syncFromConversation()
     if (this.staleFrom === null && this.staleAnnounced) {
       // se había avisado que estaba a medias y ya volvió a estar al día (p. ej. una compactación)
       this.staleAnnounced = false
@@ -1295,6 +1419,7 @@ export class LocalSession implements ProviderSession {
     }
     this.announceStale()
     this.safeEmit({ type: "context", pos: this.pos, ctx: this.ctx })
+    this.synced = [...this.messages]
   }
 
   afterAnswer(): void {
