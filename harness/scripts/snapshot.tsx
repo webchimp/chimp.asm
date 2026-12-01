@@ -393,4 +393,44 @@ for (const theme of ["tokyo-night", "gruvbox-dark"] as const) {
   }
   await r.close()
 }
+
+// 12. Verificación después de editar (Task 44): la línea "hook verify ✗" bajo la tarjeta de la última edición de la
+// respuesta (plegada y con Ctrl+O) y el diálogo de permiso con el argv exacto del verificador
+{
+  const dir = tempDir()
+  writeFileSync(join(dir, "README.md"), "# demo\nhello\n")
+  const r = await startUi({ responses: [], dir, ...SIZE, config: { theme: "tokyo-night" } as never })
+  const tsc = "[hook verify]\n[verify tsc] src/greet.ts(2,14): error TS2322: Type 'number' is not assignable to type 'string'.\nsrc/home.ts(5,3): error TS2554: Expected 1 arguments, but got 0."
+  await act(async () => {
+    r.store.dispatch({ type: "user", id: "u1", text: "make the greeting a number" })
+    r.store.dispatch({ type: "tool-start", id: "t1", name: "write_file", icon: "✎", summary: "src/greet.ts", args: {} })
+    r.store.dispatch({ type: "tool-end", id: "t1", ok: true, denied: false, output: "Wrote src/greet.ts (2 lines).", durationMs: 9 })
+    r.store.dispatch({ type: "hook-start", toolId: "t1", name: "verify" })
+    r.store.dispatch({ type: "hook-end", toolId: "t1", name: "verify", ok: false, ms: 2140, text: tsc })
+  })
+  await r.until((f) => f.includes("hook verify"), "verify line")
+  await save("17-tool-verify", r.t)
+  await r.key((m) => m.pressKey("o", { ctrl: true }))
+  await r.until((f) => f.includes("TS2322"), "verify text expanded")
+  await save("17b-tool-verify-expanded", r.t)
+  await r.key((m) => m.pressKey("o", { ctrl: true }))
+  await act(async () => {
+    r.store.dispatch({
+      type: "permission",
+      request: {
+        id: "t1",
+        tool: "verify",
+        icon: "✓",
+        summary: "tsc after edits",
+        preview: { kind: "command", command: `${r.projectRoot}/node_modules/.bin/tsc --noEmit -p ${r.projectRoot}/tsconfig.json`, cwd: r.projectRoot },
+        note: "chimp runs this check after the edits of a reply, with a minimal environment (no API keys) and a 30 s limit; its errors go to the model. Run it now (y), after every reply this session (a), or turn it off for this session (n)?",
+        rule: `verify:${r.projectRoot}/node_modules/.bin/tsc --noEmit`,
+      },
+    })
+  })
+  await r.until((f) => f.includes("Allow verify?") && f.includes("--noEmit"), "verify dialog")
+  await save("17c-verify-permission", r.t)
+  await act(async () => r.store.dispatch({ type: "permission", request: null }))
+  await r.close()
+}
 process.exit(0)

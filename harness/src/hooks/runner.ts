@@ -114,12 +114,12 @@ export function specsFrom(groups: HookGroup[], source: string, event: "PostToolU
 }
 
 /** Sin caracteres de control (salvo salto de línea y tabulador): ni secuencias de escape de terminal ni NUL. */
-const clean = (s: string) => s.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")
+export const clean = (s: string) => s.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")
 const capModel = (s: string) => (s.length > HOOK_TO_MODEL_MAX ? cutText(s, HOOK_TO_MODEL_MAX) + "\n… [hook output cut]" : s)
 const capUser = (s: string) => (s.length > HOOK_TO_USER_MAX ? cutText(s, HOOK_TO_USER_MAX) + " …" : s)
 
 /** Lee `stream` entero guardando hasta `keep` bytes (el resto se descarta, para que el proceso no se trabe). */
-async function readCapped(stream: ReadableStream<Uint8Array>, keep: number, readers: ReadableStreamDefaultReader<Uint8Array>[]): Promise<string> {
+export async function readCapped(stream: ReadableStream<Uint8Array>, keep: number, readers: ReadableStreamDefaultReader<Uint8Array>[]): Promise<string> {
   const reader = stream.getReader()
   readers.push(reader)
   const chunks: Uint8Array[] = []

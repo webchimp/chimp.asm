@@ -230,6 +230,15 @@ export function ruleProblem(r: string): string | null {
   if (r.startsWith("web_search")) return `"web_search" rules have no host or query form: use "web_search"`
   // web_fetch (Task 42): la herramienta (todos los dominios salvo localhost) o un dominio, con puerto opcional
   if (r.startsWith("web_fetch")) return WEB_RULE.test(r) ? null : `"web_fetch" rules are "web_fetch" or "web_fetch:<host>" with an optional port, such as "web_fetch:docs.example.com" or "web_fetch:localhost:3000"`
+  // verificación y formato después de editar (Tasks 44 y 45): "verify:<comando>" / "format:<comando>", el comando tal
+  // como lo muestra el diálogo ("verify:ruff check", "verify:/ruta/node_modules/.bin/tsc --noEmit", un comando propio)
+  const ext = /^(verify|format):([^]*)$/.exec(r)
+  if (ext) {
+    const body = ext[2]!
+    return body !== "" && body === body.trim() && !/[\x00-\x08\x0a-\x1f\x7f]/.test(body)
+      ? null
+      : `"${ext[1]}" rules are "${ext[1]}:<command>" with the command shown in the permission dialog, such as "${ext[1]}:${ext[1] === "verify" ? "ruff check" : "prettier --write"}"`
+  }
   const m = /^bash([:=])([^]*)$/.exec(r)
   if (!m) return generic
   const body = m[2]!

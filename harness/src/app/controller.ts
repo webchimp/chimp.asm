@@ -40,11 +40,12 @@ import { EngineClient, type EngineCrashed } from "../engine/client"
 import { findOtherEngines } from "../engine/others"
 import type { Catalog } from "../catalog/models-dev"
 import { LinkCheckGuard } from "../hooks/link-check"
+import { shownArgv, VerifyGuard, type VerifyCmd } from "../hooks/verify"
 import { specsFrom, type HookSpec } from "../hooks/runner"
 import { hookSources, sourceJson, TrustStore, type HookSource } from "../hooks/trust"
 import { findMemoryFiles, fitMemory, initPrompt, loadMemory, memoryBlock, memoryTokens, type MemoryFile } from "../memory"
 import type { Egress } from "../net/egress"
-import { PermissionPolicy, type PermissionAnswer } from "../permissions"
+import { PermissionPolicy, trustedProgram, type PermissionAnswer } from "../permissions"
 import { modelForMode, type Mode } from "../control/modes"
 import { isSensitivePath, SensitiveReadGuard } from "../control/sensitive"
 import { commandDirs, commandsReport, discoverCommandsReport, expandCommand, type CustomCommand } from "../commands/custom"
@@ -660,6 +661,19 @@ export class Controller implements AppActions {
               }),
             ]
           : []),
+        // verificación después de editar (Task 44): tsc/ruff/cargo check/go vet o un comando propio de la configuración
+        // del usuario (nunca de <proyecto>/.chimp/config.json), una vez por respuesta, con permiso la primera vez
+        new VerifyGuard({
+          project: this.memoryRoot ?? this.o.cwd,
+          cwd: this.o.cwd,
+          config: () => this.o.config.hooks.builtin.verify,
+          which: (bin) => trustedProgram(bin, this.memoryRoot ?? this.o.cwd),
+          ask: (_label, _rule, v, toolId) => this.askVerify(v, toolId),
+          notice: (t) => this.info(t, "warn"),
+          emit: (e) => this.onAgentEvent(e),
+          signal: () => this.agent?.signal ?? NEVER_ABORTED,
+          providers: this.o.config.providers ?? {},
+        }),
       ],
       // ruteo (Task 29): cada mensaje elige la sesión (local si el nivel es local o el pin es "local") y el modelo
       ...(router
@@ -1792,6 +1806,33 @@ export class Controller implements AppActions {
       signal.addEventListener("abort", onAbort, { once: true })
       this.store.dispatch({ type: "permission", request: r })
     })
+  }
+
+  /**
+   * El permiso de un verificador (Task 44), una vez por regla: permissions.allow/deny de la configuración del usuario
+   * (la única que se lee aquí: <proyecto>/.chimp/config.json no trae reglas) o el diálogo con el argv exacto. null: sin
+   * respuesta (Esc, el diálogo se canceló).
+   */
+  private async askVerify(v: VerifyCmd, toolId: string): Promise<boolean | "session" | null> {
+    const p = this.o.config.permissions
+    if (p.deny.includes(v.rule)) return false
+    if (p.allow.includes(v.rule)) return "session"
+    const signal = this.agent?.signal ?? NEVER_ABORTED
+    this.onAgentEvent({ type: "status", status: "asking" })
+    const a = await this.ask(
+      {
+        id: toolId,
+        tool: "verify",
+        icon: "✓",
+        summary: `${v.label} after edits`,
+        preview: { kind: "command", command: shownArgv(v.argv), cwd: v.cwd },
+        note: `chimp runs this check after the edits of a reply, with a minimal environment (no API keys) and a ${Math.round(v.timeoutMs / 1000)} s limit; its errors go to the model. Run it now (y), after every reply this session (a), or turn it off for this session (n)?`,
+        rule: v.rule,
+      },
+      signal,
+    )
+    if (!signal.aborted) this.onAgentEvent({ type: "status", status: "tool" })
+    return a === "cancelled" ? null : a === "session" ? "session" : a === "once"
   }
 
   /** La respuesta del diálogo. Solo cuenta para la petición abierta: la que se muestra en la interfaz (y,
