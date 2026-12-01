@@ -1,5 +1,5 @@
 // La sesión de la nube (spec SP5 §5.1, §9): la conversación vive en `messages` (sin caché); cada paso manda todo por un
-// ModelProvider. M2: el modelo lo fija /model (pick devuelve siempre el mismo); M3 cambia `pick` por el ruteo con fallback.
+// ModelProvider que elige el ruteo (router/router.ts: modelo fijado con /model o ruteo automático con fallback).
 // Esc aborta el fetch: lo generado queda como respuesta cerrada y las llamadas incompletas se descartan.
 //
 // Invariantes:
@@ -10,23 +10,26 @@
 //   id. Así el historial que se manda en el siguiente paso siempre es válido.
 // - Cada llamada guardada tiene id (las que el proveedor mandó sin id reciben uno aquí): el resultado lo lleva y el
 //   ToolRunner sabe que viene de la nube.
-// - Un 400 de historial ajeno se reintenta una vez con el turno en curso aplanado a texto (spec §8.6).
+// - Fallback a media respuesta: si el ruteo pasa a otro modelo (o repite) después de que el intento anterior mostró algo,
+//   esa respuesta se descarta en la UI (assistant-discard) antes de empezar la nueva; nada de lo descartado llega a
+//   `messages` y ninguna herramienta se ejecutó (solo corren cuando la respuesta terminó completa).
+// - Un 400 de historial ajeno se reintenta una vez con el turno en curso aplanado (lo decide el ruteo, spec §8.6).
 import type { ParsedAssistant } from "../agent/parse"
 import { CONTINUE_TASK, PENDING_RESULTS_HEADER, PENDING_RESULTS_SEPARATOR, SUMMARY_ACK, SUMMARY_HEADER, SUMMARY_REQUEST } from "../agent/prompt"
 import type { AssistantMsg, Msg, ToolCallRecord } from "../core/conversation"
-import { Interrupted } from "../core/errors"
+import { Interrupted, isInterrupt } from "../core/errors"
 import type { EndReason } from "../engine/protocol"
-import { ProviderError, type AgentHost, type CallResult, type ErrorClass, type GenFinish, type GenRequest, type ModelProvider, type ProviderSession, type RunCall, type StepOutcome } from "./types"
+import type { Router, RouteResult } from "../router/router"
+import type { Candidate } from "../router/select"
+import type { AgentHost, CallResult, GenFinish, GenRequest, ProviderSession, RunCall, StepOutcome, StreamEvent } from "./types"
 
-export interface CloudTarget {
-  provider: ModelProvider
-  model: string
-}
 export interface CloudOptions {
-  pick: () => Promise<CloudTarget>
-  system: (t: CloudTarget) => string
+  router: Router
+  system: (c: Candidate) => string
   maxTokens: number
-  outputLimit: (t: CloudTarget) => { chars: number; lines: number }
+  outputLimit: (c: Candidate) => { chars: number; lines: number }
+  /** Tokens que necesita la siguiente petición (estimación + max_tokens); por omisión estimate() + maxTokens (Task 30 la ancla). */
+  need?: () => number
 }
 export const CLOUD_OUTPUT_DEFAULT = { chars: 40000, lines: 2000 }
 /** Tokens máximos de un pedido auxiliar (el resumen de /compact). */
@@ -41,35 +44,18 @@ export function clipOutput(s: string, lim: { chars: number; lines: number }): st
   return out
 }
 
-/** Qué hacer ante cada clase de error con el modelo fijado (M2: sin fallback; el turno termina con el aviso). */
-function errorHint(c: ErrorClass, provider: string): string {
-  switch (c.kind) {
-    case "auth":
-      return `the key was rejected; set it again with chimp --set-key ${provider}`
-    case "payment":
-      return "the account has no credit for this model"
-    case "catalog":
-      return "the provider does not know this model; check the name (/model shows the configured providers)"
-    case "daily":
-      return c.resetAt ? `daily quota used up until ${new Date(c.resetAt).toISOString().slice(0, 16).replace("T", " ")} UTC` : "daily quota used up"
-    case "minute":
-      return c.retryAfterMs !== undefined ? `rate limited; try again in ${Math.ceil(c.retryAfterMs / 1000)} s` : "rate limited; try again in a moment"
-    case "size":
-      return "the conversation is too long for this model; /compact or /clear"
-    case "privacy":
-      return "not allowed by the privacy settings"
-    case "history":
-      return "the provider rejected the conversation history"
-    case "tool-call":
-      return "the model wrote a malformed tool call"
-    default:
-      return "the request failed; try again"
+/** Tokens estimados de unos mensajes (Task 30 lo cambia por la estimación anclada). */
+function estimateOf(messages: Msg[]): number {
+  let chars = 0
+  for (const m of messages) {
+    chars += m.content.length
+    if (m.role === "assistant") for (const c of m.toolCalls ?? []) chars += c.name.length + (c.invalidRaw ?? (typeof c.arguments === "string" ? c.arguments : JSON.stringify(c.arguments))).length
   }
+  return Math.ceil(chars / 3.2)
 }
 
 export class CloudSession implements ProviderSession {
   readonly id = "cloud"
-  lastTarget: CloudTarget | undefined
   private abort = new AbortController()
   private callSeq = 0
 
@@ -84,14 +70,17 @@ export class CloudSession implements ProviderSession {
   private notice(level: "info" | "warn" | "error", text: string) {
     this.h.emit({ type: "notice", level, text })
   }
+  /** El modelo que contestó el último paso de esta tarea (o el fijado con /model); undefined si no hay ninguno de la nube. */
+  get lastCandidate(): Candidate | undefined {
+    const c = this.o.router.sticky ?? this.o.router.pinned()
+    return c && !c.local ? c : undefined
+  }
   /** Tokens estimados de la conversación (Task 30 lo cambia por la estimación anclada). */
   estimate(): number {
-    let chars = 0
-    for (const m of this.messages) {
-      chars += m.content.length
-      if (m.role === "assistant") for (const c of m.toolCalls ?? []) chars += c.name.length + (c.invalidRaw ?? (typeof c.arguments === "string" ? c.arguments : JSON.stringify(c.arguments))).length
-    }
-    return Math.ceil(chars / 3.2)
+    return estimateOf(this.messages)
+  }
+  private need(): number {
+    return this.o.need ? this.o.need() : this.estimate() + this.o.maxTokens
   }
 
   async init(): Promise<void> {
@@ -113,70 +102,6 @@ export class CloudSession implements ProviderSession {
   async appendUser(msg: Msg): Promise<void> {
     this.messages.push(msg)
     this.settle()
-  }
-
-  /** Un pedido al modelo con eventos de la UI (si `show`); null si el Esc llegó antes de que hubiera algo. */
-  private async ask(req: GenRequest, t: CloudTarget, show: boolean): Promise<{ msg: AssistantMsg; finish: GenFinish } | null> {
-    this.abort = new AbortController()
-    if (this.h.turn.interrupted) throw new Interrupted()
-    const id = this.h.id("a")
-    const origin = { provider: t.provider.id, model: t.model }
-    let reasoning = ""
-    let content = ""
-    let callOpen = false
-    let tokens = 0
-    const t0 = performance.now()
-    if (show) {
-      this.h.emit({ type: "status", status: "generating" })
-      this.h.emit({ type: "assistant-start", id, think: req.think, origin })
-    }
-    let r
-    try {
-      r = await t.provider.generate(
-        req,
-        (e) => {
-          if (!show) return
-          if (e.type === "reasoning") reasoning += e.text
-          else if (e.type === "content") content += e.text
-          else if (e.type === "call-delta") callOpen = true
-          else return
-          tokens++
-          const secs = (performance.now() - t0) / 1000
-          this.h.emit({ type: "assistant-delta", id, raw: "", tokens, tokPerSec: secs > 0 ? tokens / secs : 0, reasoning, content, callOpen })
-        },
-        this.abort.signal,
-      )
-    } catch (e) {
-      if (show) this.h.safeEmit({ type: "assistant-discard", id })
-      throw e
-    }
-    if (r.finish === "interrupted" && r.msg.content === "" && !r.msg.reasoning && !r.msg.toolCalls?.length) {
-      if (show) this.h.safeEmit({ type: "assistant-discard", id })
-      return null
-    }
-    const msg = this.withCallIds(r.msg)
-    if (show) {
-      const parsed: ParsedAssistant = {
-        reasoning: msg.reasoning ?? "",
-        thinkingOpen: false,
-        content: msg.content,
-        calls: (msg.toolCalls ?? []).map((c) => (c.invalidRaw !== undefined ? { ok: false as const, raw: c.invalidRaw, error: this.invalidError(r.finish) } : { ok: true as const, name: c.name, arguments: c.arguments as Record<string, unknown>, raw: "" })),
-        callOpen: false,
-      }
-      const reason: EndReason = r.finish === "interrupted" ? "int" : r.finish === "length" ? "limit" : "eos"
-      this.h.emit({ type: "assistant-end", id, parsed, reason, tokens: r.usage?.completion ?? tokens, ms: r.ms, origin })
-    }
-    return { msg, finish: r.finish }
-  }
-
-  /** `ask` con el reintento de §8.6: un 400 de historial ajeno se repite una vez con el turno en curso aplanado. */
-  private async askFlattening(req: GenRequest, t: CloudTarget, show: boolean): Promise<{ msg: AssistantMsg; finish: GenFinish } | null> {
-    try {
-      return await this.ask(req, t, show)
-    } catch (e) {
-      if (!(e instanceof ProviderError) || e.cls.kind !== "history" || e.visible || req.flatten) throw e
-      return await this.ask({ ...req, flatten: true }, t, show)
-    }
   }
 
   /** Las llamadas que el proveedor mandó sin id reciben uno propio (único en la conversación). */
@@ -203,39 +128,114 @@ export class CloudSession implements ProviderSession {
       : "the arguments are not valid JSON"
   }
 
-  private errorText(e: ProviderError, t: CloudTarget): string {
-    const where = e.message.startsWith(`${t.provider.id} `) ? e.message : `${t.provider.id} · ${t.model}: ${e.message}`
-    return `${where} (${errorHint(e.cls, t.provider.id)}).`
+  generateStep(): Promise<StepOutcome> {
+    return this.step(false)
   }
 
-  async generateStep(): Promise<StepOutcome> {
-    const t = await this.o.pick()
-    this.lastTarget = t
-    const req: GenRequest = { conv: this.h.conv, model: t.model, tools: this.h.tools.specs("full"), maxTokens: this.o.maxTokens, think: this.h.think, class: "heavy", system: this.o.system(t) }
-    let got: { msg: AssistantMsg; finish: GenFinish } | null
-    try {
-      got = await this.askFlattening(req, t, true)
-    } catch (e) {
-      if (e instanceof ProviderError) {
-        this.notice("error", this.errorText(e, t))
-        return { kind: "error" }
+  /** Un paso: el ruteo elige el modelo (y cae a otro si falla); `compacted`: ya se compactó en este paso por tamaño. */
+  private async step(compacted: boolean): Promise<StepOutcome> {
+    this.abort = new AbortController()
+    if (this.h.turn.interrupted) throw new Interrupted()
+    let id = this.h.id("a")
+    let started = false
+    let shown = false
+    let reasoning = ""
+    let content = ""
+    let callOpen = false
+    let tokens = 0
+    let t0 = performance.now()
+    let current: Candidate | null = null
+    const build = (c: Candidate, f: { flatten: boolean }): GenRequest => {
+      if (started && (shown || current?.ref !== c.ref)) {
+        // otro intento después de algo visible (o con otro modelo): la respuesta anterior se descarta en la UI
+        this.h.safeEmit({ type: "assistant-discard", id })
+        id = this.h.id("a")
+        started = false
       }
+      reasoning = content = ""
+      callOpen = shown = false
+      tokens = 0
+      t0 = performance.now()
+      current = c
+      if (!started) {
+        started = true
+        this.h.emit({ type: "status", status: "generating" })
+        this.h.emit({ type: "assistant-start", id, think: this.h.think, origin: { provider: c.provider, model: c.model } })
+      }
+      return {
+        conv: this.h.conv,
+        model: c.model,
+        tools: this.h.tools.specs("full"),
+        maxTokens: this.o.maxTokens,
+        think: this.h.think,
+        class: this.o.router.cls,
+        system: this.o.system(c),
+        ...(f.flatten ? { flatten: true } : {}),
+      }
+    }
+    const onEvent = (e: StreamEvent) => {
+      if (e.type === "reasoning") reasoning += e.text
+      else if (e.type === "content") content += e.text
+      else if (e.type === "call-delta") callOpen = true
+      else return
+      shown = true
+      tokens++
+      const secs = (performance.now() - t0) / 1000
+      this.h.emit({ type: "assistant-delta", id, raw: "", tokens, tokPerSec: secs > 0 ? tokens / secs : 0, reasoning, content, callOpen })
+    }
+    let r: RouteResult
+    try {
+      r = await this.o.router.run(build, this.need(), onEvent, this.abort.signal)
+    } catch (e) {
+      if (started) this.h.safeEmit({ type: "assistant-discard", id })
+      if (this.h.turn.interrupted || isInterrupt(e)) return { kind: "answer", calls: [], interrupted: true, atLimit: false }
       throw e
     }
-    if (got === null) return { kind: "answer", calls: [], interrupted: true, atLimit: false }
-    this.messages.push(got.msg)
+    if (r.kind !== "ok") {
+      if (started) this.h.safeEmit({ type: "assistant-discard", id })
+      if (r.kind === "local") return { kind: "delegate", to: "local" }
+      if (r.kind === "compact") {
+        if (compacted || this.messages.length <= 2) {
+          this.notice("error", "The request is too large for every available model, even after compacting. /clear starts over; /model local uses the local engine.")
+          return { kind: "error" }
+        }
+        this.notice("info", "The conversation is too large for the available models: compacting it and answering again.")
+        await this.compact(undefined, { continueTask: true })
+        return this.step(true)
+      }
+      this.notice("error", r.why)
+      return { kind: "error" }
+    }
+    const res = r.result
+    const origin = { provider: r.cand.provider, model: r.cand.model }
+    if (res.finish === "interrupted" && res.msg.content === "" && !res.msg.reasoning && !res.msg.toolCalls?.length) {
+      if (started) this.h.safeEmit({ type: "assistant-discard", id })
+      return { kind: "answer", calls: [], interrupted: true, atLimit: false }
+    }
+    const msg = this.withCallIds(res.msg)
+    const error = this.invalidError(res.finish)
+    const parsed: ParsedAssistant = {
+      reasoning: msg.reasoning ?? "",
+      thinkingOpen: false,
+      content: msg.content,
+      calls: (msg.toolCalls ?? []).map((c) => (c.invalidRaw !== undefined ? { ok: false as const, raw: c.invalidRaw, error } : { ok: true as const, name: c.name, arguments: c.arguments as Record<string, unknown>, raw: "" })),
+      callOpen: false,
+    }
+    const reason: EndReason = res.finish === "interrupted" ? "int" : res.finish === "length" ? "limit" : "eos"
+    this.h.emit({ type: "assistant-end", id, parsed, reason, tokens: res.usage?.completion ?? tokens, ms: res.ms, origin })
+    this.messages.push(msg)
     this.settle()
-    const error = this.invalidError(got.finish)
-    const calls: RunCall[] = (got.msg.toolCalls ?? []).map((c): RunCall =>
+    const calls: RunCall[] = (msg.toolCalls ?? []).map((c): RunCall =>
       c.invalidRaw !== undefined
         ? { ok: false, raw: c.invalidRaw, error, ...(c.id ? { callId: c.id } : {}) }
         : { ok: true, name: c.name, arguments: c.arguments as Record<string, unknown>, raw: "", ...(c.id ? { callId: c.id } : {}) },
     )
-    return { kind: "answer", calls, interrupted: got.finish === "interrupted", atLimit: got.finish === "length" }
+    return { kind: "answer", calls, interrupted: res.finish === "interrupted", atLimit: res.finish === "length" }
   }
 
   async appendResults(results: CallResult[]): Promise<void> {
-    const lim = this.lastTarget ? this.o.outputLimit(this.lastTarget) : CLOUD_OUTPUT_DEFAULT
+    const c = this.lastCandidate
+    const lim = c ? this.o.outputLimit(c) : CLOUD_OUTPUT_DEFAULT
     for (const r of results)
       this.messages.push({ role: "tool", content: clipOutput(r.content, lim), ...(r.callId ? { toolCallId: r.callId } : {}), ...(r.name ? { name: r.name } : {}), status: r.status, ...(r.parts ? { parts: r.parts } : {}) })
     this.h.turn.pendingResults = undefined
@@ -254,18 +254,27 @@ export class CloudSession implements ProviderSession {
     this.messages.push(...msgs)
   }
 
-  /** Resumen con el mismo modelo (M2; desde M3, la cadena aux del nivel). Misma forma que la compactación local. */
+  /** Resumen con el modelo que elige el ruteo (el fijado, o el de la tarea con su fallback; desde la Task 30, la cadena
+   * aux del nivel). Misma forma que la compactación local. */
   async compact(pending?: string[], opts: { fromTranscript?: boolean; continueTask?: boolean } = {}): Promise<void> {
     if (this.messages.length <= 1 && !pending) return
     this.h.emit({ type: "status", status: "compacting" })
     const before = this.estimate()
-    const t = this.lastTarget ?? (await this.o.pick())
-    this.lastTarget = t
+    this.abort = new AbortController()
+    if (this.h.turn.interrupted) throw new Interrupted()
     const conv = { messages: [...this.messages, { role: "user" as const, content: SUMMARY_REQUEST }] }
-    const got = await this.askFlattening({ conv, model: t.model, tools: [], maxTokens: AUX_MAX_TOKENS, think: false, class: "aux", system: this.o.system(t) }, t, false)
-    if (got === null || got.finish === "interrupted") throw new Interrupted()
-    if (got.finish === "length") throw new Error("the summary was cut off by the output limit; the conversation was not compacted")
-    const summary = got.msg.content.trim()
+    const r = await this.o.router.run(
+      (c, f) => ({ conv, model: c.model, tools: [], maxTokens: AUX_MAX_TOKENS, think: false, class: "aux", system: this.o.system(c), ...(f.flatten ? { flatten: true } : {}) }),
+      estimateOf(conv.messages) + AUX_MAX_TOKENS,
+      () => {},
+      this.abort.signal,
+    )
+    if (r.kind === "local") throw new Error("no cloud model is available to summarize the conversation right now; /model local uses the local engine")
+    if (r.kind === "compact") throw new Error("the conversation is too long for every available model; /clear starts over")
+    if (r.kind === "none") throw new Error(r.why)
+    if (r.result.finish === "interrupted") throw new Interrupted()
+    if (r.result.finish === "length") throw new Error("the summary was cut off by the output limit; the conversation was not compacted")
+    const summary = r.result.msg.content.trim()
     if (!summary) throw new Error("the model returned an empty summary")
     const system = this.messages[0]!
     const env = this.h.env
@@ -282,8 +291,9 @@ export class CloudSession implements ProviderSession {
     this.abort.abort()
   }
   settle(): void {
-    const t = this.lastTarget
-    this.h.safeEmit({ type: "context", pos: this.estimate(), ctx: t ? t.provider.window(t.model).context : 0 })
+    const c = this.lastCandidate
+    const p = c ? this.o.router.provider(c.provider) : null
+    this.h.safeEmit({ type: "context", pos: this.estimate(), ctx: c && p ? p.window(c.model).context : 0 })
   }
   afterAnswer(): void {}
 }

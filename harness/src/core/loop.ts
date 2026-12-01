@@ -17,9 +17,11 @@ import { CHECKPOINT_LIMITS, newestCheckpoints, type Checkpoint, type FileChange 
 import { EngineCrashed, type EngineClient } from "../engine/client"
 import type { PermissionPolicy } from "../permissions"
 import { CUT_NOTE, LocalSession, LOST_BY_ESC, type PrefixStore } from "../providers/local"
-import type { AgentHost, CallResult, ProviderSession, TurnQuestion, TurnState } from "../providers/types"
+import type { AgentHost, CallResult, PrivacyLevel, ProviderSession, TurnQuestion, TurnState } from "../providers/types"
+import { classify } from "../router/classify"
+import type { Router } from "../router/router"
 import type { ToolRegistry } from "../tools/registry"
-import { sanitizeMsg, type Conversation, type Msg, type ToolResultStatus } from "./conversation"
+import { LOCAL_ORIGIN, sanitizeMsg, type Conversation, type Msg, type ToolResultStatus } from "./conversation"
 import { errMsg, Interrupted, isInterrupt } from "./errors"
 import { SKIPPED_NOTE, ToolRunner, type ToolGuard } from "./tool-runner"
 
@@ -47,7 +49,18 @@ export interface AgentOptions {
   /** Guardias de más (p. ej. control/sensitive.ts): van antes de la de los respaldos (y después de la de llamadas
    * repetidas, que va primero). */
   guards?: ToolGuard[]
+  /** El ruteo de la nube (SP5 Task 29). Con él (y `cloud`), cada send() clasifica la tarea, llama router.startTask y
+   * elige la sesión: la de la nube si el nivel no es local y el pin no es "local"; si no, la local. Sin él, la sesión
+   * activa es la que se fije con setSession/useSession (como hasta M2). */
+  router?: Router
+  /** Crea la sesión de la nube que usa `router` (una sola vez, la primera que hace falta). `estimate`: sus tokens. */
+  cloud?: (h: AgentHost) => ProviderSession & { estimate?(): number }
+  /** El nivel de privacidad vigente (se lee en cada send()); sin él, local. */
+  level?: () => PrivacyLevel
 }
+
+/** Pasos con herramientas tras los que una tarea fast escala a heavy (spec §8.2). */
+export const ESCALATE_AFTER_TOOL_STEPS = 3
 
 /** Recorta a n caracteres (sin partir un par sustituto) y agrega el aviso (para answerLost). */
 function cutTo(s: string, n: number): string {
@@ -242,6 +255,35 @@ export class Agent {
     this.active = s
   }
 
+  private cloudMade: (ProviderSession & { estimate?(): number }) | null = null
+  /** La sesión de la nube del ruteo (AgentOptions.cloud), creada la primera vez; null sin ruteo. No la activa. */
+  cloudSession(): (ProviderSession & { estimate?(): number }) | null {
+    if (!this.o.cloud) return null
+    this.cloudMade ??= this.o.cloud(this.host())
+    return this.cloudMade
+  }
+
+  /**
+   * Con ruteo: elige la sesión de esta tarea y la clasifica (spec §8.2, §8.5). Nivel local o pin "local": el motor
+   * local (la privacidad decide antes que el ruteo). Si no, la nube: con pin, heavy; sin pin, fast o heavy según el
+   * mensaje (largo, @adjuntos, skill —ninguna hasta la Task 38— y tokens estimados sin max_tokens; la Task 30 ajusta la
+   * estimación). Sin ruteo no hace nada.
+   */
+  private routeTask(text: string, mentions: boolean): void {
+    const router = this.o.router
+    const cloud = this.cloudSession()
+    if (!router || !cloud) return
+    const level = this.o.level?.() ?? "local"
+    if (level === "local" || router.pin === "local") {
+      this.active = this.local
+      router.startTask("heavy")
+      return
+    }
+    this.active = cloud
+    const estimate = (cloud.estimate?.() ?? 0) + Math.ceil(text.length / 3.2)
+    router.startTask(router.pin !== null ? "heavy" : classify({ text, mentions, skill: false, estimate }))
+  }
+
   get messages(): Msg[] {
     return this.conv.messages
   }
@@ -424,7 +466,7 @@ export class Agent {
    * (los avisa con `notice` + `turn-end`); solo si ya estaba ocupado. Si la pregunta no quedó contestada en
    * la conversación, emite `user-returned` con el texto (la UI lo regresa a la entrada).
    */
-  async send(text: string): Promise<TurnEndReason> {
+  async send(text: string, opts: { mentions?: boolean } = {}): Promise<TurnEndReason> {
     this.begin()
     // un mensaje nuevo: lo que deshizo /undo ya no se puede rehacer
     this.redoStack = []
@@ -433,6 +475,7 @@ export class Agent {
     try {
       let reason: TurnEndReason
       try {
+        this.routeTask(text, opts.mentions ?? /(^|\s)@[\w./~-]/.test(text))
         reason = await this.runTurn(noNul(text), t)
       } catch (e) {
         reason = await this.turnFailed(e)
@@ -452,7 +495,7 @@ export class Agent {
   }
 
   private async runTurn(text: string, t: TurnQuestion): Promise<TurnEndReason> {
-    const s = this.active
+    let s = this.active
     const content = await s.admitUser(text)
     if (content === null) return "error"
     const msg: Msg = { role: "user", content }
@@ -462,9 +505,18 @@ export class Agent {
     await s.appendUser(msg)
     t.added = true
     this.runner.turnStart(t.text, this.messages.lastIndexOf(msg))
+    let toolSteps = 0
     for (let step = 0; step < this.o.config.maxToolSteps; step++) {
       this.checkInterrupt()
       const g = await s.generateStep()
+      if (g.kind === "delegate") {
+        // el ruteo cayó al motor local (cargado): este paso y los siguientes del turno los atiende la sesión local
+        if (s === this.local) return "error"
+        if (!(await this.delegateToLocal(t))) return "error"
+        s = this.local
+        step--
+        continue
+      }
       if (g.kind === "error") return "error"
       if (g.interrupted || this.turn.interrupted) {
         // llamadas ya escritas pero no ejecutadas: se contestan como omitidas (caché y mensajes iguales)
@@ -480,9 +532,32 @@ export class Agent {
       this.turn.pendingResults = results
       await s.appendResults(results)
       if (this.turn.interrupted) return "interrupted"
+      // una tarea fast con varios pasos de herramientas ya no es una pregunta corta (spec §8.2)
+      if (++toolSteps >= ESCALATE_AFTER_TOOL_STEPS && s !== this.local) this.o.router?.escalate(`${ESCALATE_AFTER_TOOL_STEPS} tool steps`)
     }
     this.notice("warn", `Stopped after ${this.o.config.maxToolSteps} tool steps.`)
     return "limit"
+  }
+
+  /**
+   * La sesión local toma el turno a la mitad (fallback del ruteo sin modelo de la nube): se pone al día leyendo solo lo
+   * que escribió la nube (sincronía por identidad: TRUNC al prefijo común, nunca toda la conversación) y queda activa.
+   * La pregunta del turno puede cambiar de objeto (la nota de entorno local en el primer mensaje): t.msg la sigue. false
+   * si la conversación ya no cabía y se resumió: la pregunta vuelve a la entrada (está en el resumen, sin respuesta).
+   */
+  private async delegateToLocal(t: TurnQuestion): Promise<boolean> {
+    this.active = this.local
+    this.emit({ type: "route", provider: LOCAL_ORIGIN.provider, model: LOCAL_ORIGIN.model, reason: "fallback: no cloud model available", class: this.o.router?.cls ?? "heavy" })
+    this.notice("info", "No cloud model is available right now: the local engine continues this task.")
+    const qi = t.msg ? this.messages.indexOf(t.msg) : -1
+    if (await this.local.prepare()) {
+      this.notice("warn", "The conversation was too long for the local engine and was summarized; send the message again.")
+      t.added = false
+      return false
+    }
+    const now = qi >= 0 ? this.messages[qi] : undefined
+    if (now !== undefined && now !== t.msg && now.role === "user") t.msg = now
+    return true
   }
 
   /** Un turno que lanzó: las llamadas sin respuesta se contestan (con su estado real si ya corrieron). */

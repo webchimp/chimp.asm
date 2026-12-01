@@ -1366,6 +1366,13 @@ export class LocalSession implements ProviderSession {
 
   /** El cuerpo del ciclo del turno de antes, hasta la decisión sobre las llamadas. */
   private async doGenerateStep(): Promise<StepOutcome> {
+    // otra sesión pudo escribir este turno (la nube delegó el paso al motor local, Task 29): hook() ya marcó lo nuevo por
+    // leer y aquí se alimenta solo eso (TRUNC al prefijo común), así la caché sigue igual a la plantilla. En un turno
+    // solo local no hay nada pendiente y esto no hace nada.
+    if (this.staleFrom !== null) {
+      await this.rebuild()
+      this.checkInterrupt()
+    }
     // antes de cada GEN (también el primero): sin la reserva libre se compacta primero, si sirve
     if (this.needsRoomForGen() && this.canCompactForRoom()) {
       await this.compactForRoom()

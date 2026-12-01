@@ -23,6 +23,7 @@ import { ToolRegistry } from "../src/tools/registry"
 import { initialState, UiStore } from "../src/ui/state"
 import { checkKv, makeAgent, recordFeeds, reply } from "./agent-helpers"
 import { chunk, DONE, startFakeOpenAI, type FakeServer } from "./fixtures/fake-openai"
+import { pinnedRouter } from "./fixtures/pinned-router"
 import { fakeCommand, startFake, tempDir } from "./helpers"
 
 let server: FakeServer | null = null
@@ -36,7 +37,7 @@ describe("switching providers between requests", () => {
     server = startFakeOpenAI([{ kind: "sse", events: [chunk({ reasoning: "cloud thoughts" }), chunk({ content: "Cloud answer." }, "stop"), DONE] }])
     const egress = createEgress({ level: () => "any", consent: async () => true, secretValues: () => [], webInLocal: false })
     const provider = new OpenAICompatProvider({ profile: openrouterProfile, key: "k".repeat(20), egress, level: () => "any", baseUrl: server.url })
-    r.agent.useSession((h) => new CloudSession(h, { pick: async () => ({ provider, model: "m:free" }), system: () => "C", maxTokens: 8192, outputLimit: () => ({ chars: 40000, lines: 2000 }) }))
+    r.agent.useSession((h) => new CloudSession(h, { router: pinnedRouter(provider, "openrouter:m:free"), system: () => "C", maxTokens: 8192, outputLimit: () => ({ chars: 40000, lines: 2000 }) }))
     expect(await r.agent.send("second")).toBe("done")
     const cloudBody = server.requests[0]!.body
     expect(cloudBody.messages.map((m: { role: string }) => m.role)).toEqual(["system", "user", "assistant", "user"])
@@ -61,7 +62,7 @@ describe("switching providers between requests", () => {
     server = startFakeOpenAI([{ kind: "sse", events: [chunk({ content: "Summary." }, "stop"), DONE] }])
     const egress = createEgress({ level: () => "any", consent: async () => true, secretValues: () => [], webInLocal: false })
     const provider = new OpenAICompatProvider({ profile: openrouterProfile, key: "k".repeat(20), egress, level: () => "any", baseUrl: server.url })
-    r.agent.useSession((h) => new CloudSession(h, { pick: async () => ({ provider, model: "m:free" }), system: () => "C", maxTokens: 8192, outputLimit: () => ({ chars: 40000, lines: 2000 }) }))
+    r.agent.useSession((h) => new CloudSession(h, { router: pinnedRouter(provider, "openrouter:m:free"), system: () => "C", maxTokens: 8192, outputLimit: () => ({ chars: 40000, lines: 2000 }) }))
     await r.agent.compact()
     r.agent.setSession(local)
     expect(await r.agent.send("two")).toBe("done")
@@ -83,7 +84,7 @@ describe("switching providers between requests", () => {
     server = startFakeOpenAI([{ kind: "sse", events: [chunk({ content: "Cloud sees it." }, "stop"), DONE] }])
     const egress = createEgress({ level: () => "any", consent: async () => true, secretValues: () => [], webInLocal: false })
     const provider = new OpenAICompatProvider({ profile: openrouterProfile, key: "k".repeat(20), egress, level: () => "any", baseUrl: server.url })
-    r.agent.useSession((h) => new CloudSession(h, { pick: async () => ({ provider, model: "m:free" }), system: () => "C", maxTokens: 8192, outputLimit: () => ({ chars: 40000, lines: 2000 }) }))
+    r.agent.useSession((h) => new CloudSession(h, { router: pinnedRouter(provider, "openrouter:m:free"), system: () => "C", maxTokens: 8192, outputLimit: () => ({ chars: 40000, lines: 2000 }) }))
     expect(await r.agent.send("cloud?")).toBe("done")
     expect(server.requests[0]!.body.messages[2].tool_calls[0].id).toBe("call_1")
     expect(server.requests[0]!.body.messages[3]).toMatchObject({ role: "tool", tool_call_id: "call_1" })
@@ -98,7 +99,7 @@ function cloudFor(agent: Agent, steps: Parameters<typeof startFakeOpenAI>[0]) {
   server = startFakeOpenAI(steps)
   const egress = createEgress({ level: () => "any", consent: async () => true, secretValues: () => [], webInLocal: false })
   const provider = new OpenAICompatProvider({ profile: openrouterProfile, key: "k".repeat(20), egress, level: () => "any", baseUrl: server.url })
-  return agent.useSession((h) => new CloudSession(h, { pick: async () => ({ provider, model: "m:free" }), system: () => "C", maxTokens: 8192, outputLimit: () => ({ chars: 40000, lines: 2000 }) }))
+  return agent.useSession((h) => new CloudSession(h, { router: pinnedRouter(provider, "openrouter:m:free"), system: () => "C", maxTokens: 8192, outputLimit: () => ({ chars: 40000, lines: 2000 }) }))
 }
 
 const sse = (content: string, reasoning?: string) => ({ kind: "sse" as const, events: [...(reasoning ? [chunk({ reasoning })] : []), chunk({ content }, "stop"), DONE] })
@@ -298,7 +299,9 @@ describe("/model local", () => {
     const home = tempDir()
     mkdirSync(join(home, ".config", "chimp"), { recursive: true })
     writeFileSync(join(root, "AGENTS.md"), "Answer in Mexican Spanish.")
-    const config = { ...defaultConfig({ HOME: home }), ...o.config }
+    const base = defaultConfig({ HOME: home })
+    // el motor local hasta el primer /model (desde la Task 29, sin pin el ruteo es automático y el nivel aquí es any)
+    const config = { ...base, routing: { ...base.routing, pin: "local" }, ...o.config }
     const store = new UiStore(initialState({ cwd: root, model: "m", theme: "tokyo-night", think: true, expectedLoadMs: 0 }))
     const { secrets } = Secrets.load({ env: { OPENROUTER_API_KEY: "sk-or-v1-" + "d4".repeat(32) }, path: join(home, "none.json"), providers: config.providers })
     const consent = new ConsentStore(join(home, ".config", "chimp", "consent.json"))

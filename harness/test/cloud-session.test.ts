@@ -20,6 +20,7 @@ import { ToolRegistry } from "../src/tools/registry"
 import { initialState, UiStore } from "../src/ui/state"
 import { reply } from "./agent-helpers"
 import { chunk, DONE, startFakeOpenAI, usageChunk, type FakeServer } from "./fixtures/fake-openai"
+import { pinnedRouter } from "./fixtures/pinned-router"
 import { fakeCommand, startFake, tempDir } from "./helpers"
 
 let server: FakeServer | null = null
@@ -37,8 +38,8 @@ async function rig(steps: Parameters<typeof startFakeOpenAI>[0]) {
   const provider = new OpenAICompatProvider({ profile: openrouterProfile, key: "k".repeat(20), egress, level: () => "any", baseUrl: server.url })
   const agent = new Agent({ engine, tools: new ToolRegistry(), policy: new PermissionPolicy(config.permissions, dir), config, cwd: dir, system: "LOCAL", envNote: "<environment>\nx\n</environment>\n\n", ask: async () => "once", emit: (e) => events.push(e) })
   await agent.init()
-  const target = { provider, model: "m:free" }
-  agent.useSession((h) => new CloudSession(h, { pick: async () => target, system: () => "CLOUD SYS", maxTokens: 8192, outputLimit: () => ({ chars: 40000, lines: 2000 }) }))
+  const router = pinnedRouter(provider, "openrouter:m:free", (e) => events.push(e))
+  agent.useSession((h) => new CloudSession(h, { router, system: () => "CLOUD SYS", maxTokens: 8192, outputLimit: () => ({ chars: 40000, lines: 2000 }) }))
   return { agent, events, engine, dir }
 }
 

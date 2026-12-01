@@ -112,8 +112,9 @@ export interface CallResult {
   parts?: ContentPart[]
 }
 
-/** Lo que dejó un paso de generación. `atLimit`: se cortó en maxTokensPerTurn. */
-export type StepOutcome = { kind: "error" } | { kind: "answer"; calls: RunCall[]; interrupted: boolean; atLimit: boolean }
+/** Lo que dejó un paso de generación. `atLimit`: se cortó en maxTokensPerTurn. `delegate`: el ruteo cayó al motor local
+ * (cargado) y este paso lo debe generar la sesión local, sobre la misma conversación (spec §8.5). */
+export type StepOutcome = { kind: "error" } | { kind: "answer"; calls: RunCall[]; interrupted: boolean; atLimit: boolean } | { kind: "delegate"; to: "local" }
 
 /** La pregunta del turno en curso (para devolverla a la entrada si el turno termina sin respuesta). */
 export interface TurnQuestion {

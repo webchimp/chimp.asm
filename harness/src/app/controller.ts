@@ -40,9 +40,12 @@ import { PermissionPolicy, type PermissionAnswer } from "../permissions"
 import { SensitiveReadGuard } from "../control/sensitive"
 import { consentProviders, harden, PrivacyState, PROVIDER_TERMS, providersAllowed, readRepoLevel, resolvePrivacy, type ConsentStore, type PrivacyResolution } from "../privacy"
 import { projectRoot } from "../project"
-import { CLOUD_OUTPUT_DEFAULT, CloudSession, type CloudTarget } from "../providers/cloud"
-import { parseModelRef, ProviderSet } from "../providers/registry"
+import { CLOUD_OUTPUT_DEFAULT, CloudSession } from "../providers/cloud"
+import { parseModelRef, profilesFor, ProviderSet } from "../providers/registry"
 import { levelAllows, type PrivacyLevel } from "../providers/types"
+import { Limiter } from "../router/limiter"
+import { abortableSleep, Router } from "../router/router"
+import { RouterState, routerStatePath } from "../router/state"
 import { redactSecrets, type Secrets } from "../secrets"
 import { newSessionId, titleOf, type SessionStore } from "../sessions"
 
@@ -242,10 +245,12 @@ export class Controller implements AppActions {
   private memoryRoot: string | null = null
   /** Los proveedores de la nube con llave (null: esta corrida no tiene salida a la red). */
   private providers: ProviderSet | null = null
-  /** La sesión de la nube fijada con /model (null: nunca se fijó una). */
+  /** La sesión de la nube del ruteo (null: esta corrida no tiene proveedores de la nube). */
   private cloud: CloudSession | null = null
-  /** El modelo fijado con /model ("openrouter:modelo"); null: el motor local. */
-  private pinRef: string | null = null
+  /** El ruteo (Task 29): pin = /model fijo; sin pin, automático. null sin proveedores de la nube. */
+  router: Router | null = null
+  /** Estado por modelo y telemetría (router.json, se guarda al terminar cada turno). */
+  private routerState: RouterState | null = null
   /** Los diálogos de opciones (choose) en orden de llegada: el primero es el abierto; al contestarlo se abre el siguiente. */
   private choices: { id: string; req: ChoiceRequest; resolve: (k: string | null) => void }[] = []
   /** El consentimiento que se está preguntando por proveedor: las peticiones simultáneas comparten el mismo diálogo. */
@@ -281,6 +286,8 @@ export class Controller implements AppActions {
     if (e.type === "compacted") this.sawCompacted = true
     if (e.type === "user-returned" && this.turnText && e.text === this.turnText.sent) e = { ...e, text: this.turnText.typed }
     this.store.dispatch(e)
+    // el ruteo cambió de modelo: la insignia dice quién ve los datos ahora
+    if (e.type === "route") this.store.dispatch({ type: "privacy", level: this.level, seenBy: e.provider })
   }
 
   // ---------- motor ----------
@@ -369,6 +376,8 @@ export class Controller implements AppActions {
             ...(this.o.debugLog ? { log: this.o.debugLog } : {}),
           })
         : null)
+    const router = this.providers ? this.makeRouter(this.providers) : null
+    const names = this.tools.specs().map((s) => s.name)
     // la fecha se fija al arrancar (la nota es la misma en toda la corrida); la memoria, con el tope de la sesión activa
     const env = { cwd: this.o.cwd, date: localDate(), platform: `${process.platform} (${process.arch})`, gitRepo }
     this.agent = new Agent({
@@ -378,7 +387,7 @@ export class Controller implements AppActions {
       config: this.o.config,
       cwd: this.o.cwd,
       system: systemPrompt({ kind: "local", tools: this.tools.specs().map((t) => t.name) }),
-      envNote: () => envNote(env, this.cloudTarget() ? this.cloudMemoryText() : (this.memory?.text ?? "")),
+      envNote: () => envNote(env, this.cloudActive() ? this.cloudMemoryText() : (this.memory?.text ?? "")),
       ask: (r, signal) => this.ask(r, signal),
       emit: (e) => this.onAgentEvent(e),
       prefixCache: this.o.prefixCache,
@@ -389,10 +398,24 @@ export class Controller implements AppActions {
           cwd: this.o.cwd,
           target: () => {
             const t = this.cloudTarget()
-            return t ? `${t.provider.id} · ${t.model}` : null
+            return t ? `${t.provider} · ${t.model}` : this.cloudActive() ? "a cloud model" : null
           },
         }),
       ],
+      // ruteo (Task 29): cada mensaje elige la sesión (local si el nivel es local o el pin es "local") y el modelo
+      ...(router
+        ? {
+            router,
+            level: () => this.level,
+            cloud: (h) =>
+              (this.cloud = new CloudSession(h, {
+                router,
+                system: (c) => systemPrompt({ kind: "cloud", provider: c.provider, model: c.model, tools: names }),
+                maxTokens: this.o.config.maxTokensPerTurn,
+                outputLimit: () => CLOUD_OUTPUT_DEFAULT,
+              })),
+          }
+        : {}),
     })
     this.agent.think = this.store.getState().think
     try {
@@ -680,22 +703,67 @@ export class Controller implements AppActions {
       this.info(`Privacy level ${level} is on for this session, but it could not be saved: ${errMsg(e)}`, "warn")
     }
     const t = this.cloudTarget()
-    this.store.dispatch({ type: "privacy", level, seenBy: t ? t.provider.id : "local" })
+    this.store.dispatch({ type: "privacy", level, seenBy: t ? t.provider : "local" })
     const capped = level !== next ? ` (this repository's .chimp/config.json caps it at ${repo})` : ""
     // endurecer no recupera nada (spec §7.3): la UI lo dice
     const sent = RANKS[level] < RANKS[prev] ? " What was already sent stays sent." : ""
-    const blocked = t && (level === "local" || !levelAllows(level, t.provider.dataPolicy(t.model))) ? `\n${t.provider.id} · ${t.model} is not allowed at this level: its requests are refused; /model local goes back to the local engine.` : ""
+    const policy = t ? (this.providers?.get(t.provider)?.dataPolicy(t.model) ?? "trains") : "trains"
+    const blocked = t && (level === "local" || !levelAllows(level, policy)) ? `\n${t.provider} · ${t.model} is not allowed at this level: its requests are refused; /model local goes back to the local engine.` : ""
     if (saved) this.info(`Privacy level: ${level}${capped} for ${root}; it applies from the next request.${sent}${blocked}`, blocked ? "warn" : "info")
   }
 
-  /** El modelo de la nube de la sesión activa; null si la activa es la del motor local. */
-  private cloudTarget(): CloudTarget | null {
-    const c = this.cloud
-    if (!c || !this.agent || this.agent.session !== c) return null
-    return c.lastTarget ?? this.cloudPin
+  /**
+   * El ruteo de esta corrida (spec §8.4–§8.6): router.json en la carpeta de datos, el limitador sembrado con el RPM de
+   * cada perfil, el consentimiento guardado (sin respuesta todavía no salta: egress pregunta), el motor local como
+   * respaldo solo si ya está cargado, y el `pin` de la configuración (routing.pin) al arrancar.
+   */
+  private makeRouter(set: ProviderSet): Router {
+    const path = this.o.dataDir ? join(this.o.dataDir, "router.json") : routerStatePath()
+    const state = new RouterState({ path, now: Date.now })
+    this.routerState = state
+    const profiles = profilesFor(this.o.config)
+    const r = new Router({
+      set,
+      state,
+      limiter: new Limiter(Date.now),
+      level: () => this.level,
+      chains: () => this.o.config.routing.chains,
+      consent: (p) => this.o.consent?.get(p),
+      localReady: () => this.engine?.alive === true,
+      now: Date.now,
+      sleep: abortableSleep,
+      random: Math.random,
+      maxAttempts: this.o.config.routing.maxAttempts,
+      maxWaitMs: this.o.config.routing.maxWaitMs,
+      emit: (e) => this.onAgentEvent(e),
+      vision: (p, m) => set.get(p)?.models().find((x) => x.id === m)?.vision ?? this.o.catalog?.info(p, m)?.vision === true,
+      rpm: (p) => (Object.hasOwn(profiles, p) ? profiles[p]!.limits.rpm : undefined),
+    })
+    r.pin = this.o.config.routing.pin
+    this.router = r
+    return r
   }
-  /** El modelo que fijó el último /model de la nube. */
-  private cloudPin: CloudTarget | null = null
+
+  /** Guarda router.json (al terminar cada turno). Un error no interrumpe nada: va al log de depuración. */
+  private saveRouterState(): void {
+    try {
+      this.routerState?.save()
+    } catch (e) {
+      this.o.debugLog?.(`router: could not save router.json: ${errMsg(e)}`)
+    }
+  }
+
+  /** ¿La sesión activa es la de la nube? */
+  private cloudActive(): boolean {
+    return this.cloud !== null && this.agent !== null && this.agent.session === this.cloud
+  }
+
+  /** El modelo de la nube de la sesión activa (el que contestó el último paso, o el fijado); null con el motor local. */
+  private cloudTarget(): { provider: string; model: string } | null {
+    if (!this.cloudActive()) return null
+    const c = this.cloud!.lastCandidate
+    return c ? { provider: c.provider, model: c.model } : null
+  }
 
   /** La memoria con el tope de la nube (memory.cloudMaxBytes, medido en bytes UTF-8 del bloque). */
   private cloudMemoryFit(): { text: string; used: number; total: number; trimmed: boolean } {
@@ -717,7 +785,7 @@ export class Controller implements AppActions {
     const c = t ? this.cloudMemoryFit() : null
     return [
       t && c
-        ? `Project memory (${c.used} of ${c.total} bytes${c.trimmed ? ", trimmed" : ""}); sent to: ${t.provider.id} (${t.model})`
+        ? `Project memory (${c.used} of ${c.total} bytes${c.trimmed ? ", trimmed" : ""}); sent to: ${t.provider} (${t.model})`
         : `Project memory (${m.used} of ${m.total} tokens, estimated${m.trimmed ? ", trimmed" : ""}); sent to: local engine`,
       ...m.files.map((f) => `  ${f.label}  ${Buffer.byteLength(f.text)} bytes`),
       "It goes with the first message of each conversation; changes to these files apply the next time chimp starts.",
@@ -946,7 +1014,7 @@ export class Controller implements AppActions {
     this.turnText = { typed, sent }
     const lastCp = agent.checkpoints.at(-1)
     try {
-      await agent.send(sent)
+      await agent.send(sent, { mentions: sent !== typed })
       // /undo regresa a la entrada lo que escribió el usuario, no el texto con los archivos adjuntos
       const cp = agent.checkpoints.at(-1)
       if (cp && cp !== lastCp && cp.question === sent) cp.question = typed
@@ -960,6 +1028,7 @@ export class Controller implements AppActions {
     // el turno pudo crear o borrar archivos
     this.files.invalidate()
     this.save()
+    this.saveRouterState()
   }
 
   /** Guarda la sesión. Sin mensajes del usuario no se guarda, salvo `evenIfEmpty` con un archivo ya guardado (/undo
@@ -979,7 +1048,7 @@ export class Controller implements AppActions {
         think: agent.think,
         messages: agent.messages,
         privacy: this.level,
-        pin: this.pinRef,
+        pin: this.router?.pin ?? null,
         mode: "build",
         activeSkills: [],
         checkpoints: checkpointsFor(agent.checkpoints, agent.messages),
@@ -1139,18 +1208,27 @@ export class Controller implements AppActions {
    * /model: sin argumento, el modelo activo y los proveedores configurados; `local` vuelve al motor local (sin releer
    * la conversación: la sesión local lee ahora solo lo que cambió desde su último turno; si ya no cabe, la resume y se
    * sigue en una sesión nueva, como /resume); `<proveedor>:<modelo>` fija ese modelo de la nube para la sesión
-   * (la conversación sigue igual: el siguiente mensaje va completo a la nube). Cambiar necesita al agente quieto.
+   * (la conversación sigue igual: el siguiente mensaje va completo a la nube); `auto` quita el pin (ruteo automático:
+   * cada tarea elige el primer modelo disponible de su clase y nivel, con fallback). Fijar = `router.pin`. Cambiar
+   * necesita al agente quieto.
    */
   private async modelCommand(arg: string): Promise<void> {
     if (!arg) {
-      const t = this.cloudTarget()
-      const lines = [`Active: ${t ? `${t.provider.id}:${t.model} (pinned)` : "local (Qwen3-30B-A3B)"} · privacy level ${this.level}`]
+      const pin = this.router?.pin ?? null
+      const last = this.cloudTarget()
+      const active =
+        pin !== null && pin !== "local"
+          ? `${pin} (pinned)`
+          : this.router && pin === null && this.level !== "local"
+            ? `auto${last ? ` (last: ${last.provider}:${last.model})` : ""}`
+            : "local (Qwen3-30B-A3B)"
+      const lines = [`Active: ${active} · privacy level ${this.level}`]
       const ids = this.providers?.enabledIds() ?? []
       if (ids.length) {
         lines.push("Configured providers:")
         for (const id of ids) lines.push(`  ${id.padEnd(11)} ${this.o.secrets?.describe(id) ?? "no key"}`)
       } else lines.push("No cloud providers in this run.")
-      lines.push("Use /model <provider>:<model> or /model local.")
+      lines.push(this.router ? "Use /model <provider>:<model>, /model auto or /model local." : "Use /model <provider>:<model> or /model local.")
       this.info(lines.join("\n"))
       return
     }
@@ -1163,14 +1241,28 @@ export class Controller implements AppActions {
       this.info("/model needs the model to be idle (Esc interrupts it).", "warn")
       return
     }
+    if (arg.toLowerCase() === "auto") {
+      if (!this.router) {
+        this.info("Automatic routing needs a cloud provider with a key (chimp --set-key <provider>).", "warn")
+        return
+      }
+      this.router.pin = null
+      this.info(
+        this.level === "local"
+          ? "Automatic routing is on, but this project's privacy level is local: the local engine answers."
+          : `Automatic routing: each task uses the first available model of its class at the ${this.level} level, falling back to the next one when it fails.`,
+      )
+      return
+    }
     if (arg.toLowerCase() === "local") {
       if (agent.session === agent.local) {
+        if (this.router && this.router.pin !== "local") this.router.pin = "local"
         this.info("Already using the local engine.")
         return
       }
       await this.withAgent(async (a) => {
         a.setSession(a.local)
-        this.pinRef = null
+        if (this.router) this.router.pin = "local"
         this.store.dispatch({ type: "route", provider: "local", model: LOCAL_ORIGIN.model, reason: "pinned with /model", class: "heavy" })
         this.store.dispatch({ type: "privacy", level: this.level, seenBy: "local" })
         this.info("Using the local engine; reading what changed in the conversation…")
@@ -1226,22 +1318,16 @@ export class Controller implements AppActions {
         return
       }
     }
-    const target: CloudTarget = { provider: p, model: ref.model }
-    const names = this.tools.specs().map((s) => s.name)
-    this.cloud = agent.useSession(
-      (h) =>
-        new CloudSession(h, {
-          pick: async () => target,
-          system: (t) => systemPrompt({ kind: "cloud", provider: t.provider.id, model: t.model, tools: names }),
-          maxTokens: this.o.config.maxTokensPerTurn,
-          outputLimit: () => CLOUD_OUTPUT_DEFAULT,
-        }),
-    ) as CloudSession
-    this.cloudPin = target
-    this.pinRef = `${p.id}:${ref.model}`
+    const cloud = agent.cloudSession()
+    if (!this.router || !cloud) {
+      this.info("Cloud models are not available in this run.", "warn")
+      return
+    }
+    this.router.pin = `${p.id}:${ref.model}`
+    agent.setSession(cloud)
     this.store.dispatch({ type: "route", provider: p.id, model: ref.model, reason: "pinned with /model", class: "heavy" })
     this.store.dispatch({ type: "privacy", level, seenBy: p.id })
-    this.cloud.settle()
+    cloud.settle()
     const consent = this.o.consent?.get(p.id) === true ? "" : ` No consent for ${p.id} is recorded yet: chimp asks before its first request (or /privacy consent ${p.id} on).`
     this.info(`Using ${p.id} · ${ref.model} (pinned). Data of this project goes to ${p.id} at the ${level} level.${consent}`)
   }

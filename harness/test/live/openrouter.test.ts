@@ -14,6 +14,7 @@ import { OpenAICompatProvider } from "../../src/providers/openai-compat"
 import { openrouterProfile } from "../../src/providers/profiles/openrouter"
 import { Secrets, secretsPath } from "../../src/secrets"
 import { ToolRegistry } from "../../src/tools/registry"
+import { pinnedRouter } from "../fixtures/pinned-router"
 import { startFake, tempDir } from "../helpers"
 
 const live = process.env.CHIMP_LIVE === "1"
@@ -55,7 +56,7 @@ describe.skipIf(!live || !key)("live: OpenRouter", () => {
       },
     })
     await agent.init()
-    agent.useSession((h) => new CloudSession(h, { pick: async () => ({ provider: p, model }), system: () => "You are a coding agent. Use the tools.", maxTokens: 1024, outputLimit: () => ({ chars: 4000, lines: 200 }) }))
+    agent.useSession((h) => new CloudSession(h, { router: pinnedRouter(p, `openrouter:${model}`), system: () => "You are a coding agent. Use the tools.", maxTokens: 1024, outputLimit: () => ({ chars: 4000, lines: 200 }) }))
     const t0 = performance.now()
     const reason = await agent.send("Read secret-word.txt with read_file and tell me the word.")
     const wall = Math.round(performance.now() - t0)
