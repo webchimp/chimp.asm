@@ -4,13 +4,15 @@ import type { ChimpConfig } from "../config"
 import type { Egress } from "../net/egress"
 import type { Secrets } from "../secrets"
 import { OpenAICompatProvider } from "./openai-compat"
+import { groqProfile } from "./profiles/groq"
+import { nvidiaProfile } from "./profiles/nvidia"
 import { openrouterProfile } from "./profiles/openrouter"
 import type { ProviderProfile } from "./profiles/types"
 import type { PrivacyLevel } from "./types"
 
-/** Los perfiles conocidos (por ahora OpenRouter; las Tasks 26 y 27 agregan los demás). Sin prototipo: un id como
+/** Los perfiles conocidos (OpenRouter, NVIDIA y Groq; la Task 27 agrega los demás). Sin prototipo: un id como
  * "constructor" o "__proto__" no encuentra nada. */
-export const PROFILES: Record<string, ProviderProfile> = Object.assign(Object.create(null) as Record<string, ProviderProfile>, { openrouter: openrouterProfile })
+export const PROFILES: Record<string, ProviderProfile> = Object.assign(Object.create(null) as Record<string, ProviderProfile>, { openrouter: openrouterProfile, nvidia: nvidiaProfile, groq: groqProfile })
 
 /** "openrouter:nvidia/x:free" → { provider: "openrouter", model: "nvidia/x:free" } (el proveedor llega hasta el primer
  * ":"); "local", "nocolon", ":x" o "x:" → null. */

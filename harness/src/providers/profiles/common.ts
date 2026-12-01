@@ -11,7 +11,7 @@ export function errorBody(body: unknown): { message: string; code?: unknown; det
   if (e && typeof e === "object") {
     const o = e as Record<string, unknown>
     return {
-      message: String(o.message ?? o.error ?? "").slice(0, 500),
+      message: String(o.message ?? o.error ?? o.detail ?? "").slice(0, 500),
       code: o.code,
       details: Array.isArray(o.details) ? o.details : undefined,
       status: typeof o.status === "string" ? o.status : undefined,
