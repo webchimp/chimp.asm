@@ -21,6 +21,8 @@ export interface CliArgs {
   fake?: string
   /** --set-key P [--remove]: guarda (o quita) la llave del proveedor P en secrets.json y sale. */
   setKey?: { provider: string; remove: boolean }
+  /** --consent all|P [--remove]: da (o retira) el consentimiento global del proveedor P (o de todos) y sale. */
+  consent?: { target: string; remove: boolean }
 }
 
 export const USAGE = `chimp — a coding agent on chimp.asm (Qwen3-30B-A3B, fully local)
@@ -38,6 +40,8 @@ usage: chimp [options]
   --fake [SCRIPT]   use the fake engine with a JSON script (demo script by default)
   --doctor          show the resolved paths and check the engine and the model
   --set-key P [--remove]  save (or remove) the API key of provider P in ~/.config/chimp/secrets.json, typed without echo
+  --consent all|P [--remove]  give (or withdraw) consent to send project data to provider P (or all of them), once
+                    for every project (~/.config/chimp/consent.json)
   -h, --help        this help
 
 config: ~/.config/chimp/config.json · sessions: ~/.local/share/chimp/sessions/`
@@ -49,6 +53,7 @@ export const MAX_READY_TIMEOUT_S = 86_400
 
 export function parseArgs(argv: string[]): CliArgs {
   const a: CliArgs = { help: false, doctor: false, noThink: false }
+  let remove = false
   const need = (i: number, flag: string) => {
     const v = argv[i + 1]
     if (v === undefined || v.startsWith("--")) throw new CliError(`${flag} needs a value`)
@@ -117,16 +122,25 @@ export function parseArgs(argv: string[]): CliArgs {
         break
       }
       case "--set-key":
-        a.setKey = { provider: need(i++, f), remove: a.setKey?.remove ?? false }
+        a.setKey = { provider: need(i++, f), remove: false }
+        break
+      case "--consent":
+        a.consent = { target: need(i++, f), remove: false }
         break
       case "--remove":
-        a.setKey = { provider: a.setKey?.provider ?? "", remove: true }
+        remove = true
         break
       default:
         throw new CliError(`unknown option ${f} (chimp --help)`)
     }
   }
-  if (a.setKey && !a.setKey.provider) throw new CliError("--remove goes with --set-key PROVIDER")
+  // --remove vale para --set-key o --consent, el que venga (en cualquier orden)
+  if (remove) {
+    if (!a.setKey && !a.consent) throw new CliError("--remove goes with --set-key PROVIDER or --consent PROVIDER|all")
+    if (a.setKey) a.setKey.remove = true
+    if (a.consent) a.consent.remove = true
+  }
+  if (a.setKey && a.consent) throw new CliError("--set-key and --consent go in separate runs")
   return a
 }
 

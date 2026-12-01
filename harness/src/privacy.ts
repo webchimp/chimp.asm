@@ -3,6 +3,7 @@
 // Consentimiento por proveedor en ~/.config/chimp/consent.json (0600). egress.ts los aplica en cada petición.
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync } from "node:fs"
 import { dirname, join } from "node:path"
+import { KNOWN_PROVIDERS } from "./config-sections"
 import { ensurePrivateDir, writeBytesAtomic } from "./control/snapshots"
 import type { PrivacyLevel } from "./providers/types"
 import { chimpConfigDir } from "./xdg"
@@ -136,6 +137,13 @@ export function providersAllowed(level: PrivacyLevel): string[] {
   if (level === "local") return []
   if (level === "no-train") return ["groq", "cloudflare", "openrouter (data_collection: deny)"]
   return ["groq", "cloudflare", "openrouter", "nvidia", "gemini"]
+}
+
+/** Los proveedores que conoce una corrida: los cinco de chimp y los `custom` de config.json (destinos del
+ * consentimiento con "all": /privacy consent all y chimp --consent all). */
+export function consentProviders(providers: Record<string, unknown>): string[] {
+  const known: string[] = [...KNOWN_PROVIDERS]
+  return [...known, ...Object.keys(providers).filter((p) => !known.includes(p))]
 }
 
 export function consentPath(env: Record<string, string | undefined> = process.env): string {

@@ -62,7 +62,7 @@ const SIZE = { width: 110, height: 34 }
       modelBytes: 18.6e9,
     }),
   )
-  const noop: AppActions = { submit() {}, interrupt() {}, answerPermission() {}, exit: async () => {}, searchFiles: async () => ({ paths: [], partial: false }) }
+  const noop: AppActions = { submit() {}, interrupt() {}, answerPermission() {}, answerChoice() {}, exit: async () => {}, searchFiles: async () => ({ paths: [], partial: false }) }
   const t = await testRender(<App store={store} actions={noop} animate={false} />, { ...SIZE, exitOnCtrlC: false })
   await save("01-splash", t)
   await t.dispose()
@@ -82,7 +82,7 @@ const SIZE = { width: 110, height: 34 }
     modelBytes: 18.6e9,
   })
   const store = new UiStore({ ...s0, loading: { ...s0.loading, loadedMs: 204, prefill: { done: 640, total: 1361, startedAt: now - 98000, at: now - 2000 } } })
-  const noop: AppActions = { submit() {}, interrupt() {}, answerPermission() {}, exit: async () => {}, searchFiles: async () => ({ paths: [], partial: false }) }
+  const noop: AppActions = { submit() {}, interrupt() {}, answerPermission() {}, answerChoice() {}, exit: async () => {}, searchFiles: async () => ({ paths: [], partial: false }) }
   const t = await testRender(<App store={store} actions={noop} animate={false} />, { width: 120, height: 40, exitOnCtrlC: false })
   await save("01b-splash-system-prompt", t)
   await t.dispose()
@@ -145,6 +145,48 @@ for (const theme of THEME_NAMES) {
   await r.type("explain @READ")
   await r.until((f) => f.includes("@README.md"), "mention list")
   await save("06-mention", r.t)
+  await r.close()
+}
+
+// 5. Diálogo del nivel de privacidad (privacy.default "ask", proyecto sin nivel): sobre el arranque, local resaltado
+{
+  const r = await startUi({ responses: [], ...SIZE, interactive: true, config: { privacy: { default: "ask", projects: {} } } as never })
+  await r.until((f) => f.includes("Privacy level for this project") && f.includes("[a] any"), "privacy dialog")
+  await save("07-privacy-dialog", r.t)
+  await r.key("escape")
+  await r.ready()
+  await r.close()
+}
+
+// 6. Diálogo de consentimiento de un proveedor (la primera vez que los datos irían a él)
+{
+  const r = await startUi({ responses: [], ...SIZE, config: { privacy: { default: "any", projects: {} } } as never })
+  const answer = r.controller.askConsent("nvidia")
+  await r.until((f) => f.includes("Send this project's data to nvidia?"), "consent dialog")
+  await save("08-consent-dialog", r.t)
+  await r.key("escape")
+  await answer
+  await r.close()
+}
+
+// 7. Cabecera con la insignia "any" y quién ve los datos (un modelo de la nube fijado), y el diálogo para aflojar el nivel
+{
+  const r = await startUi({ responses: [], ...SIZE, config: { privacy: { default: "any", projects: {} } } as never })
+  await act(async () => {
+    r.store.dispatch({ type: "route", provider: "openrouter", model: "meta-llama/llama-3.3-70b-instruct:free", reason: "pinned with /model", class: "heavy" })
+    r.store.dispatch({ type: "privacy", level: "any", seenBy: "openrouter" })
+  })
+  r.controller.submit("/privacy")
+  await r.until((f) => f.includes("[any]") && f.includes("Privacy level: any"), "any badge")
+  await save("09-header-any-badge", r.t)
+  await r.close()
+}
+{
+  const r = await startUi({ responses: [], ...SIZE, config: { privacy: { default: "no-train", projects: {} } } as never })
+  r.controller.submit("/privacy any")
+  await r.until((f) => f.includes("Loosen the privacy level to any?"), "loosen dialog")
+  await save("10-privacy-loosen", r.t)
+  await r.key("escape")
   await r.close()
 }
 process.exit(0)

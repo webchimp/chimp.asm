@@ -46,7 +46,7 @@ describe("egress", () => {
   test("privacy and consent decide before the connection", async () => {
     expect(await denied(createEgress(ctx({ lvl: "local" }))({ url: "https://openrouter.ai/x", provider: or }, "llm"))).toContain("local")
     expect(await denied(createEgress(ctx({ lvl: "no-train" }))({ url: "https://openrouter.ai/x", provider: or }, "llm"))).toContain("no-train")
-    expect(await denied(createEgress(ctx({ consent: async () => false }))({ url: "https://openrouter.ai/x", provider: or }, "llm"))).toContain("consent")
+    expect(await denied(createEgress(ctx({ consent: async () => false }))({ url: "https://openrouter.ai/x", provider: or }, "llm"))).toContain(`no consent for ${or.id} (use /privacy consent ${or.id} on`)
     expect(await denied(createEgress(ctx({ lvl: "local" }))({ url: "https://openrouter.ai/api/v1/models", provider: or }, "catalog"))).toContain("local")
     expect(calls.length).toBe(0)
   })

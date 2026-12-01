@@ -43,6 +43,7 @@ function fakeActions(o: { partial?: boolean; history?: InputHistory } = {}) {
     submit: (t) => void log.submitted.push(t),
     interrupt: () => void log.interrupts++,
     answerPermission: (a) => void log.answers.push(a),
+    answerChoice: () => {},
     exit: async () => void log.exits++,
     searchFiles: async (q) => {
       log.queries.push(q)

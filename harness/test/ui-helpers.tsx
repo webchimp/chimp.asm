@@ -1,9 +1,11 @@
 // La aplicación completa (controlador + TUI) contra el motor falso, en el renderer de prueba de OpenTUI.
 import { testRender } from "@opentui/react/test-utils"
+import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { join } from "node:path"
 import { act } from "react"
 import { Controller } from "../src/app/controller"
-import { defaultConfig, type ChimpConfig } from "../src/config"
+import { defaultConfig, saveConfigPatch, type ChimpConfig } from "../src/config"
+import { ConsentStore } from "../src/privacy"
 import { SessionStore } from "../src/sessions"
 import { App } from "../src/ui/App"
 import { initialState, UiStore } from "../src/ui/state"
@@ -27,9 +29,20 @@ export interface UiRig {
   exitArgs: () => { code: number; error?: unknown }[]
   frame: () => string
   type: (s: string) => Promise<void>
-  key: (f: (m: UiRig["t"]["mockInput"]) => void | Promise<void>) => Promise<void>
+  /** Una tecla por nombre ("escape", "return", "up"…) o una función con el mockInput. */
+  key: (f: string | ((m: UiRig["t"]["mockInput"]) => void | Promise<void>)) => Promise<void>
   until: (pred: (frame: string) => boolean, what?: string) => Promise<string>
+  /** Espera a que la app esté lista (el motor y el prompt de sistema; después de un diálogo de privacidad). */
+  ready: () => Promise<void>
   close: () => Promise<void>
+  /** Igual que close(). */
+  stop: () => Promise<void>
+  /** El config.json temporal que escribe el saveConfigPatch del rig ({} si todavía no existe). */
+  savedConfig: () => any
+  /** El consent.json temporal del rig. */
+  consent: () => ConsentStore
+  /** La raíz del proyecto del rig (la carpeta de trabajo temporal, en realpath). */
+  projectRoot: string
 }
 
 export async function startUi(o: {
@@ -62,10 +75,17 @@ export async function startUi(o: {
   feedDelayMs?: number
   /** false: no espera a que termine controller.start() (para ver el splash); `started` es su promesa. */
   waitStart?: boolean
+  /** ControllerOptions.interactive (por omisión false: un nivel "ask" queda en local sin diálogo). Con true, startUi
+   * espera hasta que start() termina o abre un diálogo de opciones. */
+  interactive?: boolean
 }): Promise<UiRig> {
   const dir = o.dir ?? tempDir()
   if (!o.dir) await Bun.write(join(dir, "README.md"), "# demo\nhello\n")
   const config = { ...defaultConfig({ HOME: dir }), ...o.config }
+  // configuración y consentimiento en una carpeta temporal aparte (nunca los de ~/.config/chimp)
+  const cfgDir = tempDir("chimp-config-")
+  const cfgPath = join(cfgDir, "config.json")
+  const consent = new ConsentStore(join(cfgDir, "consent.json"))
   const store = new UiStore(initialState({ cwd: dir, model: "fake-engine", theme: config.theme, think: config.think, expectedLoadMs: 1000, now: 0 }))
   const exits: { code: number; error?: unknown }[] = []
   const sessionsDir = o.sessionsDir ?? join(dir, ".sessions")
@@ -82,7 +102,9 @@ export async function startUi(o: {
     dataDir: o.dataDir ?? tempDir("chimp-data-"),
     protectedDirs: [join(dir, ".config", "chimp")],
     ...(o.resume !== undefined ? { resume: o.resume } : {}),
-    ...(o.saveConfigPatch ? { saveConfigPatch: o.saveConfigPatch } : {}),
+    saveConfigPatch: o.saveConfigPatch ?? ((p) => saveConfigPatch(p, cfgPath)),
+    consent,
+    interactive: o.interactive ?? false,
     onExit: (code, error) => {
       exits.push(error === undefined ? { code } : { code, error })
     },
@@ -94,10 +116,18 @@ export async function startUi(o: {
   })
   let started: Promise<void> = Promise.resolve()
   if (o.waitStart === false) started = controller.start()
-  else
-    await act(async () => {
-      await controller.start()
+  else {
+    // hasta que termine start() o abra un diálogo (el del nivel de privacidad espera una tecla)
+    let done = false
+    started = controller.start().finally(() => {
+      done = true
     })
+    await act(async () => {
+      while (!done && !store.getState().choice) await Bun.sleep(5)
+      // un error de start() sale aquí, como antes
+      if (done) await started
+    })
+  }
   /** El cuadro actual; null si el renderer está a media escritura (OutputBusy): se reintenta. */
   const capture = (): string | null => {
     try {
@@ -125,7 +155,11 @@ export async function startUi(o: {
     },
     key: async (f) => {
       await act(async () => {
-        await f(t.mockInput)
+        if (typeof f !== "string") await f(t.mockInput)
+        else if (f === "escape") t.mockInput.pressEscape()
+        else if (f === "return" || f === "enter") t.mockInput.pressEnter()
+        else if (f === "up" || f === "down" || f === "left" || f === "right") t.mockInput.pressArrow(f)
+        else t.mockInput.pressKey(f)
       })
     },
     until: async (pred, what = "frame condition") => {
@@ -141,12 +175,25 @@ export async function startUi(o: {
       }
       throw new Error(`timed out waiting for ${what}. Last frame:\n${capture()}`)
     },
+    ready: async () => {
+      for (let i = 0; i < 1000 && store.getState().phase !== "ready"; i++) {
+        if (store.getState().phase === "failed") throw new Error(`chimp failed to start: ${store.getState().loading.error}`)
+        await act(async () => {
+          await Bun.sleep(10)
+        })
+      }
+      if (store.getState().phase !== "ready") throw new Error("timed out waiting for the app to be ready")
+    },
     close: async () => {
       await act(async () => {
         await controller.exit()
       })
       await t.dispose()
     },
+    stop: () => rig.close(),
+    savedConfig: () => (existsSync(cfgPath) ? JSON.parse(readFileSync(cfgPath, "utf8")) : {}),
+    consent: () => consent,
+    projectRoot: realpathSync(dir),
   }
   return rig
 }

@@ -21,6 +21,7 @@ export const COMMANDS: CommandDef[] = [
   { name: "memory", help: "Show the project memory files (AGENTS.md / CLAUDE.md) and who receives them" },
   { name: "init", help: "Ask the model to write an AGENTS.md for this repository" },
   { name: "model", args: "[provider:model | local]", help: "Show or pin the model (local engine or a cloud provider)" },
+  { name: "privacy", args: "[local|no-train|any | consent <provider|all> [on|off]]", help: "Show or change who can see this project's data; give provider consent once for all projects" },
   { name: "exit", help: "Quit chimp" },
 ]
 
@@ -56,9 +57,14 @@ export function parseCommand(text: string): { name: string; arg: string; known: 
   return { name, arg: (m[2] ?? "").trim(), known: COMMANDS.some((c) => c.name === name) }
 }
 
+/** Ancho máximo de la columna de comandos de /help: uno más largo (/privacy con sus argumentos) lleva la ayuda en la
+ * fila siguiente, alineada con las demás, en vez de empujar toda la columna. */
+const HELP_COL = 32
+
 export function helpText(): string {
-  const w = Math.max(...COMMANDS.map((c) => c.name.length + (c.args ? c.args.length + 1 : 0)))
-  const cmds = COMMANDS.map((c) => `  /${(c.name + (c.args ? " " + c.args : "")).padEnd(w)}  ${c.help}`)
+  const label = (c: CommandDef) => c.name + (c.args ? " " + c.args : "")
+  const w = Math.max(...COMMANDS.map((c) => label(c).length).filter((n) => n <= HELP_COL))
+  const cmds = COMMANDS.map((c) => (label(c).length > w ? `  /${label(c)}\n   ${" ".repeat(w)}  ${c.help}` : `  /${label(c).padEnd(w)}  ${c.help}`))
   const kw = Math.max(...KEYS.map(([k]) => k.length))
   const keys = KEYS.map(([k, v]) => `  ${k.padEnd(kw)}  ${v}`)
   return ["Commands", ...cmds, "", "Keys", ...keys].join("\n")

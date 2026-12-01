@@ -166,6 +166,12 @@ export const THEMES: Record<ThemeName, Theme> = {
   "gruvbox-dark": derive(BASE["gruvbox-dark"]),
 }
 
+/** El color de un nivel de privacidad (insignia de la cabecera y diálogos): local verde, no-train el azul del tema
+ * (`accent`), any ámbar; undefined si no es un nivel. */
+export function privacyColor(t: Theme, level: string): string | undefined {
+  return level === "local" ? t.ok : level === "no-train" ? t.accent : level === "any" ? t.warn : undefined
+}
+
 /** Estilos por "scope" de Tree-sitter (código y Markdown) con los colores del tema. */
 export function syntaxStyles(t: Theme): Record<string, StyleDefinition> {
   const c = (h: string) => RGBA.fromHex(h)

@@ -113,7 +113,12 @@ export function previewLines(req: { summary: string; preview: Preview; note?: st
     lines(p.command).forEach((l, i) => add(i === 0 ? [{ text: "$ ", fg: t.muted }, { text: l, fg: t.fg }] : [{ text: l, fg: t.fg }]))
     add([{ text: `in ${showControls(p.cwd)}`, fg: t.muted }])
   } else if (p.kind === "path") {
-    add([{ text: showControls(`${req.summary}  (outside the working directory: ${p.path})`), fg: t.fg }])
+    // con nota, la pregunta es de una guardia (p. ej. un archivo sensible que iría a la nube, /undo): la ruta y la nota;
+    // sin ella, la política preguntó por una ruta fuera de la carpeta de trabajo
+    if (req.note) {
+      add([{ text: showControls(req.summary), fg: t.fg }, { text: showControls(`  ${p.path}`), fg: t.muted }])
+      for (const l of lines(req.note)) add([{ text: l, fg: t.warn }])
+    } else add([{ text: showControls(`${req.summary}  (outside the working directory: ${p.path})`), fg: t.fg }])
   } else {
     for (const l of lines(`${req.summary}\n${p.message}`)) add([{ text: l, fg: t.errText }])
   }
@@ -152,9 +157,18 @@ export function PermissionDialog({
   const [top, setTop] = useState(0)
   const mountedAt = useRef(Date.now())
   const [armed, setArmed] = useState(armMs <= 0)
+  // armado = escucha: el temporizador puede llegar 1 ms antes de lo que mide Date.now(); una tecla justo después de
+  // verse las opciones armadas cuenta igual (antes se ignoraba a veces: la prueba "keys typed as it appears" fallaba)
+  const armedRef = useRef(armMs <= 0)
   useEffect(() => {
     if (armed) return
-    const id = setTimeout(() => setArmed(true), Math.max(0, armMs - (Date.now() - mountedAt.current)))
+    const id = setTimeout(
+      () => {
+        armedRef.current = true
+        setArmed(true)
+      },
+      Math.max(0, armMs - (Date.now() - mountedAt.current)),
+    )
     return () => clearTimeout(id)
   }, [armed, armMs])
 
@@ -179,7 +193,7 @@ export function PermissionDialog({
     const byKey = CHOICES.find((c) => c.key === k.name)
     if (!byKey && k.name !== "return") return
     // teclas que venían de antes (en cola o escritas al aparecer el diálogo): no contestan
-    if (Date.now() - mountedAt.current < armMs) return
+    if (!armedRef.current && Date.now() - mountedAt.current < armMs) return
     onAnswer(byKey ? byKey.answer : CHOICES[sel]!.answer)
   })
 

@@ -6,6 +6,7 @@ import type { PermissionAnswer } from "../permissions"
 import { Footer } from "./components/Footer"
 import { Header } from "./components/Header"
 import { InputBar, type InputActions } from "./components/InputBar"
+import { ChoiceDialog } from "./components/ChoiceDialog"
 import { ARM_MS, PermissionDialog, type PermissionDialogApi } from "./components/PermissionDialog"
 import { Splash } from "./components/Splash"
 import { StatusRow } from "./components/StatusRow"
@@ -18,6 +19,8 @@ export interface AppActions extends InputActions {
   submit(text: string): void
   interrupt(): void
   answerPermission(a: PermissionAnswer): void
+  /** La tecla elegida en el diálogo de opciones `id` (null: Esc). */
+  answerChoice(id: string, key: string | null): void
   exit(): Promise<void>
 }
 
@@ -73,6 +76,8 @@ export function App({
       exitTimer.current = setTimeout(() => store.dispatch({ type: "exit-armed", on: false }), 2000)
       return
     }
+    // un diálogo de opciones abierto (también sobre el arranque) se queda con las teclas
+    if (st.choice && !st.permission) return
     if (st.phase !== "ready") {
       // leyendo el prompt de sistema (el motor ya dijo READY): Esc la salta; se lee antes del primer mensaje
       if (k.name === "escape" && st.phase === "loading" && st.loading.loadedMs !== undefined) actions.interrupt()
@@ -101,7 +106,15 @@ export function App({
       <TickDriver ticker={ticker} animate={animate} />
       <box flexDirection="column" width="100%" height="100%" backgroundColor={theme.bg}>
         {s.phase !== "ready" ? (
-          <Splash s={s} />
+          <>
+            <Splash s={s} />
+            {/* el nivel de privacidad se pregunta mientras el motor carga el modelo */}
+            {s.choice ? (
+              <box flexShrink={0} flexDirection="column" paddingLeft={1} paddingRight={1}>
+                <ChoiceDialog key={s.choice.id} req={s.choice} onAnswer={(k) => actions.answerChoice(s.choice!.id, k)} armMs={permissionArmMs} />
+              </box>
+            ) : null}
+          </>
         ) : (
           <>
             <Header s={s} />
@@ -110,10 +123,12 @@ export function App({
               <StatusRow status={s.status} busySince={s.busySince} queued={s.queued.length} cacheValid={s.cacheValid} width={width} prefill={s.prefill} />
               {s.permission ? (
                 <PermissionDialog key={s.permission.id} req={s.permission} onAnswer={(a) => actions.answerPermission(a)} apiRef={dialogRef} armMs={permissionArmMs} />
+              ) : s.choice ? (
+                <ChoiceDialog key={s.choice.id} req={s.choice} onAnswer={(k) => actions.answerChoice(s.choice!.id, k)} armMs={permissionArmMs} />
               ) : null}
-              {/* oculta (no desmontada) mientras hay un permiso: conserva lo escrito y el historial */}
-              <box visible={s.permission === null} flexShrink={0} flexDirection="column">
-                <InputBar actions={actions} busy={s.status !== "idle"} disabled={s.permission !== null} restore={s.inputRestore} />
+              {/* oculta (no desmontada) mientras hay un diálogo: conserva lo escrito y el historial */}
+              <box visible={s.permission === null && s.choice === null} flexShrink={0} flexDirection="column">
+                <InputBar actions={actions} busy={s.status !== "idle"} disabled={s.permission !== null || s.choice !== null} restore={s.inputRestore} />
               </box>
             </box>
             <Footer s={s} />

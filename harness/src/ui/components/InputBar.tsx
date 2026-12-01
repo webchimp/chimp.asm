@@ -41,6 +41,23 @@ export function suggestionsFor(text: string, ranked: string[]): { kind: "command
 
 const MAX_ROWS = 8
 const MAX_LIST = 10
+/** Celdas máximas de la columna de comandos de la paleta "/". */
+const LABEL_MAX = 32
+
+/** `label` a `w` celdas: rellena con espacios o, si no cabe, la corta con "…". */
+function fitLabel(label: string, w: number): string {
+  const lw = cellWidth(label)
+  if (lw <= w) return label + " ".repeat(w - lw)
+  let out = ""
+  let used = 0
+  for (const ch of label) {
+    const cw = cellWidth(ch)
+    if (used + cw > w - 1) break
+    out += ch
+    used += cw
+  }
+  return out + "…" + " ".repeat(Math.max(0, w - 1 - used))
+}
 
 /** Fila visual (de toda la entrada, no solo de lo visible) donde está el cursor, y cuántas hay. */
 function cursorRows(ta: TextareaRenderable): { row: number; rows: number } {
@@ -201,7 +218,9 @@ export const InputBar = memo(function InputBar({
   // filas del editor: por celdas de la terminal (CJK = 2), no por .length; de 1 a 8
   const cols = Math.max(10, width - 8)
   const rows = Math.min(MAX_ROWS, Math.max(1, visualRows(text, cols), text ? editorRows : 1))
-  const labelWidth = Math.max(0, ...items.map((s) => cellWidth(s.label)))
+  // la columna de comandos no pasa de LABEL_MAX celdas: uno con argumentos largos (/privacy) se corta con "…" (las rutas
+  // de "@" no se cortan)
+  const labelWidth = Math.min(sugg.kind === "command" ? LABEL_MAX : Infinity, Math.max(0, ...items.map((s) => cellWidth(s.label))))
   const accent = busy ? t.hl : t.accent
   return (
     <box flexDirection="column" flexShrink={0}>
@@ -210,7 +229,7 @@ export const InputBar = memo(function InputBar({
           {items.map((s, i) => (
             <box key={s.value} flexDirection="row" gap={2} backgroundColor={i === cur ? t.selBg : t.panel}>
               <text fg={i === cur ? t.accent : t.fg} wrapMode="none" flexShrink={0}>
-                {(i === cur ? "❯ " : "  ") + s.label + " ".repeat(Math.max(0, labelWidth - cellWidth(s.label)))}
+                {(i === cur ? "❯ " : "  ") + fitLabel(s.label, labelWidth)}
               </text>
               {s.detail ? (
                 <text fg={i === cur ? t.fg : t.muted} wrapMode="none" truncate flexShrink={1}>

@@ -324,7 +324,7 @@ export function createEgress(ctx: EgressContext): Egress {
       if (url.host !== p.host.toLowerCase()) throw new EgressDenied(`host ${url.host} is not the host of ${p.id}`)
       gate(purpose, p)
       if (purpose === "llm") {
-        if (!(await ctx.consent(p.id))) throw new EgressDenied(`no consent for ${p.id} (use /model <provider>:<model> to give consent)`)
+        if (!(await ctx.consent(p.id))) throw new EgressDenied(`no consent for ${p.id} (use /privacy consent ${p.id} on to give consent)`)
         if (init.body !== undefined && init.body !== null) {
           if (typeof init.body !== "string") throw new EgressDenied("llm request bodies must be text (keys in them are redacted)")
           if (!isJson(init.body)) throw new EgressDenied("llm request bodies must be JSON (keys are redacted in each text value)")

@@ -13,7 +13,7 @@ import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineComman
 import { appendDebug, cacheDir, configPath, ConfigError, dataDir, loadConfig, saveConfigPatch, type ChimpConfig } from "./config"
 import { engineHasher, PrefixCache } from "./engine/prefix-cache"
 import { createEgress } from "./net/egress"
-import { ConsentStore, consentPath, PrivacyState, resolvePrivacy } from "./privacy"
+import { ConsentStore, consentPath, consentProviders, PrivacyState, resolvePrivacy } from "./privacy"
 import { projectRoot } from "./project"
 import { CHILD_ENV_DENY, checkKnownProvider, childScrubNames, readSecretInput, readSecretsFile, removeKey, scrubEnv, Secrets, secretsPath, setKey } from "./secrets"
 import { SessionStore } from "./sessions"
@@ -137,6 +137,24 @@ async function main() {
     }
     return
   }
+  // chimp --consent all|P [--remove]: el consentimiento global (consent.json, todos los proyectos), sin abrir la TUI
+  if (args.consent) {
+    const { target, remove } = args.consent
+    try {
+      if (target !== "all") checkKnownProvider(target, config.providers)
+      const ids = target === "all" ? consentProviders(config.providers) : [target]
+      const store = new ConsentStore(consentPath())
+      for (const p of ids) store.set(p, !remove)
+      console.log(
+        remove
+          ? `Consent withdrawn for: ${ids.join(", ")} (all projects; chimp asks no more and sends nothing to them).`
+          : `Consent recorded for: ${ids.join(", ")} (all projects; chimp --consent <provider> --remove to withdraw).`,
+      )
+    } catch (e) {
+      fail((e as Error).message)
+    }
+    return
+  }
   const loaded = Secrets.load({ env: process.env, path: secretsPath(), providers: config.providers })
   // las llaves quedan en memoria; los procesos hijos (motor, git, bash, hooks, scripts) ya no las heredan, ni
   // CLOUDFLARE_API_TOKEN. Antes de esto no se lanza ningún proceso.
@@ -201,7 +219,7 @@ async function main() {
       // sin registro
     }
   }
-  // privacidad del proyecto: "ask" queda en local hasta que exista el diálogo (Task 23)
+  // privacidad del proyecto: con "ask", local hasta que el usuario elija en el diálogo del arranque (Controller.start)
   let project = cwd
   try {
     project = await projectRoot(cwd)
@@ -212,12 +230,25 @@ async function main() {
   const privacy = new PrivacyState(resolved.level === "ask" ? { level: "local", source: `${resolved.source} (ask: local until chosen)` } : { level: resolved.level, source: resolved.source })
   const consent = new ConsentStore(consentPath())
   const secrets = loaded.secrets
-  const egress = createEgress({ level: () => privacy.level, consent: async (p) => consent.get(p) === true, secretValues: () => secrets.values(), webInLocal: config.web.inLocal })
+  // el controlador se crea después (necesita egress): el diálogo de consentimiento lo abre cuando ya existe
+  let controller: Controller | null = null
+  const egress = createEgress({
+    level: () => privacy.level,
+    // una respuesta guardada (también la de chimp --consent o /privacy consent) vale sin preguntar; si no hay, el diálogo
+    // (Esc: no se manda nada y no se guarda)
+    consent: async (p) => {
+      const known = consent.get(p)
+      if (known !== undefined) return known
+      return (await controller?.askConsent(p)) === true
+    },
+    secretValues: () => secrets.values(),
+    webInLocal: config.web.inLocal,
+  })
   // el catálogo: la caché o la copia empaquetada ya; la descarga (models.dev, nunca en local) en segundo plano
   const catalog = new Catalog({ bundledPath: join(HARNESS, "assets", "models.json"), cachePath: join(catalogCacheDir(), "models-dev.json"), egress, level: () => privacy.level })
   catalog.load()
   void catalog.refresh()
-  const controller = new Controller({
+  controller = new Controller({
     config,
     cwd,
     engineCommand: command,
@@ -235,6 +266,9 @@ async function main() {
     secretProblems: loaded.problems,
     // privacidad, consentimiento, salida HTTP y catálogo: los proveedores de la nube de /model
     privacy,
+    // "ask": el diálogo del nivel al arrancar (solo con una terminal; sin ella, local en la sesión sin guardar)
+    ...(resolved.level === "ask" ? { privacyAsk: resolved } : {}),
+    interactive: process.stdin.isTTY === true,
     consent,
     egress,
     catalog,

@@ -348,7 +348,7 @@ describe("/model", () => {
   })
 })
 
-describe("/model consent (interim dialog)", () => {
+describe("/model consent (choice dialog)", () => {
   async function make(consentSet: boolean) {
     server = startFakeOpenAI([{ kind: "sse", events: [chunk({ content: "Hola." }, "stop"), DONE] }])
     const root = tempDir()
@@ -385,20 +385,21 @@ describe("/model consent (interim dialog)", () => {
     await c.start()
     const dialog = async () => {
       const until = Date.now() + 5000
-      while (!store.getState().permission && Date.now() < until) await Bun.sleep(5)
-      return store.getState().permission
+      while (!store.getState().choice && Date.now() < until) await Bun.sleep(5)
+      return store.getState().choice
     }
     return { c, store, notices, consent, consentPath, dialog }
   }
 
-  test("an answer of allow saves the consent and the next message reaches the server", async () => {
+  test("an answer of yes saves the consent and the next message reaches the server", async () => {
     const r = await make(false)
     const done = r.c.command("model", "openrouter:m:free")
     const req = await r.dialog()
-    expect(req).toMatchObject({ id: "consent-openrouter", tool: "consent", rule: "consent:openrouter", preview: { kind: "path", path: "openrouter · m:free" } })
-    expect(req!.summary).toContain("send this project's conversation and files to openrouter")
-    expect(req!.note).toContain("https://openrouter.ai/docs/features/privacy-and-logging")
-    r.c.answerPermission("session")
+    expect(req!.title).toBe("Send this project's data to openrouter?")
+    expect(req!.lines).toContain("https://openrouter.ai/docs/features/privacy-and-logging")
+    expect(req!.options.map((o) => o.key)).toEqual(["s", "n"])
+    expect(r.store.getState().permission).toBeNull()
+    r.c.answerChoice(req!.id, "s")
     await done
     expect(JSON.parse(readFileSync(r.consentPath, "utf8")).openrouter.consent).toBe(true)
     expect(r.notices().at(-1)).toContain("Using openrouter · m:free (pinned)")
@@ -410,19 +411,24 @@ describe("/model consent (interim dialog)", () => {
     await r.c.exit()
   })
 
-  test("deny stores nothing and does not pin; a recorded consent skips the dialog", async () => {
+  test("Esc stores nothing and does not pin; no is saved (excluded); a recorded consent skips the dialog", async () => {
     const r = await make(false)
-    const done = r.c.command("model", "openrouter:m:free")
-    await r.dialog()
-    r.c.answerPermission("deny")
+    let done = r.c.command("model", "openrouter:m:free")
+    r.c.answerChoice((await r.dialog())!.id, null)
     await done
     expect(existsSync(r.consentPath)).toBe(false)
     expect(r.notices().at(-1)).toContain("not pinned")
     expect(r.c.agent!.session).toBe(r.c.agent!.local)
+    done = r.c.command("model", "openrouter:m:free")
+    r.c.answerChoice((await r.dialog())!.id, "n")
+    await done
+    expect(r.consent.get("openrouter")).toBe(false)
+    expect(r.notices().at(-1)).toContain("/privacy consent openrouter on")
+    expect(r.c.agent!.session).toBe(r.c.agent!.local)
     await r.c.exit()
     const k = await make(true)
     await k.c.command("model", "openrouter:m:free")
-    expect(k.store.getState().permission).toBeNull()
+    expect(k.store.getState().choice).toBeNull()
     expect(k.notices().at(-1)).toContain("(pinned)")
     await k.c.exit()
   })

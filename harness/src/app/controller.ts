@@ -37,11 +37,12 @@ import type { Catalog } from "../catalog/models-dev"
 import { findMemoryFiles, fitMemory, initPrompt, loadMemory, memoryBlock, memoryTokens, type MemoryFile } from "../memory"
 import type { Egress } from "../net/egress"
 import { PermissionPolicy, type PermissionAnswer } from "../permissions"
-import { PROVIDER_TERMS, type ConsentStore, type PrivacyState } from "../privacy"
+import { SensitiveReadGuard } from "../control/sensitive"
+import { consentProviders, harden, PrivacyState, PROVIDER_TERMS, providersAllowed, readRepoLevel, resolvePrivacy, type ConsentStore, type PrivacyResolution } from "../privacy"
 import { projectRoot } from "../project"
 import { CLOUD_OUTPUT_DEFAULT, CloudSession, type CloudTarget } from "../providers/cloud"
 import { parseModelRef, ProviderSet } from "../providers/registry"
-import { levelAllows } from "../providers/types"
+import { levelAllows, type PrivacyLevel } from "../providers/types"
 import { redactSecrets, type Secrets } from "../secrets"
 import { newSessionId, titleOf, type SessionStore } from "../sessions"
 
@@ -54,7 +55,7 @@ import { ToolRegistry } from "../tools/registry"
 import type { AppActions } from "../ui/App"
 import type { FileMatches } from "../ui/components/InputBar"
 import type { InputHistory } from "../ui/history-store"
-import type { UiStore } from "../ui/state"
+import type { ChoiceRequest, UiStore } from "../ui/state"
 import { helpText, matchCommands, parseCommand } from "./commands"
 import { itemsFromMessages } from "./history"
 import { expandMentions, FileIndex } from "./mentions"
@@ -98,8 +99,14 @@ export interface ControllerOptions {
   secrets?: Secrets
   /** Problemas al leer secrets.json (sin llaves): se avisan al arrancar. */
   secretProblems?: string[]
-  /** El nivel de privacidad de la sesión (privacy.ts); sin él, "local" (nada sale a la nube). */
+  /** El nivel de privacidad de la sesión (privacy.ts), ya resuelto (egress lo lee). Sin él, start() lo resuelve con
+   * `config.privacy` y la raíz del proyecto (y pregunta si es "ask"). */
   privacy?: PrivacyState
+  /** La resolución del nivel cuando es "ask" (main.tsx: `privacy` queda en local hasta que se elija): start() pregunta. */
+  privacyAsk?: PrivacyResolution
+  /** Hay una terminal para preguntar (main.tsx: process.stdin.isTTY; las pruebas lo ponen a mano). Sin ella, un nivel
+   * "ask" queda en local para la sesión sin guardarse. */
+  interactive?: boolean
   /** El consentimiento por proveedor (consent.json). */
   consent?: ConsentStore
   /** El catálogo de modelos (capacidades y ventanas). */
@@ -239,11 +246,19 @@ export class Controller implements AppActions {
   private cloud: CloudSession | null = null
   /** El modelo fijado con /model ("openrouter:modelo"); null: el motor local. */
   private pinRef: string | null = null
+  /** El diálogo de opciones abierto (choose): contestarlo (una sola vez) lo cierra. */
+  private pendingChoice: { id: string; resolve: (k: string | null) => void } | null = null
+  /** El nivel de privacidad vigente (el de main.tsx, que egress lee en cada petición, o uno propio). */
+  readonly privacy: PrivacyState
+  /** La raíz del proyecto (la clave de privacy.projects); la carpeta de trabajo hasta que start() la resuelve. */
+  private projectRootPath: string
 
   constructor(private o: ControllerOptions) {
     this.policy = new PermissionPolicy(o.config.permissions, o.cwd, o.protectedDirs ? { protectedDirs: o.protectedDirs } : {})
     this.files = new FileIndex(o.cwd)
     if (o.history) this.history = o.history
+    this.privacy = o.privacy ?? new PrivacyState({ level: "local", source: "not resolved yet" })
+    this.projectRootPath = o.cwd
   }
 
   private get store() {
@@ -315,9 +330,14 @@ export class Controller implements AppActions {
     const t0 = Date.now()
     // secrets.json rechazado (permisos, dueño, enlace, tamaño o JSON): se sigue sin esas llaves y se dice por qué
     for (const p of this.o.secretProblems ?? []) this.info(`API keys: ${p}`, "warn")
+    // el nivel de privacidad se resuelve (y, si es "ask", se pregunta) mientras el motor carga el modelo
+    const privacyReady = this.settlePrivacy()
     try {
       this.engine = await this.spawnEngine()
     } catch (e) {
+      // el arranque falló: un diálogo de privacidad abierto se cierra (local en esta sesión, sin guardar)
+      this.pendingChoice?.resolve(null)
+      await privacyReady
       if (!this.exiting) this.store.dispatch({ type: "failed", error: errMsg(e) })
       return
     }
@@ -326,6 +346,12 @@ export class Controller implements AppActions {
       return
     }
     this.store.dispatch({ type: "loaded", ms: Date.now() - t0 })
+    // antes de crear el agente: el nivel ya está elegido
+    await privacyReady
+    if (this.exiting) {
+      await this.engine.quit()
+      return
+    }
     const gitRepo = existsSync(`${this.o.cwd}/.git`)
     const snapshots = await this.makeSnapshots()
     await this.loadProjectMemory(snapshots?.project)
@@ -355,6 +381,16 @@ export class Controller implements AppActions {
       emit: (e) => this.onAgentEvent(e),
       prefixCache: this.o.prefixCache,
       ...(snapshots ? { snapshots } : {}),
+      // con la sesión de la nube activa, leer un archivo sensible pregunta (su contenido iría al proveedor)
+      guards: [
+        new SensitiveReadGuard({
+          cwd: this.o.cwd,
+          target: () => {
+            const t = this.cloudTarget()
+            return t ? `${t.provider.id} · ${t.model}` : null
+          },
+        }),
+      ],
     })
     this.agent.think = this.store.getState().think
     try {
@@ -406,9 +442,218 @@ export class Controller implements AppActions {
     }
   }
 
-  /** El nivel de privacidad vigente ("local" si esta corrida no tiene uno). */
-  private get level() {
-    return this.o.privacy?.level ?? "local"
+  /** El nivel de privacidad vigente ("local" hasta que se resuelve). */
+  private get level(): PrivacyLevel {
+    return this.privacy.level
+  }
+
+  // ---------- privacidad y consentimiento ----------
+
+  /**
+   * El nivel de privacidad de esta corrida (privacy.ts resolvePrivacy con la raíz del proyecto): el que trae main.tsx o
+   * el de `config.privacy`; con "ask", el diálogo (una vez por proyecto: la respuesta se guarda en privacy.projects).
+   * Termina con el evento `privacy` que dibuja la insignia de la cabecera.
+   */
+  private async settlePrivacy(): Promise<void> {
+    try {
+      let root = this.o.cwd
+      try {
+        root = await projectRoot(this.o.cwd)
+      } catch {
+        // sin raíz: la carpeta de trabajo
+      }
+      this.projectRootPath = root
+      let ask = this.o.privacyAsk ?? null
+      if (!this.o.privacy) {
+        const r = resolvePrivacy(this.o.config.privacy, root)
+        if (r.level === "ask") ask = r
+        else this.privacy.set(r.level, r.source)
+      }
+      if (ask) await this.askPrivacyLevel(root, ask)
+    } catch (e) {
+      // nunca más abierto que local si algo falla al resolverlo
+      this.privacy.set("local", "local after an error resolving the privacy level")
+      this.info(`Could not resolve the privacy level (${errMsg(e)}): local for this session.`, "warn")
+    }
+    this.store.dispatch({ type: "privacy", level: this.privacy.level, seenBy: "local" })
+  }
+
+  /** El diálogo del nivel ("ask" y el proyecto sin nivel): local resaltado; Esc o sin terminal, local sin guardar. Un
+   * nivel del propio repositorio (.chimp/config.json) endurece la respuesta. */
+  private async askPrivacyLevel(root: string, r: PrivacyResolution): Promise<void> {
+    const repoLine = r.repo ? [`This repository's .chimp/config.json allows at most ${r.repo}: a looser answer is hardened to it.`] : []
+    const k = this.o.interactive
+      ? await this.choose({
+          title: "Privacy level for this project",
+          lines: [
+            root,
+            "local     nobody sees the code: only the local engine (no network at all)",
+            "no-train  providers that do not train on it: " + providersAllowed("no-train").join(", "),
+            "any       also NVIDIA build (records data, evaluation only) and free Gemini (trains)",
+            ...repoLine,
+            "Saved for this project in ~/.config/chimp/config.json; change it later with /privacy.",
+          ],
+          options: [
+            { key: "l", label: "local", highlight: true },
+            { key: "n", label: "no-train" },
+            { key: "a", label: "any" },
+          ],
+        })
+      : null
+    const chosen: PrivacyLevel = k === "n" ? "no-train" : k === "a" ? "any" : "local"
+    const level = r.repo ? harden(chosen, r.repo) : chosen
+    const source =
+      k === null
+        ? this.o.interactive
+          ? "this session (not saved)"
+          : "privacy.default (ask; no terminal to ask: local for this session, not saved)"
+        : level !== chosen
+          ? `<project>/.chimp/config.json (hardens the config: "${root}")`
+          : `config: "${root}"`
+    this.privacy.set(level, source)
+    if (k === null) return
+    try {
+      this.o.saveConfigPatch?.({ privacy: { projects: { [root]: chosen } } } as never)
+    } catch (e) {
+      this.info(`Privacy level ${level} is on for this session, but it could not be saved: ${errMsg(e)}`, "warn")
+    }
+  }
+
+  /** Abre un diálogo de opciones y espera la tecla (null = Esc, otro diálogo lo reemplazó o chimp saliendo). */
+  choose(req: Omit<ChoiceRequest, "id">): Promise<string | null> {
+    if (this.exiting) return Promise.resolve(null)
+    return new Promise((resolve) => {
+      const id = `choice-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      this.pendingChoice?.resolve(null)
+      const entry = {
+        id,
+        resolve: (k: string | null) => {
+          if (this.pendingChoice !== entry) return
+          this.pendingChoice = null
+          this.store.dispatch({ type: "choice", request: null })
+          resolve(k)
+        },
+      }
+      this.pendingChoice = entry
+      this.store.dispatch({ type: "choice", request: { ...req, id } })
+    })
+  }
+
+  /** La respuesta del diálogo de opciones: solo cuenta para el abierto (una respuesta vieja se ignora). */
+  answerChoice(id: string, key: string | null): void {
+    if (this.pendingChoice?.id === id) this.pendingChoice.resolve(key)
+  }
+
+  /**
+   * El diálogo de consentimiento de un proveedor (la primera vez que los datos irían a él, o /model con un "no"
+   * guardado). Guarda la respuesta en consent.json (vale para todos los proyectos); null: Esc, nada se guarda.
+   */
+  async askConsent(provider: string): Promise<boolean | null> {
+    const t = PROVIDER_TERMS[provider] ?? { line: `${provider} is a custom provider; its data policy is the one declared in config.json.`, url: "" }
+    const k = await this.choose({
+      title: `Send this project's data to ${provider}?`,
+      lines: [t.line, t.url, `The answer applies to every project; /privacy consent ${provider} off withdraws it.`].filter(Boolean),
+      options: [
+        { key: "s", label: "yes (always)" },
+        { key: "n", label: "no (exclude it; reversible with /privacy)" },
+      ],
+    })
+    if (k === null) return null
+    const yes = k === "s"
+    try {
+      this.o.consent?.set(provider, yes)
+    } catch (e) {
+      this.info(`Could not save the consent for ${provider}: ${errMsg(e)}`, "warn")
+    }
+    return yes
+  }
+
+  /** /privacy: el nivel, su origen y quién ve los datos; cambiarlo (aflojar pregunta); el consentimiento global. */
+  private async privacyCommand(arg: string): Promise<void> {
+    const pv = this.privacy
+    const root = this.projectRootPath
+    if (!arg) {
+      const who = pv.level === "local" ? "nobody: only the local engine" : providersAllowed(pv.level).join(", ")
+      const consents = Object.entries(this.o.consent?.all() ?? {}).map(([p, y]) => `${p}: ${y ? "yes" : "no"}`).join(", ") || "none yet"
+      const repo = readRepoLevel(root)
+      const lines = [
+        `Privacy level: ${pv.level} (from ${pv.source})`,
+        `Who can see this project's data: ${who}`,
+        `Provider consent (all projects): ${consents}`,
+        ...(repo ? [`This repository's .chimp/config.json allows at most ${repo}.`] : []),
+        ...(pv.level !== "local" ? ["Note: commands you approve still see your environment (e.g. CLOUDFLARE_API_TOKEN); the privacy level does not sandbox bash."] : []),
+        "Change it with /privacy local | no-train | any; consent with /privacy consent <provider|all> [on|off].",
+      ]
+      this.info(lines.join("\n"))
+      return
+    }
+    const cm = /^consent\s+(\S+)(?:\s+(on|off))?$/i.exec(arg)
+    if (cm) {
+      // consentimiento global (consent.json vale para todos los proyectos): "all" o un proveedor; "off" lo retira
+      const target = cm[1]!.toLowerCase()
+      const yes = (cm[2] ?? "on").toLowerCase() !== "off"
+      const known = consentProviders(this.o.config.providers ?? {})
+      if (target !== "all" && !known.includes(target)) {
+        this.info(`Unknown provider "${looksSecret(cm[1]!) ? "<argument hidden>" : cm[1]}". Known: ${known.join(", ")} (or all).`, "warn")
+        return
+      }
+      if (!this.o.consent) {
+        this.info("Provider consent is not available in this run.", "warn")
+        return
+      }
+      const ids = target === "all" ? known : [target]
+      try {
+        for (const p of ids) this.o.consent.set(p, yes)
+      } catch (e) {
+        this.info(`Could not save the consent: ${errMsg(e)}`, "error")
+        return
+      }
+      this.info(
+        target === "all"
+          ? yes
+            ? `Consent recorded for: ${ids.join(", ")} (all projects; /privacy consent <provider> off to withdraw).`
+            : `Consent withdrawn for: ${ids.join(", ")} (all projects).`
+          : `Consent for ${target}: ${yes ? "yes" : "no"} (all projects).`,
+      )
+      return
+    }
+    const next = arg.toLowerCase() as PrivacyLevel
+    if (!["local", "no-train", "any"].includes(next)) {
+      this.info("Usage: /privacy [local | no-train | any] or /privacy consent <provider|all> [on|off]", "warn")
+      return
+    }
+    const RANKS: Record<PrivacyLevel, number> = { local: 0, "no-train": 1, any: 2 }
+    if (RANKS[next] > RANKS[pv.level]) {
+      const added = providersAllowed(next).filter((p) => !providersAllowed(pv.level).includes(p))
+      const k = await this.choose({
+        title: `Loosen the privacy level to ${next}?`,
+        lines: [`This sends the project's data to: ${added.join(", ")}.`, "What was already sent stays sent.", root],
+        options: [
+          { key: "y", label: "yes" },
+          { key: "n", label: "no", highlight: true },
+        ],
+      })
+      if (k !== "y") {
+        this.info("Privacy level unchanged.")
+        return
+      }
+    }
+    // el repositorio solo endurece: lo guardado es lo que pidió el usuario; lo vigente, lo más estricto de los dos
+    const repo = readRepoLevel(root)
+    const level = repo ? harden(next, repo) : next
+    pv.set(level, level !== next ? `<project>/.chimp/config.json (hardens the config: "${root}")` : `config: "${root}"`)
+    let saved = true
+    try {
+      this.o.saveConfigPatch?.({ privacy: { projects: { [root]: next } } } as never)
+    } catch (e) {
+      saved = false
+      this.info(`Privacy level ${level} is on for this session, but it could not be saved: ${errMsg(e)}`, "warn")
+    }
+    const t = this.cloudTarget()
+    this.store.dispatch({ type: "privacy", level, seenBy: t ? t.provider.id : "local" })
+    const capped = level !== next ? ` (this repository's .chimp/config.json caps it at ${repo})` : ""
+    const blocked = t && (level === "local" || !levelAllows(level, t.provider.dataPolicy(t.model))) ? `\n${t.provider.id} · ${t.model} is not allowed at this level: its requests are refused; /model local goes back to the local engine.` : ""
+    if (saved) this.info(`Privacy level: ${level}${capped} for ${root}; it applies from the next request.${blocked}`, blocked ? "warn" : "info")
   }
 
   /** El modelo de la nube de la sesión activa; null si la activa es la del motor local. */
@@ -850,6 +1095,9 @@ export class Controller implements AppActions {
       case "model":
         await this.modelCommand(arg)
         return
+      case "privacy":
+        await this.privacyCommand(arg)
+        return
       default:
         this.info(`Unknown command /${name}. /help lists them.`, "warn")
     }
@@ -892,6 +1140,7 @@ export class Controller implements AppActions {
         a.setSession(a.local)
         this.pinRef = null
         this.store.dispatch({ type: "route", provider: "local", model: LOCAL_ORIGIN.model, reason: "pinned with /model", class: "heavy" })
+        this.store.dispatch({ type: "privacy", level: this.level, seenBy: "local" })
         this.info("Using the local engine; reading what changed in the conversation…")
         this.sawCompacted = false
         try {
@@ -927,26 +1176,19 @@ export class Controller implements AppActions {
       )
       return
     }
-    // consentimiento provisional (el diálogo de la Task 23 lo reemplaza): el diálogo de permisos, y se guarda
+    // el consentimiento se pide al fijar el modelo (sin esperar a la primera petición); también si se guardó un "no":
+    // pedir ese proveedor con /model es la señal de que el usuario lo quiere
     if (this.o.consent && this.o.consent.get(p.id) !== true) {
-      const terms = PROVIDER_TERMS[p.id]
-      const a = await this.ask(
-        {
-          id: `consent-${p.id}`,
-          tool: "consent",
-          icon: "?",
-          summary: `send this project's conversation and files to ${p.id}`,
-          preview: { kind: "path", path: `${p.id} · ${ref.model}` },
-          note: terms ? `${terms.line} ${terms.url}` : undefined,
-          rule: `consent:${p.id}`,
-        },
-        new AbortController().signal,
-      )
-      if (a !== "once" && a !== "session") {
-        this.info(`No consent given for ${p.id}: the model was not pinned.`, "warn")
+      const yes = await this.askConsent(p.id)
+      if (yes !== true) {
+        this.info(
+          yes === null
+            ? `No consent given for ${p.id}: the model was not pinned.`
+            : `${p.id} is excluded (consent: no), so the model was not pinned; /privacy consent ${p.id} on gives it later.`,
+          "warn",
+        )
         return
       }
-      this.o.consent.set(p.id, true)
       if (this.busy || this.agent !== agent) {
         this.info("/model needs the model to be idle (Esc interrupts it).", "warn")
         return
@@ -966,8 +1208,9 @@ export class Controller implements AppActions {
     this.cloudPin = target
     this.pinRef = `${p.id}:${ref.model}`
     this.store.dispatch({ type: "route", provider: p.id, model: ref.model, reason: "pinned with /model", class: "heavy" })
+    this.store.dispatch({ type: "privacy", level, seenBy: p.id })
     this.cloud.settle()
-    const consent = this.o.consent?.get(p.id) === true ? "" : ` No consent for ${p.id} is recorded yet: its requests are refused until there is.`
+    const consent = this.o.consent?.get(p.id) === true ? "" : ` No consent for ${p.id} is recorded yet: chimp asks before its first request (or /privacy consent ${p.id} on).`
     this.info(`Using ${p.id} · ${ref.model} (pinned). Data of this project goes to ${p.id} at the ${level} level.${consent}`)
   }
 
@@ -1139,6 +1382,8 @@ export class Controller implements AppActions {
     this.exitPromise = (async () => {
       try {
         this.queue = []
+        // un diálogo de opciones abierto se cierra sin respuesta (nivel: local sin guardar; consentimiento: no)
+        this.pendingChoice?.resolve(null)
         if (this.pending) {
           this.pending.answer("cancelled")
           // que el agente reciba la cancelación antes que el Esc de abajo (con el Esc primero la llamada
@@ -1177,6 +1422,11 @@ export class Controller implements AppActions {
     this.queue = []
     try {
       this.pending?.answer("cancelled")
+    } catch {
+      // seguir
+    }
+    try {
+      this.pendingChoice?.resolve(null)
     } catch {
       // seguir
     }

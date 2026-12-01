@@ -71,6 +71,15 @@ export interface Prefill {
   cachedTokens?: number
 }
 
+/** Un diálogo de opciones (nivel de privacidad, consentimiento, aflojar el nivel): cada opción se contesta con su tecla. */
+export interface ChoiceRequest {
+  id: string
+  title: string
+  lines: string[]
+  /** `highlight`: la opción recomendada (acento y negrita); Enter la elige mientras el cursor no se mueva. */
+  options: { key: string; label: string; highlight?: boolean }[]
+}
+
 export interface UiState {
   phase: "loading" | "ready" | "failed"
   /**
@@ -104,6 +113,8 @@ export interface UiState {
   theme: ThemeName
   /** La petición abierta (con su `note`, p. ej. "(line endings CRLF→LF)"), o null. */
   permission: PermissionRequest | null
+  /** El diálogo de opciones abierto, o null (el de permisos tiene prioridad si están los dos). */
+  choice: ChoiceRequest | null
   expanded: boolean
   exitArmed: boolean
   queued: string[]
@@ -126,6 +137,7 @@ export type UiAction =
   | { type: "ready"; ctx: number }
   | { type: "failed"; error: string }
   | { type: "permission"; request: PermissionRequest | null }
+  | { type: "choice"; request: ChoiceRequest | null }
   | { type: "set-theme"; theme: ThemeName }
   | { type: "set-think"; think: boolean }
   | { type: "toggle-expanded" }
@@ -163,6 +175,7 @@ export function initialState(o: {
     think: o.think,
     theme: o.theme,
     permission: null,
+    choice: null,
     expanded: false,
     exitArmed: false,
     queued: [],
@@ -355,7 +368,7 @@ export function reduce(s: UiState, a: UiAction): UiState {
     }
     case "cache":
       return a.valid === s.cacheValid ? s : { ...s, cacheValid: a.valid }
-    // multi-modelo: se guardan; ningún componente los dibuja todavía (Tasks 23, 32, 41, 47)
+    // multi-modelo: route y privacy los dibuja la cabecera (insignia y modelo); el resto, las Tasks 32, 41 y 47
     case "route":
       return { ...s, route: { provider: a.provider, model: a.model, reason: a.reason, class: a.class } }
     case "privacy":
@@ -410,6 +423,8 @@ export function reduce(s: UiState, a: UiAction): UiState {
     }
     case "permission":
       return { ...s, permission: a.request }
+    case "choice":
+      return { ...s, choice: a.request }
     case "set-theme":
       return { ...s, theme: a.theme }
     case "set-think":

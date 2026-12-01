@@ -337,10 +337,9 @@ async function killChimpWith(sig: NodeJS.Signals, config?: Record<string, unknow
   const proj = tempDir("chimp-sig-")
   writeFileSync(join(proj, "README.md"), "# demo\nhello\n")
   const home = tempDir("chimp-home-")
-  if (config) {
-    mkdirSync(join(home, ".config", "chimp"), { recursive: true })
-    writeFileSync(join(home, ".config", "chimp", "config.json"), JSON.stringify(config))
-  }
+  // con un nivel de privacidad fijo: con el "ask" por omisión, chimp en una terminal (la PTY) preguntaría primero
+  mkdirSync(join(home, ".config", "chimp"), { recursive: true })
+  writeFileSync(join(home, ".config", "chimp", "config.json"), JSON.stringify({ privacy: { default: "local", projects: {} }, ...config }))
   const script = join(tempDir("chimp-sigscript-"), "demo.json")
   writeFileSync(script, readFileSync(join(import.meta.dir, "..", "scripts", "demo.json")))
   const env: Record<string, string> = { HOME: home, PATH: "/usr/bin:/bin", SHELL: "/bin/bash", TERM: "xterm-256color", CHIMP_BUN: process.execPath }

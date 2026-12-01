@@ -21,7 +21,7 @@ import type { AgentHost, CallResult, ProviderSession, TurnQuestion, TurnState } 
 import type { ToolRegistry } from "../tools/registry"
 import { sanitizeMsg, type Conversation, type Msg, type ToolResultStatus } from "./conversation"
 import { errMsg, Interrupted, isInterrupt } from "./errors"
-import { SKIPPED_NOTE, ToolRunner } from "./tool-runner"
+import { SKIPPED_NOTE, ToolRunner, type ToolGuard } from "./tool-runner"
 
 export interface AgentOptions {
   engine: EngineClient
@@ -44,6 +44,9 @@ export interface AgentOptions {
   prefixCache?: PrefixStore
   /** Respaldos de /undo: un punto de control por turno del usuario (control/checkpoints.ts). Sin ellos, ninguno. */
   snapshots?: Snapshots
+  /** Guardias de más (p. ej. control/sensitive.ts): van antes de la de los respaldos (y después de la de llamadas
+   * repetidas, que va primero). */
+  guards?: ToolGuard[]
 }
 
 /** Recorta a n caracteres (sin partir un par sustituto) y agrega el aviso (para answerLost). */
@@ -113,6 +116,7 @@ export class Agent {
       },
       maxOutputChars: () => o.config.toolOutputMaxChars,
     })
+    for (const g of o.guards ?? []) this.runner.guards.push(g)
     if (o.snapshots) {
       const sn = o.snapshots
       this.runner.guards.push(
