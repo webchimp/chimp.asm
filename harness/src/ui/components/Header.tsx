@@ -2,6 +2,8 @@
 // datos), medidor de contexto (color según ocupación), tok/s en vivo y modo.
 // Tres anchos: ≥ 100 columnas todo; 61–99 sin "ctx" ni cifras; ≤ 60 sin modelo local ni tok/s (la insignia, el modelo
 // corto de la nube y el modo "● think" siempre).
+// Sin el motor local cargado (motor perezoso, spec §8.8) el medidor dice "○ local engine: not loaded" (o "◌ … loading")
+// hasta que el modelo de la nube activo reporta su contexto.
 import { homedir } from "node:os"
 import { basename } from "node:path"
 import { fmtK, useUi } from "../context"
@@ -126,18 +128,23 @@ export function Header({ s }: { s: UiState }) {
   const level = s.privacy?.level
   const levelFg = level ? (privacyColor(t, level) ?? t.muted) : t.muted
   const badge = level ? `[${level}]` : ""
+  // quién ve los datos: el proveedor de la nube y su modelo, o el modelo local
+  const cloud = s.route && s.route.provider !== "local" ? s.route : null
+  // motor perezoso (spec §8.8): sin el motor local, en lugar de su medidor va su estado; el medidor vuelve con el contexto
+  // del modelo de la nube activo (evento context de su sesión)
+  const noLocal = !s.engine.loaded
+  const meter = !noLocal || (cloud !== null && s.ctx > 0)
+  const engineText = s.engine.loading ? (narrow ? "◌ local: loading" : "◌ local engine: loading") : narrow ? "○ local: off" : "○ local engine: not loaded"
   // la parte derecha (contexto, tok/s, modo): se mide para saber cuánto queda para el modelo de la nube
   const ctxParts = [
-    wide ? `${fmtK(s.pos)}/${fmtK(s.ctx)} ` : "",
-    cb.bar,
-    ` ${Math.round(cb.pct * 100)}%`,
-    cb.level === "ok" ? "" : " /compact",
+    meter && wide ? `${fmtK(s.pos)}/${fmtK(s.ctx)} ` : "",
+    meter ? cb.bar : engineText,
+    meter ? ` ${Math.round(cb.pct * 100)}%` : "",
+    meter && cb.level !== "ok" ? " /compact" : "",
     " · ",
     narrow ? "" : `${s.tokPerSec > 0 ? s.tokPerSec.toFixed(1) : "–"} tok/s · `,
     s.think ? "● think" : "○ no_think",
   ]
-  // quién ve los datos: el proveedor de la nube y su modelo, o el modelo local
-  const cloud = s.route && s.route.provider !== "local" ? s.route : null
   const dirMin = Math.min(cellWidth(dir), cloud ? 6 : 12)
   const children = 4 + (level ? 1 : 0)
   // con la nube, el lugar de la carpeta y del modelo se reparte aquí: primero se cortan modelo y proveedor, y la carpeta
@@ -180,16 +187,27 @@ export function Header({ s }: { s: UiState }) {
           {cl.model ? <span fg={t.hl}>{cl.model}</span> : null}
         </text>
       ) : narrow ? null : (
-        <text fg={t.hl} flexShrink={1} flexGrow={1} minWidth={Math.min(cellWidth(s.model), 8)} wrapMode="none" truncate>
+        // el modelo local; apagado (muted) mientras su motor no está cargado
+        <text fg={noLocal ? t.muted : t.hl} flexShrink={1} flexGrow={1} minWidth={Math.min(cellWidth(s.model), 8)} wrapMode="none" truncate>
           {s.model}
         </text>
       )}
       <text flexShrink={0} wrapMode="none">
         {ctxParts[0] ? <span fg={t.muted}>{ctxParts[0]}</span> : null}
-        <span fg={color}>{cb.bar}</span>
-        <span fg={cb.level === "ok" ? t.muted : cb.level === "err" ? t.errText : color}>{ctxParts[2]}</span>
-        {/* desde el nivel ámbar, la salida a la mano */}
-        {cb.level === "ok" ? null : <span fg={t.hl}>{" /compact"}</span>}
+        {meter ? (
+          <>
+            <span fg={color}>{cb.bar}</span>
+            <span fg={cb.level === "ok" ? t.muted : cb.level === "err" ? t.errText : color}>{ctxParts[2]}</span>
+            {/* desde el nivel ámbar, la salida a la mano */}
+            {cb.level === "ok" ? null : <span fg={t.hl}>{" /compact"}</span>}
+          </>
+        ) : (
+          // el estado del motor local: el círculo en su color (ámbar cargando) y el texto apagado
+          <>
+            <span fg={s.engine.loading ? t.warn : t.faint}>{engineText.slice(0, 1)}</span>
+            <span fg={s.engine.loading ? t.warn : t.muted}>{engineText.slice(1)}</span>
+          </>
+        )}
         <span fg={t.muted}>{" · "}</span>
         {narrow ? null : <span fg={busy ? t.warn : t.muted}>{`${s.tokPerSec > 0 ? s.tokPerSec.toFixed(1) : "–"} tok/s`}</span>}
         {narrow ? null : <span fg={t.muted}>{" · "}</span>}

@@ -22,11 +22,16 @@ import { classify } from "../router/classify"
 import type { Router } from "../router/router"
 import type { ToolRegistry } from "../tools/registry"
 import { LOCAL_ORIGIN, sanitizeMsg, type Conversation, type Msg, type ToolResultStatus } from "./conversation"
-import { errMsg, Interrupted, isInterrupt } from "./errors"
+import { EngineNotLoaded, errMsg, Interrupted, isInterrupt } from "./errors"
 import { SKIPPED_NOTE, ToolRunner, type ToolGuard } from "./tool-runner"
 
 export interface AgentOptions {
-  engine: EngineClient
+  /** null: motor perezoso (spec §8.8), sin cargar todavía; `loadEngine` lo carga cuando la sesión local hace falta. */
+  engine: EngineClient | null
+  /** Carga el motor local (Controller.ensureEngine, con su avance en la fila de estado) y lo pone en la sesión local con
+   * attachEngine(). Se llama solo cuando la sesión local se va a usar sin motor; sin ella (engine.start "never") la sesión
+   * local lanza EngineNotLoaded. */
+  loadEngine?: () => Promise<unknown>
   tools: ToolRegistry
   policy: PermissionPolicy
   config: ChimpConfig
@@ -305,7 +310,9 @@ export class Agent {
   get thinkTokens(): number[] {
     return this.local.thinkTokens
   }
+  /** El motor de la sesión local; EngineNotLoaded si todavía no se carga (motor perezoso). */
   get engine(): EngineClient {
+    if (!this.local.engine) throw new EngineNotLoaded()
     return this.local.engine
   }
   get ctx(): number {
@@ -324,6 +331,44 @@ export class Agent {
   setEngine(engine: EngineClient): void {
     if (this.busy) throw new Error("the agent is busy")
     this.local.setEngine(engine)
+  }
+
+  /**
+   * El motor perezoso recién cargado (Controller.ensureEngine). Si la sesión local no tenía motor, también a media
+   * operación: la carga la pidió la propia operación (needLocal) antes de tocar la sesión local, así que nada la está
+   * usando; la conversación queda por leer desde el principio (con la caché de prefijo, LOAD del preámbulo y luego lo
+   * demás). Con un motor anterior (caído), como setEngine.
+   */
+  attachEngine(engine: EngineClient): void {
+    if (this.local.engine !== null) this.setEngine(engine)
+    else this.local.setEngine(engine)
+  }
+
+  /**
+   * Motor perezoso: la sesión local se va a usar y todavía no hay motor; se carga (loadEngine) antes. Esc deja de esperar
+   * (Interrupted) pero la carga sigue: el motor queda listo para después. Sin loadEngine la sesión local lanza
+   * EngineNotLoaded al usarse.
+   */
+  private async needLocal(): Promise<void> {
+    const load = this.o.loadEngine
+    if (this.local.engine !== null || !load) return
+    this.checkInterrupt()
+    const signal = this.abort.signal
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => reject(new Interrupted())
+      signal.addEventListener("abort", onAbort, { once: true })
+      load().then(
+        () => {
+          signal.removeEventListener("abort", onAbort)
+          resolve()
+        },
+        (e: unknown) => {
+          signal.removeEventListener("abort", onAbort)
+          reject(e)
+        },
+      )
+    })
+    this.checkInterrupt()
   }
 
   // Lo que las pruebas de antes del corte leen del agente (privado: no es API).
@@ -503,6 +548,7 @@ export class Agent {
 
   private async runTurn(text: string, t: TurnQuestion): Promise<TurnEndReason> {
     let s = this.active
+    if (s === this.local) await this.needLocal()
     const content = await s.admitUser(text)
     if (content === null) return "error"
     const msg: Msg = { role: "user", content }
@@ -555,8 +601,10 @@ export class Agent {
   private async delegateToLocal(t: TurnQuestion, why?: string): Promise<boolean> {
     this.active = this.local
     this.emit({ type: "route", provider: LOCAL_ORIGIN.provider, model: LOCAL_ORIGIN.model, reason: "fallback: no cloud model available", class: this.o.router?.cls ?? "heavy" })
-    // un solo aviso por el cambio: el fallo de la nube (si lo hubo) y quién sigue
-    this.notice("info", `${why ? `${why}. ` : ""}No cloud model is available right now: the local engine continues this task.`)
+    // un solo aviso por el cambio: el fallo de la nube (si lo hubo) y quién sigue (con el motor perezoso, que primero se carga)
+    const loading = this.local.engine === null && this.o.loadEngine ? " (loading it first)" : ""
+    this.notice("info", `${why ? `${why}. ` : ""}No cloud model is available right now: the local engine continues this task${loading}.`)
+    await this.needLocal()
     const qi = t.msg ? this.messages.indexOf(t.msg) : -1
     if (await this.local.prepare()) {
       this.notice("warn", "The conversation was too long for the local engine and was summarized; send the message again.")
@@ -653,6 +701,7 @@ export class Agent {
   async compact(pending?: string[], opts: { fromTranscript?: boolean } = {}): Promise<void> {
     this.begin()
     try {
+      if (this.active === this.local) await this.needLocal()
       if (await this.active.prepare()) return
       if (this.messages.length <= 1 && !pending?.length) {
         this.notice("info", "Nothing to compact yet.")
@@ -679,6 +728,7 @@ export class Agent {
   async catchUp(): Promise<boolean> {
     this.begin()
     try {
+      if (this.active === this.local) await this.needLocal()
       return await this.active.prepare()
     } catch (e) {
       if (isInterrupt(e)) return false
@@ -798,6 +848,7 @@ export class Agent {
     // conversación nueva (aunque falle a medias): /redo ya no aplica
     this.redoStack = []
     try {
+      if (this.active === this.local) await this.needLocal()
       await this.active.clear()
       // conversación nueva: los puntos de la anterior se quedan en su sesión (el controlador la guardó antes)
       this.checkpoints = []
@@ -837,6 +888,7 @@ export class Agent {
       // (reinicio tras una caída) el contenido no cambia
       const first = body.findIndex((m) => m.role === "user")
       if (this.env && first >= 0) body[first] = { ...body[first]!, content: this.env + stripEnvNote(body[first]!.content) } as Msg
+      if (this.active === this.local) await this.needLocal()
       await this.active.restore(body)
     } catch (e) {
       if (!isInterrupt(e)) throw e

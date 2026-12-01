@@ -420,18 +420,22 @@ describe("/model consent (choice dialog)", () => {
 
   test("Esc stores nothing and does not pin; no is saved (excluded); a recorded consent skips the dialog", async () => {
     const r = await make(false)
+    // Task 31: con el motor perezoso la sesión de arranque es la de la nube (ruteo automático); "no fija" = ni pin ni cambio
+    const before = r.c.agent!.session
     let done = r.c.command("model", "openrouter:m:free")
     r.c.answerChoice((await r.dialog())!.id, null)
     await done
     expect(existsSync(r.consentPath)).toBe(false)
     expect(r.notices().at(-1)).toContain("not pinned")
-    expect(r.c.agent!.session).toBe(r.c.agent!.local)
+    expect(r.c.agent!.session).toBe(before)
+    expect(r.c.router!.pin).toBeNull()
     done = r.c.command("model", "openrouter:m:free")
     r.c.answerChoice((await r.dialog())!.id, "n")
     await done
     expect(r.consent.get("openrouter")).toBe(false)
     expect(r.notices().at(-1)).toContain("/privacy consent openrouter on")
-    expect(r.c.agent!.session).toBe(r.c.agent!.local)
+    expect(r.c.agent!.session).toBe(before)
+    expect(r.c.router!.pin).toBeNull()
     await r.c.exit()
     const k = await make(true)
     await k.c.command("model", "openrouter:m:free")

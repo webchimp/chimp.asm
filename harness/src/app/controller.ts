@@ -5,7 +5,9 @@
 // - Permisos: el agente pregunta con ask(req, signal); el diálogo se cierra al contestar o cuando la señal
 //   se aborta (Esc), y una respuesta tardía se ignora.
 // - El motor se lanza con el comando dado (asm-moe --serve o el motor falso); si se cae, se reinicia hasta 3
-//   veces en 5 minutos y la conversación se vuelve a leer.
+//   veces en 5 minutos y la conversación se vuelve a leer. Motor perezoso (spec §8.8, `engine.start`): al arrancar solo
+//   con el nivel o el pin local, "eager" o sin modelos de la nube; si no, ensureEngine() lo carga cuando hace falta (con
+//   su avance en la fila de estado), avisando antes si otro asm-moe --serve del usuario ya corre.
 // - Salida idempotente: interrumpe, espera un poco a que el agente cierre el turno, guarda la sesión
 //   (escritura atómica de SessionStore) y manda QUIT (el cliente mata el motor si no sale en 3 s).
 //   Las señales de EXIT_SIGNALS hacen lo mismo; un error no atrapado guarda, mata el motor y sale con 1.
@@ -33,6 +35,7 @@ import { SnapshotStore } from "../control/snapshots"
 import { newestCheckpoints, type Checkpoint } from "../control/types"
 import { LOCAL_ORIGIN, type Msg } from "../core/conversation"
 import { EngineClient, type EngineCrashed } from "../engine/client"
+import { findOtherEngines } from "../engine/others"
 import type { Catalog } from "../catalog/models-dev"
 import { findMemoryFiles, fitMemory, initPrompt, loadMemory, memoryBlock, memoryTokens, type MemoryFile } from "../memory"
 import type { Egress } from "../net/egress"
@@ -120,6 +123,9 @@ export interface ControllerOptions {
   providers?: ProviderSet
   /** Log de depuración (errores de los proveedores, redactados). */
   debugLog?: (line: string) => void
+  /** Otros `asm-moe --serve` del mismo usuario (engine/others.ts), para avisar antes de lanzar el motor (pruebas: uno
+   * falso). Por omisión se buscan en /proc solo si el comando es el motor real (asm-moe): el falso no compite. */
+  otherEngines?: () => { pid: number; cmd: string }[]
   /** Al terminar: código 0 en una salida normal; 1 y el error tras un error fatal (fatal()). */
   onExit: (code: number, error?: unknown) => void
 }
@@ -206,6 +212,21 @@ export function readyTimeoutFor(o: { minMs?: number; modelBytes?: number; lastLo
   return Math.max(min, disk, 3 * (o.lastLoadMs ?? 0))
 }
 
+/**
+ * ¿El motor local se carga al arrancar? (spec §8.8, `engine.start`): "auto" solo con el nivel local o el pin local (si
+ * no, cuando el ruteo lo necesita); "eager" siempre; "never" nunca (solo /model local lo carga).
+ */
+export function shouldLoadAtStart(start: "auto" | "eager" | "never", level: PrivacyLevel, pin: string | null): boolean {
+  if (start === "never") return false
+  if (start === "eager") return true
+  return level === "local" || pin === "local"
+}
+
+/** El comando lanza el motor real (asm-moe), no el falso: solo entonces se buscan otros motores corriendo. */
+function isRealEngine(command: readonly string[]): boolean {
+  return command.length > 0 && basename(command[0]!) === "asm-moe"
+}
+
 export class Controller implements AppActions {
   agent: Agent | null = null
   engine: EngineClient | null = null
@@ -259,6 +280,10 @@ export class Controller implements AppActions {
   readonly privacy: PrivacyState
   /** La raíz del proyecto (la clave de privacy.projects); la carpeta de trabajo hasta que start() la resuelve. */
   private projectRootPath: string
+  /** La carga perezosa del motor en curso (ensureEngine): las peticiones simultáneas comparten esta. */
+  private engineLoading: Promise<EngineClient> | null = null
+  /** La última carga perezosa falló: el ruteo ya no cae solo al motor local (un /model local lo vuelve a intentar). */
+  private lazyFailed = false
 
   constructor(private o: ControllerOptions) {
     this.policy = new PermissionPolicy(o.config.permissions, o.cwd, o.protectedDirs ? { protectedDirs: o.protectedDirs } : {})
@@ -330,40 +355,99 @@ export class Controller implements AppActions {
     return engine
   }
 
+  /** Avisa de cada `asm-moe --serve` del mismo usuario que ya corre (spec §8.8): los dos competirán. Nunca lo toca. */
+  private warnOtherEngines(): void {
+    let others: { pid: number; cmd: string }[] = []
+    try {
+      const scan =
+        this.o.otherEngines ??
+        (isRealEngine(this.o.engineCommand) ? () => findOtherEngines({ uid: process.getuid?.() ?? -1, selfPids: [process.pid] }) : () => [])
+      others = scan()
+    } catch {
+      // solo es un aviso
+    }
+    for (const x of others) {
+      const text = `another engine (pid ${x.pid}) is running; both will compete for the CPU.`
+      this.info(text, "warn")
+      // en el arranque también en el splash (la transcripción todavía no se ve)
+      if (this.store.getState().phase === "loading") this.store.dispatch({ type: "loading-line", line: text })
+    }
+  }
+
+  /** ¿El ruteo puede caer al motor local? Cargado y vivo; o perezoso sin cargar (lo carga ensureEngine), salvo con
+   * engine.start "never" o si la última carga perezosa falló. */
+  private localAvailable(): boolean {
+    if (this.engine?.alive === true) return true
+    return this.engine === null && this.o.config.engine.start !== "never" && !this.lazyFailed
+  }
+
   /**
-   * Arranque en dos fases que muestra el splash: la precarga del modelo hasta READY ("loaded") y la lectura
-   * del prompt de sistema (agent.init(), con prefill-progress). La app queda lista ("ready") solo con el
-   * prompt de sistema en la caché, salvo que el usuario la salte con Esc (se lee antes del primer mensaje).
+   * El motor local, cargándolo si hace falta (motor perezoso, spec §8.8): /model local, el ruteo que cae al local, el nivel
+   * o el pin local a media sesión. Avisa de otro motor antes de lanzarlo; el avance va en la fila de estado (acción
+   * `engine`). Las llamadas simultáneas comparten la misma carga. Al terminar, la sesión local queda con el motor (la
+   * conversación se lee la primera vez que se use, con la caché de prefijo).
+   */
+  async ensureEngine(): Promise<EngineClient> {
+    if (this.engine?.alive) return this.engine
+    if (this.engineLoading) return this.engineLoading
+    const p = (async () => {
+      // un reinicio tras una caída ya está lanzando uno
+      while (this.restarting && !this.exiting) await Bun.sleep(20)
+      if (this.engine?.alive) return this.engine
+      if (this.exiting) throw new Error("chimp is exiting")
+      this.warnOtherEngines()
+      // el modelo como lo muestra la interfaz (main.tsx: el del archivo, o "fake-engine")
+      const ui = this.store.getState()
+      const bytes = this.o.modelBytes ?? ui.loading.modelBytes
+      const size = bytes > 0 ? `, ${(bytes / 1e9).toFixed(1)} GB` : ""
+      this.info(`Loading the local engine (${ui.model || this.modelName()}${size}); the progress is in the status row.`)
+      const t0 = Date.now()
+      this.store.dispatch({ type: "engine", loaded: false, loading: true, startedAt: t0 })
+      let engine: EngineClient
+      try {
+        engine = await this.spawnEngine()
+      } catch (e) {
+        this.lazyFailed = true
+        this.store.dispatch({ type: "engine", loaded: false, loading: false })
+        throw new Error(`Could not load the local engine: ${errMsg(e)}`)
+      }
+      if (this.exiting) {
+        await engine.quit()
+        throw new Error("chimp is exiting")
+      }
+      this.engine = engine
+      this.lazyFailed = false
+      this.agent?.attachEngine(engine)
+      this.store.dispatch({ type: "engine", loaded: true, loading: false })
+      this.info(`Local engine loaded in ${((Date.now() - t0) / 1000).toFixed(1)} s.`)
+      return engine
+    })()
+    this.engineLoading = p
+    try {
+      return await p
+    } finally {
+      this.engineLoading = null
+    }
+  }
+
+  /**
+   * Arranque. Con el motor al inicio (shouldLoadAtStart, o sin ningún modelo de la nube que pueda contestar), en dos fases
+   * que muestra el splash: la precarga del modelo hasta READY ("loaded") y la lectura del prompt de sistema
+   * (agent.init(), con prefill-progress); la app queda lista ("ready") con el prompt de sistema en la caché, salvo que el
+   * usuario la salte con Esc (se lee antes del primer mensaje). Con el motor perezoso (spec §8.8) no hay precarga: la app
+   * queda lista en seguida con la sesión de la nube y la cabecera dice "local engine: not loaded".
    */
   async start(): Promise<void> {
     const t0 = Date.now()
     // secrets.json rechazado (permisos, dueño, enlace, tamaño o JSON): se sigue sin esas llaves y se dice por qué
     for (const p of this.o.secretProblems ?? []) this.info(`API keys: ${p}`, "warn")
-    // el nivel de privacidad se resuelve (y, si es "ask", se pregunta) mientras el motor carga el modelo
-    const privacyReady = this.settlePrivacy()
-    try {
-      this.engine = await this.spawnEngine()
-    } catch (e) {
-      // el arranque falló: un diálogo de privacidad abierto se cierra (local en esta sesión, sin guardar)
-      this.cancelChoices()
-      await privacyReady
-      if (!this.exiting) this.store.dispatch({ type: "failed", error: errMsg(e) })
-      return
-    }
-    if (this.exiting) {
-      await this.engine.quit()
-      return
-    }
-    this.store.dispatch({ type: "loaded", ms: Date.now() - t0 })
-    // antes de crear el agente: el nivel ya está elegido
-    await privacyReady
-    if (this.exiting) {
-      await this.engine.quit()
-      return
-    }
-    const gitRepo = existsSync(`${this.o.cwd}/.git`)
-    const snapshots = await this.makeSnapshots()
-    await this.loadProjectMemory(snapshots?.project)
+    // el nivel de privacidad se resuelve (y, si es "ask", se pregunta mientras el motor carga el modelo: hasta la respuesta
+    // el nivel es local)
+    let known: (asking: boolean) => void = () => {}
+    const levelKnown = new Promise<boolean>((r) => (known = r))
+    const privacyReady = this.settlePrivacy(known)
+    await levelKnown
+    // los proveedores y el ruteo antes del motor: deciden si hace falta cargarlo ya
     this.providers =
       this.o.providers ??
       (this.o.egress && this.o.catalog && this.o.secrets
@@ -377,11 +461,43 @@ export class Controller implements AppActions {
           })
         : null)
     const router = this.providers ? this.makeRouter(this.providers) : null
+    const start = this.o.config.engine.start
+    // sin ningún modelo de la nube que pueda contestar, cada mensaje va al motor local: se carga ya (salvo "never")
+    const eager = shouldLoadAtStart(start, this.level, router?.pin ?? this.o.config.routing.pin) || (start !== "never" && !router?.hasCloud())
+    if (eager) {
+      this.warnOtherEngines()
+      try {
+        this.engine = await this.spawnEngine()
+      } catch (e) {
+        // el arranque falló: un diálogo de privacidad abierto se cierra (local en esta sesión, sin guardar)
+        this.cancelChoices()
+        await privacyReady
+        if (!this.exiting) this.store.dispatch({ type: "failed", error: errMsg(e) })
+        return
+      }
+      if (this.exiting) {
+        await this.engine.quit()
+        return
+      }
+      this.store.dispatch({ type: "loaded", ms: Date.now() - t0 })
+    } else this.store.dispatch({ type: "engine", loaded: false, loading: false })
+    // antes de crear el agente: el nivel ya está elegido
+    await privacyReady
+    if (this.exiting) {
+      await this.engine?.quit()
+      return
+    }
+    const gitRepo = existsSync(`${this.o.cwd}/.git`)
+    const snapshots = await this.makeSnapshots()
+    await this.loadProjectMemory(snapshots?.project)
     const names = this.tools.specs().map((s) => s.name)
     // la fecha se fija al arrancar (la nota es la misma en toda la corrida); la memoria, con el tope de la sesión activa
     const env = { cwd: this.o.cwd, date: localDate(), platform: `${process.platform} (${process.arch})`, gitRepo }
     this.agent = new Agent({
       engine: this.engine,
+      // motor perezoso: la sesión local lo pide al usarse sin él (nivel o pin local a media sesión, el ruteo que cae al
+      // local); con "never" solo /model local lo carga
+      ...(start !== "never" ? { loadEngine: () => this.ensureEngine() } : {}),
       tools: this.tools,
       policy: this.policy,
       config: this.o.config,
@@ -417,17 +533,28 @@ export class Controller implements AppActions {
         : {}),
     })
     this.agent.think = this.store.getState().think
+    // sin motor: la sesión de la nube queda activa (el ruteo elige de todos modos en cada mensaje)
+    if (!this.engine) {
+      const cloud = this.agent.cloudSession()
+      if (cloud) this.agent.setSession(cloud)
+    }
     try {
-      await this.agent.init()
+      // la sesión local sin motor no tiene nada que leer todavía (engine.start "never" sin nube)
+      if (this.engine || this.agent.session !== this.agent.local) await this.agent.init()
     } catch (e) {
       if (!this.exiting) this.store.dispatch({ type: "failed", error: errMsg(e) })
       return
     }
     if (this.exiting) return
-    this.store.dispatch({ type: "ready", ctx: this.engine.ready.ctx })
+    this.store.dispatch({ type: "ready", ctx: this.engine?.ready.ctx ?? 0 })
     // sin llaves para este nivel cada mensaje va directo al motor local: se dice una vez aquí, no en cada mensaje
     if (router && this.level !== "local" && !router.hasCloud())
-      this.info(`No cloud provider with a key can be used at the ${this.level} level: the local engine answers (chimp --set-key <provider> adds a key).`)
+      this.info(
+        this.engine
+          ? `No cloud provider with a key can be used at the ${this.level} level: the local engine answers (chimp --set-key <provider> adds a key).`
+          : `No cloud provider with a key can be used at the ${this.level} level, and the local engine is off (engine.start "never"): /model local loads it, or chimp --set-key <provider> adds a key.`,
+      )
+    else if (!this.engine && !router?.hasCloud()) this.info(`The local engine is off (engine.start "never"): /model local loads it.`)
     this.snapshots = snapshots
     if (snapshots) this.pruneInBackground(snapshots)
     if (this.o.resume !== undefined) await this.withAgent(() => this.doResume(this.o.resume!))
@@ -481,7 +608,7 @@ export class Controller implements AppActions {
    * el de `config.privacy`; con "ask", el diálogo (una vez por proyecto: la respuesta se guarda en privacy.projects).
    * Termina con el evento `privacy` que dibuja la insignia de la cabecera.
    */
-  private async settlePrivacy(): Promise<void> {
+  private async settlePrivacy(known: (asking: boolean) => void = () => {}): Promise<void> {
     try {
       let root = this.o.cwd
       try {
@@ -496,11 +623,14 @@ export class Controller implements AppActions {
         if (r.level === "ask") ask = r
         else this.privacy.set(r.level, r.source)
       }
+      // el nivel ya se sabe (con "ask", local hasta la respuesta): start() decide si carga el motor
+      known(ask !== null)
       if (ask) await this.askPrivacyLevel(root, ask)
     } catch (e) {
       // nunca más abierto que local si algo falla al resolverlo
       this.privacy.set("local", "local after an error resolving the privacy level")
       this.info(`Could not resolve the privacy level (${errMsg(e)}): local for this session.`, "warn")
+      known(false)
     }
     this.store.dispatch({ type: "privacy", level: this.privacy.level, seenBy: "local" })
   }
@@ -737,7 +867,8 @@ export class Controller implements AppActions {
       level: () => this.level,
       chains: () => this.o.config.routing.chains,
       consent: (p) => this.o.consent?.get(p),
-      localReady: () => this.engine?.alive === true,
+      // motor perezoso: también sin cargar todavía (lo carga ensureEngine al delegar), salvo "never" o tras una carga fallida
+      localReady: () => this.localAvailable(),
       now: Date.now,
       sleep: abortableSleep,
       random: Math.random,
@@ -1231,7 +1362,8 @@ export class Controller implements AppActions {
           : this.router && pin === null && this.level !== "local"
             ? `auto${last ? ` (last: ${last.provider}:${last.model})` : ""}`
             : "local (Qwen3-30B-A3B)"
-      const lines = [`Active: ${active} · privacy level ${this.level}`]
+      const engine = this.engine?.alive ? "" : this.engineLoading ? " · local engine: loading" : " · local engine: not loaded"
+      const lines = [`Active: ${active} · privacy level ${this.level}${engine}`]
       const ids = this.providers?.enabledIds() ?? []
       if (ids.length) {
         lines.push("Configured providers:")
@@ -1264,12 +1396,19 @@ export class Controller implements AppActions {
       return
     }
     if (arg.toLowerCase() === "local") {
-      if (agent.session === agent.local) {
+      if (agent.session === agent.local && this.engine?.alive) {
         if (this.router && this.router.pin !== "local") this.router.pin = "local"
         this.info("Already using the local engine.")
         return
       }
       await this.withAgent(async (a) => {
+        // motor perezoso: primero se carga (avance en la fila de estado; los mensajes nuevos esperan en la cola)
+        try {
+          await this.ensureEngine()
+        } catch (e) {
+          this.info(`${errMsg(e)}. The active model did not change.`, "error")
+          return
+        }
         a.setSession(a.local)
         if (this.router) this.router.pin = "local"
         this.store.dispatch({ type: "route", provider: "local", model: LOCAL_ORIGIN.model, reason: "pinned with /model", class: "heavy" })

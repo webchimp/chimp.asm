@@ -53,6 +53,11 @@ export function App({
   const exitTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const exiting = useRef(false)
   const win = useTranscriptWindow(s.items, scrollRef, windowItems)
+  // el motor local cargándose después del arranque (motor perezoso): la precarga en la fila de estado
+  const engineLoad = useMemo(
+    () => (s.engine.loading ? { startedAt: s.engine.startedAt, expectedMs: s.loading.expectedMs, modelBytes: s.loading.modelBytes } : null),
+    [s.engine, s.loading.expectedMs, s.loading.modelBytes],
+  )
 
   useEffect(
     () => () => {
@@ -121,7 +126,7 @@ export function App({
             <Header s={s} />
             <Transcript s={s} scrollRef={scrollRef} start={win.start} />
             <box flexShrink={0} flexDirection="column" paddingLeft={1} paddingRight={1}>
-              <StatusRow status={s.status} busySince={s.busySince} queued={s.queued.length} cacheValid={s.cacheValid} width={width} prefill={s.prefill} />
+              <StatusRow status={s.status} busySince={s.busySince} queued={s.queued.length} cacheValid={s.cacheValid} width={width} prefill={s.prefill} engineLoad={engineLoad} />
               {s.permission ? (
                 <PermissionDialog key={s.permission.id} req={s.permission} onAnswer={(a) => actions.answerPermission(a)} apiRef={dialogRef} armMs={permissionArmMs} />
               ) : s.choice ? (

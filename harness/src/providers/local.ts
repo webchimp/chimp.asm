@@ -67,7 +67,7 @@ import {
   type ToolCallRecord,
 } from "../agent/template"
 import { transcript, type Msg } from "../core/conversation"
-import { ContextFull, Interrupted, errMsg, isInt } from "../core/errors"
+import { ContextFull, EngineNotLoaded, Interrupted, errMsg, isInt } from "../core/errors"
 import { EngineCrashed, EngineError, type EngineClient, type GenResult } from "../engine/client"
 import type { EndReason } from "../engine/protocol"
 import type { AgentHost, CallResult, ProviderSession, StepOutcome } from "./types"
@@ -269,7 +269,8 @@ interface GenOutcome {
 }
 
 export interface LocalOptions {
-  engine: EngineClient
+  /** null: motor perezoso (spec §8.8), todavía sin cargar; setEngine() lo pone. Usar la sesión sin él lanza EngineNotLoaded. */
+  engine: EngineClient | null
   /** El prompt de sistema local (estático). */
   system: string
   /** Bytes máximos de cada MFEED de un texto largo (por omisión FEED_PIECE_BYTES; 0 = nunca partir). */
@@ -282,7 +283,8 @@ export interface LocalOptions {
 /** La sesión del motor local: lo que hacía el Agent con la caché KV (spec SP5 §5.2). */
 export class LocalSession implements ProviderSession {
   readonly id = "local"
-  engine: EngineClient
+  /** null hasta que se carga el motor (perezoso); las comprobaciones de `alive` lo toleran, el resto pasa por `eng`. */
+  engine: EngineClient | null
   /** Posición de la caché donde empieza cada mensaje (undefined: va dentro del pedazo de otro). */
   kvStart: (number | undefined)[] = []
   /** Tokens de razonamiento de cada mensaje de asistente en la caché (para decidir si conviene quitarlos). */
@@ -320,6 +322,12 @@ export class LocalSession implements ProviderSession {
     private o: LocalOptions,
   ) {
     this.engine = o.engine
+  }
+
+  /** El motor para usarlo: sin motor cargado, EngineNotLoaded (el controlador lo carga antes con ensureEngine()). */
+  private get eng(): EngineClient {
+    if (!this.engine) throw new EngineNotLoaded()
+    return this.engine
   }
 
   // Puentes al estado del núcleo: así el código movido queda igual (this.messages, this.interrupted…).
@@ -382,10 +390,10 @@ export class LocalSession implements ProviderSession {
   }
 
   get ctx(): number {
-    return this.engine.ready.ctx
+    return this.engine?.ready.ctx ?? 0
   }
   get pos(): number {
-    return this.engine.pos
+    return this.engine?.pos ?? 0
   }
   /** false: la caché del motor está a medias (tras un Esc); el siguiente send()/compact() la reconstruye. */
   get cacheValid(): boolean {
@@ -423,7 +431,7 @@ export class LocalSession implements ProviderSession {
   }
 
   private announceStale() {
-    if (this.staleFrom === null || this.staleAnnounced || !this.engine.alive) return
+    if (this.staleFrom === null || this.staleAnnounced || this.engine?.alive !== true) return
     this.staleAnnounced = true
     this.safeEmit({ type: "cache", valid: false })
     this.safeEmit({
@@ -508,7 +516,7 @@ export class LocalSession implements ProviderSession {
     if (from > 0 && end !== undefined && this.staleFrom === Math.min(from, msgs.length) && (before === null || from < before)) this.staleAt = end
     this.warned80 = false
     // como /redo: la interfaz sabe que la caché está a medias, sin el aviso de falla (no lo es)
-    if (!this.staleAnnounced && this.engine.alive) {
+    if (!this.staleAnnounced && this.engine?.alive === true) {
       this.staleAnnounced = true
       this.safeEmit({ type: "cache", valid: false })
     }
@@ -553,8 +561,8 @@ export class LocalSession implements ProviderSession {
       this.kvStart[i] = undefined
       this.thinkTokens[i] = 0
     }
-    if (k === 0) await this.engine.reset()
-    else await this.engine.trunc(base)
+    if (k === 0) await this.eng.reset()
+    else await this.eng.trunc(base)
     this.staleAt = this.pos
     // con el total ya contado (rebuild), un solo avance para toda la lectura (el prompt de sistema al arrancar)
     const own = total !== undefined && total > 0 && this.reading === null
@@ -676,7 +684,7 @@ export class LocalSession implements ProviderSession {
       for (let i = 0; i < pieces.length; i++) {
         // un Esc entre pedazos no tiene MFEED en curso que lo reciba: se trata como el ERR INT de un solo MFEED
         if (i > 0 && this.interrupted && !opts.evenIfInterrupted) throw new EngineError("INT", [])
-        await this.engine.mfeed(pieces[i]!)
+        await this.eng.mfeed(pieces[i]!)
         this.emitProgress()
       }
       // el conteo puede ser una cota (un pedazo enorme cuenta un token por byte): el final siempre llega
@@ -714,7 +722,7 @@ export class LocalSession implements ProviderSession {
    */
   private async feedPreamble(text: string) {
     const pc = this.o.prefixCache!
-    const engine = this.engine
+    const engine = this.eng
     const announce = this.messages.length <= 1
     const t0 = performance.now()
     let hit: { tokens: number; ms: number } | null = null
@@ -777,7 +785,7 @@ export class LocalSession implements ProviderSession {
   private async tokenize(text: string): Promise<number[]> {
     for (let i = 0; ; i++) {
       try {
-        return await this.engine.mtokenize(text)
+        return await this.eng.mtokenize(text)
       } catch (e) {
         if (!isInt(e)) throw e
         if (this.interrupted) throw new Interrupted()
@@ -811,7 +819,7 @@ export class LocalSession implements ProviderSession {
     this.specialIds = new Set()
     for (const [s, id] of ids) {
       this.specialIds.add(id)
-      this.engine.specialText.set(id, s)
+      this.eng.specialText.set(id, s)
     }
     // la forma para el motor marca solo estos textos (los demás de la estructura van como texto común)
     this.wire = new Set(ids.keys())
@@ -839,7 +847,7 @@ export class LocalSession implements ProviderSession {
     const start = this.pos
     let fed = false
     let err: unknown
-    if (this.staleFrom === null && this.engine.alive) {
+    if (this.staleFrom === null && this.engine?.alive === true) {
       try {
         await this.feedSure(text, opts)
         fed = true
@@ -852,15 +860,15 @@ export class LocalSession implements ProviderSession {
       this.kvStart.push(fed && i === 0 ? start : undefined)
       this.thinkTokens.push(0)
     })
-    if (!fed && this.engine.alive) this.markStale(idx)
+    if (!fed && this.engine?.alive === true) this.markStale(idx)
     if (err !== undefined) throw err
   }
 
   /** Deshace en la caché lo alimentado desde `start` (un turno a medias). */
   private async rollbackTo(start: number) {
-    if (!this.engine.alive) return
+    if (this.engine?.alive !== true) return
     try {
-      await this.engine.trunc(start)
+      await this.eng.trunc(start)
     } catch {
       this.markStale(this.messages.length)
     }
@@ -878,7 +886,7 @@ export class LocalSession implements ProviderSession {
     this.kvStart.pop()
     this.thinkTokens.pop()
     if (this.staleFrom !== null && this.staleFrom <= i) return // ya faltaba desde antes: se reconstruye
-    if (!this.engine.alive) return
+    if (this.engine?.alive !== true) return
     this.staleFrom = null
     this.staleAt = undefined
     if (start === undefined) this.markStale(i)
@@ -905,7 +913,7 @@ export class LocalSession implements ProviderSession {
     if (stale) return // ya faltaba desde antes: se reconstruye
     this.staleFrom = null
     this.staleAt = undefined
-    if (start === undefined || !this.engine.alive) this.markStale(index)
+    if (start === undefined || this.engine?.alive !== true) this.markStale(index)
     else await this.rollbackTo(start)
   }
 
@@ -926,7 +934,7 @@ export class LocalSession implements ProviderSession {
       this.thinkTokens.push(0)
     }
     this.markStale(from)
-    if (!this.staleAnnounced && this.engine.alive) {
+    if (!this.staleAnnounced && this.engine?.alive === true) {
       this.staleAnnounced = true
       this.safeEmit({ type: "cache", valid: false })
     }
@@ -988,7 +996,7 @@ export class LocalSession implements ProviderSession {
     const q = this.messages.length - 1
     const last = this.messages[q]!
     if (last.role === "user" && lastQueryIndex(this.messages) === q) {
-      await this.engine.trunc(this.kvStart[q]!)
+      await this.eng.trunc(this.kvStart[q]!)
       this.messages.pop()
       this.kvStart.pop()
       this.thinkTokens.pop()
@@ -1070,7 +1078,7 @@ export class LocalSession implements ProviderSession {
       }
       const s = think ? SAMPLING.think : SAMPLING.noThink
       const t0 = performance.now()
-      r = await this.engine.gen({ max, temp: s.temp, topP: s.topP, seed: 0, stop: this.eos }, (t) => {
+      r = await this.eng.gen({ max, temp: s.temp, topP: s.topP, seed: 0, stop: this.eos }, (t) => {
         raw += t.text
         if (!t.flush) n++
         // el PRIMER </think> cierra el razonamiento (como parseAssistantTokens); otro después es contenido
@@ -1092,7 +1100,7 @@ export class LocalSession implements ProviderSession {
       // Cierre del turno: si el último token es un EOS se cambia por "<|im_end|>\n" (como la plantilla);
       // si no (límite, interrupción) se agrega.
       const last = r.ids.at(-1)
-      if (last !== undefined && this.eos.includes(last)) await this.engine.trunc(r.pos - 1)
+      if (last !== undefined && this.eos.includes(last)) await this.eng.trunc(r.pos - 1)
       await this.feedSure(special("<|im_end|>", this.wire) + "\n", { evenIfInterrupted: true })
     } catch (e) {
       if (e instanceof Interrupted) throw e // ya se deshizo arriba
@@ -1254,7 +1262,7 @@ export class LocalSession implements ProviderSession {
     this.checkInterrupt()
     const max = Math.min(SUMMARY_MAX_TOKENS, this.ctx - this.pos)
     if (max <= 0) throw new ContextFull("the context is full: there is no room to write the summary")
-    const r = await this.engine.gen({ max, temp: SAMPLING.noThink.temp, topP: SAMPLING.noThink.topP, seed: 0, stop: this.eos })
+    const r = await this.eng.gen({ max, temp: SAMPLING.noThink.temp, topP: SAMPLING.noThink.topP, seed: 0, stop: this.eos })
     if (r.reason === "int" || this.interrupted) throw new Interrupted()
     // el resumen va como contenido (sin marcar): los ids especiales que haya generado quedan como texto
     const s = parseAssistantTokens(r.ids, r.pieces, false, this.specialIds).content.trim()
@@ -1272,7 +1280,7 @@ export class LocalSession implements ProviderSession {
    * transcripción es contenido: va sin marcar, así que no trae especiales de verdad. */
   private async summarizeFromTranscript(): Promise<string> {
     this.markStale(0)
-    await this.engine.reset()
+    await this.eng.reset()
     let maxChars = TRANSCRIPT_MAX_TOKENS * 4
     const limit = Math.min(this.ctx * 0.7, TRANSCRIPT_MAX_TOKENS)
     for (;;) {
@@ -1412,7 +1420,7 @@ export class LocalSession implements ProviderSession {
   }
 
   interrupt(): void {
-    this.engine.interrupt()
+    this.engine?.interrupt()
   }
 
   /** La parte del motor del cierre de cada operación ocupada (después de busy = false y antes del status idle). */

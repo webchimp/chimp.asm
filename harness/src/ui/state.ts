@@ -128,6 +128,12 @@ export interface UiState {
   /** Cuotas conocidas por proveedor (fila de estado, Task 32). */
   quotas: Record<string, string>
   wait: { provider: string; model: string; untilMs: number } | null
+  /**
+   * El motor local (motor perezoso, spec §8.8). Al arrancar se supone parte del arranque (el splash lo carga): `loaded`
+   * true. El controlador manda `loaded: false` cuando no lo carga al inicio (la cabecera dice "local engine: not loaded")
+   * y `loading: true` (con `startedAt`, Date.now()) mientras lo carga después (la fila de estado muestra la precarga).
+   */
+  engine: { loaded: boolean; loading: boolean; startedAt: number }
 }
 
 export type UiAction =
@@ -147,6 +153,8 @@ export type UiAction =
   | { type: "info"; level: "info" | "warn" | "error"; text: string }
   | { type: "queue"; queued: string[] }
   | { type: "set-items"; items: Item[] }
+  /** El estado del motor local (motor perezoso): sin cargar, cargándose (desde `startedAt`) o cargado. */
+  | { type: "engine"; loaded: boolean; loading: boolean; startedAt?: number }
 
 export function initialState(o: {
   cwd: string
@@ -185,6 +193,7 @@ export function initialState(o: {
     privacy: null,
     quotas: {},
     wait: null,
+    engine: { loaded: true, loading: false, startedAt: 0 },
   }
 }
 
@@ -440,6 +449,11 @@ export function reduce(s: UiState, a: UiAction): UiState {
       return { ...s, queued: a.queued }
     case "set-items":
       return { ...s, items: a.items }
+    case "engine":
+      return {
+        ...s,
+        engine: { loaded: a.loaded, loading: a.loading, startedAt: a.loading ? (a.startedAt ?? (s.engine.loading ? s.engine.startedAt : Date.now())) : 0 },
+      }
     default:
       // Eventos que esta versión no conoce (el agente puede agregar más): se ignoran sin romper.
       return s
