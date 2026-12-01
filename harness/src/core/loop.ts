@@ -12,6 +12,7 @@ import { stripEnvNote } from "../agent/prompt"
 import { noNul } from "../agent/template"
 import type { ChimpConfig } from "../config"
 import { appendIndex, applyCheckpoint, checkpointShas, SnapshotGuard, type ConfirmOverwrite, type Snapshots, type UndoReport } from "../control/checkpoints"
+import { LoopDetector } from "../control/loop-detect"
 import { CHECKPOINT_LIMITS, newestCheckpoints, type Checkpoint, type FileChange } from "../control/types"
 import { EngineCrashed, type EngineClient } from "../engine/client"
 import type { PermissionPolicy } from "../permissions"
@@ -144,6 +145,37 @@ export class Agent {
         }),
       )
     }
+    // llamadas repetidas: al principio de la lista (una llamada omitida no pasa por el permiso ni se respalda)
+    /** "Siempre en esta sesión" en el diálogo de llamadas repetidas: ya no se pregunta (las omisiones siguen). */
+    let repeatsAllowed = false
+    this.runner.guards.unshift(
+      new LoopDetector({
+        warnAt: o.config.loopDetect.warnAt,
+        askAt: o.config.loopDetect.askAt,
+        // la tarjeta pasa a "pide permiso" mientras el diálogo está abierto; Esc (null) o un diálogo sin respuesta
+        // detienen el turno
+        ask: async (c, n) => {
+          if (repeatsAllowed) return "continue"
+          self.emit({ type: "status", status: "asking" })
+          self.emit({ type: "tool-status", id: c.id, status: "asking" })
+          const a = await self.askOrEsc({
+            id: c.id,
+            tool: c.name,
+            icon: c.tool.icon,
+            summary: `repeated ${n} times`,
+            preview: { kind: "command", command: `${c.name} ${JSON.stringify(c.args)}`, cwd: o.cwd },
+            note: `The model called ${c.name} with the same arguments ${n} times in a row. Continue (y) or stop the turn (n)?`,
+            rule: "repeated-call",
+          })
+          if (a === "session") repeatsAllowed = true
+          return a === "once" || a === "session" ? "continue" : "stop"
+        },
+        // un Esc ya interrumpió el turno: no se cuenta otro (el respaldo de un bash lo cortaría el segundo)
+        stop: () => {
+          if (!self.turn.interrupted) self.interrupt()
+        },
+      }),
+    )
   }
 
   /** Pregunta al usuario; null si llega un Esc antes de la respuesta; "cancelled" si el diálogo falla (sin respuesta). */
