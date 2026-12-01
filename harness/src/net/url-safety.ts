@@ -131,8 +131,10 @@ async function resolveOrDeny(host: string, resolve: Resolver): Promise<string[]>
   let addrs: string[]
   try {
     addrs = await resolve(host)
-  } catch {
-    throw new EgressDenied(`cannot resolve ${host}`)
+  } catch (e) {
+    // con el código del resolutor (ENOTFOUND, EAI_AGAIN…): link-check distingue un nombre que no existe de una falla pasajera
+    const code = (e as { code?: unknown } | null)?.code
+    throw new EgressDenied(`cannot resolve ${host}${typeof code === "string" && /^[A-Z0-9_]{2,40}$/.test(code) ? ` (${code})` : ""}`)
   }
   if (addrs.length === 0) throw new EgressDenied(`cannot resolve ${host}`)
   return addrs

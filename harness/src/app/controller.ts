@@ -14,7 +14,7 @@
 // - Sesiones: si para volver a leer la conversación (/resume, o tras una caída del motor) el agente tuvo que
 //   resumirla, se sigue en una sesión nueva y el archivo original conserva la transcripción completa.
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { Agent, type PrefixStore } from "../agent/agent"
@@ -39,6 +39,7 @@ import { LOCAL_ORIGIN, type Msg } from "../core/conversation"
 import { EngineClient, type EngineCrashed } from "../engine/client"
 import { findOtherEngines } from "../engine/others"
 import type { Catalog } from "../catalog/models-dev"
+import { LinkCheckGuard } from "../hooks/link-check"
 import { specsFrom, type HookSpec } from "../hooks/runner"
 import { hookSources, sourceJson, TrustStore, type HookSource } from "../hooks/trust"
 import { findMemoryFiles, fitMemory, initPrompt, loadMemory, memoryBlock, memoryTokens, type MemoryFile } from "../memory"
@@ -218,6 +219,10 @@ const EXIT_SETTLE_MS = 2000
 /** Reinicios del motor permitidos en RESTART_WINDOW_MS. */
 const MAX_RESTARTS = 3
 const RESTART_WINDOW_MS = 5 * 60_000
+/** link-check (Task 43): archivos más grandes no se revisan. */
+const LINK_CHECK_MAX_BYTES = 2 << 20
+/** La señal de las guardias mientras no hay agente (nunca se aborta). */
+const NEVER_ABORTED = new AbortController().signal
 /** Espera mínima del READY por omisión (config readyTimeoutMs). */
 export const MIN_READY_TIMEOUT_MS = 120_000
 /** Lectura del modelo que se supone en el peor caso (un disco lento): 40 MB/s. 18.6 GB → 465 s. */
@@ -631,6 +636,30 @@ export class Controller implements AppActions {
             return t ? `${t.provider} · ${t.model}` : this.cloudActive() ? "a cloud model" : null
           },
         }),
+        // link-check (Task 43): tras write_file/edit_file en archivos web, los recursos que no existen (solo lo nuevo de
+        // la sesión y solo si hay algo roto); lo remoto por egress "link_check", fuera del nivel local
+        ...(this.o.config.hooks.builtin.linkCheck
+          ? [
+              new LinkCheckGuard({
+                project: this.memoryRoot ?? this.o.cwd,
+                cwd: this.o.cwd,
+                level: () => this.level,
+                ...(this.o.egress ? { egress: this.o.egress } : {}),
+                webInLocal: () => this.o.config.web?.inLocal === true,
+                read: (p) => {
+                  try {
+                    // un archivo enorme (un bundle minificado) no se revisa
+                    return statSync(p).size > LINK_CHECK_MAX_BYTES ? null : readFileSync(p, "utf8")
+                  } catch {
+                    return null
+                  }
+                },
+                sessionId: () => this.sessionId,
+                emit: (e) => this.onAgentEvent(e),
+                signal: () => this.agent?.signal ?? NEVER_ABORTED,
+              }),
+            ]
+          : []),
       ],
       // ruteo (Task 29): cada mensaje elige la sesión (local si el nivel es local o el pin es "local") y el modelo
       ...(router

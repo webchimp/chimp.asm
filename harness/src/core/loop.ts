@@ -607,6 +607,12 @@ export class Agent {
     if (this.turn.interrupted) throw new Interrupted()
   }
 
+  /** La señal de la operación en curso (se aborta con Esc; cambia en cada operación): las guardias del controlador
+   * (link-check, Task 43) la leen en cada llamada. */
+  get signal(): AbortSignal {
+    return this.abort.signal
+  }
+
   interrupt(): void {
     if (!this.busy) return
     this.escapes++
