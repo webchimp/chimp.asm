@@ -54,6 +54,21 @@ describe("config sections", () => {
     expect(reservedKeyEnv("LANGCHAIN_API_KEY")).toBe(false)
   })
 
+  test("a custom keyEnv also cannot be another provider's key variable, a CHIMP_<BUILTIN>_API_KEY, a shell-startup or a proxy variable", () => {
+    const withEnv = (keyEnv: string) => load({ providers: { gw: { kind: "openai-compatible", baseUrl: "https://gw.example/v1", keyEnv, dataPolicy: "no-train", models: ["m"] } } })
+    const bad = [
+      "OPENROUTER_API_KEY", "NVIDIA_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY", // variables estándar de los integrados
+      "CHIMP_OPENROUTER_API_KEY", "CHIMP_NVIDIA_API_KEY", "CHIMP_GEMINI_API_KEY", "CHIMP_GROQ_API_KEY", "CHIMP_CLOUDFLARE_API_KEY",
+      "BASH_ENV", "ENV", "PROMPT_COMMAND",
+      "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "MY_PROXY", "http_proxy", "https_proxy",
+      "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+    ]
+    for (const name of bad) expect([name, reservedKeyEnv(name)]).toEqual([name, true])
+    for (const name of bad.filter((n) => /^[A-Z_][A-Z0-9_]*$/.test(n))) expect(() => withEnv(name)).toThrow("not a system or chimp variable")
+    // lo que sigue valiendo
+    for (const good of ["GW_KEY", "CHIMP_GW_API_KEY", "PROXYMAN_TOKEN", "ENVOY_KEY", "ENVIRON_KEY", "BASH_KEY"]) expect([good, reservedKeyEnv(good)]).toEqual([good, false])
+  })
+
   test("wrong types, unknown keys and bad values fail", () => {
     expect(() => load({ memory: { followImports: "yes" } })).toThrow(ConfigError)
     expect(() => load({ routing: { maxAttempts: 0 } })).toThrow("maxAttempts")

@@ -157,7 +157,7 @@ export const bash: Tool = {
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
-      env,
+      env: env,
     })
     const st = { why: "" as "" | "timeout" | "interrupted" }
     let killTimer: ReturnType<typeof setTimeout> | undefined

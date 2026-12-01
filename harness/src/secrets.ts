@@ -3,6 +3,8 @@
 // CHIMP_CLOUDFLARE_AI_TOKEN o secrets.json: CLOUDFLARE_API_TOKEN es el token de DNS del usuario; este módulo nunca lo lee
 // (solo consulta los nombres de su lista) y ningún proceso hijo de chimp lo hereda (CHILD_ENV_DENY: se BORRA del
 // entorno sin leer su valor). Las llaves nunca se muestran: describe() dice de dónde vienen.
+// Preferir secrets.json a exportar variables de llaves: cualquier proceso del mismo usuario puede leer el
+// /proc/<pid>/environ de la shell padre donde se exportaron (bin/chimp solo quita CLOUDFLARE_API_TOKEN).
 // La carpeta de secrets.json es la de config.json: las dos salen de chimpConfigDir() de xdg.ts (módulo hoja; importar
 // config.ts desde aquí sería un ciclo: config.ts → tools/registry → tools/bash.ts → este módulo).
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs"

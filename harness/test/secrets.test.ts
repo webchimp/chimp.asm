@@ -45,6 +45,36 @@ function guardedEnv(vars: Record<string, string>) {
   })
 }
 
+/** Quita comentarios de bloque y de l\ínea (esta \última solo al inicio o tras un espacio: no toca "https://"). */
+function stripComments(text: string): string {
+  return text.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^|\s)\/\/.*$/gm, "$1")
+}
+
+/**
+ * Prueba de arquitectura: todo spawn del c\ódigo pasa un env expl\ícito (el predeterminado de Bun puede llevar variables
+ * ya borradas de process.env). Cuenta las llamadas a [Bun.]spawn/spawnSync, exige "env:" con un valor distinto de
+ * undefined en sus opciones y proh\íbe lo que las esconde: importar spawn de "bun" y usar Bun.spawn sin llamarlo.
+ */
+export function checkSpawnSource(source: string): { calls: number; problems: string[] } {
+  const text = stripComments(source)
+  const problems: string[] = []
+  if (/import\s*(?:type\s*)?\{[^}]*\bspawn(?:Sync)?\b[^}]*\}\s*from\s*["']bun["']/.test(text)) problems.push("imports spawn from bun")
+  if (/\bBun\s*\.\s*spawn(?:Sync)?(?![\w$])(?!\s*\()/.test(text)) problems.push("Bun.spawn used without calling it (alias)")
+  if (/\{[^}]*\bspawn(?:Sync)?\b[^}]*\}\s*=\s*Bun\b/.test(text)) problems.push("spawn destructured from Bun")
+  let calls = 0
+  for (const m of text.matchAll(/(?<![\w$.])(?:Bun\s*\.\s*)?spawn(?:Sync)?\s*\(|\bBun\s*\.\s*spawn(?:Sync)?\s*\(/g)) {
+    let depth = 0
+    let i = m.index! + m[0].length - 1
+    for (; i < text.length; i++) {
+      if (text[i] === "(") depth++
+      else if (text[i] === ")" && --depth === 0) break
+    }
+    calls++
+    if (!/\benv\s*:\s*(?!\s|undefined\b)/.test(text.slice(m.index!, i + 1))) problems.push("spawn without an explicit env: " + text.slice(m.index!, m.index! + 40).replace(/\s+/g, " "))
+  }
+  return { calls, problems }
+}
+
 describe("secrets", () => {
   test("order: CHIMP_<P>_API_KEY, then the standard variable, then secrets.json; CLOUDFLARE_API_TOKEN is never read", () => {
     const dir = tempDir()
@@ -136,23 +166,32 @@ describe("secrets", () => {
     expect(r.stdout.toString().trim()).toBe("CF= GROQ= GW= KEEP=kept")
   })
 
-  test("every Bun.spawn in src passes an explicit env (the default one can carry deleted variables)", () => {
+  test("every spawn in src passes an explicit env (the default one can carry deleted variables)", () => {
     const srcDir = join(import.meta.dir, "..", "src")
     let calls = 0
     for (const f of new Bun.Glob("**/*.{ts,tsx}").scanSync(srcDir)) {
-      const text = readFileSync(join(srcDir, f), "utf8")
-      for (const m of text.matchAll(/Bun\.spawn(?:Sync)?\(/g)) {
-        let depth = 0
-        let i = m.index! + m[0].length - 1
-        for (; i < text.length; i++) {
-          if (text[i] === "(") depth++
-          else if (text[i] === ")" && --depth === 0) break
-        }
-        calls++
-        expect({ f, env: /\benv\b/.test(text.slice(m.index!, i + 1)) }).toEqual({ f, env: true })
-      }
+      const r = checkSpawnSource(readFileSync(join(srcDir, f), "utf8"))
+      calls += r.calls
+      expect({ f, problems: r.problems }).toEqual({ f, problems: [] })
     }
     expect(calls).toBeGreaterThanOrEqual(4)
+  })
+
+  test("the spawn checker flags undefined env, imported or aliased spawn and an env that is only in a comment", () => {
+    const flagged = (src: string) => checkSpawnSource(src).problems.length
+    expect(flagged('Bun.spawn(["true"], { env: undefined })')).toBe(1)
+    expect(flagged('Bun.spawnSync(["true"], { cwd: "/", env : undefined })')).toBe(1)
+    expect(flagged('import { spawn } from "bun"\nspawn(["true"], { env })')).toBeGreaterThanOrEqual(1)
+    expect(flagged('import { spawnSync as run, file } from "bun"')).toBe(1)
+    expect(flagged("const sp = Bun.spawn\nsp([\"true\"])")).toBe(1)
+    expect(flagged("const { spawn } = Bun\nBun . spawnSync\n")).toBeGreaterThanOrEqual(1)
+    expect(flagged('Bun.spawn(["true"], { cwd /* env */ })')).toBe(1)
+    expect(flagged('Bun.spawn(["true"], { cwd: "/" }) // env: process.env')).toBe(1)
+    expect(flagged('spawn(["true"], { cwd: "/" })')).toBe(1)
+    expect(flagged('Bun.spawn(["true"])')).toBe(1)
+    // los correctos pasan, tambi\én con par\éntesis anidados y varias l\íneas
+    expect(checkSpawnSource('Bun.spawn(["true"], { env: inheritEnv(deny) })')).toEqual({ calls: 1, problems: [] })
+    expect(checkSpawnSource('const p = Bun.spawnSync(\n  ["git", "rev-parse"],\n  { cwd, env: { ...e, A: "1" } },\n)')).toEqual({ calls: 1, problems: [] })
   })
 
   test("the bash tool never passes CLOUDFLARE_API_TOKEN or key variables (custom keyEnv via ctx.childEnvDeny) to the command", async () => {

@@ -16,6 +16,9 @@
 # se ejecuta ese destino final.
 set -euo pipefail
 unset CDPATH
+# el token de DNS del usuario nunca llega a chimp: se quita antes que nada para que Bun no arranque con él
+# (borrarlo desde JS no cambia /proc/<pid>/environ, que cualquier comando de la herramienta bash podría leer)
+unset CLOUDFLARE_API_TOKEN
 
 # la carpeta del usuario, antes de buscar nada. "cd -P ." y $PWD (no "$(pwd -P)", que se come los saltos
 # de línea finales del nombre de la carpeta)

@@ -40,6 +40,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { configPath } from "./config"
 import type { Args, Tool } from "./tools/types"
 import { isInside, resolvePath, targetIdentity } from "./tools/util"
+import { childScrubNames, inheritEnv } from "./secrets"
 import { isProcPath, rgIgnoreFilesRegular, rgIgnoreProblem } from "./tools/fsguard"
 export { isProcPath, rgIgnoreFilesRegular, rgIgnoreProblem }
 
@@ -646,14 +647,21 @@ const BASH_TOOL_FIXED: GitEnv = { TERM: "dumb", NO_COLOR: "1", PAGER: "cat", GIT
  * usa GIT_CONFIG_GLOBAL=/dev/null), USER, LOGNAME, LANG, LANGUAGE y LC_* (sin `/`: un nombre de locale con `/`
  * es una ruta), TERM/NO_COLOR/PAGER/GIT_PAGER como los fija bash.ts y, si `git`, gitHardeningEnv().
  */
-export function autoAllowEnv(cwd: string, git = false): GitEnv | null {
+export function autoAllowEnv(cwd: string, git = false, source: Record<string, string | undefined> = process.env): GitEnv | null {
   const path = autoAllowPath(cwd)
   if (path === null) return null
   const env: GitEnv = {}
-  for (const k of Object.keys(process.env)) env[k] = undefined
-  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && ENV_KEEP.test(k) && ENV_SAFE_VALUE.test(v)) env[k] = v
+  // solo los NOMBRES de todo el entorno; el valor se lee solo de las variables que se conservan (nunca el de
+  // CLOUDFLARE_API_TOKEN ni el de una llave)
+  for (const k of Reflect.ownKeys(source)) {
+    if (typeof k !== "string") continue
+    env[k] = undefined
+    if (!ENV_KEEP.test(k)) continue
+    const v = source[k]
+    if (v !== undefined && ENV_SAFE_VALUE.test(v)) env[k] = v
+  }
   env.PATH = path
-  const home = process.env.HOME
+  const home = source.HOME
   if (home && outsideCwd(home, cwd) && isDir(home)) env.HOME = home
   Object.assign(env, BASH_TOOL_FIXED)
   if (git) {
@@ -663,9 +671,12 @@ export function autoAllowEnv(cwd: string, git = false): GitEnv | null {
   return env
 }
 
-/** El entorno que verá el comando: el del proceso, lo fijo de bash.ts y `extra` encima (undefined quita), como en bash.ts. */
-export function bashToolEnv(extra?: GitEnv): Record<string, string | undefined> {
-  return definedOnly({ ...process.env, ...BASH_TOOL_FIXED, ...extra })
+/**
+ * El entorno que verá el comando: el del proceso sin llaves ni CLOUDFLARE_API_TOKEN (inheritEnv, como bash.ts: no lee
+ * los valores que omite), lo fijo de bash.ts y `extra` encima (undefined quita).
+ */
+export function bashToolEnv(extra?: GitEnv, source: Record<string, string | undefined> = process.env): Record<string, string | undefined> {
+  return definedOnly({ ...inheritEnv(childScrubNames({}), source), ...BASH_TOOL_FIXED, ...extra })
 }
 
 /** Como bash: el primer archivo regular ejecutable `<entrada>/<prog>` del PATH, o null. */
@@ -735,11 +746,11 @@ export async function runBoundedRaw(
   o: { cwd: string; env: Record<string, string>; timeoutMs: number; maxOutput?: number; maxRecords?: number; stderr?: boolean; input?: Uint8Array },
 ): Promise<BoundedRun> {
   const max = o.maxOutput ?? MAX_PROBE_OUTPUT
-  const spawn = () =>
+  const startProc = () =>
     Bun.spawn(argv, { cwd: o.cwd, env: o.env, stdin: o.input ?? "ignore", stdout: "pipe", stderr: o.stderr ? "pipe" : "ignore", detached: true })
-  let proc: ReturnType<typeof spawn>
+  let proc: ReturnType<typeof startProc>
   try {
-    proc = spawn()
+    proc = startProc()
   } catch {
     return { ok: false, why: "spawn" }
   }

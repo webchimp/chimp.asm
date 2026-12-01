@@ -3,6 +3,7 @@
 // mapas (privacy.projects, providers, skills.allow) se mezclan por clave.
 import { isAbsolute } from "node:path"
 import { ConfigError } from "./config-error"
+import { KEY_ENVS } from "./secrets"
 import type { PrivacyLevel, TaskClass } from "./providers/types"
 
 export type DataPolicyDecl = "no-train" | "trains"
@@ -85,10 +86,14 @@ export const secretKeyError = (file: string, at: string) =>
 /** Variables del sistema, de bun/node/git/ssh y de chimp que no pueden ser el keyEnv de un proveedor propio: se
  * leerían como llave (y se mandarían al proveedor) y se quitarían del entorno de los procesos hijos. Tampoco
  * CLOUDFLARE_API_TOKEN (chimp nunca lo lee). De CHIMP_* solo vale la forma CHIMP_<NOMBRE>_API_KEY. */
-const RESERVED_ENV = new Set(["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LANGUAGE", "PWD", "OLDPWD", "TMPDIR", "IFS", "CLOUDFLARE_API_TOKEN"])
-const RESERVED_ENV_PREFIX = /^(?:LC_|XDG_|LD_|BUN_|NODE_|GIT_|SSH_|CHIMP_)/
+const RESERVED_ENV = new Set(["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LANGUAGE", "PWD", "OLDPWD", "TMPDIR", "IFS", "CLOUDFLARE_API_TOKEN", "BASH_ENV", "ENV", "PROMPT_COMMAND"])
+const RESERVED_ENV_PREFIX = /^(?:LC_|XDG_|LD_|BUN_|NODE_|GIT_|SSH_|DYLD_|CHIMP_)/
+/** Las variables de llave de los proveedores integrados (estándar y CHIMP_<P>_API_KEY): son de ellos, no de un proveedor propio. */
+const BUILTIN_KEY_ENVS = new Set([...Object.values(KEY_ENVS).flat(), ...Object.keys(KEY_ENVS).map((p) => `CHIMP_${p.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_API_KEY`)])
 export function reservedKeyEnv(name: string): boolean {
-  if (RESERVED_ENV.has(name)) return true
+  if (RESERVED_ENV.has(name) || BUILTIN_KEY_ENVS.has(name)) return true
+  // HTTP_PROXY, https_proxy, ALL_PROXY…: redirigirían el tráfico de los hijos (y la llave) a otro host
+  if (/_proxy$/i.test(name)) return true
   if (/^CHIMP_[A-Z0-9_]+_API_KEY$/.test(name)) return false
   return RESERVED_ENV_PREFIX.test(name)
 }
@@ -208,7 +213,7 @@ function check(s: S, v: unknown, at: string, file: string): unknown {
       if (s.abs && !isAbsolute(v)) throw bad("an absolute path")
       if (s.env && (!/^[A-Z_][A-Z0-9_]*$/.test(v) || reservedKeyEnv(v)))
         throw bad(
-          "the name of an environment variable that is not a system or chimp variable (PATH, HOME, USER, SHELL, TERM, LANG, LC_*, PWD, TMPDIR, XDG_*, LD_*, BUN_*, NODE_*, GIT_*, SSH_*, CHIMP_* other than CHIMP_<NAME>_API_KEY) nor CLOUDFLARE_API_TOKEN, which chimp never reads",
+          "the name of an environment variable that is not a system or chimp variable (PATH, HOME, USER, SHELL, TERM, LANG, LC_*, PWD, TMPDIR, BASH_ENV, ENV, PROMPT_COMMAND, *_PROXY, XDG_*, LD_*, DYLD_*, BUN_*, NODE_*, GIT_*, SSH_*, CHIMP_* other than CHIMP_<NAME>_API_KEY of a custom provider) nor a built-in provider's key variable (OPENROUTER_API_KEY, GROQ_API_KEY…) nor CLOUDFLARE_API_TOKEN, which chimp never reads",
         )
       if (s.re)
         try {

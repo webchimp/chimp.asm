@@ -81,6 +81,30 @@ describe("bin/chimp", () => {
   })
 })
 
+describe("bin/chimp and the DNS token", () => {
+  // Borrar CLOUDFLARE_API_TOKEN desde JS no cambia /proc/<pid>/environ (el entorno inicial): un comando de la
+  // herramienta bash lo leería de /proc/$PPID/environ. El lanzador lo quita antes de ejecutar Bun.
+  test.skipIf(process.platform !== "linux")("the chimp process never starts with CLOUDFLARE_API_TOKEN in its initial environment", () => {
+    const dir = tempDir("chimp-fakebun-")
+    const out = join(dir, "environ-names")
+    // un "bun" que no es Bun: vuelca los nombres del entorno inicial (el lanzador hace exec: es el mismo pid)
+    const fake = join(dir, "bun")
+    writeFileSync(fake, `#!/bin/sh\n` + String.raw`tr '\0' '\n' < /proc/$$/environ | cut -d= -f1 > ` + JSON.stringify(out) + `\n`)
+    chmodSync(fake, 0o755)
+    const r = run(["bash", BIN, "--doctor"], tempDir(), tempDir("chimp-home-"), {
+      CHIMP_BUN: fake,
+      CLOUDFLARE_API_TOKEN: "FAKE-CF-DNS-TOKEN-for-tests",
+      T14_CONTROL: "kept",
+    })
+    expect(r.code).toBe(0)
+    const names = readFileSync(out, "utf8").split(String.fromCharCode(10))
+    // control: el volcado funciona y otras variables sí llegan
+    expect(names).toContain("T14_CONTROL")
+    expect(names).not.toContain("CLOUDFLARE_API_TOKEN")
+    expect(readFileSync(out, "utf8")).not.toContain("FAKE-CF")
+  })
+})
+
 /** Un "bun" y un "bash" falsos que dejan un marcador si alguien los ejecuta. */
 function plantFake(path: string, marks: string, name: string) {
   mkdirSync(dirname(path), { recursive: true })

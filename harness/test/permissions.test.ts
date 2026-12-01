@@ -50,6 +50,42 @@ function expectHardenedGit(d: Decision): void {
   expect(runOptionsFor(d)).toEqual({ env, timeoutMs: AUTO_ALLOW_TIMEOUT_MS })
 }
 
+describe("environment helpers read only the values they keep", () => {
+  /** Un entorno que lanza si alguien lee el valor de CLOUDFLARE_API_TOKEN (o de una llave); listar nombres sí se puede. */
+  function guarded(vars: Record<string, string>, secret: string[]) {
+    const reads: string[] = []
+    const env = new Proxy(vars as Record<string, string | undefined>, {
+      get(target, k) {
+        if (typeof k === "string" && secret.includes(k)) {
+          reads.push(k)
+          throw new Error("read the value of " + k)
+        }
+        return target[k as string]
+      },
+    })
+    return { env, reads }
+  }
+  const secrets = ["CLOUDFLARE_API_TOKEN", "GROQ_API_KEY"]
+  const vars = { CLOUDFLARE_API_TOKEN: "FAKE-CF-DNS-TOKEN-for-tests", GROQ_API_KEY: "fake-groq-key-123456", USER: "u", LANG: "C", HOME: "/", KEEP_ME: "x", BASH_ENV: "/evil" }
+
+  test("autoAllowEnv lists names only and never reads CLOUDFLARE_API_TOKEN or a key", () => {
+    const { env, reads } = guarded(vars, secrets)
+    const r = autoAllowEnv(tempDir(), false, env)
+    expect(reads).toEqual([])
+    expect(r?.CLOUDFLARE_API_TOKEN).toBeUndefined()
+    expect(Object.hasOwn(r!, "CLOUDFLARE_API_TOKEN")).toBe(true) // el nombre va como undefined: la herramienta bash lo quita
+    expect(r?.USER).toBe("u")
+    expect(r?.KEEP_ME).toBeUndefined()
+  })
+
+  test("bashToolEnv mirrors bash.ts: no token, no keys, values of omitted variables never read", () => {
+    const { env, reads } = guarded(vars, secrets)
+    const r = bashToolEnv(undefined, env)
+    expect(reads).toEqual([])
+    expect(r).toEqual({ USER: "u", LANG: "C", HOME: "/", KEEP_ME: "x", BASH_ENV: "/evil", TERM: "dumb", NO_COLOR: "1", PAGER: "cat", GIT_PAGER: "cat" })
+  })
+})
+
 describe("simpleWords / readOnlyCheck", () => {
   test("splits quotes and rejects shell syntax", () => {
     expect(simpleWords(`git log -n 3 --format="%h %s"`)).toEqual(["git", "log", "-n", "3", "--format=%h %s"])
