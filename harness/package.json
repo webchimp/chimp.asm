@@ -1,7 +1,7 @@
 {
   "name": "chimp",
   "version": "0.1.0",
-  "description": "A coding agent with a terminal UI on chimp.asm (Qwen3-30B-A3B in pure NASM), fully local",
+  "description": "A coding agent with a terminal UI on chimp.asm (Qwen3-30B-A3B in pure NASM) or free cloud models",
   "private": true,
   "type": "module",
   "license": "MIT",

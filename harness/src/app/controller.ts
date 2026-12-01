@@ -1425,7 +1425,7 @@ export class Controller implements AppActions {
         `Who can see this project's data: ${who}`,
         `Provider consent (all projects): ${consents}`,
         ...(repo ? [`This repository's .chimp/config.json allows at most ${repo}.`] : []),
-        ...(pv.level !== "local" ? ["Note: commands you approve still see your environment (e.g. CLOUDFLARE_API_TOKEN); the privacy level does not sandbox bash."] : []),
+        ...(pv.level !== "local" ? ["Note: commands you approve still see your environment (minus API keys); the privacy level does not sandbox bash."] : []),
         "Change it with /privacy local | no-train | any; consent with /privacy consent <provider|all> [on|off].",
       ]
       this.info(lines.join("\n"))
