@@ -148,6 +148,15 @@ export class RouterState {
   set(ref: string, s: ModelState): void {
     this.states.set(ref, s)
   }
+  /**
+   * Quita los disabled con esos motivos (de un proveedor, o de todos): al cambiar el consentimiento o el nivel de
+   * privacidad, lo que se negó antes puede valer ahora. (disabled(auth) solo se arregla con otra llave, que se lee al
+   * arrancar: como no se guarda en router.json, reiniciar ya lo limpia.)
+   */
+  clearDisabled(reasons: Extract<ModelState, { kind: "disabled" }>["reason"][], provider?: string): void {
+    for (const [ref, s] of this.states)
+      if (s.kind === "disabled" && reasons.includes(s.reason) && (provider === undefined || ref.startsWith(`${provider}:`))) this.states.delete(ref)
+  }
 
   /** La acción de la tabla §8.6 sobre el estado (los reintentos los decide router/run.ts). */
   applyError(ref: string, provider: string, cls: ErrorClass): ModelState {

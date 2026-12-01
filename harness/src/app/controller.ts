@@ -426,6 +426,9 @@ export class Controller implements AppActions {
     }
     if (this.exiting) return
     this.store.dispatch({ type: "ready", ctx: this.engine.ready.ctx })
+    // sin llaves para este nivel cada mensaje va directo al motor local: se dice una vez aquí, no en cada mensaje
+    if (router && this.level !== "local" && !router.hasCloud())
+      this.info(`No cloud provider with a key can be used at the ${this.level} level: the local engine answers (chimp --set-key <provider> adds a key).`)
     this.snapshots = snapshots
     if (snapshots) this.pruneInBackground(snapshots)
     if (this.o.resume !== undefined) await this.withAgent(() => this.doResume(this.o.resume!))
@@ -608,6 +611,8 @@ export class Controller implements AppActions {
     } catch (e) {
       this.info(`Could not save the consent for ${provider}: ${errMsg(e)}`, "warn")
     }
+    // un "no" anterior (o un Esc) dejó sus modelos fuera en esta sesión: con el sí vuelven a ser candidatos
+    if (yes) this.routerState?.clearDisabled(["privacy", "consent"], provider)
     return yes
   }
 
@@ -651,6 +656,8 @@ export class Controller implements AppActions {
         this.info(`Could not save the consent: ${errMsg(e)}`, "error")
         return
       }
+      // lo deshabilitado por privacidad o consentimiento en esta sesión se vuelve a evaluar con la respuesta nueva
+      for (const p of ids) this.routerState?.clearDisabled(["privacy", "consent"], p)
       this.info(
         target === "all"
           ? yes
@@ -695,6 +702,8 @@ export class Controller implements AppActions {
     const repo = readRepoLevel(root)
     const level = repo ? harden(next, repo) : next
     pv.set(level, level !== next ? `<project>/.chimp/config.json (hardens the config: "${root}")` : `config: "${root}"`)
+    // otro nivel: lo que se negó por privacidad o consentimiento se vuelve a evaluar (el filtro por nivel va primero)
+    this.routerState?.clearDisabled(["privacy", "consent"])
     let saved = true
     try {
       this.o.saveConfigPatch?.({ privacy: { projects: { [root]: next } } } as never)

@@ -137,31 +137,33 @@ export class CloudSession implements ProviderSession {
     this.abort = new AbortController()
     if (this.h.turn.interrupted) throw new Interrupted()
     let id = this.h.id("a")
+    // la burbuja (assistant-start) se abre con lo primero visible: durante las esperas y los intentos sin nada en
+    // pantalla no queda una burbuja vacía "generando"
     let started = false
-    let shown = false
     let reasoning = ""
     let content = ""
     let callOpen = false
     let tokens = 0
     let t0 = performance.now()
     let current: Candidate | null = null
+    const open = (c: Candidate) => {
+      if (started) return
+      started = true
+      this.h.emit({ type: "assistant-start", id, think: this.h.think, origin: { provider: c.provider, model: c.model } })
+    }
     const build = (c: Candidate, f: { flatten: boolean }): GenRequest => {
-      if (started && (shown || current?.ref !== c.ref)) {
-        // otro intento después de algo visible (o con otro modelo): la respuesta anterior se descarta en la UI
+      if (started) {
+        // otro intento después de algo visible: la respuesta anterior se descarta en la UI
         this.h.safeEmit({ type: "assistant-discard", id })
         id = this.h.id("a")
         started = false
       }
       reasoning = content = ""
-      callOpen = shown = false
+      callOpen = false
       tokens = 0
       t0 = performance.now()
       current = c
-      if (!started) {
-        started = true
-        this.h.emit({ type: "status", status: "generating" })
-        this.h.emit({ type: "assistant-start", id, think: this.h.think, origin: { provider: c.provider, model: c.model } })
-      }
+      this.h.emit({ type: "status", status: "generating" })
       return {
         conv: this.h.conv,
         model: c.model,
@@ -178,7 +180,7 @@ export class CloudSession implements ProviderSession {
       else if (e.type === "content") content += e.text
       else if (e.type === "call-delta") callOpen = true
       else return
-      shown = true
+      if (current) open(current)
       tokens++
       const secs = (performance.now() - t0) / 1000
       this.h.emit({ type: "assistant-delta", id, raw: "", tokens, tokPerSec: secs > 0 ? tokens / secs : 0, reasoning, content, callOpen })
@@ -193,7 +195,7 @@ export class CloudSession implements ProviderSession {
     }
     if (r.kind !== "ok") {
       if (started) this.h.safeEmit({ type: "assistant-discard", id })
-      if (r.kind === "local") return { kind: "delegate", to: "local" }
+      if (r.kind === "local") return { kind: "delegate", to: "local", ...(r.why ? { why: r.why } : {}) }
       if (r.kind === "compact") {
         if (compacted || this.messages.length <= 2) {
           this.notice("error", "The request is too large for every available model, even after compacting. /clear starts over; /model local uses the local engine.")
@@ -212,6 +214,8 @@ export class CloudSession implements ProviderSession {
       if (started) this.h.safeEmit({ type: "assistant-discard", id })
       return { kind: "answer", calls: [], interrupted: true, atLimit: false }
     }
+    // una respuesta sin nada en el stream (o un proveedor que no lo manda) abre su burbuja aquí
+    open(r.cand)
     const msg = this.withCallIds(res.msg)
     const error = this.invalidError(res.finish)
     const parsed: ParsedAssistant = {

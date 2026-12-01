@@ -9,14 +9,16 @@ import { Agent } from "../src/core/loop"
 import { createEgress } from "../src/net/egress"
 import { PermissionPolicy } from "../src/permissions"
 import { ConsentStore, PrivacyState } from "../src/privacy"
+import type { Chains } from "../src/config-sections"
+import { Interrupted } from "../src/core/errors"
 import { CLOUD_OUTPUT_DEFAULT, CloudSession } from "../src/providers/cloud"
 import { localView } from "../src/providers/local"
 import { groqProfile } from "../src/providers/profiles/groq"
 import { nvidiaProfile } from "../src/providers/profiles/nvidia"
 import { ProviderSet } from "../src/providers/registry"
-import type { GenRequest } from "../src/providers/types"
+import { ProviderError, type ErrorClass, type GenRequest, type GenResult, type ModelProvider, type PrivacyLevel, type StreamEvent } from "../src/providers/types"
 import { Limiter } from "../src/router/limiter"
-import { backoffMs, Router } from "../src/router/router"
+import { abortableSleep, backoffMs, Router } from "../src/router/router"
 import { RouterState } from "../src/router/state"
 import { Secrets } from "../src/secrets"
 import { SessionStore } from "../src/sessions"
@@ -135,7 +137,8 @@ describe("routing with fallback (spec §8.5, §8.6)", () => {
 
   test("nothing available: local if loaded, else none with a reason; maxAttempts caps the tries", async () => {
     let r = rig([{ kind: "json", status: 401, body: "x" }], [{ kind: "json", status: 401, body: "x" }], { localReady: true })
-    expect(await r.run()).toEqual({ kind: "local" })
+    // el último fallo sin avisar viaja con el resultado: la sesión local da un solo aviso con él
+    expect(await r.run()).toEqual({ kind: "local", why: "groq · b: the key was rejected; set it again with chimp --set-key groq; skipped for this session" })
     r = rig([{ kind: "json", status: 401, body: "x" }], [{ kind: "json", status: 401, body: "x" }])
     const x = await r.run()
     expect(x.kind).toBe("none")
@@ -159,13 +162,13 @@ describe("routing with fallback (spec §8.5, §8.6)", () => {
  * La configuración real de Rodrigo: solo una llave de OpenRouter, nivel any, las cadenas por omisión. El agente con el
  * ruteo automático (AgentOptions.router/cloud/level) y el motor falso cargado como respaldo.
  */
-async function onlyOpenRouter(steps: FakeStep[], local: string[] = []) {
+async function onlyOpenRouter(steps: FakeStep[], local: string[] = [], o: { noKey?: boolean } = {}) {
   const or = startFakeOpenAI(steps)
   servers.push(or)
   const dir = tempDir()
   writeFileSync(join(dir, "a.txt"), "hello\n")
   const config = defaultConfig({ HOME: dir })
-  const { secrets } = Secrets.load({ env: { OPENROUTER_API_KEY: "sk-or-v1-" + "a7".repeat(32) }, path: join(dir, "none.json"), providers: config.providers })
+  const { secrets } = Secrets.load({ env: o.noKey ? {} : { OPENROUTER_API_KEY: "sk-or-v1-" + "a7".repeat(32) }, path: join(dir, "none.json"), providers: config.providers })
   const egress = createEgress({ level: () => "any", consent: async () => true, secretValues: () => secrets.values(), webInLocal: false })
   const catalog = new Catalog({ bundledPath: join(dir, "b"), cachePath: join(dir, "c"), level: () => "any" })
   const set = new ProviderSet({ secrets, egress, level: () => "any", catalog, config, baseUrls: { openrouter: or.url } })
@@ -280,6 +283,40 @@ describe("automatic routing with only an OpenRouter key (default chains, level a
     await checkKv(r.agent)
     await r.engine.quit()
   })
+
+  test("no empty bubble during waits: a 429 countdown mid-task opens the answer only when the retry streams; a retry without visible text opens one bubble", async () => {
+    let r = await onlyOpenRouter([callRead("call_1"), { kind: "json", status: 429, body: { error: { message: "slow down" } }, headers: { "retry-after": "2" } }, ok("It says hello.")])
+    expect(await r.agent.send("what is in a.txt?")).toBe("done")
+    const starts = r.events.flatMap((e, i) => (e.type === "assistant-start" ? [i] : []))
+    const ends = r.events.flatMap((e, i) => (e.type === "assistant-end" ? [i] : []))
+    const wait = r.events.findIndex((e) => e.type === "provider-wait" && e.untilMs > 0)
+    expect(starts.length).toBe(2)
+    expect(r.events.some((e) => e.type === "assistant-discard")).toBe(false)
+    // la cuenta regresiva corre entre la primera respuesta (cerrada) y la segunda burbuja
+    expect(ends[0]!).toBeLessThan(wait)
+    expect(wait).toBeLessThan(starts[1]!)
+    expect(r.notices()).toContain(`openrouter · ${NEMOTRON} is busy; waiting 3 s.`)
+    await r.engine.quit()
+    r = await onlyOpenRouter([{ kind: "json", status: 503, body: "x" }, ok("A.")])
+    expect(await r.agent.send("hi")).toBe("done")
+    expect(r.events.filter((e) => e.type === "assistant-start").length).toBe(1)
+    expect(r.events.some((e) => e.type === "assistant-discard")).toBe(false)
+    expect(r.or.requests.length).toBe(2)
+    await r.engine.quit()
+  })
+
+  test("no cloud key at all (level any): every message goes straight to the local engine, without routing or a notice per message", async () => {
+    const r = await onlyOpenRouter([], [reply({ think: "t", text: "Local one." }), reply({ think: "u", text: "Local two." })], { noKey: true })
+    expect(r.router.hasCloud()).toBe(false)
+    expect(await r.agent.send("hi")).toBe("done")
+    expect(await r.agent.send("again")).toBe("done")
+    expect(r.agent.session).toBe(r.agent.local)
+    expect(r.agent.messages.at(-1)).toMatchObject({ content: "Local two." })
+    expect(r.or.requests.length).toBe(0)
+    expect(r.notices()).toEqual([])
+    expect(r.events.some((e) => e.type === "route")).toBe(false)
+    await r.engine.quit()
+  })
 })
 
 describe("controller wiring", () => {
@@ -344,6 +381,361 @@ describe("controller wiring", () => {
     c.submit("y otra")
     await answers(3)
     expect(or.requests[2]!.body.model).toBe(NEMOTRON)
+    // lo negado por privacidad o consentimiento en esta sesión se vuelve a evaluar con un consentimiento o un nivel nuevo;
+    // una llave rechazada no (se arregla con otra llave, que se lee al arrancar)
+    const st = c["routerState"]!
+    st.set(`openrouter:${PARTICLE}`, { kind: "disabled", reason: "privacy" })
+    st.set(`openrouter:${NEMOTRON}`, { kind: "disabled", reason: "auth" })
+    await c.command("privacy", "consent openrouter on")
+    expect(st.get(`openrouter:${PARTICLE}`).kind).toBe("unknown")
+    expect(st.get(`openrouter:${NEMOTRON}`)).toEqual({ kind: "disabled", reason: "auth" })
+    st.set(`openrouter:${PARTICLE}`, { kind: "disabled", reason: "consent" })
+    await c.command("privacy", "no-train")
+    expect(st.get(`openrouter:${PARTICLE}`).kind).toBe("unknown")
     await c.exit()
+  })
+
+  test("no cloud key at the any level: one notice at startup, then the local engine answers without a notice per message", async () => {
+    const or = startFakeOpenAI([])
+    servers.push(or)
+    const root = tempDir()
+    const home = tempDir()
+    mkdirSync(join(home, ".config", "chimp"), { recursive: true })
+    const config = defaultConfig({ HOME: home })
+    const store = new UiStore(initialState({ cwd: root, model: "m", theme: "tokyo-night", think: true, expectedLoadMs: 0 }))
+    const { secrets } = Secrets.load({ env: {}, path: join(home, "none.json"), providers: config.providers })
+    const consent = new ConsentStore(join(home, ".config", "chimp", "consent.json"))
+    const privacy = new PrivacyState({ level: "any", source: "test" })
+    const egress = createEgress({ level: () => privacy.level, consent: async () => true, secretValues: () => [], webInLocal: false })
+    const catalog = new Catalog({ bundledPath: join(home, "none.json"), cachePath: join(home, "cache.json"), level: () => privacy.level })
+    const providers = new ProviderSet({ secrets, egress, level: () => privacy.level, catalog, config, baseUrls: { openrouter: or.url } })
+    const c = new Controller({
+      config,
+      cwd: root,
+      engineCommand: fakeCommand({ responses: [reply({ think: "t", text: "Local one." }), reply({ think: "u", text: "Local two." })], ctx: 32768 }),
+      store,
+      sessions: new SessionStore(join(tempDir(), "sessions")),
+      statePath: join(tempDir(), "state.json"),
+      dataDir: tempDir("chimp-data-"),
+      protectedDirs: [join(home, ".config", "chimp")],
+      secrets,
+      privacy,
+      consent,
+      egress,
+      catalog,
+      providers,
+      onExit: () => {},
+    })
+    const notices = () => store.getState().items.filter((i) => i.kind === "notice").map((i) => (i as { text: string }).text)
+    const answers = async (n: number) => {
+      const until = Date.now() + 10_000
+      while ((c.busy || (c.agent?.messages.filter((m) => m.role === "assistant").length ?? 0) < n) && Date.now() < until) await Bun.sleep(10)
+    }
+    await c.start()
+    const startup = notices().filter((t) => t.startsWith("No cloud provider with a key"))
+    expect(startup).toEqual(["No cloud provider with a key can be used at the any level: the local engine answers (chimp --set-key <provider> adds a key)."])
+    const before = notices().length
+    c.submit("hola")
+    await answers(1)
+    c.submit("otra")
+    await answers(2)
+    expect(c.agent!.messages.at(-1)).toMatchObject({ content: "Local two." })
+    expect(c.agent!.session).toBe(c.agent!.local)
+    expect(notices().length).toBe(before)
+    expect(or.requests.length).toBe(0)
+    await c.exit()
+  })
+})
+
+// ---------- proveedores en memoria (sin red): las esperas, los avisos y los reintentos del ruteo ----------
+
+type Step = (req: GenRequest, onEvent: (e: StreamEvent) => void, signal: AbortSignal) => Promise<GenResult>
+const said =
+  (text: string): Step =>
+  async (req, onEvent) => {
+    onEvent({ type: "content", text })
+    return { msg: { role: "assistant", content: text, reasoning: "", origin: { provider: "x", model: req.model } }, finish: "stop", ttftMs: 1, ms: 2 }
+  }
+const fails =
+  (cls: ErrorClass, visible = false): Step =>
+  async (_req, onEvent) => {
+    if (visible) onEvent({ type: "content", text: "partial" })
+    throw new ProviderError(cls, "x: failed", 500, visible)
+  }
+const T: ErrorClass = { kind: "transient" }
+
+interface MemOpts {
+  chains?: Partial<Chains>
+  level?: PrivacyLevel
+  realClock?: boolean
+  random?: number
+  localReady?: boolean
+  rpm?: number
+  /** Contexto por par (por omisión 32768; la ventana efectiva es el 90 %). */
+  windows?: Record<string, number>
+}
+
+function memRig(scripts: Record<string, Step[]>, o: MemOpts = {}) {
+  let now = Date.UTC(2026, 11, 1, 12)
+  const clock = o.realClock ? () => Date.now() : () => now
+  const slept: number[] = []
+  const events: AgentEvent[] = []
+  const calls: string[] = []
+  const reqs: GenRequest[] = []
+  const refreshed: string[] = []
+  const provs: Record<string, ModelProvider> = {}
+  for (const id of ["p", "q", "r"])
+    provs[id] = {
+      id,
+      models: () => [],
+      dataPolicy: () => "no-train",
+      prepare: async () => {},
+      measure: async (t) => t.map((x) => x.length),
+      window: (m) => ({ context: o.windows?.[`${id}:${m}`] ?? 32768, maxOutput: 8192 }),
+      refreshModels: async () => {
+        refreshed.push(id)
+        return []
+      },
+      generate: async (req, onEvent, signal) => {
+        const ref = `${id}:${req.model}`
+        calls.push(ref)
+        reqs.push(req)
+        const s = scripts[ref]?.shift()
+        if (!s) throw new ProviderError({ kind: "transient" }, `${ref}: no script`)
+        return s(req, onEvent, signal)
+      },
+    }
+  const state = new RouterState({ path: null, now: clock })
+  const limiter = new Limiter(clock)
+  const level = o.level ?? "any"
+  const router = new Router({
+    set: { get: (p: string) => provs[p] ?? null } as never,
+    state,
+    limiter,
+    level: () => level,
+    chains: () => ({ heavy: { [level]: ["p:a", "q:b", "r:c"] }, fast: { [level]: ["p:a"] }, aux: {}, vision: {}, ...o.chains }),
+    consent: () => true,
+    localReady: () => o.localReady ?? false,
+    now: clock,
+    sleep: o.realClock
+      ? abortableSleep
+      : async (ms) => {
+          slept.push(ms)
+          now += ms
+        },
+    random: () => o.random ?? 0.5,
+    maxAttempts: 6,
+    maxWaitMs: 60000,
+    emit: (e) => events.push(e),
+    ...(o.rpm ? { rpm: () => o.rpm } : {}),
+  })
+  router.startTask("heavy")
+  const build = (c: { model: string }, f: { flatten: boolean }): GenRequest => ({ conv: { messages: [] }, model: c.model, tools: [], maxTokens: 100, think: false, class: "heavy", system: f.flatten ? "FLAT" : "S" })
+  const run = (need = 100, signal = new AbortController().signal) => router.run(build, need, () => {}, signal)
+  const notices = () => events.filter((e): e is Extract<AgentEvent, { type: "notice" }> => e.type === "notice").map((e) => e.text)
+  return { router, state, limiter, slept, events, calls, reqs, refreshed, run, notices, advance: (ms: number) => (now += ms) }
+}
+
+describe("routing: waits, notices and retries (review probes of Task 29)", () => {
+  test("maxWaitMs budgets only waits: a 61 s generation that fails without visible text is retried, then the next model answers", async () => {
+    const r = memRig({
+      "p:a": [
+        async () => {
+          r.advance(61_000)
+          throw new ProviderError(T, "p a: no response within the time limit", undefined, false)
+        },
+      ],
+      "q:b": [said("B")],
+    })
+    const x = await r.run()
+    expect(x).toMatchObject({ kind: "ok", cand: { ref: "q:b" } })
+    expect(r.calls).toEqual(["p:a", "p:a", "p:a", "q:b"])
+    expect(r.slept).toEqual([backoffMs(0, () => 0.5), backoffMs(1, () => 0.5)])
+    expect(r.notices()).toEqual(["p · a not responding → trying q · b."])
+  })
+
+  test("a visible cut after 95 s of streaming: the next model really answers and the notice names it", async () => {
+    const r = memRig({
+      "p:a": [
+        async (_q, onEvent) => {
+          onEvent({ type: "content", text: "long partial" })
+          r.advance(95_000)
+          throw new ProviderError(T, "p a: no response within the time limit", undefined, true)
+        },
+      ],
+      "q:b": [said("B")],
+    })
+    expect(await r.run()).toMatchObject({ kind: "ok", cand: { ref: "q:b" } })
+    expect(r.calls).toEqual(["p:a", "q:b"])
+    expect(r.notices()).toEqual(["p · a stopped; q · b continues."])
+  })
+
+  test("the cut notice names the model that continues after the limiter decision, not the first in the list", async () => {
+    const r = memRig({ "p:a": [fails(T, true)], "q:b": [said("B")], "r:c": [said("C")] })
+    r.limiter.adjust("q:b", { "x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "50s" })
+    expect(await r.run()).toMatchObject({ cand: { ref: "r:c" } })
+    expect(r.notices()).toEqual(["p · a stopped; r · c continues."])
+  })
+
+  test("a cut, then a 429 at the start of the task on the next one: one notice per switch, each naming who continues", async () => {
+    const r = memRig({ "p:a": [fails(T, true)], "q:b": [fails({ kind: "minute", retryAfterMs: 5000 })], "r:c": [said("C")] })
+    expect(await r.run()).toMatchObject({ cand: { ref: "r:c" } })
+    expect(r.notices()).toEqual(["p · a stopped; q · b continues.", "q · b busy (rate limited) → trying r · c."])
+    expect(r.slept).toEqual([])
+  })
+
+  test("401: a single notice for the switch (key rejected, skipped for this session, and who is tried next)", async () => {
+    const r = memRig({ "p:a": [fails({ kind: "auth" })], "q:b": [said("B")] })
+    expect(await r.run()).toMatchObject({ cand: { ref: "q:b" } })
+    expect(r.notices()).toEqual(["p · a: the key was rejected; set it again with chimp --set-key p; skipped for this session → trying q · b."])
+    expect(r.state.telemetry("p:a")?.fail).toBe(1)
+  })
+
+  test("retries are counted per error kind: a transient failure does not use up the one flattened retry for a history 400", async () => {
+    const r = memRig({ "p:a": [fails(T), fails({ kind: "history" }), said("A")], "q:b": [said("B")] })
+    expect(await r.run()).toMatchObject({ cand: { ref: "p:a" } })
+    expect(r.calls).toEqual(["p:a", "p:a", "p:a"])
+    expect(r.reqs.map((q) => q.system)).toEqual(["S", "S", "FLAT"])
+    // y el reintento aplanado sigue siendo uno solo
+    const s = memRig({ "p:a": [fails({ kind: "history" }), fails({ kind: "history" })], "q:b": [said("B")] })
+    expect(await s.run()).toMatchObject({ cand: { ref: "q:b" } })
+    expect(s.calls).toEqual(["p:a", "p:a", "q:b"])
+  })
+
+  test("a retry is made with the same model (waiting on the limiter if needed); if that wait is too long, the switch is announced", async () => {
+    // el proveedor dice que no quedan peticiones por 10 s: el reintento espera al limitador con el mismo modelo
+    let r = memRig({
+      "p:a": [
+        async () => {
+          r.limiter.adjust("p:a", { "x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "10s" })
+          throw new ProviderError(T, "p a: 503", 503)
+        },
+        said("A"),
+      ],
+      "q:b": [said("B")],
+    })
+    expect(await r.run()).toMatchObject({ cand: { ref: "p:a" } })
+    expect(r.calls).toEqual(["p:a", "p:a"])
+    expect(r.notices()).toEqual(["Pacing requests to p · a; 10 s."])
+    // 1 RPM: 60 s es demasiado; el cambio se avisa con quien sigue
+    r = memRig({ "p:a": [fails(T), said("A")], "q:b": [said("B")] }, { rpm: 1 })
+    expect(await r.run()).toMatchObject({ cand: { ref: "q:b" } })
+    expect(r.calls).toEqual(["p:a", "q:b"])
+    expect(r.notices()).toEqual(["p · a busy for 60 s → trying q · b."])
+  })
+
+  test("every candidate failing transiently forever is bounded by maxAttempts", async () => {
+    const r = memRig({ "p:a": Array(10).fill(fails(T)), "q:b": Array(10).fill(fails(T)), "r:c": Array(10).fill(fails(T)) })
+    expect((await r.run()).kind).toBe("none")
+    expect(r.calls.length).toBe(6)
+  })
+
+  test("mid-task with every candidate in a 30 s cooldown: none, without waiting", async () => {
+    const r = memRig({ "p:a": [said("A")] })
+    await r.run()
+    for (const ref of ["p:a", "q:b", "r:c"]) r.state.applyError(ref, ref[0]!, { kind: "minute", retryAfterMs: 30000 })
+    const x = await r.run()
+    expect(x.kind).toBe("none")
+    expect(r.slept).toEqual([])
+  })
+
+  test("a visible cut on a pinned model: no other model, the pinned error", async () => {
+    const r = memRig({ "p:a": [fails(T, true)], "q:b": [said("B")] })
+    r.router.pin = "p:a"
+    const x = await r.run()
+    expect(x.kind).toBe("none")
+    expect(r.calls).toEqual(["p:a"])
+    expect(r.notices()).toEqual(["p · a stopped; nothing else continues."])
+  })
+
+  test("falling to the loaded local engine carries the unannounced failure for its single notice", async () => {
+    const r = memRig({ "p:a": [fails(T, true)] }, { chains: { heavy: { any: ["p:a", "local"] } }, localReady: true })
+    expect(await r.run()).toEqual({ kind: "local", why: "p · a stopped mid-answer" })
+    expect(r.notices()).toEqual([])
+  })
+
+  test("wait notices: the client limiter paces requests; a provider 429 is busy", async () => {
+    const r = memRig({ "p:a": [said("A1"), fails({ kind: "minute", retryAfterMs: 5000 }), said("A3"), said("A4")] })
+    await r.run()
+    expect(await r.run()).toMatchObject({ cand: { ref: "p:a" } })
+    expect(r.notices()).toEqual(["p · a is busy; waiting 6 s."])
+    r.limiter.adjust("p:a", { "x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "5s" })
+    expect(await r.run()).toMatchObject({ cand: { ref: "p:a" } })
+    expect(r.notices().at(-1)).toBe("Pacing requests to p · a; 5 s.")
+    expect(r.slept).toEqual([5125, 5000])
+  })
+
+  test("Esc during a mid-task countdown or a transient backoff (real sleep) interrupts at once", async () => {
+    let r = memRig({ "p:a": [said("A"), fails({ kind: "minute", retryAfterMs: 15000 }), said("A3")] }, { realClock: true })
+    await r.run()
+    let ac = new AbortController()
+    setTimeout(() => ac.abort(), 50)
+    let t0 = Date.now()
+    await expect(r.run(100, ac.signal)).rejects.toBeInstanceOf(Interrupted)
+    expect(Date.now() - t0).toBeLessThan(1000)
+    r = memRig({ "p:a": [fails(T), said("A")] }, { realClock: true, random: 1 })
+    ac = new AbortController()
+    setTimeout(() => ac.abort(), 30)
+    t0 = Date.now()
+    await expect(r.run(100, ac.signal)).rejects.toBeInstanceOf(Interrupted)
+    expect(Date.now() - t0).toBeLessThan(500)
+  })
+})
+
+describe("routing: compacting versus quota, and 404 (spec §8.2, §8.6)", () => {
+  const big = { "p:a": 100_000, "q:b": 8_000 }
+  test("the model that would fit is out of daily quota: none with the quota reason, not a compaction", async () => {
+    const r = memRig({}, { chains: { heavy: { any: ["p:a", "q:b"] } }, windows: big })
+    r.state.applyError("p:a", "p", { kind: "daily", resetAt: Date.UTC(2026, 11, 2) })
+    const x = await r.run(20_000)
+    expect(x.kind).toBe("none")
+    expect((x as { why: string }).why).toContain("p:a: daily quota used up")
+  })
+
+  test("a 429 at the start of the task on the model that would fit: none, not a compaction", async () => {
+    const r = memRig({ "p:a": [fails({ kind: "minute", retryAfterMs: 30000 })] }, { chains: { heavy: { any: ["p:a", "q:b"] } }, windows: big })
+    const x = await r.run(20_000)
+    expect(x.kind).toBe("none")
+    expect((x as { why: string }).why).toContain("p:a: busy (rate limited)")
+  })
+
+  test("the context is the reason (the exhausted model would not fit either): compact", async () => {
+    const r = memRig({}, { chains: { heavy: { any: ["p:a", "q:b"] } }, windows: { "p:a": 15_000, "q:b": 8_000 } })
+    r.state.applyError("q:b", "q", { kind: "daily" })
+    expect(await r.run(20_000)).toEqual({ kind: "compact" })
+  })
+
+  test("a fast task whose context no longer fits the fast window escalates to heavy before compacting (no-train: fast has no @heavy)", async () => {
+    const r = memRig({ "p:a": [said("A")] }, { level: "no-train", chains: { fast: { "no-train": ["q:b"] }, heavy: { "no-train": ["p:a"] } }, windows: big })
+    r.router.startTask("fast")
+    expect(await r.run(20_000)).toMatchObject({ kind: "ok", cand: { ref: "p:a" } })
+    expect(r.router.cls).toBe("heavy")
+    expect(r.notices()).toContain("Escalating to a heavy model (the conversation no longer fits a fast model).")
+  })
+
+  test("404: the provider's model list is refreshed once per session per provider, and the model is skipped", async () => {
+    const r = memRig({ "p:a": [fails({ kind: "catalog" })], "p:b": [fails({ kind: "catalog" })], "q:c": [fails({ kind: "catalog" })], "r:d": [said("D"), said("D2")] }, { chains: { heavy: { any: ["p:a", "p:b", "q:c", "r:d"] } } })
+    expect(await r.run()).toMatchObject({ cand: { ref: "r:d" } })
+    expect(r.refreshed).toEqual(["p", "q"])
+    for (const ref of ["p:a", "p:b", "q:c"]) expect(r.state.get(ref)).toEqual({ kind: "disabled", reason: "catalog" })
+    expect(r.notices()[0]).toBe("p · a: the provider does not know this model; check the name (/model shows the configured providers); skipped for this session → trying p · b.")
+    r.router.startTask("heavy")
+    expect(await r.run()).toMatchObject({ cand: { ref: "r:d" } })
+    expect(r.refreshed).toEqual(["p", "q"])
+  })
+
+  test("RouterState.clearDisabled: privacy and consent of one provider or all; auth and catalog stay", () => {
+    const s = new RouterState({ path: null, now: () => 0 })
+    s.set("p:a", { kind: "disabled", reason: "privacy" })
+    s.set("q:b", { kind: "disabled", reason: "consent" })
+    s.set("q:c", { kind: "disabled", reason: "auth" })
+    s.set("q:d", { kind: "disabled", reason: "catalog" })
+    s.clearDisabled(["privacy", "consent"], "q")
+    expect(s.get("p:a")).toEqual({ kind: "disabled", reason: "privacy" })
+    expect(s.get("q:b").kind).toBe("unknown")
+    s.clearDisabled(["privacy", "consent"])
+    expect(s.get("p:a").kind).toBe("unknown")
+    expect(s.get("q:c")).toEqual({ kind: "disabled", reason: "auth" })
+    expect(s.get("q:d")).toEqual({ kind: "disabled", reason: "catalog" })
   })
 })

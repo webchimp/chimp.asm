@@ -7,16 +7,19 @@
 // - Un fallo después de texto visible nunca se reintenta con el mismo modelo (el modelo se excluye de la petición).
 // - Cada intento fallido cuenta una vez en la telemetría (recordFailure); un éxito, con recordSuccess. Las acciones
 //   sobre el estado (cooldown, exhausted, disabled) las aplica RouterState.applyError.
-// - Un 400 de historial ajeno se reintenta exactamente una vez, aplanado (la sesión lo arma con `flatten`).
-// - Las esperas (cuota por minuto, limitador del cliente) pasan por `sleep` con la señal: Esc las corta y run() lanza
-//   Interrupted. Nada de red ni de relojes reales aquí: todo llega en RouteDeps.
+// - Los reintentos se cuentan por modelo y por clase de error: un transitorio no gasta el reintento aplanado de un 400
+//   de historial ajeno, que se hace exactamente una vez (la sesión lo arma con `flatten`).
+// - Las esperas (cuota por minuto, limitador del cliente, backoff) pasan por `sleep` con la señal: Esc las corta y run()
+//   lanza Interrupted. `maxWaitMs` cuenta solo esas esperas: ni el tiempo de generar ni el del diálogo de consentimiento.
+// - Un cambio de modelo da un solo aviso, cuando el siguiente modelo de verdad se va a probar (después de decidir su
+//   espera), y nombra a ese modelo. Nada de red ni de relojes reales aquí: todo llega en RouteDeps.
 import type { AgentEvent } from "../agent/events"
 import type { Chains } from "../config-sections"
 import { Interrupted } from "../core/errors"
 import type { ProviderSet } from "../providers/registry"
 import { ProviderError, type ErrorClass, type GenRequest, type GenResult, type ModelProvider, type PrivacyLevel, type StreamEvent, type TaskClass } from "../providers/types"
 import type { Limiter } from "./limiter"
-import { candidates, type Candidate } from "./select"
+import { candidates, expandChain, type Candidate } from "./select"
 import type { RouterState } from "./state"
 
 export type { Candidate } from "./select"
@@ -39,6 +42,7 @@ export interface RouteDeps {
   sleep: (ms: number, signal: AbortSignal) => Promise<void>
   random: () => number
   maxAttempts: number
+  /** Tope de lo que una petición espera en total (limitador, cuenta regresiva de un 429, backoff); no cuenta generar. */
   maxWaitMs: number
   emit: (e: AgentEvent) => void
   /** ¿El modelo ve imágenes? (catálogo / ModelInfo): para los comodines "*vision" de las cadenas. */
@@ -47,7 +51,37 @@ export interface RouteDeps {
   rpm?: (provider: string) => number | undefined
 }
 
-export type RouteResult = { kind: "ok"; result: GenResult; cand: Candidate } | { kind: "local" } | { kind: "none"; why: string } | { kind: "compact" }
+/** `local.why`: el fallo de la nube que llevó al motor local (para su único aviso), si hubo uno. */
+export type RouteResult = { kind: "ok"; result: GenResult; cand: Candidate } | { kind: "local"; why?: string } | { kind: "none"; why: string } | { kind: "compact" }
+
+/** Un fallo que todavía no se avisó: se avisa una vez, junto con el modelo que de verdad sigue (o al terminar). */
+interface Pending {
+  c: Candidate
+  kind: "cut" | "disabled" | "fail"
+  /** fail: el motivo corto; disabled: qué hacer (errorHint). */
+  why: string
+}
+
+/** Una espera antes de mandar: `pacing` es el limitador del cliente; `busy`, el proveedor pidió esperar (429). */
+interface Wait {
+  ms: number
+  kind: "pacing" | "busy"
+}
+
+/** Lo que lleva una llamada a run(). */
+interface RunState {
+  exclude: Set<string>
+  /** Por qué se excluyó cada modelo en esta petición; `quota`: por cuota o espera, no por la conversación. */
+  failed: Map<string, { why: string; quota: boolean }>
+  /** Reintentos hechos por modelo y clase de error ("ref|clase"). */
+  retried: Map<string, number>
+  lastFail: { c: Candidate; why: string; err?: ProviderError } | null
+  pending: Pending | null
+  /** El modelo que se reintenta (transitorio, 429 a media tarea, tool-call, historial): el reintento es con él. */
+  again: Candidate | null
+  /** Milisegundos esperados (lo único que cuenta contra maxWaitMs). */
+  waited: number
+}
 
 /** Backoff exponencial con full jitter (base 1 s, tope 20 s). */
 export const backoffMs = (attempt: number, random: () => number) => Math.round(random() * Math.min(20_000, 1000 * 2 ** attempt))
@@ -67,6 +101,7 @@ export function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 export const label = (c: { provider: string; model: string }) => `${c.provider} · ${c.model}`
+const secs = (ms: number) => Math.ceil(ms / 1000)
 
 /** Qué hacer ante cada clase de error (los avisos de un modelo fijado con /model, que no tiene fallback). */
 export function errorHint(c: ErrorClass, provider: string): string {
@@ -136,6 +171,8 @@ export class Router {
   private stick: Candidate | null = null
   private klass: TaskClass = "heavy"
   private fresh = true
+  /** Proveedores cuya lista de modelos ya se refrescó tras un 404 (una vez por proveedor en la sesión, spec §8.6). */
+  private refreshed = new Set<string>()
 
   constructor(private d: RouteDeps) {}
 
@@ -153,6 +190,23 @@ export class Router {
   provider(id: string): ModelProvider | null {
     return id === "local" ? null : this.d.set.get(id)
   }
+  /**
+   * ¿Puede contestar la nube? Con un pin de la nube, sí (si falla, su error lo explica); sin pin, si alguna cadena heavy
+   * o fast del nivel tiene un proveedor con llave. Sin ninguno, el núcleo va directo al motor local: sin pasar por el
+   * ruteo ni un aviso por mensaje.
+   */
+  hasCloud(): boolean {
+    if (this.pin !== null) return this.pin !== "local"
+    const level = this.d.level()
+    if (level === "local") return false
+    const chains = this.d.chains()
+    for (const cls of ["heavy", "fast"] as const)
+      for (const ref of expandChain(cls, level, chains)) {
+        const i = ref.indexOf(":")
+        if (ref !== "local" && i > 0 && this.d.set.get(ref.slice(0, i)) !== null) return true
+      }
+    return false
+  }
   /** Una tarea nueva (mensaje del usuario): sin modelo pegado. */
   startTask(cls: TaskClass): void {
     this.klass = cls
@@ -167,11 +221,24 @@ export class Router {
     this.d.emit({ type: "notice", level: "info", text: `Escalating to a heavy model (${why}).` })
   }
 
-  private list(need: number, exclude: Set<string>): { ok: Candidate[]; why: string; tooSmall: boolean } {
+  /** Ventana efectiva de un par (§9; sin el tope aprendido); 0 sin proveedor. */
+  private windowOf(ref: string): number {
+    const c = candidateOf(ref)
+    const p = c && !c.local ? this.d.set.get(c.provider) : null
+    if (!c || !p) return 0
+    const w = p.window(c.model)
+    return Math.floor(Math.min(w.context, w.perRequest ?? Infinity) * 0.9)
+  }
+
+  /**
+   * Los candidatos en orden. `tooSmall`: alguno se saltó solo porque la conversación no cabe (su estado está bien).
+   * `quotaFits`: alguno que sí cabría está parado por cuota o cooldown (entonces compactar no es el remedio).
+   */
+  private list(need: number, R: Pick<RunState, "exclude" | "failed">): { ok: Candidate[]; why: string; tooSmall: boolean; quotaFits: boolean } {
     if (this.pin !== null) {
       const c = candidateOf(this.pin)
-      if (!c) return { ok: [], why: `the pinned model "${this.pin}" is not a provider:model reference`, tooSmall: false }
-      return { ok: exclude.has(c.ref) ? [] : [c], why: `pinned ${this.pin} failed`, tooSmall: false }
+      if (!c) return { ok: [], why: `the pinned model "${this.pin}" is not a provider:model reference`, tooSmall: false, quotaFits: false }
+      return { ok: R.exclude.has(c.ref) ? [] : [c], why: `pinned ${this.pin} failed`, tooSmall: false, quotaFits: false }
     }
     const r = candidates({
       cls: this.klass,
@@ -185,178 +252,243 @@ export class Router {
       },
       dataPolicy: (p, m) => this.d.set.get(p)?.dataPolicy(m) ?? "trains",
       consent: this.d.consent,
-      window: (ref) => {
-        const c = candidateOf(ref)
-        const p = c && !c.local ? this.d.set.get(c.provider) : null
-        if (!c || !p) return 0
-        const w = p.window(c.model)
-        return Math.floor(Math.min(w.context, w.perRequest ?? Infinity) * 0.9)
-      },
+      window: (ref) => this.windowOf(ref),
       need,
       localReady: this.d.localReady(),
       startOfTask: this.fresh,
-      exclude,
+      exclude: R.exclude,
       ...(this.d.vision ? { vision: this.d.vision } : {}),
     })
-    const why = r.skipped
-      .filter((s) => s.why !== "excluded for this request")
-      .slice(0, 4)
-      .map((s) => `${s.ref}: ${s.why}`)
-      .join("; ")
-    return { ok: r.ok, why: why || "no models configured for this class and privacy level", tooSmall: r.skipped.some((s) => s.why.startsWith("context too small")) }
+    const fits = (ref: string) => Math.min(this.windowOf(ref), this.d.state.windowCap(ref) ?? Infinity) >= need
+    let quotaFits = false
+    const why: string[] = []
+    for (const s of r.skipped) {
+      const f = s.why === "excluded for this request" ? R.failed.get(s.ref) : { why: s.why, quota: s.why.startsWith("daily quota") || s.why === "cooling down" }
+      if (!f) continue
+      if (f.quota && fits(s.ref)) quotaFits = true
+      why.push(`${s.ref}: ${f.why}`)
+    }
+    return {
+      ok: r.ok,
+      why: why.slice(0, 4).join("; ") || "no models configured for this class and privacy level",
+      tooSmall: r.skipped.some((s) => s.why.startsWith("context too small")),
+      quotaFits,
+    }
   }
 
   /** Lo que falta esperar antes de mandarle una petición a este par: el limitador del cliente o su cooldown. */
-  private waitOf(c: Candidate): number {
-    if (c.local) return 0
+  private waitOf(c: Candidate): Wait {
+    if (c.local) return { ms: 0, kind: "pacing" }
     const rpm = this.d.rpm?.(c.provider)
     if (rpm) this.d.limiter.seed(c.ref, { rpm })
     const st = this.d.state.get(c.ref)
     const cool = st.kind === "cooldown" ? Math.max(0, st.until - this.d.now()) : 0
-    return Math.max(this.d.limiter.waitMs(c.ref), cool)
+    const pace = this.d.limiter.waitMs(c.ref)
+    return cool > pace ? { ms: cool, kind: "busy" } : { ms: pace, kind: "pacing" }
+  }
+
+  /** Un modelo queda fuera de esta petición; su fallo se avisa cuando se sepa quién sigue. */
+  private drop(R: RunState, c: Candidate, why: string, quota: boolean, o: { err?: ProviderError; kind?: Pending["kind"]; hint?: string } = {}): void {
+    R.exclude.add(c.ref)
+    R.failed.set(c.ref, { why, quota })
+    this.stick = null
+    R.lastFail = { c, why, ...(o.err ? { err: o.err } : {}) }
+    // un corte o un deshabilitado sin avisar todavía no se pisa con un salto sin intento (espera larga, sin proveedor)
+    if (!R.pending || R.pending.kind === "fail" || o.kind) R.pending = { c, kind: o.kind ?? "fail", why: o.hint ?? why }
+  }
+
+  /** El único aviso de un cambio de modelo: el fallo y quién lo toma (el que de verdad se va a probar). */
+  private announce(p: Pending, to: Candidate): void {
+    const text =
+      p.kind === "cut"
+        ? `${label(p.c)} stopped; ${label(to)} continues.`
+        : p.kind === "disabled"
+          ? `${label(p.c)}: ${p.why}; skipped for this session → trying ${label(to)}.`
+          : `${label(p.c)} ${p.why} → trying ${label(to)}.`
+    this.d.emit({ type: "notice", level: p.kind === "fail" ? "info" : "warn", text })
   }
 
   async run(build: (c: Candidate, o: { flatten: boolean }) => GenRequest, need: number, onEvent: (e: StreamEvent) => void, signal: AbortSignal): Promise<RouteResult> {
-    const t0 = this.d.now()
-    const exclude = new Set<string>()
-    const retried = new Map<string, number>()
+    const R: RunState = { exclude: new Set(), failed: new Map(), retried: new Map(), lastFail: null, pending: null, again: null, waited: 0 }
     let flatten = false
-    let lastFail: { c: Candidate; why: string; err?: ProviderError; told?: boolean } | null = null
     let sizeFail = false
     let attempts = 0
     let announced: string | null = null
-    const budget = () => this.d.maxWaitMs - (this.d.now() - t0)
+    const budget = () => this.d.maxWaitMs - R.waited
     for (;;) {
       if (signal.aborted) throw new Interrupted()
-      if (attempts >= this.d.maxAttempts || budget() < 0) break
-      const { ok, why, tooSmall } = this.list(need, exclude)
-      // el pegado sigue si sigue siendo candidato (el nivel o el consentimiento pudieron cambiar entre pasos)
+      if (attempts >= this.d.maxAttempts) break
+      const { ok, why, tooSmall, quotaFits } = this.list(need, R)
+      // el que se reintenta, o el pegado, sigue si sigue siendo candidato (el nivel o el consentimiento pudieron cambiar
+      // entre pasos); si tiene que esperar más de la cuenta, queda fuera y se avisa con el siguiente
       let cand: Candidate | undefined
-      let wait = 0
-      const st = this.stick ? ok.find((c) => c.ref === this.stick!.ref) : undefined
+      let wait: Wait = { ms: 0, kind: "pacing" }
+      const keep = R.again ?? this.stick
+      R.again = null
+      const st = keep ? ok.find((c) => c.ref === keep.ref) : undefined
       if (st) {
         wait = this.waitOf(st)
-        if (wait > MID_TASK_MAX_WAIT_MS || wait > budget()) {
-          exclude.add(st.ref)
-          this.stick = null
-          lastFail = { c: st, why: `busy for ${Math.ceil(wait / 1000)} s` }
+        if (wait.ms > MID_TASK_MAX_WAIT_MS || wait.ms > budget()) {
+          this.drop(R, st, `busy for ${secs(wait.ms)} s`, true)
           continue
         }
         cand = st
       } else {
         // primero uno de la nube que no tenga que esperar; si todos esperan, el de menor espera (≤ 20 s); el motor local
         // solo cuando no queda ninguno de la nube (es lento: mejor 2 s de espera que minutos de CPU)
-        cand = ok.find((c) => !c.local && this.waitOf(c) === 0)
+        cand = ok.find((c) => !c.local && this.waitOf(c).ms === 0)
         if (!cand) {
           const best = ok
             .filter((c) => !c.local)
             .map((c) => ({ c, w: this.waitOf(c) }))
-            .sort((a, b) => a.w - b.w)[0]
-          if (best && best.w <= MID_TASK_MAX_WAIT_MS && best.w <= budget()) {
+            .sort((a, b) => a.w.ms - b.w.ms)[0]
+          if (best && best.w.ms <= MID_TASK_MAX_WAIT_MS && best.w.ms <= budget()) {
             cand = best.c
             wait = best.w
           } else {
             cand = ok.find((c) => c.local)
-            if (!cand && best) return this.noneOrLocal(`${label(best.c)}: busy for ${Math.ceil(best.w / 1000)} s`, lastFail)
+            if (!cand && best) return this.finish(R, `${label(best.c)}: busy for ${secs(best.w.ms)} s`)
           }
         }
       }
       if (!cand) {
-        if (sizeFail || tooSmall) return { kind: "compact" }
-        return this.noneOrLocal(why, lastFail)
+        const context = sizeFail || tooSmall
+        // §8.2: si la conversación ya no cabe en un modelo fast, primero heavy (también en no-train, sin @heavy en fast)
+        if (context && this.klass === "fast" && this.pin === null) {
+          this.escalate("the conversation no longer fits a fast model")
+          continue
+        }
+        // compactar solo si la conversación es el motivo: si uno que cabría está sin cuota o en cooldown, se dice eso
+        if (context && !quotaFits) {
+          R.pending = null
+          return { kind: "compact" }
+        }
+        return this.finish(R, why)
       }
       if (cand.local) {
         this.stick = cand
-        return { kind: "local" }
+        return this.toLocal(R)
       }
-      const p = this.d.set.get(cand.provider)
+      const c: Candidate = cand
+      const p = this.d.set.get(c.provider)
       if (!p) {
-        exclude.add(cand.ref)
-        lastFail = { c: cand, why: "no key or provider disabled" }
+        this.drop(R, c, "no key or provider disabled", false)
         continue
       }
-      if (cand.ref !== this.stick?.ref && cand.ref !== announced) {
-        announced = cand.ref
-        const reason = lastFail ? `${label(lastFail.c)}: ${lastFail.why}` : this.pin !== null ? "pinned with /model" : `${this.klass}, first available`
-        this.d.emit({ type: "route", provider: cand.provider, model: cand.model, reason, class: this.klass })
-        if (lastFail && !lastFail.told) this.d.emit({ type: "notice", level: "info", text: `${label(lastFail.c)} ${lastFail.why} → trying ${label(cand)}.` })
+      if (c.ref !== this.stick?.ref && c.ref !== announced) {
+        announced = c.ref
+        const reason = R.lastFail ? `${label(R.lastFail.c)}: ${R.lastFail.why}` : this.pin !== null ? "pinned with /model" : `${this.klass}, first available`
+        this.d.emit({ type: "route", provider: c.provider, model: c.model, reason, class: this.klass })
       }
-      if (wait > 0) await this.waitWithCountdown(cand, wait, signal)
-      this.d.limiter.take(cand.ref)
+      if (R.pending) {
+        this.announce(R.pending, c)
+        R.pending = null
+      }
+      if (wait.ms > 0) await this.waitWithCountdown(R, c, wait, signal)
+      this.d.limiter.take(c.ref)
       attempts++
       try {
-        const result = await p.generate(build(cand, { flatten }), onEvent, signal)
-        if (result.headers) this.d.limiter.adjust(cand.ref, result.headers)
+        const result = await p.generate(build(c, { flatten }), onEvent, signal)
+        if (result.headers) this.d.limiter.adjust(c.ref, result.headers)
         if (result.finish !== "interrupted")
-          this.d.state.recordSuccess(cand.ref, { ttftMs: result.ttftMs, ms: result.ms, completion: result.usage?.completion ?? 0, prompt: result.usage?.prompt ?? 0 })
-        this.stick = cand
+          this.d.state.recordSuccess(c.ref, { ttftMs: result.ttftMs, ms: result.ms, completion: result.usage?.completion ?? 0, prompt: result.usage?.prompt ?? 0 })
+        this.stick = c
         this.fresh = false
-        return { kind: "ok", result, cand }
+        return { kind: "ok", result, cand: c }
       } catch (e) {
         if (signal.aborted) throw new Interrupted()
         if (!(e instanceof ProviderError)) throw e
-        this.d.state.recordFailure(cand.ref)
-        const n = retried.get(cand.ref) ?? 0
+        this.d.state.recordFailure(c.ref)
         const cls = e.cls
+        const key = `${c.ref}|${cls.kind}`
+        const n = R.retried.get(key) ?? 0
         if (e.visible) {
           // falla a media respuesta después de texto visible: la sesión descarta lo mostrado; sigue el siguiente
-          this.d.state.applyError(cand.ref, cand.provider, cls.kind === "transient" ? { kind: "minute", retryAfterMs: CUT_COOLDOWN_MS } : cls)
-          exclude.add(cand.ref)
-          this.stick = null
-          const next = this.list(need, exclude).ok[0]
-          this.d.emit({ type: "notice", level: "warn", text: `${label(cand)} stopped; ${next ? label(next) : "nothing else"} continues.` })
-          lastFail = { c: cand, why: "stopped mid-answer", err: e, told: true }
+          this.d.state.applyError(c.ref, c.provider, cls.kind === "transient" ? { kind: "minute", retryAfterMs: CUT_COOLDOWN_MS } : cls)
+          this.drop(R, c, "stopped mid-answer", false, { err: e, kind: "cut" })
           continue
         }
         if (cls.kind === "minute" && !this.fresh && n === 0 && (cls.retryAfterMs ?? 0) <= MID_TASK_MAX_WAIT_MS) {
           const ms = (cls.retryAfterMs ?? 2000) + Math.round(backoffMs(0, this.d.random) / 4)
           if (ms <= budget()) {
-            retried.set(cand.ref, 1)
-            await this.waitWithCountdown(cand, ms, signal)
+            R.retried.set(key, 1)
+            await this.waitWithCountdown(R, c, { ms, kind: "busy" }, signal)
+            R.again = c
             continue
           }
         }
+        // transitorio (5xx, red, y el primer evento o el silencio que se pasan del tiempo sin nada visible): 2 reintentos
         if (cls.kind === "transient" && n < 2) {
-          retried.set(cand.ref, n + 1)
-          await this.d.sleep(backoffMs(n, this.d.random), signal)
-          if (signal.aborted) throw new Interrupted()
-          continue
+          const ms = backoffMs(n, this.d.random)
+          if (ms <= budget()) {
+            R.retried.set(key, n + 1)
+            R.waited += ms
+            await this.d.sleep(ms, signal)
+            if (signal.aborted) throw new Interrupted()
+            R.again = c
+            continue
+          }
         }
         if ((cls.kind === "tool-call" || cls.kind === "history") && n === 0) {
-          retried.set(cand.ref, 1)
+          R.retried.set(key, 1)
           if (cls.kind === "history") flatten = true
+          R.again = c
           continue
         }
         if (cls.kind === "size") {
-          this.d.state.capWindow(cand.ref, need)
-          exclude.add(cand.ref)
+          this.d.state.capWindow(c.ref, need)
           sizeFail = true
+          this.drop(R, c, shortWhy(cls), false, { err: e })
           this.escalate("the request was too large")
-        } else {
-          const s = this.d.state.applyError(cand.ref, cand.provider, cls)
-          exclude.add(cand.ref)
-          if (s.kind === "disabled") this.d.emit({ type: "notice", level: "warn", text: `${label(cand)}: ${errorHint(cls, cand.provider)}; skipped for this session.` })
+          continue
         }
-        this.stick = null
-        lastFail = { c: cand, why: shortWhy(cls), err: e, told: false }
+        if (cls.kind === "catalog" && !this.refreshed.has(c.provider)) {
+          // §8.6: el modelo ya no está; la lista del proveedor se refresca (una vez por sesión) para no volver a elegirlo
+          this.refreshed.add(c.provider)
+          try {
+            await p.refreshModels?.(signal)
+          } catch {
+            // la lista queda como estaba; el modelo igual se deshabilita
+          }
+          if (signal.aborted) throw new Interrupted()
+        }
+        const s = this.d.state.applyError(c.ref, c.provider, cls)
+        this.drop(R, c, shortWhy(cls), cls.kind === "minute" || cls.kind === "daily", { err: e, ...(s.kind === "disabled" ? { kind: "disabled" as const, hint: errorHint(cls, c.provider) } : {}) })
       }
     }
-    return this.noneOrLocal("too many attempts or waited too long", lastFail)
+    return this.finish(R, "too many attempts or waited too long")
   }
 
-  private async waitWithCountdown(c: Candidate, ms: number, signal: AbortSignal) {
-    this.d.emit({ type: "notice", level: "info", text: `${label(c)} is busy; waiting ${Math.ceil(ms / 1000)} s.` })
-    this.d.emit({ type: "provider-wait", provider: c.provider, model: c.model, untilMs: this.d.now() + ms })
+  private async waitWithCountdown(R: RunState, c: Candidate, w: Wait, signal: AbortSignal) {
+    R.waited += w.ms
+    const text = w.kind === "busy" ? `${label(c)} is busy; waiting ${secs(w.ms)} s.` : `Pacing requests to ${label(c)}; ${secs(w.ms)} s.`
+    this.d.emit({ type: "notice", level: "info", text })
+    this.d.emit({ type: "provider-wait", provider: c.provider, model: c.model, untilMs: this.d.now() + w.ms })
     try {
-      await this.d.sleep(ms, signal)
+      await this.d.sleep(w.ms, signal)
     } finally {
       this.d.emit({ type: "provider-wait", provider: c.provider, model: c.model, untilMs: 0 })
     }
     if (signal.aborted) throw new Interrupted()
   }
 
-  private noneOrLocal(why: string, last: { c: Candidate; err?: ProviderError } | null): RouteResult {
-    if (this.pin === null && this.d.level() !== "local" && this.d.localReady()) return { kind: "local" }
+  /** Al motor local; el fallo sin avisar va en el resultado (la sesión local da un solo aviso con él). */
+  private toLocal(R: RunState): RouteResult {
+    const p = R.pending
+    R.pending = null
+    if (!p) return { kind: "local" }
+    const why = p.kind === "cut" ? `${label(p.c)} stopped mid-answer` : p.kind === "disabled" ? `${label(p.c)}: ${p.why}; skipped for this session` : `${label(p.c)} ${p.why}`
+    return { kind: "local", why }
+  }
+
+  /** Sin modelo de la nube: el motor local si está cargado; si no, el motivo (con pin, el error del modelo fijado). */
+  private finish(R: RunState, why: string): RouteResult {
+    if (this.pin === null && this.d.level() !== "local" && this.d.localReady()) return this.toLocal(R)
+    const p = R.pending
+    R.pending = null
+    if (p?.kind === "cut") this.d.emit({ type: "notice", level: "warn", text: `${label(p.c)} stopped; nothing else continues.` })
+    else if (p?.kind === "disabled" && this.pin === null) this.d.emit({ type: "notice", level: "warn", text: `${label(p.c)}: ${p.why}; skipped for this session.` })
+    const last = R.lastFail
     if (this.pin !== null && last?.err) {
       // un modelo fijado no tiene fallback: el error y qué hacer (sin la llave: los mensajes de ProviderError no la llevan)
       const e = last.err

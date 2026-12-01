@@ -63,6 +63,8 @@ export interface GenResult {
 export interface ModelProvider {
   id: string
   models(): ModelInfo[]
+  /** Vuelve a pedir /models (tras un 404 del modelo, spec §8.6); los que no tienen lista no lo implementan. */
+  refreshModels?(signal?: AbortSignal): Promise<ModelInfo[]>
   dataPolicy(model: string): DataPolicy
   /** Deja listo lo que haga falta para generar sobre `conv` (HTTP: nada). */
   prepare(conv: Conversation, signal: AbortSignal): Promise<void>
@@ -113,8 +115,9 @@ export interface CallResult {
 }
 
 /** Lo que dejó un paso de generación. `atLimit`: se cortó en maxTokensPerTurn. `delegate`: el ruteo cayó al motor local
- * (cargado) y este paso lo debe generar la sesión local, sobre la misma conversación (spec §8.5). */
-export type StepOutcome = { kind: "error" } | { kind: "answer"; calls: RunCall[]; interrupted: boolean; atLimit: boolean } | { kind: "delegate"; to: "local" }
+ * (cargado) y este paso lo debe generar la sesión local, sobre la misma conversación (spec §8.5); `why`: el fallo de la
+ * nube que lo causó, para el único aviso del cambio. */
+export type StepOutcome = { kind: "error" } | { kind: "answer"; calls: RunCall[]; interrupted: boolean; atLimit: boolean } | { kind: "delegate"; to: "local"; why?: string }
 
 /** La pregunta del turno en curso (para devolverla a la entrada si el turno termina sin respuesta). */
 export interface TurnQuestion {

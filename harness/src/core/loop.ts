@@ -264,8 +264,8 @@ export class Agent {
   }
 
   /**
-   * Con ruteo: elige la sesión de esta tarea y la clasifica (spec §8.2, §8.5). Nivel local o pin "local": el motor
-   * local (la privacidad decide antes que el ruteo). Si no, la nube: con pin, heavy; sin pin, fast o heavy según el
+   * Con ruteo: elige la sesión de esta tarea y la clasifica (spec §8.2, §8.5). Nivel local, pin "local" o ningún
+   * proveedor de la nube con llave: el motor local (la privacidad decide antes que el ruteo). Si no, la nube: con pin, heavy; sin pin, fast o heavy según el
    * mensaje (largo, @adjuntos, skill —ninguna hasta la Task 38— y tokens estimados sin max_tokens; la Task 30 ajusta la
    * estimación). Sin ruteo no hace nada.
    */
@@ -274,7 +274,8 @@ export class Agent {
     const cloud = this.cloudSession()
     if (!router || !cloud) return
     const level = this.o.level?.() ?? "local"
-    if (level === "local" || router.pin === "local") {
+    // sin ningún proveedor de la nube con llave no se pasa por el ruteo (ni un aviso de fallback en cada mensaje)
+    if (level === "local" || router.pin === "local" || !router.hasCloud()) {
       this.active = this.local
       router.startTask("heavy")
       return
@@ -512,7 +513,7 @@ export class Agent {
       if (g.kind === "delegate") {
         // el ruteo cayó al motor local (cargado): este paso y los siguientes del turno los atiende la sesión local
         if (s === this.local) return "error"
-        if (!(await this.delegateToLocal(t))) return "error"
+        if (!(await this.delegateToLocal(t, g.why))) return "error"
         s = this.local
         step--
         continue
@@ -545,10 +546,11 @@ export class Agent {
    * La pregunta del turno puede cambiar de objeto (la nota de entorno local en el primer mensaje): t.msg la sigue. false
    * si la conversación ya no cabía y se resumió: la pregunta vuelve a la entrada (está en el resumen, sin respuesta).
    */
-  private async delegateToLocal(t: TurnQuestion): Promise<boolean> {
+  private async delegateToLocal(t: TurnQuestion, why?: string): Promise<boolean> {
     this.active = this.local
     this.emit({ type: "route", provider: LOCAL_ORIGIN.provider, model: LOCAL_ORIGIN.model, reason: "fallback: no cloud model available", class: this.o.router?.cls ?? "heavy" })
-    this.notice("info", "No cloud model is available right now: the local engine continues this task.")
+    // un solo aviso por el cambio: el fallo de la nube (si lo hubo) y quién sigue
+    this.notice("info", `${why ? `${why}. ` : ""}No cloud model is available right now: the local engine continues this task.`)
     const qi = t.msg ? this.messages.indexOf(t.msg) : -1
     if (await this.local.prepare()) {
       this.notice("warn", "The conversation was too long for the local engine and was summarized; send the message again.")
