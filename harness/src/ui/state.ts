@@ -54,8 +54,9 @@ export type Item =
       display?: Preview
       /** Hooks que corrieron tras la herramienta (`ok` sin definir: todavía corre). Se dibujan desde la Task 41. */
       hooks?: { name: string; ok?: boolean; ms?: number; text?: string }[]
-      /** Imágenes que la herramienta agregó a la conversación. Se dibujan desde la Task 47. */
-      images?: { label: string; ref: ImageRef }[]
+      /** Imágenes que la herramienta agregó a la conversación: una línea ▣ por cada una (Task 47). `missing`: el archivo
+       * ya no está (una sesión retomada con /resume cuya imagen se borró). */
+      images?: { label: string; ref: ImageRef; missing?: boolean }[]
     }
   | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string }
   | { kind: "compacted"; id: string; before: number; after: number; summary: string }

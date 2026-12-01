@@ -1,6 +1,9 @@
 // Tarjeta de herramienta: ícono, argumentos, estado animado, duración y resultado plegable
 // (las ediciones se ven como diff con colores). Compacta por omisión; Ctrl+O la expande.
 // Las lecturas (read_file, list_dir, glob, grep) que van bien son UNA línea sin caja: "✓ ⌕ grep  patrón · 12 lines · 41ms".
+// Las imágenes que agregó la herramienta (Task 47) van como una línea "▣ desktop.jpg 1440×900 · 184 KB" cada una: el
+// nombre enlaza al archivo con OSC 8 si la terminal lo admite (OpenTUI lo detecta); si no, la ruta va después en gris.
+import { pathToFileURL } from "node:url"
 import { memo, useEffect, useRef, useState } from "react"
 import { diffStats } from "../../tools/util"
 import { fmtMs, useFrame, useSpinner, useUi } from "../context"
@@ -79,7 +82,56 @@ function statusText(item: ToolItem, spin: string): { mark: string; text: string 
 /** Una lectura que va (o fue) bien se dibuja en una línea; con Ctrl+O, como tarjeta. Con hooks, siempre tarjeta (sus
  * líneas van debajo del resumen). */
 export function isOneLine(item: ToolItem, expanded: boolean): boolean {
-  return !expanded && !item.hooks?.length && READ_TOOLS.has(item.name) && (item.status === "ok" || item.status === "pending" || item.status === "running")
+  return !expanded && !item.hooks?.length && !item.images?.length && READ_TOOLS.has(item.name) && (item.status === "ok" || item.status === "pending" || item.status === "running")
+}
+
+type ImageLine = NonNullable<ToolItem["images"]>[number]
+
+/** "640 B", "184 KB", "2.4 MB". */
+export function fmtBytes(n: number): string {
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`
+  return `${(n / 1048576).toFixed(1)} MB`
+}
+
+/** Bytes de URL que acepta OpenTUI en un enlace (MAX_LINK_URL_BYTES de @opentui/core). */
+const MAX_LINK_BYTES = 512
+/** Sin caracteres de control (una etiqueta o ruta de una sesión editada a mano no mete secuencias a la terminal). */
+const plain = (s: unknown) => String(s).replace(/[\u0000-\u001f\u007f-\u009f]/g, "")
+
+/** La URL file:// de la imagen, o null si no cabe en un enlace. */
+export function fileLink(path: string): string | null {
+  try {
+    const url = pathToFileURL(path).href
+    return Buffer.byteLength(url) <= MAX_LINK_BYTES ? url : null
+  } catch {
+    return null
+  }
+}
+
+/** Una línea por imagen: "▣ desktop.jpg 1440×900 · 184 KB"; con enlaces, el nombre abre el archivo; sin ellos, la ruta
+ * en gris. Una imagen cuyo archivo ya no está dice "missing". */
+function ImageRow({ img, cols, links }: { img: ImageLine; cols: number; links: boolean }) {
+  const { theme: t } = useUi()
+  const path = plain(img.ref.path)
+  const url = links && !img.missing ? fileLink(path) : null
+  const meta = ` ${img.ref.width}×${img.ref.height} · ${fmtBytes(img.ref.bytes)}${img.missing ? " · missing" : ""}`
+  const label = cutLine(plain(img.label), Math.max(8, cols - 2 - meta.length))
+  // sin espacio, OpenTUI recorta por en medio (el principio de la carpeta y el nombre del archivo quedan)
+  return (
+    <text wrapMode="none" truncate>
+      <span fg={img.missing ? t.muted : t.accent}>{"▣ "}</span>
+      {url ? (
+        <a href={url} fg={t.fg}>
+          <u>{label}</u>
+        </a>
+      ) : (
+        <span fg={img.missing ? t.muted : t.fg}>{label}</span>
+      )}
+      <span fg={img.missing ? t.warn : t.muted}>{meta}</span>
+      {url ? null : <span fg={t.muted}>{`  ${path}`}</span>}
+    </text>
+  )
 }
 
 type HookLine = NonNullable<ToolItem["hooks"]>[number]
@@ -180,7 +232,7 @@ function OneLine({ item, marginTop }: { item: ToolItem; marginTop: number }) {
 }
 
 function Card({ item, expanded, marginTop }: { item: ToolItem; expanded: boolean; marginTop: number }) {
-  const { theme: t, syntax, width } = useUi()
+  const { theme: t, syntax, width, links } = useUi()
   const active = item.status === "pending" || item.status === "running"
   const spin = useSpinner(active)
   const color = statusColor(t, item.status)
@@ -214,6 +266,13 @@ function Card({ item, expanded, marginTop }: { item: ToolItem; expanded: boolean
         </text>
         <text fg={color} flexShrink={0} wrapMode="none">{`${st.mark} ${st.text}`}</text>
       </box>
+      {item.images?.length ? (
+        <box flexDirection="column">
+          {item.images.map((img, i) => (
+            <ImageRow key={`${i}-${img.ref.sha256}`} img={img} cols={cardCols(width)} links={links === true} />
+          ))}
+        </box>
+      ) : null}
       {item.hooks?.length ? (
         <box flexDirection="column">
           {item.hooks.map((h, i) => (

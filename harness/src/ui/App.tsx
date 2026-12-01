@@ -12,7 +12,7 @@ import { ARM_MS, PermissionDialog, type PermissionDialogApi } from "./components
 import { Splash } from "./components/Splash"
 import { StatusRow } from "./components/StatusRow"
 import { Transcript, useTranscriptWindow, WINDOW_ITEMS } from "./components/Transcript"
-import { Ticker, TickDriver, UiContext, type InputShared } from "./context"
+import { Ticker, TickDriver, UiContext, useHyperlinks, type InputShared } from "./context"
 import { useUiState, type UiStore } from "./state"
 import { syntaxStyleFor, THEMES } from "./theme"
 
@@ -50,7 +50,8 @@ export function App({
   const syntax = useMemo(() => syntaxStyleFor(renderer, theme), [renderer, theme])
   const ticker = useMemo(() => new Ticker(), [])
   const input = useMemo<InputShared>(() => ({ listOpen: false }), [])
-  const ctx = useMemo(() => ({ theme, syntax, animate, ticker, input, width, height }), [theme, syntax, animate, ticker, input, width, height])
+  const links = useHyperlinks()
+  const ctx = useMemo(() => ({ theme, syntax, animate, ticker, input, width, height, links }), [theme, syntax, animate, ticker, input, width, height, links])
   const scrollRef = useRef<ScrollBoxRenderable>(null)
   const dialogRef = useRef<PermissionDialogApi>(null)
   const exitTimer = useRef<ReturnType<typeof setTimeout> | null>(null)

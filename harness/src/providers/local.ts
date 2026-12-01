@@ -67,15 +67,29 @@ import {
   type ToolCallRecord,
 } from "../agent/template"
 import { transcript, type Msg } from "../core/conversation"
+import { withImageMarkers } from "../images"
 import { ContextFull, EngineNotLoaded, Interrupted, errMsg, isInt } from "../core/errors"
 import { EngineCrashed, EngineError, type EngineClient, type GenResult } from "../engine/client"
 import type { EndReason } from "../engine/protocol"
 import type { AgentHost, CallResult, ProviderSession, StepOutcome } from "./types"
 
+/** El texto que lee el motor local de un mensaje: con imágenes (Task 47), el contenido más el marcador de cada una que
+ * todavía no nombra (el motor no ve; nunca bytes). Determinista: no lee el disco. */
+export const localText = (m: Msg): string => ("parts" in m && m.parts ? withImageMarkers(m.content, m.parts) : m.content)
+
 /** La conversación como la ve el motor local: los asistentes de otro origen sin razonamiento (spec §4.4: el razonamiento de
- * la nube se descarta) ni formas marcadas (solo valen las que generó este motor). */
+ * la nube se descarta) ni formas marcadas (solo valen las que generó este motor), y los mensajes con imágenes con su
+ * marcador de texto (localText). Mensajes nuevos: nunca cambia uno en su lugar. */
 export function localView(msgs: Msg[]): Msg[] {
-  return msgs.map((m) => (m.role === "assistant" && m.origin && m.origin.provider !== "local" ? { role: "assistant", content: m.content, reasoning: "", ...(m.toolCalls ? { toolCalls: m.toolCalls.map(({ rawArguments: _a, rawArgumentsMarked: _b, invalidRawMarked: _c, ...c }) => c) } : {}) } : m))
+  return msgs.map((m): Msg => {
+    if (m.role === "assistant" && m.origin && m.origin.provider !== "local")
+      return { role: "assistant", content: m.content, reasoning: "", ...(m.toolCalls ? { toolCalls: m.toolCalls.map(({ rawArguments: _a, rawArgumentsMarked: _b, invalidRawMarked: _c, ...c }) => c) } : {}) }
+    if ((m.role === "tool" || m.role === "user") && m.parts) {
+      const content = localText(m)
+      return content === m.content ? m : { ...m, content }
+    }
+    return m
+  })
 }
 
 /** Avisos de PrefixStore.load para la UI. */
@@ -1022,7 +1036,7 @@ export class LocalSession implements ProviderSession {
         throw e
       }
       this.status("reading")
-      await this.appendKeep([last], renderUser(last.content, this.wire))
+      await this.appendKeep([last], renderUser(localText(last), this.wire))
       return
     }
     await this.doCompact(undefined, { continueTask: true })
@@ -1190,11 +1204,13 @@ export class LocalSession implements ProviderSession {
   private async feedToolResults(results: CallResult[]) {
     const contents = results.map((r) => r.content)
     const room = Math.floor(this.resultsLimit() - this.pos)
-    const render = (t: string[]) => renderToolGroup(t, this.wire)
+    // con imágenes (Task 47): el motor lee el contenido más el marcador que le falte (localText); el mensaje guarda el
+    // contenido recortado y sus partes, y localView lo vuelve a ver igual que lo que se alimentó
+    const render = (t: string[]) => renderToolGroup(t.map((x, i) => withImageMarkers(x, results[i]!.parts)), this.wire)
     const fitted = await this.fitTexts(contents, render, room, MIN_RESULT_CHARS)
     if (!fitted) {
       try {
-        await this.doCompact(contents)
+        await this.doCompact(contents.map((x, i) => withImageMarkers(x, results[i]!.parts)))
       } catch (e) {
         // si el resumen ya reemplazó la conversación, los resultados van dentro de él
         if (this.compactReplaced) this.pendingResults = undefined
@@ -1215,7 +1231,8 @@ export class LocalSession implements ProviderSession {
       return
     }
     fitted.forEach((content, i) => {
-      this.messages.push({ role: "tool", content, status: results[i]!.status })
+      const parts = results[i]!.parts
+      this.messages.push({ role: "tool", content, status: results[i]!.status, ...(parts ? { parts } : {}) })
       this.kvStart.push(i === 0 ? start : undefined)
       this.thinkTokens.push(0)
     })
@@ -1377,7 +1394,7 @@ export class LocalSession implements ProviderSession {
 
   appendUser(msg: Msg): Promise<void> {
     return this.hook(async () => {
-      await this.append(msg, renderUser(msg.content, this.wire))
+      await this.append(msg, renderUser(localText(msg), this.wire))
       // la pregunta ya está en la conversación (como antes, antes del evento context: si ese evento lanza, send() la
       // quita de la conversación y la devuelve a la entrada)
       const q = this.turnQ
@@ -1430,7 +1447,7 @@ export class LocalSession implements ProviderSession {
   }
 
   appendToolNotes(msgs: Msg[], opts: { evenIfInterrupted?: boolean } = {}): Promise<void> {
-    return this.hook(() => this.appendKeep(msgs, renderToolGroup(msgs.map((m) => m.content), this.wire), opts))
+    return this.hook(() => this.appendKeep(msgs, renderToolGroup(msgs.map(localText), this.wire), opts))
   }
 
   compact(pending?: string[], opts: { fromTranscript?: boolean; continueTask?: boolean } = {}): Promise<void> {

@@ -222,9 +222,21 @@ export class OpenAICompatProvider implements ModelProvider {
     return { context: m?.context ?? 32768, maxOutput: m?.maxOutput ?? 8192, ...(this.o.profile.limits.tpmPerRequest ? { perRequest: this.o.profile.limits.tpmPerRequest } : {}) }
   }
 
+  /** ¿El modelo ve imágenes? (la lista de /models y, si no está ahí, el catálogo). Sin saberlo, no: un modelo ciego que
+   * recibe una imagen en línea falla la petición. */
+  sees(model: string): boolean {
+    return (this.list.find((m) => m.id === model)?.vision ?? this.o.info?.(model)?.vision) === true
+  }
+
   private body(req: GenRequest): Record<string, unknown> {
-    // los ids de la historia ya van traducidos; los de la respuesta nueva son del proveedor y se guardan tal cual
-    const { messages } = toOpenAIMessages(req.conv.messages, req.system, { key: `${this.id}:${req.model}`, ...(req.flatten ? { flatten: true } : {}), ...(this.o.profile.idFormat ? { idFormat: this.o.profile.idFormat } : {}) })
+    // los ids de la historia ya van traducidos; los de la respuesta nueva son del proveedor y se guardan tal cual.
+    // Con un modelo que ve, las imágenes de los dos últimos pasos van en línea (Task 47)
+    const { messages } = toOpenAIMessages(req.conv.messages, req.system, {
+      key: `${this.id}:${req.model}`,
+      ...(req.flatten ? { flatten: true } : {}),
+      ...(this.o.profile.idFormat ? { idFormat: this.o.profile.idFormat } : {}),
+      vision: this.sees(req.model),
+    })
     const b: Record<string, unknown> = {
       model: req.model,
       messages,

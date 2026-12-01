@@ -72,6 +72,8 @@ export interface ModelProvider {
   /** Tokens de `texts`: estimados en la nube (§9). */
   measure(texts: string[], model: string): Promise<number[]>
   window(model: string): { context: number; maxOutput: number; perRequest?: number }
+  /** ¿El modelo ve imágenes? (las de los dos últimos pasos van en línea, Task 47). Sin esto, se supone que no. */
+  sees?(model: string): boolean
 }
 
 /** Clases de error del spec §8.6. */

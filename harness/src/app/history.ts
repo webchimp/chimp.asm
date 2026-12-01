@@ -1,5 +1,7 @@
 // Convertir una conversación guardada en elementos de la transcripción (para /resume).
+import { existsSync } from "node:fs"
 import { stripNotes } from "../agent/prompt"
+import { imageLabel } from "../images"
 import { isHookNote } from "../core/conversation"
 import type { Msg } from "../agent/template"
 import { ALL_TOOLS } from "../tools/registry"
@@ -87,7 +89,25 @@ export function itemsFromMessages(msgs: Msg[]): Item[] {
       })
     } else {
       const call = pending.shift() ?? { name: m.name ?? "tool", icon: "·", summary: "" }
-      items.push({ kind: "tool", id: `h${++n}`, name: call.name, icon: call.icon, summary: call.summary, status: statusOf(m), startedAt: 0, durationMs: 0, output: m.content })
+      // las imágenes del resultado (Task 47): su línea ▣, marcada si el archivo ya no está (el archivo de sesión puede
+      // venir editado a mano: solo partes bien formadas)
+      const images = (Array.isArray(m.parts) ? m.parts : []).flatMap((p) =>
+        p?.type === "image" && typeof p.ref?.path === "string" && Number.isFinite(p.ref.width) && Number.isFinite(p.ref.height) && Number.isFinite(p.ref.bytes)
+          ? [{ label: imageLabel(m.content, p), ref: p.ref, ...(existsSync(p.ref.path) ? {} : { missing: true }) }]
+          : [],
+      )
+      items.push({
+        kind: "tool",
+        id: `h${++n}`,
+        name: call.name,
+        icon: call.icon,
+        summary: call.summary,
+        status: statusOf(m),
+        startedAt: 0,
+        durationMs: 0,
+        output: m.content,
+        ...(images.length ? { images } : {}),
+      })
     }
   }
   return items

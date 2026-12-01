@@ -21,6 +21,8 @@
 import type { AgentEvent, AgentStatus, PermissionReply, PermissionRequest } from "../agent/events"
 import { noNul } from "../agent/template"
 import type { ChimpConfig } from "../config"
+import { imageLabel } from "../images"
+import type { ContentPart } from "./conversation"
 import { runOptionsFor, type Decision, type PermissionPolicy } from "../permissions"
 import { childScrubNames } from "../secrets"
 import type { CallResult, RunCall } from "../providers/types"
@@ -108,7 +110,7 @@ export interface ToolGuard {
   stopPass?(): Promise<string | null>
 }
 
-type Finish = (ok: boolean, output: string, extra?: { denied?: boolean; skipped?: boolean; display?: Preview }) => void
+type Finish = (ok: boolean, output: string, extra?: { denied?: boolean; skipped?: boolean; display?: Preview; parts?: ContentPart[] }) => void
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
@@ -317,12 +319,17 @@ export class ToolRunner {
           durationMs: tRun === undefined ? 0 : (tEnd ?? performance.now()) - tRun,
           ...(waitMs !== undefined ? { waitMs } : {}),
         })
+        // imágenes del resultado (Task 47): van por referencia al resultado y una línea ▣ por cada una en la tarjeta
+        const parts = extra.parts?.filter((p) => p.type === "text" || p.type === "image")
+        const images = parts?.filter((p) => p.type === "image") ?? []
+        for (const p of images) this.h.safeEmit({ type: "image", toolId: id, ref: p.ref, label: noNul(imageLabel(output, p)) })
         results.push({
           content: output,
           status: ok ? "ok" : extra.skipped ? "skipped" : extra.denied ? "denied" : "error",
           ran: tRun !== undefined,
           ...(c.callId ? { callId: c.callId } : {}),
           ...(c.ok ? { name: c.name } : {}),
+          ...(parts && images.length ? { parts } : {}),
         })
       }
       if (this.h.interrupted) {
@@ -551,7 +558,7 @@ export class ToolRunner {
     // guardias: corrió, bien o mal (cada guardia decide con `out.ok`); su texto se agrega al resultado. Una guardia que
     // lanza no cambia el resultado real (salida, ok, display): solo agrega una nota.
     timing.ended()
-    const { ok, display } = r
+    const { ok, display, parts } = r
     let output = r.output
     for (const g of this.guards) {
       if (!g.afterRun) continue
@@ -563,6 +570,6 @@ export class ToolRunner {
       }
       if (typeof extra === "string" && extra) output += "\n\n" + extra
     }
-    finish(ok, output, { display })
+    finish(ok, output, { display, ...(parts ? { parts } : {}) })
   }
 }

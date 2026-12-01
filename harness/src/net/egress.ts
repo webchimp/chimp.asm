@@ -144,6 +144,16 @@ const isJson = (s: string): boolean => {
   }
 }
 
+const IMAGE_DATA_URL = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]*={0,2}$/
+const URL_KEY = /"url"\s*:\s*$/
+/** json[from, to) (el interior de una cadena, sin las comillas) es un data URL de imagen PNG/JPEG/WebP en base64 estricto
+ * (sin escapes) y es el valor de una clave "url" (image_url.url de chat/completions). */
+function isImageDataUrl(json: string, from: number, to: number): boolean {
+  if (!json.startsWith("data:image/", from)) return false
+  if (!URL_KEY.test(json.slice(Math.max(0, from - 24), from - 1))) return false
+  return IMAGE_DATA_URL.test(json.slice(from, to))
+}
+
 const isNumberChar = (c: string) => (c >= "0" && c <= "9") || c === "." || c === "e" || c === "E" || c === "+" || c === "-"
 
 /**
@@ -161,6 +171,13 @@ function redactJsonText(json: string, values: string[], depth: number): { text: 
     if (c === '"') {
       let j = i + 1
       while (j < json.length && json[j] !== '"') j += json[j] === "\\" ? 2 : 1
+      // la imagen en línea de un modelo que ve (Task 47): el valor de "url" del cuerpo que es un data URL de imagen en
+      // base64 estricto no se redacta (son bytes, no texto: un "+AIza…" al azar dentro del base64 rompería la imagen) y
+      // tampoco se decodifica (puede pesar megas)
+      if (depth === 0 && isImageDataUrl(json, i + 1, j)) {
+        i = j
+        continue
+      }
       const s = JSON.parse(json.slice(i, j + 1)) as string
       const r = depth < MAX_JSON_NESTING && /^\s*[[{]/.test(s) && isJson(s) ? redactJsonText(s, values, depth + 1) : redactProviderKeys(s, values)
       if (r.count > 0) {

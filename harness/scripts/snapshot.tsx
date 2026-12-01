@@ -433,4 +433,35 @@ for (const theme of ["tokyo-night", "gruvbox-dark"] as const) {
   await act(async () => r.store.dispatch({ type: "permission", request: null }))
   await r.close()
 }
+
+// 13. Imágenes en la conversación (Task 47): una línea "▣ desktop.jpg 1440×900 · 184 KB" por imagen en la tarjeta de la
+// herramienta; el renderer de prueba no anuncia enlaces (OSC 8), así que la ruta va en gris después; una imagen cuyo
+// archivo ya no está (sesión retomada) dice "missing"
+for (const theme of ["tokyo-night", "gruvbox-dark"] as const) {
+  const r = await startUi({ responses: [], ...SIZE, config: { theme } })
+  const dir = "/home/chimp/.local/share/chimp/images"
+  const ref = (sha: string, w: number, h: number, bytes: number) => ({ path: `${dir}/${sha}.jpg`, sha256: sha, mime: "image/jpeg" as const, width: w, height: h, bytes })
+  await act(async () => {
+    r.store.dispatch({ type: "user", id: "u1", text: "check the landing page on desktop and mobile" })
+    r.store.dispatch({ type: "tool-start", id: "t1", name: "screenshot", icon: "▣", summary: "http://localhost:3000", args: {} })
+    r.store.dispatch({ type: "tool-status", id: "t1", status: "running" })
+    r.store.dispatch({ type: "tool-end", id: "t1", ok: true, denied: false, output: "Screenshot of http://localhost:3000\nTitle: Bacalar Grill Fest\n[desktop] console: 0 errors · broken images: 1 (/img/hero.jpg)", durationMs: 2140 })
+    r.store.dispatch({ type: "image", toolId: "t1", ref: ref("3f".repeat(32), 1440, 900, 188_416), label: "desktop.jpg" })
+    r.store.dispatch({ type: "image", toolId: "t1", ref: ref("9c".repeat(32), 390, 3120, 2_516_582), label: "mobile.jpg" })
+  })
+  // una tarjeta como la arma /resume (history.ts) cuando el archivo de la imagen ya no está
+  const items = r.store.getState().items
+  await act(async () =>
+    r.store.dispatch({
+      type: "set-items",
+      items: [
+        ...items,
+        { kind: "tool", id: "h9", name: "view_image", icon: "▣", summary: "docs/mockup.png", status: "ok", startedAt: 0, durationMs: 0, output: "", images: [{ label: "docs/mockup.png", ref: { ...ref("d0".repeat(32), 1280, 720, 96_256), path: `${dir}/${"d0".repeat(32)}.png`, mime: "image/png" }, missing: true }] },
+      ],
+    }),
+  )
+  await r.until((f) => f.includes("▣ desktop.jpg") && f.includes("missing"), "image lines")
+  await save(`18-tool-images-${theme}`, r.t)
+  await r.close()
+}
 process.exit(0)

@@ -79,8 +79,9 @@ export class CloudSession implements ProviderSession {
   readonly id = "cloud"
   private abort = new AbortController()
   private callSeq = 0
-  /** Tokens de la conversación por modelo, anclados en el usage de cada respuesta (spec §9). */
-  readonly est = new Estimator()
+  /** Tokens de la conversación por modelo, anclados en el usage de cada respuesta (spec §9). Las imágenes cuentan
+   * IMAGE_TOKENS solo si el modelo las ve (van en línea, Task 47). */
+  readonly est = new Estimator((ref) => this.sees(ref))
   /** max_tokens de la última petición (para el error de una llamada cortada por el límite). */
   private lastMax: number
   /** La compactación automática ya falló en este turno: no se vuelve a intentar en cada paso. */
@@ -139,6 +140,12 @@ export class CloudSession implements ProviderSession {
     const w = this.windowOf(c)
     if (w <= 0) return budget
     return Math.min(budget, Math.max(Math.min(base, CLOUD_MIN_OUTPUT_TOKENS), w - prompt))
+  }
+  /** ¿El modelo "<proveedor>:<modelo>" ve imágenes? Sin proveedor conocido, sí (la estimación más alta). */
+  private sees(ref: string): boolean {
+    const i = ref.indexOf(":")
+    const p = i > 0 ? this.o.router.provider(ref.slice(0, i)) : null
+    return p ? (p.sees?.(ref.slice(i + 1)) ?? false) : true
   }
   private systemFor(c: Candidate | null): string {
     return this.o.system(c ?? NO_CAND)

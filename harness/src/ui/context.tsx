@@ -1,6 +1,6 @@
 import type { SyntaxStyle } from "@opentui/core"
-import { useAnimationTick } from "@opentui/react"
-import { createContext, useContext, useEffect, useSyncExternalStore } from "react"
+import { useAnimationTick, useRenderer } from "@opentui/react"
+import { createContext, useContext, useEffect, useState, useSyncExternalStore } from "react"
 import type { Theme } from "./theme"
 
 /**
@@ -82,9 +82,27 @@ export interface UiCtx {
    * se suscribiera por su cuenta agregaría un listener "resize" al renderer (con 150 turnos, cientos). */
   width: number
   height: number
+  /** La terminal admite enlaces (OSC 8; lo detecta OpenTUI): las líneas ▣ de las imágenes enlazan al archivo (Task 47).
+   * Lo lee App una sola vez (useHyperlinks), por la misma razón que el tamaño. */
+  links?: boolean
 }
 
 export const UiContext = createContext<UiCtx | null>(null)
+
+/** ¿La terminal admite enlaces? La detección de OpenTUI puede llegar después del primer cuadro ("capabilities"). Un solo
+ * listener, en App. */
+export function useHyperlinks(): boolean {
+  const r = useRenderer() as unknown as { capabilities?: { hyperlinks?: boolean } | null; on?: (e: string, f: () => void) => void; off?: (e: string, f: () => void) => void } | null
+  const [on, setOn] = useState(() => r?.capabilities?.hyperlinks === true)
+  useEffect(() => {
+    if (!r?.on) return
+    const f = () => setOn(r.capabilities?.hyperlinks === true)
+    r.on("capabilities", f)
+    f()
+    return () => r.off?.("capabilities", f)
+  }, [r])
+  return on
+}
 
 export function useUi(): UiCtx {
   const c = useContext(UiContext)

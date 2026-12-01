@@ -1,4 +1,5 @@
 import type { ToolSpec } from "../agent/template"
+import type { ContentPart } from "../core/conversation"
 
 export interface ToolContext {
   cwd: string
@@ -27,6 +28,9 @@ export interface ToolOutput {
   /** Texto que recibe el modelo dentro de <tool_response>. */
   output: string
   display?: Preview
+  /** Imágenes del resultado (screenshot, view_image; images.ts): van por referencia, nunca en base64. La herramienta escribe
+   * además su marcador (imageMarker) en `output`, que es lo que lee un modelo que no ve. */
+  parts?: ContentPart[]
 }
 
 export type Args = Record<string, unknown>

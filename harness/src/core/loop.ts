@@ -25,6 +25,7 @@ import type { ToolRegistry } from "../tools/registry"
 import type { ToolContext } from "../tools/types"
 import { HooksGuard } from "../hooks/guard"
 import type { HookSpec } from "../hooks/runner"
+import { imagesDir } from "../images"
 import { cutNote, hookNote, isCutNote, isHookNote, LOCAL_ORIGIN, sanitizeMsg, type Conversation, type Msg, type ToolResultStatus } from "./conversation"
 import { EngineNotLoaded, errMsg, Interrupted, isInterrupt } from "./errors"
 import { SKIPPED_NOTE, ToolRunner, type ToolGuard } from "./tool-runner"
@@ -84,6 +85,8 @@ export interface AgentOptions {
   hooks?: () => HookSpec[]
   /** El id de la sesión (session_id de la entrada de los hooks). */
   sessionId?: () => string
+  /** La carpeta de imágenes (images.ts imagesDir()): restore() solo conserva las imágenes que viven ahí. */
+  imagesDir?: string
 }
 
 /** Opciones de un turno (send). */
@@ -1147,7 +1150,9 @@ export class Agent {
       this.status("reading")
       const own = new Set<unknown>(this.messages)
       const list: unknown[] = Array.isArray(msgs) ? msgs : []
-      const clean = list.map((m) => sanitizeMsg(m, { keepMarked: own.has(m) })).filter((m): m is Msg => m !== null)
+      // las imágenes (Task 47) solo se conservan si son del almacén: una referencia a otra ruta se descarta
+      const dir = this.o.imagesDir ?? imagesDir()
+      const clean = list.map((m) => sanitizeMsg(m, { keepMarked: own.has(m), imagesDir: dir })).filter((m): m is Msg => m !== null)
       // el mensaje de sistema guardado se descarta: va el de este proceso (estático desde la nota de entorno),
       // así una sesión vieja también empieza con el preámbulo de siempre
       const body = clean[0]?.role === "system" ? clean.slice(1) : clean

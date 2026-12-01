@@ -6,9 +6,15 @@
 // - la nota <environment> y la memoria del proyecto viajan dentro del primer mensaje de usuario (no se quitan);
 // - el historial siempre sale válido: llamadas sin resultado reciben uno sintético, resultados huérfanos y notas de sistema pasan a texto de usuario,
 //   asistentes vacíos se omiten, ids únicos por ocurrencia y usuarios consecutivos se fusionan;
-// - imágenes: Task 47 (aquí, un marcador de texto).
-import { assignCallIds, type AssistantMsg, type Msg } from "../core/conversation"
+// - imágenes (Task 47, spec §13.4): con `vision` (el modelo ve), las de los dos últimos pasos con imágenes (los resultados
+//   de una misma respuesta del asistente son un paso) van en línea como data URL en un mensaje `user` justo después de los
+//   `tool` de su paso ("Screenshots from call <id>"; los `tool` de chat/completions solo admiten texto); el resto, y todas
+//   sin `vision`, como marcador de texto con la ruta (el modelo puede volver a verlas con view_image). Una imagen que ya
+//   no se puede leer (borrada o alterada) va como "[image missing: <ruta>]". La elección (inlineImageIndices) la usa también el
+//   Estimator, para contar IMAGE_TOKENS solo por las imágenes que van en línea.
+import { assignCallIds, type AssistantMsg, type ImageRef, type Msg } from "../core/conversation"
 import { lastQueryIndex, type ToolSpec } from "../agent/template"
+import { dataUrl, imagesOf, withImageMarkers } from "../images"
 
 export type OpenAIPart = { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } }
 export interface OpenAIToolCall {
@@ -29,6 +35,32 @@ export interface TranslateOptions {
   /** Aplana el turno actual (flattenCurrentTurn) antes de traducir. */
   flatten?: boolean
   idFormat?: (n: number) => string
+  /** El modelo ve imágenes (ModelInfo.vision): las de los dos últimos pasos con imágenes van en línea. */
+  vision?: boolean
+}
+
+/** Cuántos pasos con imágenes (los más recientes) llevan sus imágenes en línea. */
+export const INLINE_IMAGE_STEPS = 2
+
+/**
+ * Los índices de los mensajes `tool` cuyas imágenes van en línea para un modelo que ve: los de los INLINE_IMAGE_STEPS
+ * últimos pasos con imágenes. Un paso son los `tool` seguidos después de un mismo mensaje (el asistente que los pidió).
+ */
+export function inlineImageIndices(msgs: readonly Msg[]): Set<number> {
+  const steps = new Map<number, number[]>()
+  let step = -1
+  msgs.forEach((m, i) => {
+    if (m.role !== "tool") {
+      step = i
+      return
+    }
+    if (imagesOf(m).length === 0) return
+    const l = steps.get(step)
+    if (l) l.push(i)
+    else steps.set(step, [i])
+  })
+  // un Map recorre sus claves en orden de inserción, que aquí es el de los pasos
+  return new Set([...steps.keys()].slice(-INLINE_IMAGE_STEPS).flatMap((k) => steps.get(k)!))
 }
 
 /**
@@ -55,8 +87,8 @@ export function messageExtrasFor(m: AssistantMsg, key: string): { message: Recor
 }
 
 const argsText = (a: Record<string, unknown> | string) => (typeof a === "string" ? a : JSON.stringify(a))
-const imageMarkers = (m: { parts?: { type: string; ref?: { path: string; width: number; height: number } }[] }) =>
-  (m.parts ?? []).filter((p) => p.type === "image" && p.ref).map((p) => `\n[image ${p.ref!.path} ${p.ref!.width}x${p.ref!.height}]`).join("")
+/** El contenido con el marcador de cada imagen que todavía no nombra (images.ts withImageMarkers). */
+const withMarkers = (m: Msg) => ("parts" in m ? withImageMarkers(m.content, m.parts) : m.content)
 
 export const INTERRUPTED = "[no result: the tool call was interrupted]"
 
@@ -99,10 +131,32 @@ export function toOpenAIMessages(msgs0: Msg[], system: string, o: TranslateOptio
   const out: OpenAIMessage[] = [{ role: "system", content: system }]
   let block: OpenBlock | null = null
   const deferred: string[] = [] // resultados degradados dentro de un bloque: salen cuando el bloque se cierra
+  // imágenes en línea del paso abierto: salen en un mensaje `user` después de todos sus `tool`
+  const inline = o.vision ? inlineImageIndices(msgs) : new Set<number>()
+  let shots: { ids: string[]; refs: ImageRef[] } | null = null
+  const addShots = (id: string | undefined, refs: ImageRef[]) => {
+    shots ??= { ids: [], refs: [] }
+    if (id !== undefined && !shots.ids.includes(id)) shots.ids.push(id)
+    shots.refs.push(...refs)
+  }
+  const flushShots = () => {
+    if (!shots) return
+    const content: OpenAIPart[] = [{ type: "text", text: shots.ids.length ? `Screenshots from call ${shots.ids.join(", ")}` : "Screenshots" }]
+    for (const r of shots.refs) {
+      try {
+        content.push({ type: "image_url", image_url: { url: dataUrl(r) } })
+      } catch {
+        content.push({ type: "text", text: `[image missing: ${r.path}]` })
+      }
+    }
+    shots = null
+    out.push({ role: "user", content })
+  }
   const close = () => {
     if (!block) return
     for (const c of block.calls) if (!c.done) out.push({ role: "tool", tool_call_id: c.sent, content: INTERRUPTED })
     block = null
+    flushShots()
     for (const t of deferred) out.push({ role: "user", content: t })
     deferred.length = 0
   }
@@ -114,7 +168,7 @@ export function toOpenAIMessages(msgs0: Msg[], system: string, o: TranslateOptio
       out.push({ role: "user", content: `[note] ${m.content}` })
     } else if (m.role === "user") {
       close()
-      out.push({ role: "user", content: m.content + imageMarkers(m) })
+      out.push({ role: "user", content: withMarkers(m) })
     } else if (m.role === "assistant") {
       close()
       const ex = messageExtrasFor(m, o.key)
@@ -146,19 +200,29 @@ export function toOpenAIMessages(msgs0: Msg[], system: string, o: TranslateOptio
     } else {
       const id = m.toolCallId
       const b = block as OpenBlock | null
+      // en línea: el `tool` lleva solo su texto y las imágenes salen tras el paso; si no, el marcador de cada una
+      const inl = inline.has(i)
+      const text = inl ? m.content : withMarkers(m)
       if (id !== undefined && b) {
         if (b.invalid.has(id)) {
-          b.msg.content = `${(b.msg.content as string | null) ?? ""}\n→ ${m.content}`
+          b.msg.content = `${(b.msg.content as string | null) ?? ""}\n→ ${text}`
+          if (inl) addShots(id, imagesOf(m))
           return
         }
         const c = b.calls.find((x) => x.id === id && !x.done)
         if (c) {
           c.done = true
-          out.push({ role: "tool", tool_call_id: c.sent, content: m.content + imageMarkers(m) })
+          out.push({ role: "tool", tool_call_id: c.sent, content: text })
+          if (inl) addShots(c.sent, imagesOf(m))
           return
         }
       }
-      degraded(`[tool result] ${m.content}`)
+      degraded(`[tool result] ${text}`)
+      if (inl) {
+        addShots(id, imagesOf(m))
+        // sin bloque abierto el texto ya salió: las imágenes van justo después (los `user` seguidos se unen)
+        if (!block) flushShots()
+      }
     }
   })
   close()
@@ -188,9 +252,10 @@ export function flattenCurrentTurn(msgs0: Msg[]): Msg[] {
         if (c.id) byId.set(c.id, block)
       }
     } else if (m.role === "tool") {
+      // las imágenes del turno aplanado quedan como marcador (el texto plano no lleva data URLs)
       const block = m.toolCallId !== undefined ? byId.get(m.toolCallId) : undefined
-      if (block) block.push(`→ ${m.content}`)
-      else blocks.push([`→ ${m.content}`])
+      if (block) block.push(`→ ${withMarkers(m)}`)
+      else blocks.push([`→ ${withMarkers(m)}`])
     } else if (m.role === "user") extra.push(m)
     else extra.push({ role: "user", content: `[note] ${m.content}` })
   }

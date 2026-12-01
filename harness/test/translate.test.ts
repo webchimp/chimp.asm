@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test"
-import type { Msg } from "../src/core/conversation"
-import { flattenCurrentTurn, messageExtrasFor, toOpenAIMessages, toOpenAITools } from "../src/providers/openai-translate"
+import { unlinkSync } from "node:fs"
+import type { ContentPart, ImageRef, Msg } from "../src/core/conversation"
+import { storeImage } from "../src/images"
+import { flattenCurrentTurn, inlineImageIndices, messageExtrasFor, toOpenAIMessages, toOpenAITools } from "../src/providers/openai-translate"
+import { tempDir } from "./helpers"
 
 const local: Msg[] = [
   { role: "system", content: "ignored" },
@@ -215,20 +218,54 @@ describe("history validity", () => {
     let seed = 12345
     const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32)
     const pick = (k: number) => Math.floor(rnd() * k)
+    // Task 47: imágenes en resultados y en mensajes del usuario (una de ellas ya borrada: "[image missing: …]")
+    const dir = tempDir()
+    const png = (w: number) => {
+      const b = new Uint8Array(32)
+      b.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52])
+      new DataView(b.buffer).setUint32(16, w)
+      new DataView(b.buffer).setUint32(20, 1)
+      return b
+    }
+    const pics: ImageRef[] = [1, 2, 3, 4].map((w) => storeImage(png(w), dir))
+    unlinkSync(pics[3]!.path)
+    const someParts = (): { parts?: ContentPart[] } => (pick(3) === 0 ? { parts: Array.from({ length: 1 + pick(2) }, () => ({ type: "image" as const, ref: pics[pick(4)]! })) } : {})
     for (let iter = 0; iter < 300; iter++) {
       const msgs: Msg[] = [{ role: "system", content: "s" }]
       const pool = ["a", "b", "c", "d"] // pocos ids: se repiten entre turnos
       for (let j = 0, len = 1 + pick(10); j < len; j++) {
         const r = pick(10)
-        if (r < 3) msgs.push({ role: "user", content: `u${j}` })
+        if (r < 3) msgs.push({ role: "user", content: `u${j}`, ...someParts() })
         else if (r < 6) {
           const calls = Array.from({ length: pick(4) }, () => ({ id: pool[pick(4)]!, name: "t", arguments: {} }))
           msgs.push({ role: "assistant", content: pick(2) ? `t${j}` : "", reasoning: pick(2) ? "r" : "", toolCalls: calls })
-        } else if (r < 9) msgs.push({ role: "tool", content: `r${j}`, toolCallId: pool[pick(4)]! })
+        } else if (r < 9) msgs.push({ role: "tool", content: `r${j}`, toolCallId: pool[pick(4)]!, ...someParts() })
         else msgs.push({ role: "system", content: `n${j}` })
       }
-      for (const flatten of [false, true]) {
-        const m = toOpenAIMessages(msgs, "S", { key: "k", flatten, idFormat: pick(2) ? (x) => `i${x}` : undefined }).messages
+      for (const [flatten, vision] of [
+        [false, false],
+        [true, false],
+        [false, true],
+        [true, true],
+      ] as const) {
+        const m = toOpenAIMessages(msgs, "S", { key: "k", flatten, vision, idFormat: pick(2) ? (x) => `i${x}` : undefined }).messages
+        const arrays = m.filter((x) => Array.isArray(x.content))
+        if (!vision) expect(arrays.length).toBe(0)
+        for (const x of arrays) {
+          expect(x.role).toBe("user")
+          for (const p of x.content as { type: string; image_url?: { url: string } }[]) if (p.type === "image_url") expect(p.image_url!.url.startsWith("data:image/png;base64,")).toBe(true)
+        }
+        if (!flatten) {
+          // cada imagen va en línea (o dice que falta) solo si es de los dos últimos pasos; las demás, con su ruta en el texto
+          const inl = vision ? inlineImageIndices(msgs) : new Set<number>()
+          const want = msgs.reduce((n, x, i) => n + (inl.has(i) && "parts" in x ? (x.parts?.length ?? 0) : 0), 0)
+          const got = arrays.flatMap((x) => x.content as { type: string; text?: string }[]).filter((p) => p.type === "image_url" || p.text?.startsWith("[image missing: ")).length
+          expect(got).toBe(want)
+          const text = JSON.stringify(m)
+          msgs.forEach((x, i) => {
+            if (!inl.has(i) && "parts" in x) for (const p of x.parts ?? []) if (p.type === "image") expect(text).toContain(p.ref.path)
+          })
+        }
         const sent = new Set<string>()
         for (let i = 0; i < m.length; i++) {
           const x = m[i]!
