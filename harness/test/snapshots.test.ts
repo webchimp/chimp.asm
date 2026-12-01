@@ -9,6 +9,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   statSync,
   symlinkSync,
   unlinkSync,
@@ -21,6 +22,7 @@ import {
   BackupFailed,
   ensurePrivateDir,
   FORGET_GRACE_MS,
+  HardLinked,
   sha256Hex,
   SnapshotStore,
   TargetChanged,
@@ -152,15 +154,17 @@ describe("snapshot store: data safety", () => {
     const dir = tempDir()
     mkdirSync(join(dir, "d"))
     expect(() => s.capture(join(dir, "d"))).toThrow(UnsafeTarget)
-    expect(() => s.current(join(dir, "d"))).toThrow(UnsafeTarget)
+    // en una ruta registrada, una carpeta o un FIFO es un cambio del archivo (/undo pregunta), no una ruta insegura
+    expect(() => s.current(join(dir, "d"))).toThrow(TargetChanged)
     const sha = s.put(enc("x"))
-    expect(() => s.restore(join(dir, "d"), { sha, mode: 0o644 }, null)).toThrow(UnsafeTarget)
+    expect(() => s.restore(join(dir, "d"), { sha, mode: 0o644 }, null)).toThrow(TargetChanged)
     expect(statSync(join(dir, "d")).isDirectory()).toBe(true)
     if (hasMkfifo) {
       expect(Bun.spawnSync(["mkfifo", join(dir, "fifo")]).exitCode).toBe(0)
       expect(() => s.capture(join(dir, "fifo"))).toThrow(UnsafeTarget)
       expect(() => s.capture(join(dir, "fifo"), { store: false })).toThrow(UnsafeTarget)
-      expect(() => s.restore(join(dir, "fifo"), null, null)).toThrow(UnsafeTarget)
+      expect(() => s.current(join(dir, "fifo"))).toThrow(TargetChanged)
+      expect(() => s.restore(join(dir, "fifo"), null, null)).toThrow(TargetChanged)
       expect(statSync(join(dir, "fifo")).isFIFO()).toBe(true)
     }
     expect(() => s.capture("relative/path")).toThrow(UnsafeTarget)
@@ -401,28 +405,89 @@ describe("snapshot store: paths must be normalized (M3)", () => {
   })
 })
 
-describe("snapshot store: hard links (I1)", () => {
-  test("a file with nlink > 1 is restored in place: every name gets the content and the mode", () => {
+describe("snapshot store: hard links are never written in place (C-1)", () => {
+  test("ESCAPE: the turn swaps a.txt for a hard link to a file outside the project; /undo never writes the outside file", () => {
+    const P = real()
+    const O = real("chimp-outside-")
+    const s = new SnapshotStore(join(real(), "snap"), 1 << 20, P)
+    writeFileSync(join(P, "a.txt"), "A original")
+    const before = s.capture(join(P, "a.txt"))!
+    writeFileSync(join(O, "secret"), "OUTSIDE secret config")
+    chmodSync(join(O, "secret"), 0o600)
+    const secretIno = statSync(join(O, "secret")).ino
+    // el turno: rm a.txt && ln O/secret a.txt
+    unlinkSync(join(P, "a.txt"))
+    linkSync(join(O, "secret"), join(P, "a.txt"))
+    const cur = s.current(join(P, "a.txt"))
+    expect(cur).toBe(sha256Hex("OUTSIDE secret config"))
+    // por omisión: HardLinked (un TargetChanged: /undo pregunta) y nada cambia
+    let err: unknown
+    try {
+      s.restore(join(P, "a.txt"), before, cur)
+    } catch (e) {
+      err = e
+    }
+    expect(err).toBeInstanceOf(HardLinked)
+    expect(err).toBeInstanceOf(TargetChanged)
+    expect((err as Error).message).toContain("has other hard links")
+    expect(readFileSync(join(O, "secret"), "utf8")).toBe("OUTSIDE secret config")
+    expect(statSync(join(P, "a.txt")).ino).toBe(secretIno)
+    // con breakLinks: a.txt vuelve por rename (inodo nuevo); el de fuera queda intacto, con su modo y ya sin el enlace
+    s.restore(join(P, "a.txt"), before, cur, { breakLinks: true })
+    expect(readFileSync(join(P, "a.txt"), "utf8")).toBe("A original")
+    expect(statSync(join(P, "a.txt")).ino).not.toBe(secretIno)
+    expect(readFileSync(join(O, "secret"), "utf8")).toBe("OUTSIDE secret config")
+    expect(statSync(join(O, "secret")).mode & 0o777).toBe(0o600)
+    expect(statSync(join(O, "secret")).nlink).toBe(1)
+    expect(readdirSync(O)).toEqual(["secret"])
+    expect(readdirSync(P)).toEqual(["a.txt"])
+  })
+
+  test("a hard link the turn created where nothing existed is just removed; the other name is untouched", () => {
+    const P = real()
+    const O = real("chimp-outside-")
+    const s = new SnapshotStore(join(real(), "snap"), 1 << 20, P)
+    writeFileSync(join(O, "secret"), "OUTSIDE")
+    linkSync(join(O, "secret"), join(P, "new.txt"))
+    s.restore(join(P, "new.txt"), null, s.current(join(P, "new.txt")))
+    expect(existsSync(join(P, "new.txt"))).toBe(false)
+    expect(readFileSync(join(O, "secret"), "utf8")).toBe("OUTSIDE")
+    expect(statSync(join(O, "secret")).nlink).toBe(1)
+  })
+
+  test("a hard link inside the project: refused by default; breakLinks restores this name only (even if read-only)", () => {
     const P = real()
     const s = new SnapshotStore(join(real(), "snap"), 1 << 20, P)
     writeFileSync(join(P, "a"), "original")
     chmodSync(join(P, "a"), 0o640)
     linkSync(join(P, "a"), join(P, "b"))
-    const ino = statSync(join(P, "a")).ino
     const st = s.capture(join(P, "a"))!
+    // ya como en `state`: no hay nada que hacer, ni error
+    s.restore(join(P, "a"), st, sha256Hex("original"))
     // el turno edita en el sitio (como writeAtomic con nlink > 1): cambian los dos nombres
-    writeFileSync(join(P, "a"), "the turn wrote something longer")
-    chmodSync(join(P, "a"), 0o600)
-    s.restore(join(P, "a"), st, sha256Hex("the turn wrote something longer"))
-    expect(readFileSync(join(P, "a"), "utf8")).toBe("original")
-    expect(readFileSync(join(P, "b"), "utf8")).toBe("original")
-    expect(statSync(join(P, "a")).ino).toBe(ino)
+    const turn = "the turn wrote something longer"
+    writeFileSync(join(P, "a"), turn)
+    chmodSync(join(P, "a"), 0o444)
+    expect(() => s.restore(join(P, "a"), st, sha256Hex(turn))).toThrow(HardLinked)
+    expect(readFileSync(join(P, "a"), "utf8")).toBe(turn)
     expect(statSync(join(P, "a")).nlink).toBe(2)
-    expect(statSync(join(P, "b")).mode & 0o777).toBe(0o640)
-    // crecer en el sitio también
-    const big = s.put(enc("x".repeat(5000)))
-    s.restore(join(P, "b"), { sha: big, mode: 0o644 }, sha256Hex("original"))
-    expect(readFileSync(join(P, "a"), "utf8")).toBe("x".repeat(5000))
+    // el estado esperado manda antes que el enlace: otro contenido es TargetChanged (no HardLinked)
+    let err: unknown
+    try {
+      s.restore(join(P, "a"), st, sha256Hex("something else"), { breakLinks: true })
+    } catch (e) {
+      err = e
+    }
+    expect(err).toBeInstanceOf(TargetChanged)
+    expect(err).not.toBeInstanceOf(HardLinked)
+    s.restore(join(P, "a"), st, sha256Hex(turn), { breakLinks: true })
+    expect(readFileSync(join(P, "a"), "utf8")).toBe("original")
+    expect(statSync(join(P, "a")).mode & 0o777).toBe(0o640)
+    expect(statSync(join(P, "a")).nlink).toBe(1)
+    // el otro nombre conserva lo que tenía (contenido y modo del turno)
+    expect(readFileSync(join(P, "b"), "utf8")).toBe(turn)
+    expect(statSync(join(P, "b")).mode & 0o777).toBe(0o444)
+    expect(statSync(join(P, "b")).nlink).toBe(1)
     expect(readdirSync(P).sort()).toEqual(["a", "b"])
   })
 })
@@ -526,7 +591,7 @@ describe("snapshot store: object integrity (M2)", () => {
     }
   })
 
-  test("a full disk (EFBIG under ulimit -f): the original stays and no temporary file is left, by rename and in place", () => {
+  test("a full disk (EFBIG under ulimit -f): the original stays and no temporary file is left, also when breaking a hard link", () => {
     for (const mode of ["rename", "link"]) {
       const D = real("chimp-efbig-")
       mkdirSync(join(D, "proj"))
@@ -678,6 +743,27 @@ describe("projectRoot: hostile repositories and environments (I3, M1, M4)", () =
       else process.env.HOME = saved
     }
     expect(await projectRoot(join(H, "work"))).toBe(H)
+  })
+
+  test("from inside <HOME>/.git the root is never $HOME: cwd itself (m4)", async () => {
+    const H = real("chimp-home-")
+    mkdirSync(join(H, ".git", "x"), { recursive: true })
+    const saved = process.env.HOME
+    try {
+      process.env.HOME = H
+      // .git que no es un repositorio
+      expect(await projectRoot(join(H, ".git", "x"))).toBe(join(H, ".git", "x"))
+      expect(await projectRoot(join(H, ".git"))).toBe(join(H, ".git"))
+      if (gitOk) {
+        rmSync(join(H, ".git"), { recursive: true })
+        Bun.spawnSync(["git", "init", "-q", H])
+        expect(await projectRoot(join(H, ".git", "objects"))).toBe(join(H, ".git", "objects"))
+        expect(await projectRoot(join(H, ".git"))).toBe(join(H, ".git"))
+      }
+    } finally {
+      if (saved === undefined) delete process.env.HOME
+      else process.env.HOME = saved
+    }
   })
 
   test("a git planted inside the repository (first on PATH) is not used", async () => {

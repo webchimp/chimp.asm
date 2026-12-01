@@ -12,8 +12,10 @@
 // - restore() exige el estado actual esperado (sha o null = no existe) y lo comprueba justo antes de escribir o borrar:
 //   nunca pisa ni borra algo que cambió desde que el llamador lo revisó.
 // - Escritura atómica por archivo (temporal en la misma carpeta + fsync + rename), bytes exactos y modo restaurado;
-//   setuid y setgid nunca se registran ni se reponen. Con enlaces duros (nlink > 1) se escribe en el sitio para que
-//   todos los nombres queden restaurados.
+//   setuid y setgid nunca se registran ni se reponen. NUNCA se escribe en el sitio: un archivo con enlaces duros
+//   (nlink > 1) puede compartir inodo con un archivo FUERA del proyecto (el turno hizo `rm a.txt && ln ~/secret a.txt`),
+//   así que restore() lo rechaza con HardLinked (/undo pregunta) y solo con `breakLinks` lo restaura por rename: el
+//   enlace se rompe y los otros nombres conservan su contenido (nada fuera del proyecto se escribe).
 // - Varias instancias pueden compartir el almacén: forget() solo borra objetos viejos (más de una hora sin usarse) y
 //   put() renueva la fecha del objeto que reutiliza.
 import { createHash, randomBytes } from "node:crypto"
@@ -25,13 +27,13 @@ import {
   fchmodSync,
   fstatSync,
   fsyncSync,
-  ftruncateSync,
   futimesSync,
   linkSync,
   lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
+  readlinkSync,
   readSync,
   realpathSync,
   renameSync,
@@ -58,6 +60,12 @@ export class UnsafeTarget extends BackupFailed {}
  * camino cambió): restore() no lo toca y /undo pregunta.
  */
 export class TargetChanged extends BackupFailed {}
+/**
+ * El archivo tiene otros enlaces duros (nlink > 1): restaurarlo rompería el enlace (los otros nombres, quizá fuera del
+ * proyecto, se quedan con el contenido del turno). No se toca; /undo pregunta y, si el usuario acepta, llama a
+ * restore() con `breakLinks: true`.
+ */
+export class HardLinked extends TargetChanged {}
 
 export interface FileState {
   sha: string
@@ -132,15 +140,44 @@ function writeAll(fd: number, bytes: Uint8Array, off: number, len: number, pos: 
   }
 }
 
+/** La ruta real de un descriptor abierto (Linux: /proc/self/fd), o null si no se puede saber. */
+function fdPath(fd: number): string | null {
+  try {
+    const p = readlinkSync(`/proc/self/fd/${fd}`)
+    return p.startsWith("/") ? p : null
+  } catch {
+    return null
+  }
+}
+
 /**
  * Escribe bytes exactos (sin conversión de fin de línea): temporal nuevo (O_EXCL, 0600) en la misma carpeta, escritura
  * completa, permisos `mode` (sin setuid/setgid), fsync y rename. Si algo falla, el temporal se borra y `path` queda como
- * estaba. El nombre del temporal es corto (cabe en NAME_MAX aunque el destino tenga un nombre largo).
+ * estaba. El nombre del temporal es corto (cabe en NAME_MAX aunque el destino tenga un nombre largo). Con `realDir` (la
+ * carpeta de `path` ya es su realpath), además se comprueba que el temporal se creó de verdad en ella (error con
+ * código ECHANGED si no; nada queda escrito fuera).
  */
-export function writeBytesAtomic(path: string, bytes: Uint8Array, mode: number): void {
+export function writeBytesAtomic(path: string, bytes: Uint8Array, mode: number, o: { realDir?: boolean } = {}): void {
   const dir = dirname(path)
   const tmp = join(dir, tmpName())
   const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW, 0o600)
+  if (o.realDir) {
+    // La carpeta ya se comprobó (realpath, sin enlaces), pero alguien pudo cambiar una carpeta del camino por un enlace
+    // justo al crear el temporal (Node no tiene openat). Se mira dónde quedó de verdad (Linux: /proc/self/fd) y, si no
+    // es aquí, se borra ese temporal vacío (es el nuestro: mismo inodo) sin escribir nada en él.
+    const at = fdPath(fd)
+    if (at !== null && at !== tmp) {
+      try {
+        const st = fstatSync(fd)
+        const l = lstatSync(at)
+        if (l.isFile() && l.ino === st.ino && l.dev === st.dev) unlinkSync(at)
+      } catch {
+        // ya no está
+      }
+      closeSync(fd)
+      throw Object.assign(new Error("a folder of the path changed while the file was being written"), { code: "ECHANGED" })
+    }
+  }
   try {
     try {
       writeAll(fd, bytes, 0, bytes.length, null)
@@ -160,50 +197,6 @@ export function writeBytesAtomic(path: string, bytes: Uint8Array, mode: number):
     throw e
   }
   fsyncDir(dir)
-}
-
-/**
- * Escritura en el sitio de un archivo con enlaces duros (como writeInPlace de tools/util.ts): así todos sus nombres
- * quedan restaurados. Se abre sin seguir enlaces y debe ser el mismo inodo que se revisó. Primero se escribe lo que
- * CRECE el archivo y se hace fsync: si eso falla (disco lleno, EFBIG…) se trunca al tamaño viejo y el original queda
- * intacto. Después se sobrescriben los bytes ya reservados y se trunca si el contenido es más corto.
- */
-function writeBytesInPlace(path: string, bytes: Uint8Array, mode: number, seen: { dev: number; ino: number }): void {
-  let fd: number
-  try {
-    fd = openSync(path, constants.O_RDWR | NOFOLLOW | NONBLOCK)
-  } catch (e) {
-    if (errCode(e) === "ELOOP") throw new TargetChanged(`${path} is now a symbolic link; it was left as it is`)
-    throw new BackupFailed(`could not restore ${path} (${why(e)}); the file was not changed`)
-  }
-  try {
-    const st = fstatSync(fd)
-    if (!st.isFile() || st.dev !== seen.dev || st.ino !== seen.ino) throw new TargetChanged(`${path} changed since it was checked; it was left as it is`)
-    const oldLen = st.size
-    if (bytes.length > oldLen) {
-      try {
-        writeAll(fd, bytes, oldLen, bytes.length - oldLen, oldLen)
-        fsyncSync(fd)
-      } catch (e) {
-        try {
-          ftruncateSync(fd, oldLen)
-        } catch {
-          // si ni siquiera se puede truncar, el error de abajo lo dice
-        }
-        throw new BackupFailed(`could not restore ${path} (${why(e)}); the file was not changed`)
-      }
-    }
-    try {
-      writeAll(fd, bytes, 0, Math.min(oldLen, bytes.length), 0)
-      if (bytes.length < oldLen) ftruncateSync(fd, bytes.length)
-      if ((fstatSync(fd).mode & 0o7777) !== (mode & MODE_BITS)) fchmodSync(fd, mode & MODE_BITS)
-      fsyncSync(fd)
-    } catch (e) {
-      throw new BackupFailed(`could not restore ${path} (${why(e)}); it was written in place and may be incomplete`)
-    }
-  } finally {
-    closeSync(fd)
-  }
 }
 
 interface OpenFile {
@@ -475,29 +468,49 @@ export class SnapshotStore {
   }
 
   /**
+   * Estado de la ruta registrada ya comprobada por exact() (limpia, dentro del proyecto, sin enlaces). Si ahí hay ahora
+   * algo que no es un archivo regular (carpeta, FIFO, dispositivo), eso es un cambio del archivo registrado:
+   * TargetChanged, no UnsafeTarget (que queda para rutas inválidas o fuera del proyecto).
+   */
+  private observe(t: string, path: string): Observed | null {
+    try {
+      return stateOf(t)
+    } catch (e) {
+      if (e instanceof UnsafeTarget) throw new TargetChanged(`${path} is no longer a regular file; it was left as it is`)
+      throw e
+    }
+  }
+
+  /**
    * sha256 del contenido actual de la ruta registrada (real), o null si no existe (no guarda nada). No sigue enlaces:
-   * si ahora es un enlace o una carpeta de su camino cambió, TargetChanged (distinto de "no existe"). Mismos rechazos
-   * que capture() para lo demás.
+   * si ahora es un enlace, una carpeta, un FIFO o un dispositivo, o una carpeta de su camino cambió, TargetChanged
+   * (distinto de "no existe"). UnsafeTarget si la ruta no es absoluta y normalizada o queda fuera del proyecto.
    */
   current(path: string): string | null {
-    return stateOf(this.exact(path))?.sha ?? null
+    const t = this.exact(path)
+    return this.observe(t, path)?.sha ?? null
   }
 
   /**
    * Deja `path` (la ruta real registrada) como en `state` (null: lo borra), solo si ahora está como dice `expected`
    * (sha del contenido actual que el llamador revisó, o null = no existe); si no, TargetChanged y no se toca nada.
    * Nunca atraviesa un enlace: si `path` es ahora un enlace o una carpeta de su camino cambió, TargetChanged (no se
-   * borra ni se escribe el destino del enlace). Escribe los bytes exactos del almacén con el modo de `state` (sin
-   * setuid/setgid): de forma atómica, o en el sitio si el archivo tiene enlaces duros (así todos sus nombres quedan
-   * restaurados); o borra el archivo regular. El objeto se lee y verifica antes de tocar el archivo. Si ya está como
-   * en `state`, no se reescribe.
+   * borra ni se escribe el destino del enlace); lo mismo si ahí hay ahora una carpeta, un FIFO o un dispositivo.
+   * Escribe los bytes exactos del almacén con el modo de `state` (sin setuid/setgid), siempre de forma atómica
+   * (temporal + rename), nunca en el sitio; o borra el archivo regular (borrar un nombre nunca cambia los otros). El
+   * objeto se lee y verifica antes de tocar el archivo. Si ya está como en `state`, no se reescribe.
+   *
+   * Enlaces duros: si el archivo tiene otros nombres (nlink > 1), escribir en el sitio podría cambiar un archivo fuera
+   * del proyecto, y el rename rompe el enlace. Por eso, sin `breakLinks`, HardLinked (subclase de TargetChanged) y no se
+   * toca nada; con `breakLinks: true` se restaura por rename: este nombre queda restaurado y los demás conservan el
+   * contenido que tienen (el inodo compartido nunca se escribe).
    */
-  restore(path: string, state: FileState | null, expected: string | null): void {
+  restore(path: string, state: FileState | null, expected: string | null, o: { breakLinks?: boolean } = {}): void {
     if (state !== null && (!Number.isInteger(state.mode) || state.mode < 0 || state.mode > 0o7777))
       throw new BackupFailed(`invalid file mode for ${path}`)
     const bytes = state === null ? null : this.get(state.sha)
     const t = this.exact(path)
-    const now = stateOf(t)
+    const now = this.observe(t, path)
     if ((now?.sha ?? null) !== expected) throw new TargetChanged(`${path} changed since it was checked; it was left as it is`)
     const dir = dirname(t)
     /** Justo antes de tocar: la carpeta sigue siendo la misma (sin enlaces) y dentro del proyecto. */
@@ -536,20 +549,19 @@ export class SnapshotStore {
     }
     const mode = state.mode & MODE_BITS
     if (now !== null && now.sha === state.sha && now.mode === mode) return
+    if (now !== null && now.nlink > 1 && o.breakLinks !== true)
+      throw new HardLinked(`${path} has other hard links; restoring it would break the link (the other names keep their current content); it was left as it is`)
     try {
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
     } catch (e) {
       throw new BackupFailed(`could not create the folder of ${path} (${why(e)})`)
     }
     sameFolder()
-    if (now !== null && now.nlink > 1) {
-      writeBytesInPlace(t, bytes, mode, now)
-      return
-    }
     if (now !== null) sameFile(now)
     try {
-      writeBytesAtomic(t, bytes, mode)
+      writeBytesAtomic(t, bytes, mode, { realDir: true })
     } catch (e) {
+      if (errCode(e) === "ECHANGED") throw new TargetChanged(`the folder of ${path} changed while it was being restored; it was left as it is`)
       throw new BackupFailed(`could not restore ${path} (${why(e)}); the file was not changed`)
     }
   }

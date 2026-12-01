@@ -1,6 +1,6 @@
 // Disco "lleno" (EFBIG con `ulimit -f`, snapshots.test.ts): restore debe dejar el original intacto y sin temporales.
 // `prep` respalda 2 MiB y deja el archivo con el contenido del turno (con `link`, además un enlace duro); `run` (bajo el
-// ulimit) intenta restaurar e imprime una línea JSON con el resultado.
+// ulimit) intenta restaurar con `breakLinks` (siempre por rename) e imprime una línea JSON con el resultado.
 import { linkSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { sha256Hex, SnapshotStore } from "../../src/control/snapshots"
@@ -18,7 +18,7 @@ if (step === "prep") {
   const st = JSON.parse(readFileSync(join(dir, "state.json"), "utf8"))
   let error = ""
   try {
-    s.restore(f, st, sha256Hex("turn content"))
+    s.restore(f, st, sha256Hex("turn content"), { breakLinks: true })
   } catch (e) {
     error = `${(e as Error).constructor.name}: ${(e as Error).message}`
   }

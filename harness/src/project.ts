@@ -7,7 +7,8 @@
 // - `/` y $HOME nunca son la raíz de un proyecto (el usuario arrancó en una subcarpeta: respaldos por ruta, sin más);
 // - el git es el confiable de permissions.ts (PATH absoluto, fuera de la carpeta) y además no puede estar dentro de la
 //   raíz que confirmaría (un `bin/git` plantado en el repositorio no decide su propia raíz);
-// - dentro de una carpeta `.git`, la raíz es la del repositorio (o la carpeta que contiene a `.git`), nunca `.git`.
+// - dentro de una carpeta `.git`, la raíz es la del repositorio (o la carpeta que contiene a `.git`), nunca `.git`;
+//   pero si esa carpeta es `/` o $HOME, la raíz es cwd (así `/` y $HOME nunca salen de aquí salvo que cwd lo sea).
 import { lstatSync, realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
@@ -42,17 +43,20 @@ function nearestGitParent(dir: string): string | null {
 
 /**
  * La raíz del proyecto de `cwd`. Sin repositorio, sin git confiable, con error, con una respuesta de git que no es la
- * carpeta con `.git` más cercana, con `/` o $HOME, o pasado el tope de tiempo: la carpeta misma (fuera de `.git`).
+ * carpeta con `.git` más cercana, con `/` o $HOME, o pasado el tope de tiempo: la carpeta misma (fuera de `.git`, salvo
+ * que la carpeta que contiene a `.git` sea `/` o $HOME: entonces cwd).
  */
 export async function projectRoot(cwd: string, o: { timeoutMs?: number } = {}): Promise<string> {
   const real = realpathSync(cwd)
-  // Dentro de una carpeta .git: se parte de la carpeta que la contiene.
+  const home = realOrNull(process.env.HOME) ?? realOrNull(homedir())
+  // Dentro de una carpeta .git: se parte de la carpeta que la contiene, salvo que esa sea `/` o $HOME (cwd en
+  // `<HOME>/.git/...` o `/.git/...`): entonces la carpeta misma (nunca más amplia que cwd).
   const parts = real.split("/")
   const g = parts.indexOf(".git")
-  const base = g > 0 ? parts.slice(0, g).join("/") || "/" : real
+  let base = g > 0 ? parts.slice(0, g).join("/") || "/" : real
+  if (base !== real && (base === "/" || base === home)) base = real
   const candidate = nearestGitParent(base)
   if (candidate === null) return base
-  const home = realOrNull(process.env.HOME) ?? realOrNull(homedir())
   if (candidate === "/" || candidate === home) return base
   const git = trustedProgram("git", base)
   if (!git) return base
