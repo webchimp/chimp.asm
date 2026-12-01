@@ -12,13 +12,20 @@
 // - Sesiones: si para volver a leer la conversación (/resume, o tras una caída del motor) el agente tuvo que
 //   resumirla, se sigue en una sesión nueva y el archivo original conserva la transcripción completa.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
-import { basename, dirname } from "node:path"
+import { homedir } from "node:os"
+import { basename, dirname, join } from "node:path"
 import { Agent, type PrefixStore } from "../agent/agent"
 import type { AgentEvent, PermissionReply, PermissionRequest } from "../agent/events"
 import { envNote, systemPrompt } from "../agent/prompt"
-import { THEME_NAMES, type ChimpConfig, type ThemeName } from "../config"
+import { dataDir, THEME_NAMES, type ChimpConfig, type ThemeName } from "../config"
+import { CheckpointRecorder, type Snapshots } from "../control/checkpoints"
+import { TreeSnapshotter } from "../control/snapshot-git"
+import { SnapshotStore } from "../control/snapshots"
+import type { Checkpoint } from "../control/types"
+import type { Msg } from "../core/conversation"
 import { EngineClient, type EngineCrashed } from "../engine/client"
 import { PermissionPolicy, type PermissionAnswer } from "../permissions"
+import { projectRoot } from "../project"
 import { newSessionId, titleOf, type SessionStore } from "../sessions"
 
 /** La fecha de HOY en el calendario local (AAAA-MM-DD), no la UTC: de noche en México ya sería "mañana". */
@@ -63,6 +70,8 @@ export interface ControllerOptions {
   recordLoadMs?: boolean
   /** Caché de prefijo en disco del prompt de sistema (engine/prefix-cache.ts); sin ella, siempre se lee con MFEED. */
   prefixCache?: PrefixStore
+  /** Carpeta de datos de chimp (respaldos de /undo en `<dataDir>/snapshots`); por omisión dataDir() de config.ts. */
+  dataDir?: string
   /** Al terminar: código 0 en una salida normal; 1 y el error tras un error fatal (fatal()). */
   onExit: (code: number, error?: unknown) => void
 }
@@ -106,6 +115,15 @@ function writePersisted(path: string, s: PersistedState): void {
 }
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+/**
+ * Los puntos de control con el índice validado contra `messages`: uno que no cae en un mensaje del usuario (o con
+ * `intact` false: la conversación se resumió o cambió de largo) queda en -1 (/undo solo restaura sus archivos). Así un
+ * archivo de sesión nunca guarda un índice que parseSession descartaría.
+ */
+export function checkpointsFor(cps: readonly Checkpoint[], messages: readonly Msg[], intact = true): Checkpoint[] {
+  return cps.map((c) => (intact && c.msgIndex >= 0 && messages[c.msgIndex]?.role === "user" ? c : { ...c, msgIndex: -1 }))
+}
 
 /** Cuánto espera exit() a que el agente cierre el turno interrumpido antes de guardar. */
 const EXIT_SETTLE_MS = 2000
@@ -240,6 +258,7 @@ export class Controller implements AppActions {
     }
     this.store.dispatch({ type: "loaded", ms: Date.now() - t0 })
     const gitRepo = existsSync(`${this.o.cwd}/.git`)
+    const snapshots = await this.makeSnapshots()
     this.agent = new Agent({
       engine: this.engine,
       tools: this.tools,
@@ -251,6 +270,7 @@ export class Controller implements AppActions {
       ask: (r, signal) => this.ask(r, signal),
       emit: (e) => this.onAgentEvent(e),
       prefixCache: this.o.prefixCache,
+      ...(snapshots ? { snapshots } : {}),
     })
     this.agent.think = this.store.getState().think
     try {
@@ -262,6 +282,32 @@ export class Controller implements AppActions {
     if (this.exiting) return
     this.store.dispatch({ type: "ready", ctx: this.engine.ready.ctx })
     if (this.o.resume !== undefined) await this.withAgent(() => this.doResume(this.o.resume!))
+  }
+
+  /**
+   * Los respaldos de /undo (config `snapshots`): almacén por proyecto en `<dataDir>/snapshots/<sha256(raíz)>` y el git
+   * aparte para bash. Nada se crea en disco hasta el primer respaldo. Si no se pueden preparar, chimp sigue sin ellos y
+   * lo avisa.
+   */
+  private async makeSnapshots(): Promise<Snapshots | undefined> {
+    const cfg = this.o.config.snapshots
+    if (!cfg.enabled) return undefined
+    try {
+      const project = await projectRoot(this.o.cwd)
+      const root = SnapshotStore.rootFor(this.o.dataDir ?? dataDir(), project)
+      const store = new SnapshotStore(root, cfg.maxFileMB * 1048576, project)
+      const tree = new TreeSnapshotter({
+        project,
+        gitDir: join(root, "git"),
+        maxTreeFiles: cfg.maxTreeFiles,
+        maxTreeBytes: cfg.maxTreeMB * 1048576,
+        home: process.env.HOME || homedir(),
+      })
+      return { store, tree, recorder: new CheckpointRecorder(store), project }
+    } catch (e) {
+      this.info(`/undo backups are off for this session: ${errMsg(e)}`, "warn")
+      return undefined
+    }
   }
 
   private async onCrash(e: EngineCrashed): Promise<void> {
@@ -406,8 +452,12 @@ export class Controller implements AppActions {
       this.info(`Could not attach the mentioned files: ${errMsg(e)}`, "warn")
     }
     this.turnText = { typed, sent }
+    const lastCp = agent.checkpoints.at(-1)
     try {
       await agent.send(sent)
+      // /undo regresa a la entrada lo que escribió el usuario, no el texto con los archivos adjuntos
+      const cp = agent.checkpoints.at(-1)
+      if (cp && cp !== lastCp && cp.question === sent) cp.question = typed
     } catch (e) {
       // send() solo lanza si el agente ya estaba ocupado
       this.info(`The message was not sent: ${errMsg(e)}`, "error")
@@ -437,7 +487,7 @@ export class Controller implements AppActions {
         pin: null,
         mode: "build",
         activeSkills: [],
-        checkpoints: [],
+        checkpoints: checkpointsFor(agent.checkpoints, agent.messages),
       })
     } catch (e) {
       this.info(`Could not save the session: ${errMsg(e)}`, "warn")
@@ -603,9 +653,15 @@ export class Controller implements AppActions {
       this.store.dispatch({ type: "set-think", think: s.think })
       await agent.restore(s.messages)
     } catch (e) {
+      // la conversación quedó a medias: ningún punto puede rebobinarla
+      agent.checkpoints = checkpointsFor(agent.checkpoints, agent.messages, false)
       this.info(`Could not resume: ${errMsg(e)}`, "error")
       return
     }
+    // los puntos de control de la sesión (para /undo después de /resume). Si la conversación se resumió para caber, o
+    // cambió de largo al limpiarla, sus turnos ya no se pueden quitar de ella: /undo solo restaura los archivos
+    const intact = !this.sawCompacted && agent.messages.length === s.messages.length
+    agent.checkpoints = checkpointsFor(s.checkpoints ?? [], agent.messages, intact)
     if (this.sawCompacted) {
       // la conversación se resumió para caber: se sigue en una sesión nueva y el archivo original queda intacto
       this.newSession()

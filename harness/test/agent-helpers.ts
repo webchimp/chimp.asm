@@ -1,7 +1,10 @@
 import { expect } from "bun:test"
-import { readFileSync, writeFileSync } from "node:fs"
+import { readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { Agent, feedCutOk, splitForTokenize, type PrefixStore } from "../src/agent/agent"
+import { CheckpointRecorder, type Snapshots } from "../src/control/checkpoints"
+import { TreeSnapshotter } from "../src/control/snapshot-git"
+import { SnapshotStore } from "../src/control/snapshots"
 import { pyJson } from "../src/agent/pyjson"
 import type { AgentEvent, PermissionReply, PermissionRequest } from "../src/agent/events"
 import { SPECIAL_TEXTS, renderConversation, type Wire } from "../src/agent/template"
@@ -24,6 +27,8 @@ export interface AgentRig {
   /** Las mismas cargas tal como fueron (con los marcadores). */
   wireFeeds: string[]
   dir: string
+  /** Los respaldos de /undo (con la opción `snapshots`). */
+  snapshots?: Snapshots
   log: string
   tools: ToolRegistry
   /** El texto de toda la caché del motor falso. */
@@ -98,6 +103,8 @@ export async function makeAgent(o: {
   modelId?: string
   /** Caché de prefijo del agente. */
   prefixCache?: PrefixStore
+  /** Respaldos de /undo (almacén y git aparte en temporales fuera de la carpeta de trabajo). */
+  snapshots?: true | { maxFileBytes: number }
 }): Promise<AgentRig> {
   const dir = tempDir()
   writeFileSync(join(dir, "README.md"), "# demo\nhello\n")
@@ -125,6 +132,14 @@ export async function makeAgent(o: {
   const events: AgentEvent[] = []
   const asks: PermissionRequest[] = []
   const signals: AbortSignal[] = []
+  let snapshots: Snapshots | undefined
+  if (o.snapshots) {
+    const maxFileBytes = o.snapshots === true ? 10 << 20 : o.snapshots.maxFileBytes
+    const project = realpathSync(dir)
+    const store = new SnapshotStore(join(tempDir(), "snap"), maxFileBytes, project)
+    const tree = new TreeSnapshotter({ project, gitDir: join(tempDir(), "git"), maxTreeFiles: 20000, maxTreeBytes: 200 << 20, home: "/nonexistent-home" })
+    snapshots = { store, tree, recorder: new CheckpointRecorder(store), project }
+  }
   const agent = new Agent({
     engine,
     tools,
@@ -140,10 +155,12 @@ export async function makeAgent(o: {
     },
     emit: (e) => events.push(e),
     prefixCache: o.prefixCache,
+    ...(snapshots ? { snapshots } : {}),
   })
   await agent.init()
   return {
     agent,
+    snapshots,
     engine,
     events,
     asks,

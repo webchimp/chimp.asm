@@ -42,6 +42,8 @@ export async function startUi(o: {
   dir?: string
   /** Carpeta de sesiones (por omisión, dentro del temporal): dos rigs pueden compartirla. */
   sessionsDir?: string
+  /** Carpeta de datos de chimp (respaldos de /undo); por omisión un temporal aparte (nunca la del usuario). */
+  dataDir?: string
   resume?: string
   saveConfigPatch?: (p: Partial<ChimpConfig>) => void
   /** Registro de comandos del motor falso (--log). */
@@ -77,6 +79,7 @@ export async function startUi(o: {
     store,
     sessions: new SessionStore(sessionsDir),
     statePath: join(dir, STATE_FILE),
+    dataDir: o.dataDir ?? tempDir("chimp-data-"),
     protectedDirs: [join(dir, ".config", "chimp")],
     ...(o.resume !== undefined ? { resume: o.resume } : {}),
     ...(o.saveConfigPatch ? { saveConfigPatch: o.saveConfigPatch } : {}),

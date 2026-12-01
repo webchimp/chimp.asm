@@ -11,6 +11,8 @@ import type { AgentEvent, AgentStatus, PermissionReply, PermissionRequest, TurnE
 import { stripEnvNote } from "../agent/prompt"
 import { noNul } from "../agent/template"
 import type { ChimpConfig } from "../config"
+import { SnapshotGuard, type Snapshots } from "../control/checkpoints"
+import type { Checkpoint } from "../control/types"
 import { EngineCrashed, type EngineClient } from "../engine/client"
 import type { PermissionPolicy } from "../permissions"
 import { CUT_NOTE, LocalSession, LOST_BY_ESC, type PrefixStore } from "../providers/local"
@@ -38,6 +40,8 @@ export interface AgentOptions {
   /** Caché de prefijo en disco: con la caché del motor vacía, el preámbulo se carga con LOAD si está guardado; si
    * no, se lee con MFEED y se guarda con SAVE. Sin ella, siempre MFEED. */
   prefixCache?: PrefixStore
+  /** Respaldos de /undo: un punto de control por turno del usuario (control/checkpoints.ts). Sin ellos, ninguno. */
+  snapshots?: Snapshots
 }
 
 /** Recorta a n caracteres (sin partir un par sustituto) y agrega el aviso (para answerLost). */
@@ -63,6 +67,9 @@ export class Agent {
   private abort = new AbortController()
   /** El estado de la operación ocupada en curso, compartido con la sesión activa. */
   private readonly turn: TurnState = { interrupted: false, pendingResults: undefined, compactReplaced: false, question: undefined }
+  /** Los puntos de control de /undo de esta conversación (uno por turno que cambió archivos), del más viejo al más
+   * nuevo. `msgIndex` = -1 cuando la conversación se reescribió (compactación) y el turno ya no se puede quitar de ella. */
+  checkpoints: Checkpoint[] = []
 
   constructor(private o: AgentOptions) {
     this.think = o.config.think
@@ -86,6 +93,52 @@ export class Agent {
         return self.abort.signal
       },
       maxOutputChars: () => o.config.toolOutputMaxChars,
+    })
+    if (o.snapshots) {
+      const sn = o.snapshots
+      /** "Permitir en esta sesión" en el diálogo de un respaldo fallido: ya no se pregunta (cada archivo sin respaldo se
+       * sigue anotando como no cubierto). */
+      let noBackupSession = false
+      this.runner.guards.push(
+        new SnapshotGuard({
+          recorder: sn.recorder,
+          store: sn.store,
+          tree: sn.tree,
+          project: sn.project,
+          cwd: o.cwd,
+          confirm: async (c, text) => {
+            if (noBackupSession) return true
+            const a = await self.askOrEsc({
+              id: c.id,
+              tool: c.name,
+              icon: c.tool.icon,
+              summary: "backup failed",
+              preview: { kind: "path", path: String(c.args.path ?? sn.project) },
+              note: text,
+              rule: "no-backup",
+            })
+            if (a === "session") noBackupSession = true
+            return a === "once" || a === "session"
+          },
+        }),
+      )
+    }
+  }
+
+  /** Pregunta al usuario; null si llega un Esc antes de la respuesta (o el diálogo falla). */
+  private askOrEsc(req: PermissionRequest): Promise<PermissionReply | null> {
+    const signal = this.abort.signal
+    if (signal.aborted) return Promise.resolve(null)
+    return new Promise((resolve) => {
+      const onAbort = () => resolve(null)
+      signal.addEventListener("abort", onAbort, { once: true })
+      const done = (a: PermissionReply | null) => {
+        signal.removeEventListener("abort", onAbort)
+        resolve(a)
+      }
+      Promise.resolve()
+        .then(() => this.o.ask(req, signal))
+        .then(done, () => done(null))
     })
   }
 
@@ -179,16 +232,50 @@ export class Agent {
   }
 
   private emit(e: AgentEvent) {
+    this.observe(e)
     this.o.emit(e)
   }
   /** Para limpiar tras un error: un callback roto de la UI no debe tapar el error original. */
   private safeEmit(e: AgentEvent) {
+    this.observe(e)
     try {
       this.o.emit(e)
     } catch {
       // ignorado a propósito
     }
   }
+  /** Lo que el agente aprende de sus propios eventos: una compactación reescribió la conversación, así que ningún punto
+   * de control (tampoco el del turno en curso) puede ya quitar su turno de ella; /undo solo restaura los archivos. */
+  private observe(e: AgentEvent) {
+    if (e.type !== "compacted") return
+    for (const c of this.checkpoints) c.msgIndex = -1
+    this.o.snapshots?.recorder.invalidateIndex()
+  }
+
+  /** Tras volver a cargar o reemplazar la conversación: el punto cuyo índice ya no cae en un mensaje del usuario (o
+   * cuando la cantidad de mensajes cambió y los índices se corrieron) queda en -1. */
+  private checkIndexes(expectedLength?: number) {
+    const same = expectedLength === undefined || this.messages.length === expectedLength
+    for (const c of this.checkpoints) if (c.msgIndex >= 0 && (!same || this.messages[c.msgIndex]?.role !== "user")) c.msgIndex = -1
+  }
+
+  /** Cierra el punto de control del turno (también tras un error o un Esc): los archivos que sí cambiaron se registran. */
+  private closeCheckpoint(t: TurnQuestion) {
+    this.runner.turnEnd()
+    const rec = this.o.snapshots?.recorder
+    if (!rec) return
+    let cp: Checkpoint | null = null
+    try {
+      cp = rec.end()
+    } catch (e) {
+      this.safeEmit({ type: "notice", level: "warn", text: `Could not record the /undo checkpoint of this turn: ${errMsg(e)}` })
+    }
+    if (!cp) return
+    // la pregunta ya no está en su lugar (se quitó o la conversación cambió): solo se pueden restaurar los archivos
+    if (cp.msgIndex >= 0 && (t.msg === undefined || this.messages[cp.msgIndex] !== t.msg)) cp.msgIndex = -1
+    this.checkpoints.push(cp)
+  }
+
   private status(s: AgentStatus) {
     this.emit({ type: "status", status: s })
   }
@@ -271,6 +358,7 @@ export class Agent {
       this.safeEmit({ type: "turn-end", reason })
       return reason
     } finally {
+      this.closeCheckpoint(t)
       this.turn.question = undefined
       this.finish()
     }
@@ -286,6 +374,7 @@ export class Agent {
     this.emit({ type: "user", id: t.uid, text })
     await s.appendUser(msg)
     t.added = true
+    this.runner.turnStart(t.text, this.messages.lastIndexOf(msg))
     for (let step = 0; step < this.o.config.maxToolSteps; step++) {
       this.checkInterrupt()
       const g = await s.generateStep()
@@ -418,7 +507,10 @@ export class Agent {
     this.begin()
     try {
       await this.active.clear()
+      // conversación nueva: los puntos de la anterior se quedan en su sesión (el controlador la guardó antes)
+      this.checkpoints = []
     } catch (e) {
+      this.checkIndexes()
       if (!isInterrupt(e)) throw e
     } finally {
       this.finish()
@@ -436,6 +528,8 @@ export class Agent {
    */
   async restore(msgs: Msg[]): Promise<void> {
     this.begin()
+    // cuántos mensajes llegan (antes de cargarlos: `msgs` puede ser el mismo arreglo que se reemplaza)
+    const count = Array.isArray(msgs) ? msgs.length : 0
     try {
       this.status("reading")
       const own = new Set<unknown>(this.messages)
@@ -453,6 +547,8 @@ export class Agent {
     } catch (e) {
       if (!isInterrupt(e)) throw e
     } finally {
+      // un mensaje descartado al limpiarlos corre los índices: esos puntos solo restauran archivos
+      this.checkIndexes(count)
       this.finish()
     }
   }

@@ -80,6 +80,10 @@ export interface ToolGuard {
   beforeRun?(c: GuardCall): Promise<GuardBefore | void>
   afterRun?(c: GuardCall, out: ToolOutput): Promise<string | void>
   afterBatch?(calls: GuardCall[], results: CallResult[]): Promise<void>
+  /** Empieza un turno del usuario (la pregunta y su índice en messages). */
+  turnStart?(question: string, msgIndex: number): void
+  /** Termina el turno del usuario. */
+  turnEnd?(): void
 }
 
 type Finish = (ok: boolean, output: string, extra?: { denied?: boolean; skipped?: boolean; display?: Preview }) => void
@@ -100,6 +104,28 @@ export class ToolRunner {
 
   private status(s: AgentStatus) {
     this.h.emit({ type: "status", status: s })
+  }
+
+  /** Avisa a las guardias que empieza un turno del usuario. Una guardia que lanza no detiene el turno ni a las demás. */
+  turnStart(question: string, msgIndex: number): void {
+    for (const g of this.guards) {
+      try {
+        g.turnStart?.(question, msgIndex)
+      } catch {
+        // la guardia se queda sin su inicio de turno; el turno sigue
+      }
+    }
+  }
+
+  /** Avisa a las guardias que terminó el turno del usuario (siempre, también tras un error o un Esc). */
+  turnEnd(): void {
+    for (const g of this.guards) {
+      try {
+        g.turnEnd?.()
+      } catch {
+        // ignorado a propósito: el cierre del turno no falla por una guardia
+      }
+    }
   }
 
   toolCtx(): ToolContext {
