@@ -372,6 +372,11 @@ describe("architecture: the single HTTP egress (spec §3, §7.5)", () => {
     expect(flagged('import { lookup } from "node:dns/promises"')).toEqual(["sample.ts: node:dns"])
     expect(checkNetworkSource("net/url-safety.ts", 'import { lookup } from "node:dns/promises"')).toEqual([])
     expect(checkNetworkSource("browser/cdp.ts", "const ws = new WebSocket(u)")).toEqual([])
+    // WebSocket solo en browser/cdp.ts: cualquier otro archivo (aun en browser/ o con nombre parecido) sigue marcado
+    for (const rel of ["browser/other.ts", "browser/cdp.tsx", "tools/browser/cdp.ts", "net/cdp.ts", "cdp.ts", "net/egress.ts"])
+      expect([rel, checkNetworkSource(rel, "const ws = new WebSocket(u)")]).toEqual([rel, [`${rel}: WebSocket`]])
+    expect(checkNetworkSource("browser/other.ts", 'const ws = globalThis["WebSocket"]').length).toBeGreaterThan(0)
+    expect(checkNetworkSource("browser/cdp.ts", "await fetch(u)")).toEqual(["browser/cdp.ts: fetch"])
     expect(checkNetworkSource("net/egress.ts", "await (ctx.fetchImpl ?? globalThis.fetch)(u)")).toEqual([])
   })
 
