@@ -12,6 +12,7 @@ import { defaultConfig, type ChimpConfig } from "../src/config"
 import { EngineClient, EngineError } from "../src/engine/client"
 import type { ToolGuard } from "../src/core/tool-runner"
 import type { HookSpec } from "../src/hooks/runner"
+import { FormatGuard } from "../src/hooks/format-on-edit"
 import { VerifyGuard } from "../src/hooks/verify"
 import { PermissionPolicy } from "../src/permissions"
 import { discoverSkills, type Skill, type SkillRoot } from "../src/skills/discover"
@@ -130,6 +131,9 @@ export async function makeAgent(o: {
   /** Verificación después de editar (Task 44): un VerifyGuard cuyo verificador es este comando para cualquier .ts (el
    * permiso pasa por `answer`, con tool "verify"). */
   verify?: { argv: string[]; label: string; timeoutMs?: number }
+  /** Formateador al editar (Task 45): un FormatGuard cuyo formateador es este comando para cualquier .ts (el permiso
+   * pasa por `answer`, con tool "format"). Va antes que el verificador. */
+  format?: { argv: string[]; label: string }
 }): Promise<AgentRig> {
   const dir = tempDir()
   writeFileSync(join(dir, "README.md"), "# demo\nhello\n")
@@ -203,6 +207,25 @@ export async function makeAgent(o: {
       emit: (e) => events.push(e),
       signal: () => agentRef?.signal ?? new AbortController().signal,
     })
+  const formatGuard = (f: NonNullable<typeof o.format>) =>
+    new FormatGuard({
+      project: dir,
+      cwd: dir,
+      config: () => true,
+      which: () => null,
+      detect: (file) => (file.endsWith(".ts") ? { label: f.label, argv: f.argv, cwd: dir, timeoutMs: 30_000, rule: `format:${f.argv.slice(0, 2).join(" ")}`, perFile: true } : null),
+      ask: async (label, rule, cmd, toolId) => {
+        const r: PermissionRequest = { id: toolId, tool: "format", icon: "¶", summary: label, preview: { kind: "command", command: cmd.argv.join(" "), cwd: cmd.cwd }, rule }
+        const signal = agentRef?.signal ?? new AbortController().signal
+        asks.push(r)
+        signals.push(signal)
+        const a = o.answer ? await o.answer(r, signal) : "once"
+        return a === "cancelled" ? null : a === "session" ? "session" : a === "once"
+      },
+      notice: (text) => events.push({ type: "notice", level: "warn", text }),
+      emit: (e) => events.push(e),
+      signal: () => agentRef?.signal ?? new AbortController().signal,
+    })
   let snapshots: Snapshots | undefined
   if (o.snapshots) {
     const maxFileBytes = o.snapshots === true ? 10 << 20 : o.snapshots.maxFileBytes
@@ -227,7 +250,7 @@ export async function makeAgent(o: {
     emit: (e) => events.push(e),
     prefixCache: o.prefixCache,
     ...(snapshots ? { snapshots } : {}),
-    ...(o.guards || o.verify ? { guards: [...(o.guards ? o.guards(dir) : []), ...(o.verify ? [verifyGuard(o.verify)] : [])] } : {}),
+    ...(o.guards || o.verify || o.format ? { guards: [...(o.guards ? o.guards(dir) : []), ...(o.format ? [formatGuard(o.format)] : []), ...(o.verify ? [verifyGuard(o.verify)] : [])] } : {}),
     confirmHeavy: async () => (typeof o.heavyAnswer === "function" ? o.heavyAnswer() : (o.heavyAnswer ?? "load")),
     ...(o.hooks ? { hooks: () => o.hooks!, sessionId: () => "test-session" } : {}),
     ...(o.agentOptions ? o.agentOptions(dir) : {}),

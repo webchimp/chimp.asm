@@ -39,6 +39,7 @@ import { LOCAL_ORIGIN, type Msg } from "../core/conversation"
 import { EngineClient, type EngineCrashed } from "../engine/client"
 import { findOtherEngines } from "../engine/others"
 import type { Catalog } from "../catalog/models-dev"
+import { FormatGuard } from "../hooks/format-on-edit"
 import { LinkCheckGuard } from "../hooks/link-check"
 import { shownArgv, VerifyGuard, type VerifyCmd } from "../hooks/verify"
 import { specsFrom, type HookSpec } from "../hooks/runner"
@@ -636,6 +637,19 @@ export class Controller implements AppActions {
             const t = this.cloudTarget()
             return t ? `${t.provider} · ${t.model}` : this.cloudActive() ? "a cloud model" : null
           },
+        }),
+        // formateador al editar (Task 45, apagado por omisión): antes de link-check y de la verificación; el permiso es el
+        // de la verificación (regla format:<comando>, solo de la configuración del usuario)
+        new FormatGuard({
+          project: this.memoryRoot ?? this.o.cwd,
+          cwd: this.o.cwd,
+          config: () => this.o.config.hooks.builtin.format,
+          which: (bin) => trustedProgram(bin, this.memoryRoot ?? this.o.cwd),
+          ask: (_label, _rule, v, toolId) => this.askVerify(v, toolId, "format"),
+          notice: (t) => this.info(t, "warn"),
+          emit: (e) => this.onAgentEvent(e),
+          signal: () => this.agent?.signal ?? NEVER_ABORTED,
+          providers: this.o.config.providers ?? {},
         }),
         // link-check (Task 43): tras write_file/edit_file en archivos web, los recursos que no existen (solo lo nuevo de
         // la sesión y solo si hay algo roto); lo remoto por egress "link_check", fuera del nivel local
@@ -1813,7 +1827,7 @@ export class Controller implements AppActions {
    * (la única que se lee aquí: <proyecto>/.chimp/config.json no trae reglas) o el diálogo con el argv exacto. null: sin
    * respuesta (Esc, el diálogo se canceló).
    */
-  private async askVerify(v: VerifyCmd, toolId: string): Promise<boolean | "session" | null> {
+  private async askVerify(v: VerifyCmd, toolId: string, kind: "verify" | "format" = "verify"): Promise<boolean | "session" | null> {
     const p = this.o.config.permissions
     if (p.deny.includes(v.rule)) return false
     if (p.allow.includes(v.rule)) return "session"
@@ -1822,11 +1836,14 @@ export class Controller implements AppActions {
     const a = await this.ask(
       {
         id: toolId,
-        tool: "verify",
-        icon: "✓",
-        summary: `${v.label} after edits`,
+        tool: kind,
+        icon: kind === "format" ? "¶" : "✓",
+        summary: kind === "format" ? `format with ${v.label} after edits` : `${v.label} after edits`,
         preview: { kind: "command", command: shownArgv(v.argv), cwd: v.cwd },
-        note: `chimp runs this check after the edits of a reply, with a minimal environment (no API keys) and a ${Math.round(v.timeoutMs / 1000)} s limit; its errors go to the model. Run it now (y), after every reply this session (a), or turn it off for this session (n)?`,
+        note:
+          kind === "format"
+            ? `chimp runs this formatter on each file after the model writes or edits it, with a minimal environment (no API keys) and a ${Math.round(v.timeoutMs / 1000)} s limit; it rewrites the file in place (/undo restores the version from before the edit) and the model is told to re-read it. Run it now (y), after every edit this session (a), or turn it off for this session (n)?`
+            : `chimp runs this check after the edits of a reply, with a minimal environment (no API keys) and a ${Math.round(v.timeoutMs / 1000)} s limit; its errors go to the model. Run it now (y), after every reply this session (a), or turn it off for this session (n)?`,
         rule: v.rule,
       },
       signal,
