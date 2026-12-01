@@ -13,3 +13,8 @@ export function xdgBase(v: string | undefined): string | undefined {
 export function chimpConfigDir(env: Record<string, string | undefined> = process.env): string {
   return join(xdgBase(env.XDG_CONFIG_HOME) ?? join(env.HOME ?? homedir(), ".config"), "chimp")
 }
+
+/** La carpeta de datos de chimp: $XDG_DATA_HOME/chimp (solo si es absoluta) o ~/.local/share/chimp. */
+export function chimpDataDir(env: Record<string, string | undefined> = process.env): string {
+  return join(xdgBase(env.XDG_DATA_HOME) ?? join(env.HOME ?? homedir(), ".local", "share"), "chimp")
+}

@@ -1,6 +1,7 @@
 // OpenRouter (spec SP5 §5.4): comentarios ": OPENROUTER PROCESSING", error como evento SSE con finish_reason "error",
 // usage antes de [DONE], reasoning_details de regreso intacto, GET /key para los RPD, data_collection: "deny" en no-train,
 // "openrouter/free" excluido (no determinista). Solo modelos ":free".
+import { nextUtcMidnight } from "../../router/resets"
 import type { ErrorClass, ModelInfo, PrivacyLevel } from "../types"
 import { errorBody, genericParseError, retryAfterMs } from "./common"
 import type { ProviderProfile } from "./types"
@@ -11,11 +12,8 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object
 const FREE_TIER_RPD = 50
 const PAID_TIER_RPD = 1000
 
-/** La cuota diaria de OpenRouter se reinicia a la medianoche UTC. */
-export const nextUtcMidnight = (now: number): number => {
-  const d = new Date(now)
-  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1)
-}
+/** La cuota diaria de OpenRouter se reinicia a la medianoche UTC (la misma función que usa el estado del ruteo). */
+export { nextUtcMidnight }
 
 /**
  * Clasificación genérica más lo propio de OpenRouter: un 429 puede traer los encabezados de límite solo dentro del cuerpo
