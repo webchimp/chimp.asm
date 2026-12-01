@@ -182,4 +182,7 @@ export interface ProviderSession {
   settle(): void
   /** Tras una respuesta sin llamadas (aviso de contexto casi lleno). */
   afterAnswer(): void
+  /** Caracteres de salida que se le dejan a cada herramienta (ToolContext.maxOutputChars) para la siguiente petición;
+   * sin esto, config.toolOutputMaxChars (la sesión local). */
+  toolOutputChars?(): number
 }

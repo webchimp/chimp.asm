@@ -38,7 +38,8 @@ export const openrouterProfile: ProviderProfile = {
   headers: { "HTTP-Referer": "https://github.com/webchimp/chimp.asm", "X-Title": "chimp" },
   dataPolicy: (_model: string, level: PrivacyLevel) => (level === "no-train" ? "no-train" : "trains"),
   dropParams: [],
-  reasoning: { params: (on) => ({ reasoning: { effort: on ? "medium" : "low" } }), extrasFields: ["reasoning_details"] },
+  // aux: "minimal" (lo más bajo que acepta OpenRouter con esfuerzo; un modelo sin ese nivel lo mapea al suyo)
+  reasoning: { params: (on) => ({ reasoning: { effort: on ? "medium" : "low" } }), aux: () => ({ reasoning: { effort: "minimal" } }), extrasFields: ["reasoning_details"] },
   limits: { rpm: 20, rpd: FREE_TIER_RPD },
   parseError: openrouterParseError,
   dailyResetAt: nextUtcMidnight,

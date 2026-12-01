@@ -17,7 +17,8 @@ export const groqProfile: ProviderProfile = {
   baseUrl: "https://api.groq.com/openai/v1",
   dataPolicy: () => "no-train",
   dropParams: [],
-  reasoning: { params: (on) => ({ reasoning_format: on ? "parsed" : "hidden" }), extrasFields: [] },
+  // aux: gpt-oss acepta reasoning_effort low/medium/high (por omisión medium); los demás, solo el formato
+  reasoning: { params: (on) => ({ reasoning_format: on ? "parsed" : "hidden" }), aux: (model) => ({ reasoning_format: "hidden", ...(model.includes("gpt-oss") ? { reasoning_effort: "low" } : {}) }), extrasFields: [] },
   limits: { rpm: 30, rpd: 1000, tpmPerRequest: 8000 },
   parseError: genericParseError,
   parallelToolCalls: (model) => (model.includes("gpt-oss") ? false : undefined),

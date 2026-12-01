@@ -14,26 +14,44 @@
 //   esa respuesta se descarta en la UI (assistant-discard) antes de empezar la nueva; nada de lo descartado llega a
 //   `messages` y ninguna herramienta se ejecutó (solo corren cuando la respuesta terminó completa).
 // - Un 400 de historial ajeno se reintenta una vez con el turno en curso aplanado (lo decide el ruteo, spec §8.6).
+// - Contexto (spec §9, Task 30): los tokens se estiman con el Estimator (anclado en usage.prompt de cada respuesta, por
+//   modelo; nada se guarda en los mensajes). Antes de agregar la pregunta y antes de cada paso, si la petición pasaría del
+//   80 % de la ventana efectiva del modelo activo: una tarea fast escala a heavy; si aun así no cabe, se compacta con la
+//   cadena aux (Router.runAux). La salida de cada herramienta se recorta a mín(40,000 caracteres, 25 % de la ventana libre).
 import type { ParsedAssistant } from "../agent/parse"
 import { CONTINUE_TASK, PENDING_RESULTS_HEADER, PENDING_RESULTS_SEPARATOR, SUMMARY_ACK, SUMMARY_HEADER, SUMMARY_REQUEST } from "../agent/prompt"
+import type { ToolSpec } from "../agent/template"
 import type { AssistantMsg, Msg, ToolCallRecord } from "../core/conversation"
-import { Interrupted, isInterrupt } from "../core/errors"
+import { errMsg, Interrupted, isInterrupt } from "../core/errors"
 import type { EndReason } from "../engine/protocol"
-import type { Router, RouteResult } from "../router/router"
+import { FAST_MAX_OUTPUT_TOKENS } from "../router/classify"
+import { label, type Router, type RouteResult } from "../router/router"
 import type { Candidate } from "../router/select"
-import type { AgentHost, CallResult, GenFinish, GenRequest, ProviderSession, RunCall, StepOutcome, StreamEvent } from "./types"
+import { effectiveWindow, Estimator, FALLBACK_RATIO } from "./estimate"
+import type { AgentHost, CallResult, GenFinish, GenRequest, ProviderSession, RunCall, StepOutcome, StreamEvent, TaskClass } from "./types"
 
 export interface CloudOptions {
   router: Router
   system: (c: Candidate) => string
   maxTokens: number
-  outputLimit: (c: Candidate) => { chars: number; lines: number }
-  /** Tokens que necesita la siguiente petición (estimación + max_tokens); por omisión estimate() + maxTokens (Task 30 la ancla). */
+  /** Tope de la salida de las herramientas para el modelo de la siguiente petición; por omisión el de la ventana libre (§9). */
+  outputLimit?: (c: Candidate) => { chars: number; lines: number }
+  /** Tokens que necesita la siguiente petición (estimación + max_tokens); por omisión estimate() + max_tokens de la clase. */
   need?: () => number
+  /** Tras una compactación, mensajes que se agregan al final (Task 38: vuelve a adjuntar las skills activas). */
+  afterCompact?: () => Msg[]
 }
 export const CLOUD_OUTPUT_DEFAULT = { chars: 40000, lines: 2000 }
+/** Lo mínimo que se le deja a la salida de una herramienta aunque la ventana libre sea casi nula (se compacta antes del
+ * siguiente paso de todos modos). */
+export const CLOUD_OUTPUT_MIN_CHARS = 2000
 /** Tokens máximos de un pedido auxiliar (el resumen de /compact). */
 export const AUX_MAX_TOKENS = 1024
+/** Fracción de la ventana efectiva a la que se compacta (spec §9). */
+export const COMPACT_AT = 0.8
+/** Herramientas que no se mandan en la clase fast (cada definición cuesta tokens contra los 8K de Groq, spec §9). */
+export const FAST_HIDDEN_TOOLS = ["screenshot", "view_image", "skill"]
+const NO_CAND: Candidate = { ref: "", provider: "", model: "", local: false }
 
 /** Recorta un resultado a `chars` caracteres y `lines` líneas (el medio se quita: inicio y final son lo útil). */
 export function clipOutput(s: string, lim: { chars: number; lines: number }): string {
@@ -44,28 +62,30 @@ export function clipOutput(s: string, lim: { chars: number; lines: number }): st
   return out
 }
 
-/** Tokens estimados de unos mensajes (Task 30 lo cambia por la estimación anclada). */
-function estimateOf(messages: Msg[]): number {
-  let chars = 0
-  for (const m of messages) {
-    chars += m.content.length
-    if (m.role === "assistant") for (const c of m.toolCalls ?? []) chars += c.name.length + (c.invalidRaw ?? (typeof c.arguments === "string" ? c.arguments : JSON.stringify(c.arguments))).length
-  }
-  return Math.ceil(chars / 3.2)
-}
-
 export class CloudSession implements ProviderSession {
   readonly id = "cloud"
   private abort = new AbortController()
   private callSeq = 0
+  /** Tokens de la conversación por modelo, anclados en el usage de cada respuesta (spec §9). */
+  readonly est = new Estimator()
+  /** max_tokens de la última petición (para el error de una llamada cortada por el límite). */
+  private lastMax: number
+  /** La compactación automática ya falló en este turno: no se vuelve a intentar en cada paso. */
+  private compactFailed = false
 
   constructor(
     private h: AgentHost,
     private o: CloudOptions,
-  ) {}
+  ) {
+    this.lastMax = o.maxTokens
+  }
 
   private get messages(): Msg[] {
     return this.h.conv.messages
+  }
+  /** La conversación sin messages[0] (el sistema local: la nube manda el suyo). */
+  private body(): Msg[] {
+    return this.messages.slice(1)
   }
   private notice(level: "info" | "warn" | "error", text: string) {
     this.h.emit({ type: "notice", level, text })
@@ -75,12 +95,93 @@ export class CloudSession implements ProviderSession {
     const c = this.o.router.sticky ?? this.o.router.pinned()
     return c && !c.local ? c : undefined
   }
-  /** Tokens estimados de la conversación (Task 30 lo cambia por la estimación anclada). */
+  /** El modelo de la siguiente petición: el pegado (o fijado) o, sin él, el primero de la cadena de la clase. */
+  private active(): Candidate | null {
+    return this.lastCandidate ?? this.o.router.first()
+  }
+  /** Las herramientas de una clase: en fast, las cortas y sin screenshot, view_image ni skill (spec §9). */
+  private specsFor(cls: TaskClass): ToolSpec[] {
+    return cls === "fast" ? this.h.tools.specs("short").filter((s) => !FAST_HIDDEN_TOOLS.includes(s.name)) : this.h.tools.specs("full")
+  }
+  private toolsChars(cls: TaskClass): number {
+    return JSON.stringify(this.specsFor(cls)).length
+  }
+  /** max_tokens de una petición de la clase (fast: a lo más FAST_MAX_OUTPUT_TOKENS). */
+  private maxTokensFor(cls: TaskClass): number {
+    return cls === "fast" ? Math.min(this.o.maxTokens, FAST_MAX_OUTPUT_TOKENS) : this.o.maxTokens
+  }
+  private systemFor(c: Candidate | null): string {
+    return this.o.system(c ?? NO_CAND)
+  }
+  /** Ventana efectiva de un modelo (§9): con el límite por petición, el tope aprendido y cloudCompactAtTokens; 0 sin proveedor. */
+  windowOf(c: Candidate): number {
+    const p = c.local ? null : this.o.router.provider(c.provider)
+    if (!p) return 0
+    const w = p.window(c.model)
+    const cap = this.o.router.windowCap(c.ref)
+    return effectiveWindow({ context: w.context, ...(w.perRequest !== undefined ? { perRequest: w.perRequest } : {}), ...(cap !== undefined ? { cap } : {}), compactAt: this.h.config.routing.cloudCompactAtTokens })
+  }
+  /** Tokens de la siguiente petición sin max_tokens (sistema, herramientas de la clase, `msgs`) para el modelo `c`. */
+  private estimateWith(c: Candidate | null, msgs: Msg[], cls: TaskClass = this.o.router.cls): number {
+    return this.est.estimate(c?.ref ?? "", msgs, this.systemFor(c), this.toolsChars(cls))
+  }
+  /** Tokens estimados de la siguiente petición (sin max_tokens) con el modelo activo. */
   estimate(): number {
-    return estimateOf(this.messages)
+    return this.estimateWith(this.active(), this.body())
+  }
+  /**
+   * La petición de un mensaje nuevo si la tarea fuera de la clase `cls` (para clasificarla, spec §8.2): sistema,
+   * herramientas de la clase, historial, el mensaje (con la nota de entorno si es el primero) y el max_tokens de la clase.
+   */
+  requestEstimate(text: string, cls: TaskClass): number {
+    const c = this.lastCandidate ?? null
+    return this.estimateWith(c, [...this.body(), { role: "user", content: this.h.withEnvIfFirst(text) }], cls) + this.maxTokensFor(cls)
   }
   private need(): number {
-    return this.o.need ? this.o.need() : this.estimate() + this.o.maxTokens
+    return this.o.need ? this.o.need() : this.estimate() + this.maxTokensFor(this.o.router.cls)
+  }
+  /** El tope de la salida de las herramientas para el modelo `c`: 40,000 caracteres y 2,000 líneas, o menos si la ventana
+   * libre es chica (25 % de ella, en caracteres con el ratio del modelo). */
+  outputLimit(c: Candidate): { chars: number; lines: number } {
+    if (this.o.outputLimit) return this.o.outputLimit(c)
+    const w = this.windowOf(c)
+    if (w <= 0) return CLOUD_OUTPUT_DEFAULT
+    const free = w - this.estimateWith(c, this.body())
+    const ratio = this.est.ratio(c.ref) ?? FALLBACK_RATIO
+    return { chars: Math.max(CLOUD_OUTPUT_MIN_CHARS, Math.min(CLOUD_OUTPUT_DEFAULT.chars, Math.floor(0.25 * free * ratio))), lines: CLOUD_OUTPUT_DEFAULT.lines }
+  }
+  /** Lo que el ToolRunner deja de salida a cada herramienta (ToolContext.maxOutputChars) para el modelo de la siguiente petición. */
+  toolOutputChars(): number {
+    const c = this.active()
+    return c ? this.outputLimit(c).chars : CLOUD_OUTPUT_DEFAULT.chars
+  }
+
+  /**
+   * Antes de agregar la pregunta (`extra`) y antes de cada paso: si la petición pasaría del 80 % de la ventana efectiva del
+   * modelo activo, una tarea fast (sin pin) escala a heavy; si sigue sin caber, se compacta con la cadena aux. Si la
+   * compactación falla se avisa y se sigue (el ruteo dirá si de verdad no cabe); no se reintenta en el mismo turno.
+   */
+  private async makeRoom(continueTask: boolean, extra: Msg[] = []): Promise<void> {
+    if (this.compactFailed) return
+    for (;;) {
+      const c = this.active()
+      const w = c ? this.windowOf(c) : 0
+      if (!c || w <= 0) return
+      if (this.estimateWith(c, [...this.body(), ...extra]) + this.maxTokensFor(this.o.router.cls) <= COMPACT_AT * w) return
+      if (this.o.router.cls === "fast" && this.o.router.pin === null) {
+        this.o.router.escalate("the conversation no longer fits a fast model")
+        continue
+      }
+      break
+    }
+    if (this.messages.length <= 1) return
+    try {
+      await this.compact(undefined, { continueTask })
+    } catch (e) {
+      if (this.h.turn.interrupted || isInterrupt(e)) throw e
+      this.compactFailed = true
+      this.notice("warn", `Could not compact the conversation (${errMsg(e)}); continuing without compacting.`)
+    }
   }
 
   async init(): Promise<void> {
@@ -97,6 +198,8 @@ export class CloudSession implements ProviderSession {
   }
   async admitUser(text: string): Promise<string | null> {
     this.h.emit({ type: "status", status: "reading" })
+    this.compactFailed = false
+    await this.makeRoom(false, [{ role: "user", content: this.h.withEnvIfFirst(text) }])
     return this.h.withEnvIfFirst(text)
   }
   async appendUser(msg: Msg): Promise<void> {
@@ -124,7 +227,7 @@ export class CloudSession implements ProviderSession {
   /** El error de una llamada inválida: cortada por el límite de salida, o con argumentos que no son JSON. */
   private invalidError(finish: GenFinish): string {
     return finish === "length"
-      ? `the answer reached the output limit of ${this.o.maxTokens} tokens and this call was cut off before its arguments were complete; write less in one call (for example, a long file in several edits)`
+      ? `the answer reached the output limit of ${this.lastMax} tokens and this call was cut off before its arguments were complete; write less in one call (for example, a long file in several edits)`
       : "the arguments are not valid JSON"
   }
 
@@ -136,7 +239,15 @@ export class CloudSession implements ProviderSession {
   private async step(compacted: boolean): Promise<StepOutcome> {
     this.abort = new AbortController()
     if (this.h.turn.interrupted) throw new Interrupted()
+    // a media tarea (resultados de herramientas): si ya no cabe, fast escala o se compacta antes de mandar
+    if (!compacted) {
+      await this.makeRoom(true)
+      this.abort = new AbortController()
+      if (this.h.turn.interrupted) throw new Interrupted()
+    }
     let id = this.h.id("a")
+    /** Lo que llevó la última petición (para anclar la estimación con su usage). */
+    let sent = { system: "", toolsChars: 0 }
     // la burbuja (assistant-start) se abre con lo primero visible: durante las esperas y los intentos sin nada en
     // pantalla no queda una burbuja vacía "generando"
     let started = false
@@ -164,14 +275,20 @@ export class CloudSession implements ProviderSession {
       t0 = performance.now()
       current = c
       this.h.emit({ type: "status", status: "generating" })
+      // la clase puede cambiar entre intentos (un 413 escala fast a heavy): herramientas y max_tokens de la de ahora
+      const cls = this.o.router.cls
+      const tools = this.specsFor(cls)
+      const system = this.o.system(c)
+      sent = { system, toolsChars: JSON.stringify(tools).length }
+      this.lastMax = this.maxTokensFor(cls)
       return {
         conv: this.h.conv,
         model: c.model,
-        tools: this.h.tools.specs("full"),
-        maxTokens: this.o.maxTokens,
+        tools,
+        maxTokens: this.lastMax,
         think: this.h.think,
-        class: this.o.router.cls,
-        system: this.o.system(c),
+        class: cls,
+        system,
         ...(f.flatten ? { flatten: true } : {}),
       }
     }
@@ -209,6 +326,8 @@ export class CloudSession implements ProviderSession {
       return { kind: "error" }
     }
     const res = r.result
+    // el ancla: el tamaño exacto de la petición que llevaba la conversación de ahora (antes de agregar la respuesta)
+    if (res.usage && res.usage.prompt > 0) this.est.anchor(r.cand.ref, res.usage.prompt, this.body(), sent.system, sent.toolsChars)
     const origin = { provider: r.cand.provider, model: r.cand.model }
     if (res.finish === "interrupted" && res.msg.content === "" && !res.msg.reasoning && !res.msg.toolCalls?.length) {
       if (started) this.h.safeEmit({ type: "assistant-discard", id })
@@ -238,8 +357,8 @@ export class CloudSession implements ProviderSession {
   }
 
   async appendResults(results: CallResult[]): Promise<void> {
-    const c = this.lastCandidate
-    const lim = c ? this.o.outputLimit(c) : CLOUD_OUTPUT_DEFAULT
+    const c = this.active()
+    const lim = c ? this.outputLimit(c) : CLOUD_OUTPUT_DEFAULT
     for (const r of results)
       this.messages.push({ role: "tool", content: clipOutput(r.content, lim), ...(r.callId ? { toolCallId: r.callId } : {}), ...(r.name ? { name: r.name } : {}), status: r.status, ...(r.parts ? { parts: r.parts } : {}) })
     this.h.turn.pendingResults = undefined
@@ -258,34 +377,49 @@ export class CloudSession implements ProviderSession {
     this.messages.push(...msgs)
   }
 
-  /** Resumen con el modelo que elige el ruteo (el fijado, o el de la tarea con su fallback; desde la Task 30, la cadena
-   * aux del nivel). Misma forma que la compactación local. */
+  /** Resumen con la cadena aux del nivel (Router.runAux, spec §9); si ninguno de ella puede, con el modelo activo de la
+   * tarea. Misma forma que la compactación local. Un resumen vacío o cortado por el límite de salida es un error (la
+   * conversación queda como estaba). */
   async compact(pending?: string[], opts: { fromTranscript?: boolean; continueTask?: boolean } = {}): Promise<void> {
     if (this.messages.length <= 1 && !pending) return
     this.h.emit({ type: "status", status: "compacting" })
     const before = this.estimate()
     this.abort = new AbortController()
     if (this.h.turn.interrupted) throw new Interrupted()
-    const conv = { messages: [...this.messages, { role: "user" as const, content: SUMMARY_REQUEST }] }
-    const r = await this.o.router.run(
+    const ask: Msg = { role: "user", content: SUMMARY_REQUEST }
+    const conv = { messages: [...this.messages, ask] }
+    const act = this.active()
+    // el modelo aux todavía no se sabe: la conversación medida con el modelo activo (sin herramientas)
+    const need = this.est.estimate(act?.ref ?? "", [...this.body(), ask], this.systemFor(act), 0) + AUX_MAX_TOKENS
+    const r = await this.o.router.runAux(
       (c, f) => ({ conv, model: c.model, tools: [], maxTokens: AUX_MAX_TOKENS, think: false, class: "aux", system: this.o.system(c), ...(f.flatten ? { flatten: true } : {}) }),
-      estimateOf(conv.messages) + AUX_MAX_TOKENS,
-      () => {},
+      need,
       this.abort.signal,
+      { fallback: act },
     )
     if (r.kind === "local") throw new Error("no cloud model is available to summarize the conversation right now; /model local uses the local engine")
     if (r.kind === "compact") throw new Error("the conversation is too long for every available model; /clear starts over")
     if (r.kind === "none") throw new Error(r.why)
-    if (r.result.finish === "interrupted") throw new Interrupted()
-    if (r.result.finish === "length") throw new Error("the summary was cut off by the output limit; the conversation was not compacted")
-    const summary = r.result.msg.content.trim()
-    if (!summary) throw new Error("the model returned an empty summary")
+    const who = label(r.cand)
+    const res = r.result
+    if (res.finish === "interrupted") throw new Interrupted()
+    const thought = (res.msg.reasoning ?? "").trim() !== ""
+    if (res.finish === "length")
+      throw new Error(
+        res.msg.content.trim() === "" && thought
+          ? `${who} spent its whole output limit of ${AUX_MAX_TOKENS} tokens reasoning and wrote no summary; the conversation was not compacted`
+          : `${who}: the summary was cut off by the output limit of ${AUX_MAX_TOKENS} tokens; the conversation was not compacted`,
+      )
+    const summary = res.msg.content.trim()
+    if (!summary) throw new Error(`${who} returned an empty summary${thought ? " (it only wrote reasoning)" : ""}; the conversation was not compacted`)
     const system = this.messages[0]!
     const env = this.h.env
     let next: Msg[]
     if (pending) next = [system, { role: "user", content: env + SUMMARY_HEADER + summary + PENDING_RESULTS_HEADER + pending.join(PENDING_RESULTS_SEPARATOR) + CONTINUE_TASK }]
     else if (opts.continueTask) next = [system, { role: "user", content: env + SUMMARY_HEADER + summary + CONTINUE_TASK }]
     else next = [system, { role: "user", content: env + SUMMARY_HEADER + summary }, { role: "assistant", content: SUMMARY_ACK, reasoning: "" }]
+    // Task 38: las skills activas se vuelven a adjuntar al final
+    next.push(...(this.o.afterCompact?.() ?? []))
     this.h.conv.messages = next
     this.h.turn.compactReplaced = true
     this.h.safeEmit({ type: "compacted", before, after: this.estimate(), summary })
@@ -294,10 +428,10 @@ export class CloudSession implements ProviderSession {
   interrupt(): void {
     this.abort.abort()
   }
+  /** El medidor de contexto: tokens estimados contra la ventana efectiva del modelo activo (0 sin ninguno). */
   settle(): void {
-    const c = this.lastCandidate
-    const p = c ? this.o.router.provider(c.provider) : null
-    this.h.safeEmit({ type: "context", pos: this.estimate(), ctx: c && p ? p.window(c.model).context : 0 })
+    const c = this.active()
+    this.h.safeEmit({ type: "context", pos: this.estimate(), ctx: c ? this.windowOf(c) : 0 })
   }
   afterAnswer(): void {}
 }

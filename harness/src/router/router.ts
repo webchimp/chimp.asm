@@ -16,6 +16,7 @@
 import type { AgentEvent } from "../agent/events"
 import type { Chains } from "../config-sections"
 import { Interrupted } from "../core/errors"
+import { effectiveWindow } from "../providers/estimate"
 import type { ProviderSet } from "../providers/registry"
 import { ProviderError, type ErrorClass, type GenRequest, type GenResult, type ModelProvider, type PrivacyLevel, type StreamEvent, type TaskClass } from "../providers/types"
 import type { Limiter } from "./limiter"
@@ -49,6 +50,8 @@ export interface RouteDeps {
   vision?: (provider: string, model: string) => boolean
   /** RPM conocido del proveedor (perfil): siembra el limitador de cada par la primera vez que se usa. */
   rpm?: (provider: string) => number | undefined
+  /** routing.cloudCompactAtTokens: tope de la ventana efectiva (§9, compactAt / 0.8); sin él, solo contexto y petición. */
+  compactAt?: () => number
 }
 
 /** `local.why`: el fallo de la nube que llevó al motor local (para su único aviso), si hubo uno. */
@@ -173,6 +176,8 @@ export class Router {
   private fresh = true
   /** Proveedores cuya lista de modelos ya se refrescó tras un 404 (una vez por proveedor en la sesión, spec §8.6). */
   private refreshed = new Set<string>()
+  /** Durante runAux: sin eventos route ni avisos (say). */
+  private muted = false
 
   constructor(private d: RouteDeps) {}
 
@@ -218,7 +223,7 @@ export class Router {
     if (this.klass !== "fast") return
     this.klass = "heavy"
     this.stick = null
-    this.d.emit({ type: "notice", level: "info", text: `Escalating to a heavy model (${why}).` })
+    this.say({ type: "notice", level: "info", text: `Escalating to a heavy model (${why}).` })
   }
 
   /** Ventana efectiva de un par (§9; sin el tope aprendido); 0 sin proveedor. */
@@ -227,7 +232,23 @@ export class Router {
     const p = c && !c.local ? this.d.set.get(c.provider) : null
     if (!c || !p) return 0
     const w = p.window(c.model)
-    return Math.floor(Math.min(w.context, w.perRequest ?? Infinity) * 0.9)
+    return effectiveWindow({ context: w.context, ...(w.perRequest !== undefined ? { perRequest: w.perRequest } : {}), compactAt: this.d.compactAt?.() ?? Infinity })
+  }
+  /** El tope de ventana aprendido de un par (tras un 413), si hay. */
+  windowCap(ref: string): number | undefined {
+    return this.d.state.windowCap(ref)
+  }
+  /** El primer candidato de la nube de la clase en curso (sin pin: el pin manda), sin mirar esperas ni tamaño; null si no hay. */
+  first(): Candidate | null {
+    const p = this.pinned()
+    if (p) return p.local ? null : p
+    return this.list(0, { exclude: new Set(), failed: new Map() }).ok.find((c) => !c.local) ?? null
+  }
+
+  /** Los eventos del ruteo; en un pedido auxiliar (runAux) ni `route` ni avisos en la transcripción. */
+  private say(e: AgentEvent): void {
+    if (this.muted && (e.type === "route" || e.type === "notice")) return
+    this.d.emit(e)
   }
 
   /**
@@ -305,7 +326,7 @@ export class Router {
         : p.kind === "disabled"
           ? `${label(p.c)}: ${p.why}; skipped for this session → trying ${label(to)}.`
           : `${label(p.c)} ${p.why} → trying ${label(to)}.`
-    this.d.emit({ type: "notice", level: p.kind === "fail" ? "info" : "warn", text })
+    this.say({ type: "notice", level: p.kind === "fail" ? "info" : "warn", text })
   }
 
   async run(build: (c: Candidate, o: { flatten: boolean }) => GenRequest, need: number, onEvent: (e: StreamEvent) => void, signal: AbortSignal): Promise<RouteResult> {
@@ -378,7 +399,7 @@ export class Router {
       if (c.ref !== this.stick?.ref && c.ref !== announced) {
         announced = c.ref
         const reason = R.lastFail ? `${label(R.lastFail.c)}: ${R.lastFail.why}` : this.pin !== null ? "pinned with /model" : `${this.klass}, first available`
-        this.d.emit({ type: "route", provider: c.provider, model: c.model, reason, class: this.klass })
+        this.say({ type: "route", provider: c.provider, model: c.model, reason, class: this.klass })
       }
       if (R.pending) {
         this.announce(R.pending, c)
@@ -459,15 +480,50 @@ export class Router {
     return this.finish(R, "too many attempts or waited too long")
   }
 
+  /**
+   * Un pedido auxiliar (el resumen de una compactación, spec §8.1, §9): la cadena `aux` del nivel, sin el pin, como al
+   * inicio de una tarea (un modelo en cooldown se salta) y sin tocar el modelo pegado ni la clase de la tarea. Sin eventos
+   * `route` ni avisos de fallback en la transcripción: un solo aviso corto con el modelo que contestó. `fallback`: si la
+   * cadena aux no da un modelo de la nube que conteste (ninguno, solo el motor local, o la conversación no cabe en
+   * ninguno), se prueba ese (el modelo activo de la tarea, que sí tiene la conversación). Sin ninguno: `none`.
+   */
+  async runAux(build: (c: Candidate, o: { flatten: boolean }) => GenRequest, need: number, signal: AbortSignal, o: { fallback?: Candidate | null } = {}): Promise<RouteResult> {
+    const saved = { klass: this.klass, stick: this.stick, fresh: this.fresh, pin: this.pin, muted: this.muted }
+    let r: RouteResult
+    try {
+      this.muted = true
+      this.klass = "aux"
+      this.stick = null
+      this.fresh = true
+      this.pin = null
+      r = await this.run(build, need, () => {}, signal)
+      const fb = o.fallback
+      if (r.kind !== "ok" && fb && !fb.local) {
+        this.pin = fb.ref
+        this.stick = null
+        r = await this.run(build, need, () => {}, signal)
+      }
+    } finally {
+      this.klass = saved.klass
+      this.stick = saved.stick
+      this.fresh = saved.fresh
+      this.pin = saved.pin
+      this.muted = saved.muted
+    }
+    if (r.kind === "ok") this.say({ type: "notice", level: "info", text: `Summarized with ${label(r.cand)}.` })
+    // el motor local no resume para una sesión de la nube (su caché no tiene esta conversación)
+    return r.kind === "local" ? { kind: "none", why: "no cloud model of the aux chain can summarize the conversation right now" } : r
+  }
+
   private async waitWithCountdown(R: RunState, c: Candidate, w: Wait, signal: AbortSignal) {
     R.waited += w.ms
     const text = w.kind === "busy" ? `${label(c)} is busy; waiting ${secs(w.ms)} s.` : `Pacing requests to ${label(c)}; ${secs(w.ms)} s.`
-    this.d.emit({ type: "notice", level: "info", text })
-    this.d.emit({ type: "provider-wait", provider: c.provider, model: c.model, untilMs: this.d.now() + w.ms })
+    this.say({ type: "notice", level: "info", text })
+    this.say({ type: "provider-wait", provider: c.provider, model: c.model, untilMs: this.d.now() + w.ms })
     try {
       await this.d.sleep(w.ms, signal)
     } finally {
-      this.d.emit({ type: "provider-wait", provider: c.provider, model: c.model, untilMs: 0 })
+      this.say({ type: "provider-wait", provider: c.provider, model: c.model, untilMs: 0 })
     }
     if (signal.aborted) throw new Interrupted()
   }
@@ -486,8 +542,8 @@ export class Router {
     if (this.pin === null && this.d.level() !== "local" && this.d.localReady()) return this.toLocal(R)
     const p = R.pending
     R.pending = null
-    if (p?.kind === "cut") this.d.emit({ type: "notice", level: "warn", text: `${label(p.c)} stopped; nothing else continues.` })
-    else if (p?.kind === "disabled" && this.pin === null) this.d.emit({ type: "notice", level: "warn", text: `${label(p.c)}: ${p.why}; skipped for this session.` })
+    if (p?.kind === "cut") this.say({ type: "notice", level: "warn", text: `${label(p.c)} stopped; nothing else continues.` })
+    else if (p?.kind === "disabled" && this.pin === null) this.say({ type: "notice", level: "warn", text: `${label(p.c)}: ${p.why}; skipped for this session.` })
     const last = R.lastFail
     if (this.pin !== null && last?.err) {
       // un modelo fijado no tiene fallback: el error y qué hacer (sin la llave: los mensajes de ProviderError no la llevan)

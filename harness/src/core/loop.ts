@@ -17,7 +17,7 @@ import { CHECKPOINT_LIMITS, newestCheckpoints, type Checkpoint, type FileChange 
 import { EngineCrashed, type EngineClient } from "../engine/client"
 import type { PermissionPolicy } from "../permissions"
 import { CUT_NOTE, LocalSession, LOST_BY_ESC, type PrefixStore } from "../providers/local"
-import type { AgentHost, CallResult, PrivacyLevel, ProviderSession, TurnQuestion, TurnState } from "../providers/types"
+import type { AgentHost, CallResult, PrivacyLevel, ProviderSession, TaskClass, TurnQuestion, TurnState } from "../providers/types"
 import { classify } from "../router/classify"
 import type { Router } from "../router/router"
 import type { ToolRegistry } from "../tools/registry"
@@ -53,11 +53,15 @@ export interface AgentOptions {
    * elige la sesión: la de la nube si el nivel no es local y el pin no es "local"; si no, la local. Sin él, la sesión
    * activa es la que se fije con setSession/useSession (como hasta M2). */
   router?: Router
-  /** Crea la sesión de la nube que usa `router` (una sola vez, la primera que hace falta). `estimate`: sus tokens. */
-  cloud?: (h: AgentHost) => ProviderSession & { estimate?(): number }
+  /** Crea la sesión de la nube que usa `router` (una sola vez, la primera que hace falta). `requestEstimate`: los tokens
+   * de la petición de un mensaje nuevo en una clase (para clasificarlo); `estimate`: los de la conversación. */
+  cloud?: (h: AgentHost) => CloudLike
   /** El nivel de privacidad vigente (se lee en cada send()); sin él, local. */
   level?: () => PrivacyLevel
 }
+
+/** La sesión de la nube vista desde el núcleo (providers/cloud.ts). */
+export type CloudLike = ProviderSession & { estimate?(): number; requestEstimate?(text: string, cls: TaskClass): number }
 
 /** Pasos con herramientas tras los que una tarea fast escala a heavy (spec §8.2). */
 export const ESCALATE_AFTER_TOOL_STEPS = 3
@@ -127,7 +131,9 @@ export class Agent {
       get signal() {
         return self.abort.signal
       },
-      maxOutputChars: () => o.config.toolOutputMaxChars,
+      // el tope de la sesión activa (nube: el de la ventana libre del modelo de la siguiente petición, spec §9); el
+      // local sigue con config.toolOutputMaxChars
+      maxOutputChars: () => self.active.toolOutputChars?.() ?? o.config.toolOutputMaxChars,
     })
     for (const g of o.guards ?? []) this.runner.guards.push(g)
     if (o.snapshots) {
@@ -255,9 +261,9 @@ export class Agent {
     this.active = s
   }
 
-  private cloudMade: (ProviderSession & { estimate?(): number }) | null = null
+  private cloudMade: CloudLike | null = null
   /** La sesión de la nube del ruteo (AgentOptions.cloud), creada la primera vez; null sin ruteo. No la activa. */
-  cloudSession(): (ProviderSession & { estimate?(): number }) | null {
+  cloudSession(): CloudLike | null {
     if (!this.o.cloud) return null
     this.cloudMade ??= this.o.cloud(this.host())
     return this.cloudMade
@@ -266,8 +272,8 @@ export class Agent {
   /**
    * Con ruteo: elige la sesión de esta tarea y la clasifica (spec §8.2, §8.5). Nivel local, pin "local" o ningún
    * proveedor de la nube con llave: el motor local (la privacidad decide antes que el ruteo). Si no, la nube: con pin, heavy; sin pin, fast o heavy según el
-   * mensaje (largo, @adjuntos, skill —ninguna hasta la Task 38— y tokens estimados sin max_tokens; la Task 30 ajusta la
-   * estimación). Sin ruteo no hace nada.
+   * mensaje (largo, @adjuntos, skill —ninguna hasta la Task 38— y la petición fast estimada: sistema, herramientas
+   * cortas, historial, mensaje y el max_tokens de fast, con el Estimator de la Task 30). Sin ruteo no hace nada.
    */
   private routeTask(text: string, mentions: boolean): void {
     const router = this.o.router
@@ -281,7 +287,7 @@ export class Agent {
       return
     }
     this.active = cloud
-    const estimate = (cloud.estimate?.() ?? 0) + Math.ceil(text.length / 3.2)
+    const estimate = cloud.requestEstimate ? cloud.requestEstimate(text, "fast") : (cloud.estimate?.() ?? 0) + Math.ceil(text.length / 3.2)
     router.startTask(router.pin !== null ? "heavy" : classify({ text, mentions, skill: false, estimate }))
   }
 

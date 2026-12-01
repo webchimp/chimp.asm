@@ -9,11 +9,16 @@ import { defaultConfig } from "../src/config"
 import { Agent } from "../src/core/loop"
 import { createEgress } from "../src/net/egress"
 import { ConsentStore, PrivacyState } from "../src/privacy"
+import type { Msg } from "../src/core/conversation"
 import { CloudSession } from "../src/providers/cloud"
+import { Estimator } from "../src/providers/estimate"
 import { OpenAICompatProvider } from "../src/providers/openai-compat"
 import { openrouterProfile } from "../src/providers/profiles/openrouter"
 import { parseModelRef, ProviderSet } from "../src/providers/registry"
 import { PermissionPolicy } from "../src/permissions"
+import { Limiter } from "../src/router/limiter"
+import { Router } from "../src/router/router"
+import { RouterState } from "../src/router/state"
 import { Secrets } from "../src/secrets"
 import { SessionStore } from "../src/sessions"
 import { ToolRegistry } from "../src/tools/registry"
@@ -446,5 +451,124 @@ describe("/model consent (choice dialog)", () => {
     await r.c.command("model", "nope:x")
     expect(r.notices().at(-1)).toContain('"nope:x"')
     await r.c.exit()
+  })
+})
+
+/** Task 30 (revisiones anteriores): una sesión de la nube sin outputLimit fijo (el de la ventana libre), con la lista de
+ * modelos del servidor falso cargada (`models`: ventana grande) y un Router fijado o automático. */
+async function ctxRig(steps: Parameters<typeof startFakeOpenAI>[0], o: { models?: unknown; router?: (set: ProviderSet, events: AgentEvent[]) => Router } = {}) {
+  server = startFakeOpenAI(steps, o.models ? { models: o.models } : {})
+  const dir = tempDir()
+  const config = defaultConfig({ HOME: dir })
+  const engine = await startFake({ responses: [], ctx: 32768 })
+  const events: AgentEvent[] = []
+  const { secrets } = Secrets.load({ env: { OPENROUTER_API_KEY: "sk-or-v1-" + "e5".repeat(32) }, path: join(dir, "none.json"), providers: config.providers })
+  const egress = createEgress({ level: () => "any", consent: async () => true, secretValues: () => secrets.values(), webInLocal: false })
+  const catalog = new Catalog({ bundledPath: join(dir, "b"), cachePath: join(dir, "c"), level: () => "any" })
+  const set = new ProviderSet({ secrets, egress, level: () => "any", catalog, config, baseUrls: { openrouter: server.url } })
+  if (o.models) await set.get("openrouter")!.refreshModels()
+  const router = o.router ? o.router(set, events) : pinnedRouter(set.get("openrouter")!, "openrouter:m:free", (e) => events.push(e))
+  const agent = new Agent({ engine, tools: new ToolRegistry(), policy: new PermissionPolicy(config.permissions, dir), config, cwd: dir, system: "LOCAL", ask: async () => "once", emit: (e) => events.push(e) })
+  await agent.init()
+  const cloud = agent.useSession((h) => new CloudSession(h, { router, system: () => "CLOUD SYS", maxTokens: 1024 })) as CloudSession
+  const notices = () => events.filter((e): e is Extract<AgentEvent, { type: "notice" }> => e.type === "notice").map((e) => e.text)
+  return { agent, cloud, router, events, engine, dir, notices }
+}
+const bigModels = (...ids: string[]) => ({ data: ids.map((id) => ({ id, context_length: 200_000, supported_parameters: ["tools"] })) })
+const chatRequests = () => server!.requests.filter((q) => q.method === "POST")
+
+describe("cloud context: carry-overs of earlier reviews (Task 30)", () => {
+  test("a cloud tool result is not cut at the local 12,000 characters (the free-window limit applies); the local session keeps 12,000", async () => {
+    const r = await ctxRig(
+      [
+        { kind: "sse", events: [chunk({ tool_calls: [{ index: 0, id: "call_big", function: { name: "read_file", arguments: '{"path":"big.txt"}' } }] }), chunk({}, "tool_calls"), usageChunk(1200, 10), DONE] },
+        { kind: "sse", events: [chunk({ content: "Read it." }, "stop"), DONE] },
+      ],
+      { models: bigModels("m:free") },
+    )
+    writeFileSync(join(r.dir, "big.txt"), Array.from({ length: 300 }, (_, i) => `line ${i} `.padEnd(100, "x")).join("\n") + "\n")
+    expect(r.agent.runner.toolCtx().maxOutputChars).toBe(40000)
+    expect(await r.agent.send("read big.txt")).toBe("done")
+    const res = r.agent.messages.find((m) => m.role === "tool")!
+    expect(res.content.length).toBeGreaterThan(12000)
+    expect(res.content).toContain("line 299 ")
+    expect(res.content).not.toContain("characters omitted")
+    expect(chatRequests()[1]!.body.messages.at(-1).content).toBe(res.content)
+    r.agent.setSession(r.agent.local)
+    expect(r.agent.runner.toolCtx().maxOutputChars).toBe(12000)
+    await r.engine.quit()
+  })
+
+  test("a summary eaten by reasoning or empty is a clear error and the conversation stays as it was", async () => {
+    const r = await ctxRig([
+      { kind: "sse", events: [chunk({ content: "One." }, "stop"), DONE] },
+      { kind: "sse", events: [chunk({ reasoning: "Let me think about how to summarize this..." }), chunk({}, "length"), DONE] },
+      { kind: "sse", events: [chunk({ reasoning: "Hmm." }), chunk({ content: "  " }, "stop"), DONE] },
+    ])
+    await r.agent.send("hi")
+    const before = [...r.agent.messages]
+    await expect(r.agent.compact()).rejects.toThrow("spent its whole output limit of 1024 tokens reasoning and wrote no summary; the conversation was not compacted")
+    await expect(r.agent.compact()).rejects.toThrow("returned an empty summary (it only wrote reasoning)")
+    expect(r.agent.messages).toEqual(before)
+    expect(r.agent.messages.every((m, i) => m === before[i])).toBe(true)
+    // los pedidos aux: sin herramientas y con el razonamiento más bajo del perfil
+    for (const q of chatRequests().slice(1)) expect(q.body).toMatchObject({ max_tokens: 1024, reasoning: { effort: "minimal" } })
+    await r.engine.quit()
+  })
+
+  test("the anchor lives in the Estimator, never in the messages: a rewritten conversation (compaction, /undo) is estimated again", () => {
+    const e = new Estimator()
+    const m: Msg[] = [{ role: "system", content: "" }, ...Array.from({ length: 30 }, (_, i) => ({ role: "user" as const, content: `message ${i} `.padEnd(1000, "w") }))]
+    const copy = JSON.stringify(m)
+    e.anchor("p:m", 10_000, m, "S", 100)
+    expect(JSON.stringify(m)).toBe(copy)
+    // los mismos objetos y uno más: el ancla vale
+    expect(e.estimate("p:m", [...m, { role: "user", content: "next" }], "S", 100)).toBeGreaterThan(10_000)
+    // otra conversación del mismo largo o más (objetos nuevos): todo se reestima con el ratio del modelo
+    const other: Msg[] = [{ role: "system", content: "" }, ...Array.from({ length: 31 }, () => ({ role: "user" as const, content: "short" }))]
+    expect(e.estimate("p:m", other, "S", 100)).toBeLessThan(1000)
+  })
+
+  test("runAux: aux chain without the pin; nothing available there falls back to the task's model; no route events, one short notice, sticky and class untouched", async () => {
+    const r = await ctxRig(
+      [
+        { kind: "sse", events: [chunk({ content: "Long answer." }, "stop"), DONE] },
+        { kind: "json", status: 404, body: { error: { message: "No endpoints found for aux:free" } } },
+        { kind: "sse", events: [chunk({ content: "Summary by the task model." }, "stop"), DONE] },
+      ],
+      {
+        models: bigModels("m:free", "aux:free"),
+        router: (set, events) =>
+          new Router({
+            set,
+            state: new RouterState({ path: null, now: Date.now }),
+            limiter: new Limiter(Date.now),
+            level: () => "any",
+            chains: () => ({ heavy: { any: ["openrouter:m:free"] }, fast: { any: ["openrouter:m:free"] }, aux: { any: ["openrouter:aux:free"] }, vision: {} }),
+            consent: () => true,
+            localReady: () => false,
+            now: Date.now,
+            sleep: async () => {},
+            random: () => 0,
+            maxAttempts: 6,
+            maxWaitMs: 60000,
+            emit: (e) => events.push(e),
+          }),
+      },
+    )
+    r.router.startTask("heavy")
+    expect(await r.agent.send("explain everything")).toBe("done")
+    expect(r.router.sticky?.ref).toBe("openrouter:m:free")
+    const routes = r.events.filter((e) => e.type === "route").length
+    const notices = r.notices().length
+    await r.agent.compact()
+    expect(chatRequests().map((q) => q.body.model)).toEqual(["m:free", "aux:free", "m:free"])
+    expect(r.agent.messages[1]!.content).toContain("Summary by the task model.")
+    expect(r.events.filter((e) => e.type === "route").length).toBe(routes)
+    expect(r.notices().slice(notices)).toEqual(["Summarized with openrouter · m:free."])
+    expect(r.router.sticky?.ref).toBe("openrouter:m:free")
+    expect(r.router.cls).toBe("heavy")
+    expect(r.router.pin).toBeNull()
+    await r.engine.quit()
   })
 })

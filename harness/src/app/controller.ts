@@ -40,7 +40,7 @@ import { PermissionPolicy, type PermissionAnswer } from "../permissions"
 import { SensitiveReadGuard } from "../control/sensitive"
 import { consentProviders, harden, PrivacyState, PROVIDER_TERMS, providersAllowed, readRepoLevel, resolvePrivacy, type ConsentStore, type PrivacyResolution } from "../privacy"
 import { projectRoot } from "../project"
-import { CLOUD_OUTPUT_DEFAULT, CloudSession } from "../providers/cloud"
+import { CloudSession } from "../providers/cloud"
 import { parseModelRef, profilesFor, ProviderSet } from "../providers/registry"
 import { levelAllows, type PrivacyLevel } from "../providers/types"
 import { Limiter } from "../router/limiter"
@@ -412,7 +412,6 @@ export class Controller implements AppActions {
                 router,
                 system: (c) => systemPrompt({ kind: "cloud", provider: c.provider, model: c.model, tools: names }),
                 maxTokens: this.o.config.maxTokensPerTurn,
-                outputLimit: () => CLOUD_OUTPUT_DEFAULT,
               })),
           }
         : {}),
@@ -747,6 +746,7 @@ export class Controller implements AppActions {
       emit: (e) => this.onAgentEvent(e),
       vision: (p, m) => set.get(p)?.models().find((x) => x.id === m)?.vision ?? this.o.catalog?.info(p, m)?.vision === true,
       rpm: (p) => (Object.hasOwn(profiles, p) ? profiles[p]!.limits.rpm : undefined),
+      compactAt: () => this.o.config.routing.cloudCompactAtTokens,
     })
     r.pin = this.o.config.routing.pin
     this.router = r

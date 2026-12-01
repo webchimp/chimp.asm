@@ -190,7 +190,7 @@ export class OpenAICompatProvider implements ModelProvider {
       stream: true,
       stream_options: { include_usage: true },
       max_tokens: req.maxTokens,
-      ...(this.o.profile.reasoning.params?.(req.think, req.model) ?? {}),
+      ...((req.class === "aux" ? this.o.profile.reasoning.aux?.(req.model) : undefined) ?? this.o.profile.reasoning.params?.(req.class === "aux" ? false : req.think, req.model) ?? {}),
       ...(this.o.profile.requestExtras?.(req, this.o.level()) ?? {}),
     }
     if (req.tools.length) {

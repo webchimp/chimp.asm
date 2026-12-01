@@ -13,8 +13,10 @@ export interface ProviderProfile {
   dataPolicy(model: string, level: PrivacyLevel): "no-train" | "trains"
   /** Parámetros del cuerpo que este proveedor rechaza: se quitan antes de mandar. */
   dropParams: string[]
-  /** Cómo se pide el razonamiento y qué campos del mensaje hay que regresarle intactos (extras). */
-  reasoning: { params?: (on: boolean, model: string) => Record<string, unknown>; extrasFields: string[] }
+  /** Cómo se pide el razonamiento y qué campos del mensaje hay que regresarle intactos (extras). `aux`: el razonamiento
+   * más bajo que acepta el proveedor, para los pedidos auxiliares (el resumen tiene 1,024 tokens de salida y un modelo que
+   * razona puede gastarlos todos antes de escribirlo); sin él, los de `params` apagado. */
+  reasoning: { params?: (on: boolean, model: string) => Record<string, unknown>; aux?: (model: string) => Record<string, unknown>; extrasFields: string[] }
   /** Límites publicados del plan gratuito (para el limitador). */
   limits: { rpm?: number; rpd?: number; tpmPerRequest?: number; rpdByModel?: Record<string, number> }
   /** Clasifica una respuesta de error (status, encabezados, cuerpo ya parseado si era JSON). */
