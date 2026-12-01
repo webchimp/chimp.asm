@@ -265,6 +265,9 @@ async function main() {
     // web_search: la única llave que puede ir en una petición de la web (egress solo la deja ir a api.search.brave.com)
     keyFor: (p) => secrets.get(p),
     webInLocal: config.web.inLocal,
+    // web_search (tarea WS2): el SearXNG del usuario sale SOLO de su config.json (loadConfig); ningún archivo del
+    // proyecto lo fija. Su origen exacto es el único al que una búsqueda puede ir por http o a una dirección privada.
+    ...(config.web.search.searxng !== "" ? { searxngBase: config.web.search.searxng } : {}),
   })
   // el catálogo: la caché o la copia empaquetada ya; la descarga (models.dev, nunca en local) en segundo plano
   const catalog = new Catalog({ bundledPath: join(HARNESS, "assets", "models.json"), cachePath: join(catalogCacheDir(), "models-dev.json"), egress, level: () => privacy.level })

@@ -3,37 +3,13 @@
 // página con un recorrido de cadenas y expresiones simples (sin dependencias). Cada resultado es un <div> con la clase
 // "result"; los anuncios (result--ad) y los enlaces internos de duckduckgo.com se saltan; el título sale de a.result__a,
 // la URL de su href (DuckDuckGo la envuelve como //duckduckgo.com/l/?uddg=<URL codificada>&…: se decodifica uddg) y el
-// fragmento de .result__snippet. Una página de "anomalía" (captcha) sin resultados es un error claro.
+// fragmento de .result__snippet. Una página de "anomalía" (captcha) sin resultados es un error claro ("blocked").
 import type { Egress } from "../net/egress"
 import { decodeEntities } from "../tools/html-text"
-import { cleanText, cleanTitle, readBody, SearchError, type SearchResult } from "./common"
+import { attr, BROWSER_HEADERS, byClass, classes, cleanText, cleanTitle, httpFailure, readBody, SearchError, type SearchResult } from "./common"
 
 export const DDG_URL = "https://html.duckduckgo.com/html/"
-export const DDG_BLOCKED = "DuckDuckGo blocked the request; set a Brave key (chimp --set-key brave) for reliable search"
-/** Un navegador común: la versión HTML contesta con la página de anomalía a los agentes que no se le parecen. */
-const BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-/** Tope del contenido de un enlace o fragmento (evita recorrer el resto de la página por una etiqueta sin cerrar). */
-const INNER_MAX = 8000
-
-/** Valor de un atributo de una etiqueta (comillas dobles, simples o sin comillas), sin decodificar. */
-function attr(tag: string, name: string): string | null {
-  const m = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, "i").exec(tag)
-  return m ? (m[1] ?? m[2] ?? m[3] ?? "") : null
-}
-
-const classes = (tag: string): string[] => (attr(tag, "class") ?? "").split(/\s+/).filter((c) => c !== "")
-
-/** El primer elemento `tags` (p. ej. "a" o "a|div|td") con la clase `cls` en `html`: la etiqueta de apertura y su contenido. */
-function byClass(html: string, tags: string, cls: string): { open: string; inner: string } | null {
-  for (const m of html.matchAll(new RegExp(`<(${tags})\\b[^>]*>`, "gi"))) {
-    if (!classes(m[0]).includes(cls)) continue
-    const from = m.index + m[0].length
-    const rest = html.slice(from, from + INNER_MAX)
-    const close = new RegExp(`</${m[1]}\\s*>`, "i").exec(rest)
-    return { open: m[0], inner: close ? rest.slice(0, close.index) : rest }
-  }
-  return null
-}
+export const DDG_BLOCKED = "DuckDuckGo blocked the request (captcha page)"
 
 const ddgHost = (h: string) => h === "duckduckgo.com" || h.endsWith(".duckduckgo.com")
 
@@ -89,24 +65,14 @@ export async function searchDuckDuckGo(egress: Egress, query: string, signal: Ab
   const res = await egress(
     {
       url: DDG_URL,
-      init: {
-        method: "POST",
-        headers: {
-          "content-type": "application/x-www-form-urlencoded",
-          "user-agent": BROWSER_UA,
-          accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-          "accept-language": "en-US,en;q=0.9,es;q=0.8",
-        },
-        body: new URLSearchParams({ q: query }).toString(),
-        signal,
-      },
+      init: { method: "POST", headers: { ...BROWSER_HEADERS, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ q: query }).toString(), signal },
     },
     "web_search",
   )
   const html = await readBody(res)
   const results = parseDuckDuckGo(html)
   if (results.length > 0) return results
-  if (ddgBlocked(html)) throw new SearchError(DDG_BLOCKED)
-  if (!res.ok) throw new SearchError(`DuckDuckGo answered HTTP ${res.status}`)
+  if (ddgBlocked(html)) throw new SearchError(DDG_BLOCKED, "blocked")
+  if (!res.ok) throw httpFailure("DuckDuckGo", res.status)
   return []
 }

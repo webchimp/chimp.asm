@@ -1,14 +1,14 @@
 // Brave Search (con llave) para web_search (tarea WS): GET a la API web por la salida única (net/egress.ts, propósito
 // web_search con el proveedor SEARCH_PROVIDER: la llave solo viaja en x-subscription-token, solo a api.search.brave.com
 // por https y sin redirecciones). Los resultados salen de web.results[].{title,url,description} (sin etiquetas ni
-// entidades). Errores: 401/403 = llave rechazada; 429, 5xx o una falla de la red = Brave no disponible por ahora (la
-// herramienta intenta una vez con DuckDuckGo y lo dice). Ningún mensaje lleva la llave.
+// entidades). Errores: 401/403 = llave rechazada; 429 = límite; 5xx o una falla de la red = Brave no disponible por ahora
+// (en la cadena "auto" la herramienta pasa al siguiente buscador y lo dice). Ningún mensaje lleva la llave.
 import { EgressDenied, SEARCH_PROVIDER, type Egress } from "../net/egress"
-import { cleanText, cleanTitle, readBody, SearchError, type SearchResult } from "./common"
+import { cleanText, cleanTitle, httpFailure, readBody, SearchError, type SearchResult } from "./common"
 
 export const BRAVE_URL = `https://${SEARCH_PROVIDER.host}/res/v1/web/search`
 export const BRAVE_REJECTED = "Brave key rejected (chimp --set-key brave)"
-export const BRAVE_RATE_LIMIT = "Brave rate limit; try again later"
+export const BRAVE_RATE_LIMIT = "Brave rate limit, try again later"
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
 
@@ -33,20 +33,19 @@ export async function searchBrave(egress: Egress, key: string, query: string, co
   try {
     res = await egress({ url: url.toString(), init: { method: "GET", headers: { accept: "application/json", "x-subscription-token": key }, signal }, provider: SEARCH_PROVIDER }, "web_search")
   } catch (e) {
-    // negada por la política, interrumpida o vencida: tal cual (DuckDuckGo no cambiaría nada); la red: no disponible
+    // negada por la política, interrumpida o vencida: tal cual (la herramienta decide); la red: no disponible
     if (e instanceof EgressDenied || signal.aborted) throw e
-    throw new SearchError(`Brave is unavailable (${e instanceof Error ? e.message : String(e)})`, true)
+    throw new SearchError(`Brave is unavailable (${e instanceof Error ? e.message : String(e)})`, "unavailable")
   }
   if (!res.ok) await res.body?.cancel().catch(() => {})
-  if (res.status === 401 || res.status === 403) throw new SearchError(BRAVE_REJECTED)
-  if (res.status === 429) throw new SearchError(BRAVE_RATE_LIMIT, true)
-  if (res.status >= 500) throw new SearchError(`Brave is unavailable (HTTP ${res.status})`, true)
-  if (!res.ok) throw new SearchError(`Brave answered HTTP ${res.status}`)
+  if (res.status === 401 || res.status === 403) throw new SearchError(BRAVE_REJECTED, "key rejected")
+  if (res.status === 429) throw new SearchError(BRAVE_RATE_LIMIT, "rate limited")
+  if (!res.ok) throw httpFailure("Brave", res.status)
   let data: unknown
   try {
     data = JSON.parse(await readBody(res))
   } catch (e) {
-    if (e instanceof SyntaxError) throw new SearchError("Brave returned an answer that is not JSON")
+    if (e instanceof SyntaxError) throw new SearchError("Brave returned an answer that is not JSON", "bad answer")
     throw e
   }
   return parseBrave(data)

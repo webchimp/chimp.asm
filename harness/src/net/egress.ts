@@ -31,6 +31,12 @@
 //   (ctx.keyFor("brave")), solo en el encabezado x-subscription-token, solo al host exacto api.search.brave.com por https
 //   y con redirect "error" (la llave nunca viaja a otro host). Cualquier otra llave cargada en la URL, otro encabezado o
 //   el cuerpo se niega como en el resto de la web.
+// - con `searxng: true` (tarea WS2, la instancia SearXNG del usuario): solo al ORIGEN exacto de ctx.searxngBase, que
+//   main.tsx toma de web.search.searxng de la config del USUARIO (los archivos del proyecto nunca lo fijan). Es la única
+//   petición de búsqueda que puede ir por http o a una dirección loopback o privada (el usuario puede tenerla en su
+//   máquina, su red o un VPS), y sin redirecciones (redirect "error": nada sigue a otro host). Sin llaves, como el resto.
+//   Cualquier otra petición a ese mismo origen (web_fetch, una búsqueda sin la marca, un salto de una redirección) sigue
+//   las reglas de siempre: https/privadas negadas.
 // Los cuerpos de la web (web_fetch, link_check, web_search) tienen que ser texto: uno binario esquivaría la búsqueda de
 // llaves cargadas.
 import type { DataPolicy, PrivacyLevel } from "../providers/types"
@@ -61,6 +67,8 @@ export interface EgressRequest {
   provider?: EgressProvider
   /** web_fetch/link_check con permiso explícito para localhost. */
   allowLoopback?: boolean
+  /** web_search a la instancia SearXNG del usuario (solo al origen de EgressContext.searxngBase). */
+  searxng?: boolean
   /**
    * llm/catalog: se llama justo antes del fetch (ya resuelto el consentimiento y pasadas las comprobaciones): los proveedores
    * arrancan ahí el temporizador del primer evento, para que el diálogo de consentimiento no cuente como espera de red.
@@ -77,6 +85,11 @@ export interface EgressContext {
    * búsqueda puede llevar una llave. */
   keyFor?(provider: string): string | undefined
   webInLocal: boolean
+  /**
+   * La URL base de la instancia SearXNG del usuario (web.search.searxng de SU config; nunca de un archivo del proyecto),
+   * o undefined. Su origen exacto es el único al que una búsqueda puede ir por http o a una dirección privada.
+   */
+  searxngBase?: string
   resolve?: Resolver
   fetchImpl?: typeof fetch
   /** Log de depuración (cada línea ya redactada). */
@@ -275,8 +288,21 @@ function scrubError(e: unknown, url: URL, values: string[]): unknown {
   return walk(e, 0)
 }
 
+/** El origen de la instancia SearXNG configurada (http(s), sin credenciales), o null si no hay una válida. */
+function searxngOrigin(base: string | undefined): string | null {
+  if (base === undefined || base === "") return null
+  try {
+    const u = new URL(base)
+    if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password) return null
+    return u.origin
+  } catch {
+    return null
+  }
+}
+
 export function createEgress(ctx: EgressContext): Egress {
   const resolve = ctx.resolve ?? defaultResolver
+  const sxOrigin = searxngOrigin(ctx.searxngBase)
   const log = (line: string) => {
     if (ctx.log) ctx.log(redactSecrets(line, ctx.secretValues()).text)
   }
@@ -336,7 +362,15 @@ export function createEgress(ctx: EgressContext): Egress {
     } catch {
       throw new EgressDenied("invalid URL")
     }
-    checkShape(url, purpose)
+    // SearXNG del usuario: solo búsquedas, sin proveedor, al origen exacto configurado (http permitido si la base lo es)
+    const sx = req.searxng === true
+    if (sx) {
+      if (purpose !== "web_search") throw new EgressDenied(`${purpose} requests do not go to SearXNG`)
+      if (req.provider !== undefined) throw new EgressDenied("SearXNG requests do not take a provider")
+      if (url.username || url.password) throw new EgressDenied("URLs with credentials are not allowed")
+      if (sxOrigin === null) throw new EgressDenied("no SearXNG instance is configured (web.search.searxng)")
+      if ((url.protocol !== "http:" && url.protocol !== "https:") || url.origin !== sxOrigin) throw new EgressDenied(`SearXNG requests only go to ${sxOrigin} (web.search.searxng)`)
+    } else checkShape(url, purpose)
     let init = cleanInit(req.init)
     if (purpose === "llm" || purpose === "catalog") {
       const p = req.provider
@@ -379,6 +413,8 @@ export function createEgress(ctx: EgressContext): Egress {
       await checkPublicUrl(url, { resolve, allowLoopback: false })
       return send(url, { ...init, redirect: "error" }, purpose)
     }
+    // SearXNG: el origen que el usuario configuró puede ser loopback o privado (es suyo); sin redirecciones
+    if (sx) return send(url, { ...init, redirect: "error" }, purpose)
     // web_search sin proveedor (DuckDuckGo) nunca a localhost
     return web(url, init, purpose !== "web_search" && req.allowLoopback === true, purpose)
   }

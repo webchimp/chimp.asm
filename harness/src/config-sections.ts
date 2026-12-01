@@ -32,8 +32,9 @@ export interface ExtCommand {
   ext: string[]
   command: string
 }
-/** El buscador de web_search: "auto" = Brave si hay llave de Brave, si no DuckDuckGo. */
-export type SearchProvider = "auto" | "duckduckgo" | "brave"
+/** El buscador de web_search: "auto" = la cadena SearXNG (si hay) → Brave (si hay llave) → DuckDuckGo → Mojeek; otro = solo ese. */
+export type SearchProvider = "auto" | "duckduckgo" | "mojeek" | "brave" | "searxng"
+export const SEARCH_PROVIDERS: readonly SearchProvider[] = ["auto", "duckduckgo", "mojeek", "brave", "searxng"]
 export type ModeSpec ={ class: "heavy" | "fast" | "auto" } | { model: string }
 export type Chains = Record<TaskClass, Partial<Record<PrivacyLevel, string[]>>>
 
@@ -49,7 +50,8 @@ export interface Sections {
     builtin: { linkCheck: boolean; impeccable: "auto" | boolean; verify: "auto" | false | ExtCommand[]; format: boolean | ExtCommand[] }
     importClaude: boolean
   }
-  web: { inLocal: boolean; search: { provider: SearchProvider; maxResults: number } }
+  /** search.searxng: URL base http(s) de la instancia SearXNG del usuario ("" = sin SearXNG). */
+  web: { inLocal: boolean; search: { provider: SearchProvider; maxResults: number; searxng: string } }
   browser: { path: string | null; allowWindows: boolean; noSandbox: boolean }
   modes: { plan: ModeSpec; build: ModeSpec }
   memory: { localMaxTokens: number; cloudMaxBytes: number; followImports: boolean }
@@ -68,7 +70,7 @@ export function defaultSections(): Sections {
     engine: { start: "auto" },
     skills: { extraDirs: [], disabled: [], localMaxTokens: 1500, allow: {} },
     hooks: { PostToolUse: [], Stop: [], builtin: { linkCheck: true, impeccable: "auto", verify: "auto", format: false }, importClaude: false },
-    web: { inLocal: false, search: { provider: "auto", maxResults: 8 } },
+    web: { inLocal: false, search: { provider: "auto", maxResults: 8, searxng: "" } },
     browser: { path: null, allowWindows: false, noSandbox: false },
     modes: { plan: { class: "heavy" }, build: { class: "auto" } },
     memory: { localMaxTokens: 1000, cloudMaxBytes: 32768, followImports: false },
@@ -103,7 +105,7 @@ export function reservedKeyEnv(name: string): boolean {
 type S =
   | { k: "bool" }
   | { k: "int"; min: number; max: number }
-  | { k: "str"; one?: readonly string[]; abs?: boolean; re?: boolean; env?: boolean }
+  | { k: "str"; one?: readonly string[]; abs?: boolean; re?: boolean; env?: boolean; emptyOk?: boolean }
   | { k: "list"; of: S }
   // req: campos obligatorios (un objeto de una lista o una alternativa no tiene valores por omisión que lo completen)
   | { k: "obj"; f: Record<string, S>; req?: readonly string[] }
@@ -180,7 +182,7 @@ const SPECS: Record<(typeof SECTION_NAMES)[number], S> = {
       importClaude: bool,
     },
   },
-  web: { k: "obj", f: { inLocal: bool, search: { k: "obj", f: { provider: one("auto", "duckduckgo", "brave"), maxResults: int(1, 20) } } } },
+  web: { k: "obj", f: { inLocal: bool, search: { k: "obj", f: { provider: one(...SEARCH_PROVIDERS), maxResults: int(1, 20), searxng: { k: "str", emptyOk: true } } } } },
   browser: { k: "obj", f: { path: { k: "or", what: "an absolute path or null", of: [{ k: "str", abs: true }, { k: "null" }] }, allowWindows: bool, noSandbox: bool } },
   modes: { k: "obj", f: { plan: modeSpec, build: modeSpec } },
   memory: { k: "obj", f: { localMaxTokens: int(0, 100000), cloudMaxBytes: int(0, 1 << 20), followImports: bool } },
@@ -211,7 +213,7 @@ function check(s: S, v: unknown, at: string, file: string): unknown {
       if (v !== s.v) throw bad(JSON.stringify(s.v))
       return v
     case "str": {
-      if (typeof v !== "string" || v === "") throw bad(s.one ? `one of ${s.one.join(", ")}` : "a non-empty string")
+      if (typeof v !== "string" || (v === "" && !s.emptyOk)) throw bad(s.one ? `one of ${s.one.join(", ")}` : s.emptyOk ? "a string" : "a non-empty string")
       if (s.one && !s.one.includes(v)) throw bad(`one of ${s.one.join(", ")}`)
       if (s.abs && !isAbsolute(v)) throw bad("an absolute path")
       if (s.env && (!/^[A-Z_][A-Z0-9_]*$/.test(v) || reservedKeyEnv(v)))
@@ -281,10 +283,28 @@ function merge(s: S, base: unknown, user: unknown): unknown {
   return user
 }
 
+/** ¿Una URL base válida para SearXNG? Absoluta, http(s), con host, sin credenciales, consulta ni fragmento. */
+export function searxngBaseOk(v: string): boolean {
+  let u: URL
+  try {
+    u = new URL(v)
+  } catch {
+    return false
+  }
+  return (u.protocol === "http:" || u.protocol === "https:") && u.hostname !== "" && !u.username && !u.password && !/[?#\s]/.test(v)
+}
+
 /** Reglas que dependen de varios campos (después de mezclar). */
 function crossCheck(name: string, sec: Sections, file: string) {
   if (name === "loopDetect" && sec.loopDetect.askAt <= sec.loopDetect.warnAt)
     throw new ConfigError(`${file}: "loopDetect.askAt" must be greater than "loopDetect.warnAt"`)
+  if (name === "web") {
+    const s = sec.web.search
+    if (s.searxng !== "" && !searxngBaseOk(s.searxng))
+      throw new ConfigError(`${file}: "web.search.searxng" must be "" (off) or an http(s) base URL without credentials, query or fragment, such as "http://127.0.0.1:8888"`)
+    if (s.provider === "searxng" && s.searxng === "") throw new ConfigError(`${file}: "web.search.provider" is "searxng" but "web.search.searxng" is empty (set its base URL)`)
+    return
+  }
   if (name !== "providers") return
   for (const [id, p] of Object.entries(sec.providers)) {
     const known = (KNOWN_PROVIDERS as readonly string[]).includes(id)
