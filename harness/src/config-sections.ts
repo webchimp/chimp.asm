@@ -82,6 +82,17 @@ export const secretKeyError = (file: string, at: string) =>
     `${file}: "${at}" looks like an API key; keys never go in config.json: use the provider's environment variable (e.g. OPENROUTER_API_KEY) or run chimp --set-key <provider>`,
   )
 
+/** Variables del sistema, de bun/node/git/ssh y de chimp que no pueden ser el keyEnv de un proveedor propio: se
+ * leerían como llave (y se mandarían al proveedor) y se quitarían del entorno de los procesos hijos. Tampoco
+ * CLOUDFLARE_API_TOKEN (chimp nunca lo lee). De CHIMP_* solo vale la forma CHIMP_<NOMBRE>_API_KEY. */
+const RESERVED_ENV = new Set(["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LANGUAGE", "PWD", "OLDPWD", "TMPDIR", "IFS", "CLOUDFLARE_API_TOKEN"])
+const RESERVED_ENV_PREFIX = /^(?:LC_|XDG_|LD_|BUN_|NODE_|GIT_|SSH_|CHIMP_)/
+export function reservedKeyEnv(name: string): boolean {
+  if (RESERVED_ENV.has(name)) return true
+  if (/^CHIMP_[A-Z0-9_]+_API_KEY$/.test(name)) return false
+  return RESERVED_ENV_PREFIX.test(name)
+}
+
 type S =
   | { k: "bool" }
   | { k: "int"; min: number; max: number }
@@ -195,8 +206,10 @@ function check(s: S, v: unknown, at: string, file: string): unknown {
       if (typeof v !== "string" || v === "") throw bad(s.one ? `one of ${s.one.join(", ")}` : "a non-empty string")
       if (s.one && !s.one.includes(v)) throw bad(`one of ${s.one.join(", ")}`)
       if (s.abs && !isAbsolute(v)) throw bad("an absolute path")
-      if (s.env && (!/^[A-Z_][A-Z0-9_]*$/.test(v) || v === "CLOUDFLARE_API_TOKEN"))
-        throw bad("the name of an environment variable (not CLOUDFLARE_API_TOKEN, which chimp never reads)")
+      if (s.env && (!/^[A-Z_][A-Z0-9_]*$/.test(v) || reservedKeyEnv(v)))
+        throw bad(
+          "the name of an environment variable that is not a system or chimp variable (PATH, HOME, USER, SHELL, TERM, LANG, LC_*, PWD, TMPDIR, XDG_*, LD_*, BUN_*, NODE_*, GIT_*, SSH_*, CHIMP_* other than CHIMP_<NAME>_API_KEY) nor CLOUDFLARE_API_TOKEN, which chimp never reads",
+        )
       if (s.re)
         try {
           new RegExp(v)

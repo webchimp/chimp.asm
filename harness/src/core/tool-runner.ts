@@ -22,6 +22,7 @@ import type { AgentEvent, AgentStatus, PermissionReply, PermissionRequest } from
 import { noNul } from "../agent/template"
 import type { ChimpConfig } from "../config"
 import { runOptionsFor, type Decision, type PermissionPolicy } from "../permissions"
+import { childScrubNames } from "../secrets"
 import type { CallResult, RunCall } from "../providers/types"
 import type { ToolRegistry } from "../tools/registry"
 import type { Args, Preview, Tool, ToolContext, ToolOutput } from "../tools/types"
@@ -142,6 +143,7 @@ export class ToolRunner {
       signal: this.h.signal,
       maxOutputChars: this.h.maxOutputChars(),
       bashTimeoutMs: this.h.config.bashTimeoutMs,
+      childEnvDeny: childScrubNames(this.h.config.providers ?? {}),
     }
   }
 

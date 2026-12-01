@@ -11,7 +11,7 @@ import { Controller, EXIT_SIGNALS, installProcessHandlers, readPersisted, readyT
 import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, prefixLine, USAGE, type Check, type CliArgs } from "./cli"
 import { cacheDir, configPath, ConfigError, dataDir, loadConfig, saveConfigPatch, type ChimpConfig } from "./config"
 import { engineHasher, PrefixCache } from "./engine/prefix-cache"
-import { allKeyEnvNames, checkProviderName, readSecretInput, readSecretsFile, removeKey, scrubEnv, Secrets, secretsPath, setKey } from "./secrets"
+import { CHILD_ENV_DENY, checkKnownProvider, childScrubNames, readSecretInput, readSecretsFile, removeKey, scrubEnv, Secrets, secretsPath, setKey } from "./secrets"
 import { SessionStore } from "./sessions"
 import { App } from "./ui/App"
 import { HistoryFile } from "./ui/history-store"
@@ -95,6 +95,8 @@ function doctor(cwd: string, config: ChimpConfig): number {
 }
 
 async function main() {
+  // lo primero: CLOUDFLARE_API_TOKEN (el token de DNS del usuario) sale del entorno sin leerse; ningún hijo lo hereda
+  scrubEnv(process.env, CHILD_ENV_DENY)
   const cwd = projectDir()
   let args: CliArgs
   let config: ChimpConfig
@@ -116,8 +118,9 @@ async function main() {
       if (args.setKey.remove) {
         console.log(removeKey(path, args.setKey.provider) ? `Removed the ${args.setKey.provider} key from ${path}.` : `No ${args.setKey.provider} key in ${path}.`)
       } else {
-        // antes de pedir la llave: un nombre inválido o un secrets.json rechazado se dicen sin hacerla escribir
-        checkProviderName(args.setKey.provider)
+        // antes de pedir la llave: un nombre inválido o desconocido (errata) o un secrets.json rechazado se dicen sin
+        // hacerla escribir
+        checkKnownProvider(args.setKey.provider, config.providers)
         const current = readSecretsFile(path)
         if (current.kind === "refused") throw new Error(current.problem)
         process.stderr.write(`API key for ${args.setKey.provider} (not shown): `)
@@ -131,8 +134,9 @@ async function main() {
     return
   }
   const loaded = Secrets.load({ env: process.env, path: secretsPath(), providers: config.providers })
-  // las llaves quedan en memoria; los procesos hijos (bash, hooks, scripts) ya no las heredan
-  scrubEnv(process.env, allKeyEnvNames(config.providers))
+  // las llaves quedan en memoria; los procesos hijos (motor, git, bash, hooks, scripts) ya no las heredan, ni
+  // CLOUDFLARE_API_TOKEN. Antes de esto no se lanza ningún proceso.
+  scrubEnv(process.env, childScrubNames(config.providers))
   if (args.doctor) process.exit(doctor(cwd, config))
   let command: string[]
   const fake = args.fake !== undefined

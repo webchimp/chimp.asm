@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { ConfigError, defaultConfig, loadConfig, saveConfigPatch } from "../src/config"
-import { defaultSections, looksLikeSecretKey } from "../src/config-sections"
+import { defaultSections, looksLikeSecretKey, reservedKeyEnv } from "../src/config-sections"
 import { tempDir } from "./helpers"
 
 const load = (o: unknown) => {
@@ -43,6 +43,15 @@ describe("config sections", () => {
     expect(() => load({ providers: { x: { kind: "openai-compatible", baseUrl: "http://gw.example/v1", keyEnv: "K", dataPolicy: "trains", models: ["m"] } } })).toThrow("https")
     expect(() => load({ providers: { x: { kind: "openai-compatible", baseUrl: "https://gw/v1", keyEnv: "CLOUDFLARE_API_TOKEN", dataPolicy: "trains", models: ["m"] } } })).toThrow("CLOUDFLARE_API_TOKEN")
     expect(() => load({ providers: { nvidia: { baseUrl: "https://x" } } })).toThrow("unknown key")
+  })
+
+  test("a custom provider's keyEnv cannot be a system, bun/node/git/ssh or chimp variable", () => {
+    const withEnv = (keyEnv: string) => load({ providers: { gw: { kind: "openai-compatible", baseUrl: "https://gw.example/v1", keyEnv, dataPolicy: "no-train", models: ["m"] } } })
+    for (const bad of ["PATH", "HOME", "USER", "SHELL", "TERM", "LANG", "LC_ALL", "PWD", "TMPDIR", "XDG_CONFIG_HOME", "LD_PRELOAD", "BUN_INSTALL", "NODE_OPTIONS", "GIT_DIR", "SSH_AUTH_SOCK", "CHIMP_CWD", "CHIMP_CLOUDFLARE_AI_TOKEN", "CLOUDFLARE_API_TOKEN"])
+      expect(() => withEnv(bad)).toThrow("not a system or chimp variable")
+    for (const good of ["GW_KEY", "MY_GATEWAY_TOKEN", "CHIMP_GW_API_KEY", "PATHFINDER_KEY", "HOMEBREW_GW_KEY"]) expect(withEnv(good).providers.gw!.keyEnv).toBe(good)
+    expect(reservedKeyEnv("LANGUAGE")).toBe(true)
+    expect(reservedKeyEnv("LANGCHAIN_API_KEY")).toBe(false)
   })
 
   test("wrong types, unknown keys and bad values fail", () => {

@@ -6,6 +6,7 @@ import { ConfigError } from "./config-error"
 import { applySection, defaultSections, looksLikeSecretKey, SECTION_NAMES, secretKeyError, type Sections } from "./config-sections"
 import { ALL_TOOLS } from "./tools/registry"
 import { writeAtomic } from "./tools/util"
+import { chimpConfigDir, xdgBase } from "./xdg"
 
 export const THEME_NAMES = ["tokyo-night", "dracula", "catppuccin-mocha", "gruvbox-dark"] as const
 export type ThemeName = (typeof THEME_NAMES)[number]
@@ -78,15 +79,10 @@ export function defaultConfig(env: Record<string, string | undefined> = process.
   }
 }
 
-/** Una variable XDG_* solo vale si es una ruta absoluta (especificación XDG): una relativa ("XDG_CONFIG_HOME=.cfg",
- * p. ej. desde un .env del proyecto) apuntaría a una carpeta del repositorio, así que se ignora. */
-function xdgBase(v: string | undefined): string | undefined {
-  return v && isAbsolute(v) ? v : undefined
-}
-
+/** $XDG_CONFIG_HOME/chimp/config.json (solo si la variable es absoluta) o ~/.config/chimp/config.json; la carpeta
+ * sale de xdg.ts, la misma que usa secretsPath(). */
 export function configPath(env: Record<string, string | undefined> = process.env): string {
-  const base = xdgBase(env.XDG_CONFIG_HOME) ?? join(env.HOME ?? homedir(), ".config")
-  return join(base, "chimp", "config.json")
+  return join(chimpConfigDir(env), "config.json")
 }
 
 export function dataDir(env: Record<string, string | undefined> = process.env): string {

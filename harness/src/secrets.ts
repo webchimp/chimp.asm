@@ -1,13 +1,14 @@
 // Llaves de los proveedores (spec SP5 §6.2). Orden: CHIMP_<PROVEEDOR>_API_KEY → la variable estándar del proveedor →
 // ~/.config/chimp/secrets.json (archivo regular del usuario, 0600 o más estricto, ≤ 64 KiB). Cloudflare solo con
-// CHIMP_CLOUDFLARE_AI_TOKEN o secrets.json: CLOUDFLARE_API_TOKEN es el token de DNS del usuario y este módulo nunca lo lee
-// (solo consulta los nombres de su lista). Las llaves nunca se muestran: describe() dice de dónde vienen.
-// secretsPath() calcula la misma carpeta que configPath() de config.ts sin importarlo (config.ts → tools/registry →
-// tools/bash.ts → este módulo sería un ciclo).
+// CHIMP_CLOUDFLARE_AI_TOKEN o secrets.json: CLOUDFLARE_API_TOKEN es el token de DNS del usuario; este módulo nunca lo lee
+// (solo consulta los nombres de su lista) y ningún proceso hijo de chimp lo hereda (CHILD_ENV_DENY: se BORRA del
+// entorno sin leer su valor). Las llaves nunca se muestran: describe() dice de dónde vienen.
+// La carpeta de secrets.json es la de config.json: las dos salen de chimpConfigDir() de xdg.ts (módulo hoja; importar
+// config.ts desde aquí sería un ciclo: config.ts → tools/registry → tools/bash.ts → este módulo).
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs"
-import { homedir } from "node:os"
-import { dirname, isAbsolute, join } from "node:path"
+import { dirname, join } from "node:path"
 import { ensurePrivateDir, writeBytesAtomic } from "./control/snapshots"
+import { chimpConfigDir } from "./xdg"
 
 export const KEY_ENVS: Record<string, string[]> = {
   openrouter: ["CHIMP_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"],
@@ -18,26 +19,55 @@ export const KEY_ENVS: Record<string, string[]> = {
 }
 export const SECRETS_MAX_BYTES = 64 * 1024
 
+/** Variables que chimp nunca lee y que ningún proceso hijo hereda (se borran del entorno sin leer su valor). */
+export const CHILD_ENV_DENY: readonly string[] = ["CLOUDFLARE_API_TOKEN"]
+
 export function keyEnvNames(provider: string, keyEnv?: string): string[] {
-  const known = KEY_ENVS[provider]
-  if (known) return known
+  if (Object.hasOwn(KEY_ENVS, provider)) return KEY_ENVS[provider]!
   const own = `CHIMP_${provider.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_API_KEY`
   return keyEnv && keyEnv !== own ? [own, keyEnv] : [own]
 }
 
+/** Las variables de las que chimp LEE llaves (nunca CLOUDFLARE_API_TOKEN). */
 export function allKeyEnvNames(providers: Record<string, { keyEnv?: string }>): string[] {
   const out = new Set<string>()
   for (const p of new Set([...Object.keys(KEY_ENVS), ...Object.keys(providers)])) for (const n of keyEnvNames(p, providers[p]?.keyEnv)) out.add(n)
-  out.delete("CLOUDFLARE_API_TOKEN")
+  for (const n of CHILD_ENV_DENY) out.delete(n)
   return [...out]
 }
 
-export function secretsPath(env: Record<string, string | undefined> = process.env): string {
-  const x = env.XDG_CONFIG_HOME
-  return join(x && isAbsolute(x) ? x : join(env.HOME ?? homedir(), ".config"), "chimp", "secrets.json")
+/** Lo que se quita del entorno de los procesos hijos: las variables de llaves y CHILD_ENV_DENY. */
+export function childScrubNames(providers: Record<string, { keyEnv?: string }>): string[] {
+  return [...new Set([...allKeyEnvNames(providers), ...CHILD_ENV_DENY])]
 }
 
-export function readSecretsFile(path: string, uid = process.getuid?.()): { kind: "missing" } | { kind: "ok"; data: Record<string, string> } | { kind: "refused"; problem: string } {
+/**
+ * Copia de `env` para un proceso hijo sin las variables `deny` ni CHILD_ENV_DENY. Las claves se listan con
+ * Reflect.ownKeys (sin leer descriptores) y solo se lee el valor de las que se copian.
+ */
+export function inheritEnv(deny: Iterable<string>, env: Record<string, string | undefined> = process.env): Record<string, string> {
+  const skip = new Set([...deny, ...CHILD_ENV_DENY])
+  const out: Record<string, string> = {}
+  for (const k of Reflect.ownKeys(env))
+    if (typeof k === "string" && !skip.has(k)) {
+      const v = env[k]
+      if (typeof v === "string") out[k] = v
+    }
+  return out
+}
+
+export function secretsPath(env: Record<string, string | undefined> = process.env): string {
+  return join(chimpConfigDir(env), "secrets.json")
+}
+
+type Raw = { kind: "missing" } | { kind: "ok"; raw: Record<string, unknown> } | { kind: "refused"; problem: string }
+
+/** Un objeto sin prototipo: una clave "__proto__", "constructor" o "toString" es una clave más. */
+const bare = <T>(): Record<string, T> => Object.create(null) as Record<string, T>
+const usableKey = (x: unknown): x is string => typeof x === "string" && x.length > 0 && x.length <= 4096 && !/[\x00-\x1f]/.test(x)
+
+/** secrets.json tal cual (todas sus entradas, válidas o no), con las comprobaciones de archivo privado. */
+function readSecretsRaw(path: string, uid = process.getuid?.()): Raw {
   let st
   try {
     st = lstatSync(path)
@@ -48,7 +78,7 @@ export function readSecretsFile(path: string, uid = process.getuid?.()): { kind:
   if (st.isSymbolicLink()) return { kind: "refused", problem: `${path} is a symbolic link; it must be a regular file (keys are not read from it)` }
   if (!st.isFile()) return { kind: "refused", problem: `${path} is not a regular file` }
   if (uid !== undefined && st.uid !== uid) return { kind: "refused", problem: `${path} is owned by uid ${st.uid}, not by you; keys are not read from it` }
-  if (st.mode & 0o077) return { kind: "refused", problem: `${path} is readable by others (mode ${(st.mode & 0o777).toString(8)}); run chmod 600 "${path}"` }
+  if (st.mode & 0o077) return { kind: "refused", problem: `${path} is accessible by group/others (mode ${(st.mode & 0o777).toString(8)}); run chmod 600 "${path}"` }
   if (st.size > SECRETS_MAX_BYTES) return { kind: "refused", problem: `${path} is larger than 64 KiB` }
   let fd: number
   try {
@@ -80,8 +110,18 @@ export function readSecretsFile(path: string, uid = process.getuid?.()): { kind:
     return { kind: "refused", problem: `${path} is not valid JSON ({"openrouter": "…", "nvidia": "…"})` }
   }
   if (typeof v !== "object" || v === null || Array.isArray(v)) return { kind: "refused", problem: `${path} must be a JSON object of provider → key` }
-  const data: Record<string, string> = {}
-  for (const [k, x] of Object.entries(v)) if (typeof x === "string" && x.length > 0 && x.length <= 4096 && !/[\x00-\x1f]/.test(x)) data[k] = x
+  // JSON.parse deja "__proto__" como propiedad propia; se copia a un objeto sin prototipo (nada se contamina)
+  const raw = bare<unknown>()
+  for (const [k, x] of Object.entries(v)) raw[k] = x
+  return { kind: "ok", raw }
+}
+
+export function readSecretsFile(path: string, uid = process.getuid?.()): { kind: "missing" } | { kind: "ok"; data: Record<string, string> } | { kind: "refused"; problem: string } {
+  const r = readSecretsRaw(path, uid)
+  if (r.kind !== "ok") return r
+  // solo las entradas utilizables (texto de una línea, 1–4096 caracteres); las demás se ignoran al leer y se conservan al reescribir
+  const data = bare<string>()
+  for (const [k, x] of Object.entries(r.raw)) if (usableKey(x)) data[k] = x
   return { kind: "ok", data }
 }
 
@@ -101,7 +141,7 @@ export class Secrets {
       s.names.set(p, names)
       let found = false
       for (const n of names) {
-        if (n === "CLOUDFLARE_API_TOKEN") continue
+        if (CHILD_ENV_DENY.includes(n)) continue
         const v = o.env[n]
         if (typeof v === "string" && v.trim() !== "") {
           s.keys.set(p, { value: v.trim(), source: { kind: "env", name: n } })
@@ -109,7 +149,7 @@ export class Secrets {
           break
         }
       }
-      if (!found && file.kind === "ok" && file.data[p]) s.keys.set(p, { value: file.data[p]!, source: { kind: "file" } })
+      if (!found && file.kind === "ok" && Object.hasOwn(file.data, p)) s.keys.set(p, { value: file.data[p]!, source: { kind: "file" } })
     }
     return { secrets: s, problems }
   }
@@ -133,43 +173,114 @@ export class Secrets {
   }
 }
 
-/** Quita del entorno las variables de llaves (los procesos hijos heredan el entorno ya limpio). */
-export function scrubEnv(env: Record<string, string | undefined>, names: string[]): void {
-  for (const n of names) if (n !== "CLOUDFLARE_API_TOKEN") delete env[n]
+/** Borra de `env` las variables `names` (solo `delete`: nunca se lee un valor). main.tsx lo hace con
+ * childScrubNames() sobre process.env al arrancar, así que ningún proceso hijo hereda llaves ni CLOUDFLARE_API_TOKEN. */
+export function scrubEnv(env: Record<string, string | undefined>, names: readonly string[]): void {
+  for (const n of names) delete env[n]
 }
 
-export const SECRET_PATTERNS: { type: string; re: RegExp }[] = [
+/** Patrones de llaves conocidas. `keep`: el grupo 1 (el nombre del encabezado o del parámetro) se conserva. Los
+ * valores genéricos excluyen `[` y `]`: un [REDACTED:…] anterior no se vuelve a contar. */
+export const SECRET_PATTERNS: { type: string; re: RegExp; keep?: boolean }[] = [
   { type: "private-key", re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g },
   { type: "openrouter", re: /\bsk-or-[A-Za-z0-9_-]{20,}/g },
+  { type: "anthropic", re: /\bsk-ant-[A-Za-z0-9_-]{20,}/g },
+  // sk-proj-, sk-svcacct-, sk-admin- y las de 48 caracteres de antes
+  { type: "openai", re: /\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}/g },
   { type: "nvidia", re: /\bnvapi-[A-Za-z0-9_-]{20,}/g },
-  { type: "google", re: /\bAIza[0-9A-Za-z_-]{35}\b/g },
+  // sin \b al final: una llave de Google puede terminar en - o _
+  { type: "google", re: /\bAIza[0-9A-Za-z_-]{35,}/g },
   { type: "groq", re: /\bgsk_[A-Za-z0-9]{20,}/g },
-  { type: "github", re: /\b(?:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,})/g },
+  { type: "github", re: /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,})/g },
   { type: "aws", re: /\bAKIA[0-9A-Z]{16}\b/g },
   { type: "slack", re: /\bxox[bp]-[A-Za-z0-9-]{10,}/g },
+  // Authorization: Bearer|Basic|Token … (el valor lleva una cifra y no es una variable de shell como $TOKEN)
+  { type: "authorization", keep: true, re: /(\bauthorization["']?\s*[:=]\s*["']?(?:(?:bearer|basic|token|bot)\s+)?)(?![$<{])(?=[^\s"',;[\]]*\d)[^\s"',;[\]]{8,}/gi },
+  { type: "bearer", keep: true, re: /(\bBearer\s+)(?![$<{])(?=[A-Za-z0-9._~+/-]*\d)[A-Za-z0-9._~+/-]{16,}=*/g },
+  // ?key=… &api_key=… &access_token=… en una URL
+  { type: "url-key", keep: true, re: /([?&](?:key|api[-_]?key|token|access[-_]?token|auth[-_]?token|sig|signature)=)(?![$<{])[^&\s#"'<>[\]]{8,}/gi },
+  // x-api-key: …, "apiKey": "…", GROQ_API_KEY=…: 16+ caracteres con una cifra, o 20+ sin puntos (no
+  // process.env.X), y nunca una llamada (nombre seguido de "(")
+  {
+    type: "api-key",
+    keep: true,
+    re: /((?:api[-_]?key|apikey|api[-_]?token|access[-_]?token|auth[-_]?token|secret[-_]?key|client[-_]?secret)["']?\s*[:=]\s*["']?)(?![$<{])(?:(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{16,}|[A-Za-z0-9_~+/=-]{20,})(?![A-Za-z0-9._~+/=(-])/gi,
+  },
 ]
 
-/** Cambia llaves conocidas y los valores exactos de `values` por [REDACTED:<tipo>]. */
+/** Un valor cargado se cambia completo desde 6 caracteres (más corto daría falsos positivos con palabras comunes). */
+export const LOADED_MIN_CHARS = 6
+/** Pedazos truncados: desde 12 caracteres, el principio o el final de un valor cargado de 12 o más también se cambia. */
+export const LOADED_FRAGMENT_CHARS = 12
+
+/** Tramos [inicio, fin) de `text` que son un valor cargado o un principio/final de 12+ caracteres de uno (unidos). */
+function loadedRanges(text: string, values: string[]): [number, number][] {
+  const r: [number, number][] = []
+  const F = LOADED_FRAGMENT_CHARS
+  for (const v of new Set(values)) {
+    if (v.length < LOADED_MIN_CHARS) continue
+    if (v.length < F) {
+      for (let i = text.indexOf(v); i >= 0; i = text.indexOf(v, i + v.length)) r.push([i, i + v.length])
+      continue
+    }
+    // principio: se extiende hacia adelante mientras coincida (una coincidencia completa también cae aquí)
+    const head = v.slice(0, F)
+    for (let i = text.indexOf(head); i >= 0; i = text.indexOf(head, i + 1)) {
+      let k = F
+      while (k < v.length && text[i + k] === v[k]) k++
+      r.push([i, i + k])
+    }
+    // final: se extiende hacia atrás
+    const tail = v.slice(-F)
+    for (let j = text.indexOf(tail); j >= 0; j = text.indexOf(tail, j + 1)) {
+      const end = j + F
+      let k = F
+      while (k < v.length && end - k - 1 >= 0 && text[end - k - 1] === v[v.length - k - 1]) k++
+      r.push([end - k, end])
+    }
+  }
+  r.sort((a, b) => a[0] - b[0] || b[1] - a[1])
+  const merged: [number, number][] = []
+  for (const x of r) {
+    const last = merged.at(-1)
+    if (last && x[0] < last[1]) last[1] = Math.max(last[1], x[1])
+    else merged.push([x[0], x[1]])
+  }
+  return merged
+}
+
+/**
+ * Cambia por [REDACTED:<tipo>] las llaves conocidas (SECRET_PATTERNS) y los valores cargados (`values`): completos
+ * desde LOADED_MIN_CHARS y, desde LOADED_FRAGMENT_CHARS, también su principio o su final truncados ("loaded-key").
+ * Un pedazo de en medio de un valor cargado no se detecta.
+ */
 export function redactSecrets(text: string, values: string[]): { text: string; count: number } {
   let count = 0
-  let out = text
-  for (const v of values)
-    if (v.length >= 8 && out.includes(v)) {
-      count += out.split(v).length - 1
-      out = out.split(v).join("[REDACTED:loaded-key]")
-    }
+  let out = ""
+  let at = 0
+  for (const [a, b] of loadedRanges(text, values)) {
+    out += text.slice(at, a) + "[REDACTED:loaded-key]"
+    at = b
+    count++
+  }
+  out += text.slice(at)
   for (const p of SECRET_PATTERNS)
-    out = out.replace(p.re, () => {
+    out = out.replace(p.re, (_m: string, g1: unknown) => {
       count++
-      return `[REDACTED:${p.type}]`
+      return (p.keep && typeof g1 === "string" ? g1 : "") + `[REDACTED:${p.type}]`
     })
   return { text: out, count }
 }
 
-function readJsonObject(path: string): Record<string, string> {
-  const r = readSecretsFile(path)
+function readForRewrite(path: string): Record<string, unknown> {
+  const r = readSecretsRaw(path)
   if (r.kind === "refused") throw new Error(r.problem)
-  return r.kind === "ok" ? r.data : {}
+  return r.kind === "ok" ? r.raw : bare<unknown>()
+}
+
+function writeSecrets(path: string, raw: Record<string, unknown>): void {
+  ensurePrivateDir(dirname(path))
+  writeBytesAtomic(path, new TextEncoder().encode(JSON.stringify(raw, null, 2) + "\n"), 0o600)
 }
 
 /** El nombre de un proveedor para secrets.json (minúsculas, cifras y guiones; hasta 40). Lanza si no vale. */
@@ -177,34 +288,74 @@ export function checkProviderName(provider: string): void {
   if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(provider)) throw new Error(`invalid provider name "${provider}"`)
 }
 
+/** `chimp --set-key P`: P debe ser un proveedor conocido o uno propio ya declarado en config.json (evita erratas). */
+export function checkKnownProvider(provider: string, providers: Record<string, unknown>): void {
+  checkProviderName(provider)
+  if (Object.hasOwn(KEY_ENVS, provider) || Object.hasOwn(providers, provider)) return
+  const known = [...new Set([...Object.keys(KEY_ENVS), ...Object.keys(providers)])]
+  throw new Error(`unknown provider "${provider}" (known: ${known.join(", ")}); a custom provider must be declared under "providers" in config.json first`)
+}
+
+/** Guarda la llave de `provider`; las demás entradas del archivo (también las que no se usan al leer) quedan tal cual. */
 export function setKey(path: string, provider: string, value: string): void {
   checkProviderName(provider)
   const v = value.trim()
   if (!v || /[\x00-\x1f]/.test(v) || v.length > 4096) throw new Error("the key is empty or has control characters")
-  const data = readJsonObject(path)
-  data[provider] = v
-  ensurePrivateDir(dirname(path))
-  writeBytesAtomic(path, new TextEncoder().encode(JSON.stringify(data, null, 2) + "\n"), 0o600)
+  const raw = readForRewrite(path)
+  raw[provider] = v
+  writeSecrets(path, raw)
 }
 
+/** Quita la entrada de `provider` (sea cual sea su valor); las demás quedan tal cual. false si no estaba. */
 export function removeKey(path: string, provider: string): boolean {
-  const data = readJsonObject(path)
-  if (!(provider in data)) return false
-  delete data[provider]
-  writeBytesAtomic(path, new TextEncoder().encode(JSON.stringify(data, null, 2) + "\n"), 0o600)
+  checkProviderName(provider)
+  const raw = readForRewrite(path)
+  if (!Object.hasOwn(raw, provider)) return false
+  delete raw[provider]
+  writeSecrets(path, raw)
   return true
 }
 
-/** Lee una línea sin eco (en una terminal, modo crudo); sin terminal, la primera línea de la entrada. */
-export async function readSecretInput(input: AsyncIterable<Uint8Array> & { isTTY?: boolean; setRawMode?: (b: boolean) => void }, write: (s: string) => void): Promise<string> {
+type SignalSource = { on(ev: NodeJS.Signals, fn: () => void): unknown; off(ev: NodeJS.Signals, fn: () => void): unknown }
+const RESTORE_SIGNALS: [NodeJS.Signals, number][] = [
+  ["SIGINT", 2],
+  ["SIGTERM", 15],
+  ["SIGHUP", 1],
+]
+
+/**
+ * Lee una línea sin eco (en una terminal, modo crudo); sin terminal, la primera línea de la entrada. Enter termina;
+ * Ctrl+D termina como el fin de la entrada (con lo tecleado hasta ahí); Ctrl+C cancela. En modo crudo, un SIGINT,
+ * SIGTERM o SIGHUP de fuera restaura la terminal antes de salir (código 128 + señal).
+ */
+export async function readSecretInput(
+  input: AsyncIterable<Uint8Array> & { isTTY?: boolean; setRawMode?: (b: boolean) => void },
+  write: (s: string) => void,
+  o: { signals?: SignalSource; exit?: (code: number) => void } = {},
+): Promise<string> {
   const tty = input.isTTY === true && typeof input.setRawMode === "function"
-  if (tty) input.setRawMode!(true)
+  const signals = o.signals ?? process
+  const exit = o.exit ?? ((code: number) => process.exit(code))
+  let restored = false
+  const restore = () => {
+    if (restored) return
+    restored = true
+    if (tty) input.setRawMode!(false)
+    write("\n")
+  }
+  const handlers = tty
+    ? RESTORE_SIGNALS.map(([sig, n]) => [sig, () => (restore(), exit(128 + n))] as [NodeJS.Signals, () => void])
+    : []
+  if (tty) {
+    input.setRawMode!(true)
+    for (const [sig, h] of handlers) signals.on(sig, h)
+  }
   let s = ""
   const dec = new TextDecoder()
   try {
     for await (const chunk of input) {
       for (const ch of dec.decode(chunk, { stream: true })) {
-        if (ch === "\r" || ch === "\n") return s
+        if (ch === "\r" || ch === "\n" || ch === "\u0004") return s
         if (ch === "\u0003") throw new Error("cancelled")
         if (ch === "\u007f" || ch === "\b") s = s.slice(0, -1)
         else s += ch
@@ -212,7 +363,7 @@ export async function readSecretInput(input: AsyncIterable<Uint8Array> & { isTTY
     }
     return s
   } finally {
-    if (tty) input.setRawMode!(false)
-    write("\n")
+    for (const [sig, h] of handlers) signals.off(sig, h)
+    restore()
   }
 }

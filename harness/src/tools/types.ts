@@ -5,6 +5,8 @@ export interface ToolContext {
   signal: AbortSignal
   maxOutputChars: number
   bashTimeoutMs: number
+  /** Variables que la herramienta bash nunca pasa al comando (las de llaves de config.providers, con sus keyEnv). */
+  childEnvDeny?: string[]
 }
 
 /** Lo que se muestra en el diálogo de permisos y en la tarjeta de la herramienta. */

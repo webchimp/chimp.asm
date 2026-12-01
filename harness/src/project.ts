@@ -13,6 +13,7 @@ import { lstatSync, realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { GIT_PROBE_TIMEOUT_MS, gitHardeningEnv, runBounded, trustedProgram } from "./permissions"
+import { childScrubNames, inheritEnv } from "./secrets"
 import { isInside } from "./tools/util"
 
 const exists = (p: string): boolean => {
@@ -64,7 +65,8 @@ export async function projectRoot(cwd: string, o: { timeoutMs?: number } = {}): 
   if (!gitReal || isInside(gitReal, candidate)) return base
   // GIT_DIR, GIT_WORK_TREE y compañía se quitan: la raíz es la del repositorio de la carpeta, no la del entorno.
   const env: Record<string, string> = {}
-  for (const [k, v] of Object.entries({ ...process.env, ...gitHardeningEnv() })) if (v !== undefined) env[k] = v
+  // sin llaves ni CLOUDFLARE_API_TOKEN (inheritEnv no lee los valores que omite)
+  for (const [k, v] of Object.entries({ ...inheritEnv(childScrubNames({})), ...gitHardeningEnv() })) if (v !== undefined) env[k] = v
   const out = await runBounded([git, "-C", base, "rev-parse", "--show-toplevel"], { cwd: base, env, timeoutMs: o.timeoutMs ?? GIT_PROBE_TIMEOUT_MS })
   if (out === null) return base
   const top = out.replace(/\r?\n$/, "")

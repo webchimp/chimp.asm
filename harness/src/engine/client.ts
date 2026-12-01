@@ -15,6 +15,7 @@
 //   bandera ya se limpió); FEED reenvía hasta FED/ERR. Si la petición llega antes de escribir el
 //   comando, se anota y el SIGINT sale en cuanto va en camino.
 import type { Subprocess } from "bun"
+import { childScrubNames, inheritEnv } from "../secrets"
 import {
   EventParser,
   encodeDump,
@@ -153,7 +154,10 @@ export class EngineClient {
   }
 
   static async start(opts: EngineOptions): Promise<EngineClient> {
-    const proc = Bun.spawn(opts.command, { cwd: opts.cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe" }) // ENOENT -> rechazo
+    // Entorno explícito: con el de omisión, Bun (1.4.5) le pasa al hijo una variable del entorno ORIGINAL aunque se haya
+    // borrado de process.env (main.tsx borra las llaves y CLOUDFLARE_API_TOKEN); inheritEnv copia process.env sin ellas.
+    const env = inheritEnv(childScrubNames({}))
+    const proc = Bun.spawn(opts.command, { cwd: opts.cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" }) // ENOENT -> rechazo
     const tail: string[] = []
     let client: EngineClient | null = null
     return new Promise<EngineClient>((resolve, reject) => {
