@@ -116,15 +116,22 @@ function parseSession(text: string, expectedId: string): Session {
   if (!Array.isArray(s.messages)) throw new Error("no messages")
   if (typeof s.title !== "string" || typeof s.cwd !== "string" || typeof s.updatedAt !== "string") throw new Error("missing fields")
   const msgs = cleanMessages(s.messages)
+  const messages = s.version === 1 ? migrateV1Messages(msgs) : msgs
+  // Si se descartó algún mensaje dañado, los índices de los puntos de control ya no son confiables: quedan en -1
+  // (/undo restaura los archivos pero no rebobina la conversación). Lo mismo si el índice no cae en un mensaje del usuario.
+  const intact = msgs.length === s.messages.length
+  const checkpoints = parseCheckpoints(s.checkpoints, intact ? { messages: messages.length } : {}).map((c) =>
+    intact && messages[c.msgIndex]?.role === "user" ? c : { ...c, msgIndex: -1 },
+  )
   return {
     ...(s as unknown as Session),
     version: 2,
-    messages: s.version === 1 ? migrateV1Messages(msgs) : msgs,
+    messages,
     privacy: typeof s.privacy === "string" && LEVELS.includes(s.privacy) ? (s.privacy as PrivacyLevel) : "local",
     pin: typeof s.pin === "string" && s.pin.length <= 200 ? s.pin : null,
     mode: s.mode === "plan" ? "plan" : "build",
     activeSkills: Array.isArray(s.activeSkills) ? s.activeSkills.filter((x): x is string => typeof x === "string") : [],
-    checkpoints: parseCheckpoints(s.checkpoints),
+    checkpoints,
   }
 }
 
