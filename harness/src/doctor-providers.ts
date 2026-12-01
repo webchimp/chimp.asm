@@ -4,7 +4,7 @@
 import type { ChimpConfig } from "./config"
 import { KNOWN_PROVIDERS } from "./config-sections"
 import type { ConsentStore, PrivacyResolution } from "./privacy"
-import { PROFILES, type ProviderSet } from "./providers/registry"
+import { profilesFor, type ProviderSet } from "./providers/registry"
 import type { PrivacyLevel } from "./providers/types"
 import { redactSecrets, type Secrets } from "./secrets"
 
@@ -22,7 +22,7 @@ export async function providerLines(o: { set: ProviderSet; secrets: Secrets; con
       continue
     }
     const parts = [o.secrets.describe(id)]
-    const p = Object.hasOwn(PROFILES, id) || Object.hasOwn(o.config.providers, id) ? o.set.get(id) : null
+    const p = Object.hasOwn(profilesFor(o.config), id) ? o.set.get(id) : null
     if (!p) parts.push("profile not available yet")
     else if (o.level === "local") parts.push("not contacted (this project is local)")
     else {

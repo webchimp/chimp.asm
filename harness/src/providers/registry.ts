@@ -4,15 +4,28 @@ import type { ChimpConfig } from "../config"
 import type { Egress } from "../net/egress"
 import type { Secrets } from "../secrets"
 import { OpenAICompatProvider } from "./openai-compat"
+import { cloudflareProfile } from "./profiles/cloudflare"
+import { customProfile } from "./profiles/custom"
+import { geminiProfile } from "./profiles/gemini"
 import { groqProfile } from "./profiles/groq"
 import { nvidiaProfile } from "./profiles/nvidia"
 import { openrouterProfile } from "./profiles/openrouter"
 import type { ProviderProfile } from "./profiles/types"
 import type { PrivacyLevel } from "./types"
 
-/** Los perfiles conocidos (OpenRouter, NVIDIA y Groq; la Task 27 agrega los demás). Sin prototipo: un id como
- * "constructor" o "__proto__" no encuentra nada. */
-export const PROFILES: Record<string, ProviderProfile> = Object.assign(Object.create(null) as Record<string, ProviderProfile>, { openrouter: openrouterProfile, nvidia: nvidiaProfile, groq: groqProfile })
+/** Los perfiles fijos (OpenRouter, NVIDIA, Gemini y Groq); Cloudflare y los custom salen de la configuración
+ * (profilesFor). Sin prototipo: un id como "constructor" o "__proto__" no encuentra nada. */
+export const PROFILES: Record<string, ProviderProfile> = Object.assign(Object.create(null) as Record<string, ProviderProfile>, { openrouter: openrouterProfile, nvidia: nvidiaProfile, gemini: geminiProfile, groq: groqProfile })
+
+/** Los perfiles de esta configuración: los fijos, cloudflare si tiene accountId y no está apagado, y los custom (sin
+ * pisar a un fijo ni a cloudflare). Sin prototipo, como PROFILES. */
+export function profilesFor(config: ChimpConfig): Record<string, ProviderProfile> {
+  const out: Record<string, ProviderProfile> = Object.assign(Object.create(null) as Record<string, ProviderProfile>, PROFILES)
+  const cf = Object.hasOwn(config.providers, "cloudflare") ? config.providers.cloudflare : undefined
+  if (cf?.enabled !== false && cf?.accountId) out.cloudflare = cloudflareProfile(cf.accountId)
+  for (const [id, e] of Object.entries(config.providers)) if (e.kind === "openai-compatible" && !Object.hasOwn(out, id)) out[id] = customProfile(id, e)
+  return out
+}
 
 /** "openrouter:nvidia/x:free" → { provider: "openrouter", model: "nvidia/x:free" } (el proveedor llega hasta el primer
  * ":"); "local", "nocolon", ":x" o "x:" → null. */
@@ -40,8 +53,9 @@ export class ProviderSet {
     },
   ) {}
   private profiles() {
-    return this.o.profiles ?? PROFILES
+    return (this.o.profiles ?? (this.cached ??= profilesFor(this.o.config)))
   }
+  private cached: Record<string, ProviderProfile> | undefined
   private profile(id: string): ProviderProfile | undefined {
     const all = this.profiles()
     return Object.hasOwn(all, id) ? all[id] : undefined
