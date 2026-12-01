@@ -4,15 +4,21 @@
 //
 // La llave solo viaja en el encabezado Authorization y solo al host del perfil (egress lo comprueba y no sigue
 // redirecciones); ningún mensaje de error de este archivo incluye el cuerpo de la respuesta ni la llave.
-import type { AssistantMsg, ToolCallRecord } from "../core/conversation"
+//
+// Pendiente (Task 21): spec §8.6 pide guardar `metadata.raw` y `provider_name` de los errores de OpenRouter en el log de
+// depuración; las opciones del proveedor todavía no tienen un log, así que hoy no se guardan.
+import { CALL_ID_RE, type AssistantMsg, type ToolCallRecord } from "../core/conversation"
 import { EgressDenied, type Egress } from "../net/egress"
 import { toOpenAIMessages, toOpenAITools } from "./openai-translate"
+import { errorBody, refusalNote } from "./profiles/common"
 import type { ProviderProfile } from "./profiles/types"
 import { sseData, StreamAssembler, toRunCalls } from "./sse"
 import { ProviderError, type GenRequest, type GenResult, type ModelInfo, type ModelProvider, type PrivacyLevel, type StreamEvent } from "./types"
 
 export const FIRST_EVENT_MS = 120_000
 export const IDLE_MS = 90_000
+/** Tope de un GET de catálogo (/models, /key). */
+export const CATALOG_MS = 15_000
 
 /** El cuerpo de una respuesta de error: JSON si se puede, si no el texto. */
 const parseBody = (text: string): unknown => {
@@ -21,6 +27,38 @@ const parseBody = (text: string): unknown => {
   } catch {
     return text
   }
+}
+
+/** ¿`raw` es, tal cual (sin reparar), un objeto JSON? */
+const strictObject = (raw: string): boolean => {
+  try {
+    const v: unknown = JSON.parse(raw)
+    return typeof v === "object" && v !== null && !Array.isArray(v)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * El id de llamada que guarda la conversación: el del proveedor si cumple CALL_ID_RE; si no (espacios, "/", "+", más de
+ * 128 caracteres…), uno determinista con la posición y un hash del original, para que sanitizeMsg no lo tire al
+ * restaurar la sesión y la llamada no pierda su resultado.
+ */
+export function safeCallId(id: string, index: number): string {
+  if (CALL_ID_RE.test(id)) return id
+  let h = 0x811c9dc5
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i)
+    h = Math.imul(h, 0x01000193) >>> 0
+  }
+  return `call_${index}_${h.toString(16).padStart(8, "0")}`
+}
+
+/** Status de un error que llega como evento SSE: su `code` numérico (429, 400…); si no trae uno, 502. */
+const sseErrorStatus = (body: unknown): number => {
+  const c = errorBody(body).code
+  const n = typeof c === "number" ? c : typeof c === "string" && /^\d{3}$/.test(c.trim()) ? Number(c) : Number.NaN
+  return Number.isInteger(n) && n >= 400 && n <= 599 ? n : 502
 }
 
 export class OpenAICompatProvider implements ModelProvider {
@@ -35,7 +73,8 @@ export class OpenAICompatProvider implements ModelProvider {
       egress: Egress
       level: () => PrivacyLevel
       baseUrl?: string
-      timeouts?: { firstEventMs: number; idleMs: number }
+      /** catalogMs: tope de /models y /key (CATALOG_MS si no se da). */
+      timeouts?: { firstEventMs: number; idleMs: number; catalogMs?: number }
       now?: () => number
       /** Capacidades del catálogo (Task 20) para modelos que /models no describe. */
       info?: (model: string) => Partial<ModelInfo> | undefined
@@ -58,32 +97,51 @@ export class OpenAICompatProvider implements ModelProvider {
     return { ...this.o.profile.headers, Authorization: `Bearer ${this.o.key}`, "Content-Type": "application/json" }
   }
 
-  /** GET de catálogo (/models, /key): errores ya clasificados como ProviderError. */
-  private async getJson(path: string): Promise<unknown> {
-    let r: Response
+  /** GET de catálogo (/models, /key) con tope de CATALOG_MS y la señal de quien llama: errores ya clasificados como ProviderError. */
+  private async getJson(path: string, signal?: AbortSignal): Promise<unknown> {
+    if (signal?.aborted) throw new ProviderError({ kind: "transient" }, `${this.id} ${path}: cancelled`)
+    const ac = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      ac.abort(new Error("timeout"))
+    }, this.o.timeouts?.catalogMs ?? CATALOG_MS)
+    const onAbort = () => ac.abort(new Error("cancelled"))
+    signal?.addEventListener("abort", onAbort, { once: true })
+    const fail = (what: string) => new ProviderError({ kind: "transient" }, `${this.id} ${path}: ${timedOut ? "no response within the time limit" : signal?.aborted ? "cancelled" : what}`)
     try {
-      r = await this.o.egress({ url: this.url(path), init: { method: "GET", headers: this.headers() }, provider: this.egressProvider("") }, "catalog")
-    } catch (e) {
-      if (e instanceof EgressDenied) throw new ProviderError({ kind: "privacy" }, e.message)
-      throw new ProviderError({ kind: "transient" }, `${this.id} ${path}: the connection failed`)
-    }
-    if (!r.ok) throw new ProviderError(this.o.profile.parseError(r.status, r.headers, parseBody(await r.text().catch(() => "")), this.now()), `${this.id} ${path}: HTTP ${r.status}`, r.status)
-    try {
-      return await r.json()
-    } catch {
-      throw new ProviderError({ kind: "transient" }, `${this.id} ${path}: the response is not JSON`)
+      let r: Response
+      try {
+        r = await this.o.egress({ url: this.url(path), init: { method: "GET", headers: this.headers(), signal: ac.signal }, provider: this.egressProvider("") }, "catalog")
+      } catch (e) {
+        if (e instanceof EgressDenied) throw new ProviderError({ kind: "privacy" }, e.message)
+        throw fail("the connection failed")
+      }
+      if (!r.ok) {
+        const body = parseBody(await r.text().catch(() => ""))
+        if (ac.signal.aborted) throw fail("the connection failed")
+        throw new ProviderError(this.o.profile.parseError(r.status, r.headers, body, this.now()), `${this.id} ${path}: HTTP ${r.status}${refusalNote(r.status, body)}`, r.status)
+      }
+      try {
+        return await r.json()
+      } catch {
+        throw fail("the response is not JSON")
+      }
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener("abort", onAbort)
     }
   }
 
-  async refreshModels(): Promise<ModelInfo[]> {
-    this.list = await this.o.profile.catalog((p) => this.getJson(p))
+  async refreshModels(signal?: AbortSignal): Promise<ModelInfo[]> {
+    this.list = await this.o.profile.catalog((p) => this.getJson(p, signal))
     return this.list
   }
   models(): ModelInfo[] {
     return this.list
   }
-  async keyInfo(): Promise<{ rpdLimit?: number; rpdRemaining?: number }> {
-    return this.o.profile.keyInfo ? this.o.profile.keyInfo((p) => this.getJson(p)) : {}
+  async keyInfo(signal?: AbortSignal): Promise<{ rpdLimit?: number; rpdRemaining?: number }> {
+    return this.o.profile.keyInfo ? this.o.profile.keyInfo((p) => this.getJson(p, signal)) : {}
   }
   dataPolicy(model: string) {
     return this.o.profile.dataPolicy(model, this.o.level())
@@ -97,8 +155,9 @@ export class OpenAICompatProvider implements ModelProvider {
     return { context: m?.context ?? 32768, maxOutput: m?.maxOutput ?? 8192, ...(this.o.profile.limits.tpmPerRequest ? { perRequest: this.o.profile.limits.tpmPerRequest } : {}) }
   }
 
-  private body(req: GenRequest): { body: Record<string, unknown>; ids: Map<string, string> } {
-    const { messages, ids } = toOpenAIMessages(req.conv.messages, req.system, { key: `${this.id}:${req.model}`, ...(this.o.profile.idFormat ? { idFormat: this.o.profile.idFormat } : {}) })
+  private body(req: GenRequest): Record<string, unknown> {
+    // los ids de la historia ya van traducidos; los de la respuesta nueva son del proveedor y se guardan tal cual
+    const { messages } = toOpenAIMessages(req.conv.messages, req.system, { key: `${this.id}:${req.model}`, ...(this.o.profile.idFormat ? { idFormat: this.o.profile.idFormat } : {}) })
     const b: Record<string, unknown> = {
       model: req.model,
       messages,
@@ -115,49 +174,63 @@ export class OpenAICompatProvider implements ModelProvider {
       if (par !== undefined) b.parallel_tool_calls = par
     }
     for (const p of this.o.profile.dropParams) delete b[p]
-    return { body: b, ids }
+    return b
   }
 
   async generate(req: GenRequest, onEvent: (e: StreamEvent) => void, signal: AbortSignal): Promise<GenResult> {
     const t0 = this.now()
-    const { body, ids } = this.body(req)
+    const origin = { provider: this.id, model: req.model }
+    // Esc antes de empezar: nada sale (ni se abre el diálogo de consentimiento)
+    if (signal.aborted) return { msg: { role: "assistant", content: "", reasoning: "", origin }, finish: "interrupted", ttftMs: 0, ms: 0 }
+    const body = this.body(req)
     const ac = new AbortController()
     const onAbort = () => ac.abort(new Error("user"))
     signal.addEventListener("abort", onAbort, { once: true })
-    if (signal.aborted) onAbort()
     const to = this.o.timeouts ?? { firstEventMs: FIRST_EVENT_MS, idleMs: IDLE_MS }
     let timer: ReturnType<typeof setTimeout> | undefined
+    let armed = false
     let timedOut = false
     const arm = (ms: number) => {
+      armed = true
       clearTimeout(timer)
       timer = setTimeout(() => {
         timedOut = true
         ac.abort(new Error("timeout"))
       }, ms)
     }
-    arm(to.firstEventMs)
     const asm = new StreamAssembler({
       extrasFields: this.o.profile.reasoning.extrasFields,
-      onError: (b) => new ProviderError(this.o.profile.parseError(502, new Headers(), b, this.now()), `${this.id} ${req.model}: the model stopped with an error`, 502, asm.visible),
+      onError: (b) => {
+        const status = sseErrorStatus(b)
+        return new ProviderError(this.o.profile.parseError(status, new Headers(), b, this.now()), `${this.id} ${req.model}: the model stopped with an error (${status})${refusalNote(status, b)}`, status, asm.visible)
+      },
     })
+    const sse = { done: false }
     let ttft = 0
     let interrupted = false
     let headers: Record<string, string> = {}
     try {
       let res: Response
       try {
-        res = await this.o.egress({ url: this.url("chat/completions"), init: { method: "POST", headers: this.headers(), body: JSON.stringify(body), signal: ac.signal }, provider: this.egressProvider(req.model) }, "llm")
+        // el temporizador del primer evento arranca cuando egress manda la petición (ya con consentimiento): el
+        // diálogo de consentimiento puede quedarse abierto lo que haga falta
+        res = await this.o.egress(
+          { url: this.url("chat/completions"), init: { method: "POST", headers: this.headers(), body: JSON.stringify(body), signal: ac.signal }, provider: this.egressProvider(req.model), onDispatch: () => arm(to.firstEventMs) },
+          "llm",
+        )
       } catch (e) {
         if (e instanceof EgressDenied) throw new ProviderError({ kind: "privacy" }, e.message)
         throw e
       }
+      // una salida sin onDispatch: el primer evento cuenta desde los encabezados
+      if (!armed) arm(to.firstEventMs)
       headers = Object.fromEntries([...res.headers.entries()].filter(([k]) => k.startsWith("x-ratelimit") || k === "retry-after"))
       if (!res.ok) {
-        const text = await res.text().catch(() => "")
-        throw new ProviderError(this.o.profile.parseError(res.status, res.headers, parseBody(text), this.now()), `${this.id} ${req.model}: HTTP ${res.status}`, res.status)
+        const parsed = parseBody(await res.text().catch(() => ""))
+        throw new ProviderError(this.o.profile.parseError(res.status, res.headers, parsed, this.now()), `${this.id} ${req.model}: HTTP ${res.status}${refusalNote(res.status, parsed)}`, res.status)
       }
       if (!res.body) throw new ProviderError({ kind: "transient" }, `${this.id} ${req.model}: empty response`)
-      for await (const data of sseData(res.body, () => arm(to.idleMs))) {
+      for await (const data of sseData(res.body, () => arm(to.idleMs), sse)) {
         let json: unknown
         try {
           json = JSON.parse(data)
@@ -178,24 +251,35 @@ export class OpenAICompatProvider implements ModelProvider {
       signal.removeEventListener("abort", onAbort)
     }
     const r = asm.result()
-    // ids enviados → ids de la conversación (una respuesta nueva trae los del proveedor, que no están en el mapa)
-    const back = new Map([...ids].map(([a, b]) => [b, a]))
-    const toolCalls: ToolCallRecord[] = (interrupted ? [] : toRunCalls(r.calls)).map((c): ToolCallRecord => {
-      const id = c.callId !== undefined ? (back.get(c.callId) ?? c.callId) : undefined
-      return c.ok ? { ...(id !== undefined ? { id } : {}), name: c.name, arguments: c.arguments } : { ...(id !== undefined ? { id } : {}), name: "", arguments: "", invalidRaw: c.raw }
+    // cerrado sin [DONE] y sin finish_reason: el servidor o un proxy cortó la respuesta (no es una respuesta completa)
+    if (!interrupted && !sse.done && r.finish === null)
+      throw new ProviderError({ kind: "transient" }, `${this.id} ${req.model}: the stream ended before the answer was complete`, undefined, asm.visible)
+    // finish "length": una llamada cuyos argumentos no son ya un objeto JSON se cortó a medias; repararla escribiría un
+    // archivo truncado, así que se devuelve como inválida (nunca se ejecuta)
+    const truncated = r.finish === "length"
+    const ids = r.calls.map((c, i) => (c.id !== undefined ? safeCallId(c.id, i) : undefined))
+    const toolCalls: ToolCallRecord[] = (interrupted ? [] : toRunCalls(r.calls)).map((c, i): ToolCallRecord => {
+      const id = ids[i]
+      const idPart = id !== undefined ? { id } : {}
+      return c.ok && (!truncated || strictObject(c.raw)) ? { ...idPart, name: c.name, arguments: c.arguments } : { ...idPart, name: "", arguments: "", invalidRaw: c.raw }
     })
-    const callExtras = interrupted ? {} : Object.fromEntries(r.calls.filter((c) => c.extra && c.id).map((c) => [c.id!, c.extra!]))
+    const callExtras: Record<string, Record<string, unknown>> = {}
+    if (!interrupted)
+      r.calls.forEach((c, i) => {
+        const id = ids[i]
+        if (c.extra && id !== undefined) callExtras[id] = c.extra
+      })
     const hasExtras = Object.keys(r.messageExtras).length > 0 || Object.keys(callExtras).length > 0
     const msg: AssistantMsg = {
       role: "assistant",
       content: r.content,
       reasoning: r.reasoning,
       ...(toolCalls.length ? { toolCalls } : {}),
-      origin: { provider: this.id, model: req.model },
+      origin,
       ...(hasExtras ? { extras: { key: `${this.id}:${req.model}`, data: { message: r.messageExtras, calls: callExtras } } } : {}),
       ...(r.usage ? { usage: r.usage } : {}),
     }
-    const finish = interrupted ? "interrupted" : toolCalls.length ? "tool_calls" : r.finish === "length" ? "length" : "stop"
+    const finish = interrupted ? "interrupted" : truncated ? "length" : toolCalls.length ? "tool_calls" : "stop"
     return { msg, finish, ...(r.usage ? { usage: r.usage } : {}), ttftMs: ttft, ms: this.now() - t0, headers }
   }
 }

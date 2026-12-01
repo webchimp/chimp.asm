@@ -45,6 +45,11 @@ export interface EgressRequest {
   provider?: EgressProvider
   /** web_fetch/link_check con permiso explícito para localhost. */
   allowLoopback?: boolean
+  /**
+   * llm/catalog: se llama justo antes del fetch (ya resuelto el consentimiento y pasadas las comprobaciones): los proveedores
+   * arrancan ahí el temporizador del primer evento, para que el diálogo de consentimiento no cuente como espera de red.
+   */
+  onDispatch?: () => void
 }
 
 export interface EgressContext {
@@ -264,12 +269,13 @@ export function createEgress(ctx: EgressContext): Egress {
       if (purpose === "llm" && p && !levelAllows(level, p.dataPolicy)) throw new EgressDenied(`${id} (${p.dataPolicy}) is not allowed at the ${level} level`)
     } else if (level === "local" && !ctx.webInLocal) throw new EgressDenied("the project privacy level is local: no web access")
   }
-  const send = async (url: URL, init: RequestInit, purpose: Purpose, p?: EgressProvider): Promise<Response> => {
+  const send = async (url: URL, init: RequestInit, purpose: Purpose, p?: EgressProvider, onDispatch?: () => void): Promise<Response> => {
     // otra vez: el nivel pudo endurecerse mientras se esperaba el consentimiento o el DNS
     gate(purpose, p)
     log(`egress ${purpose} ${init.method ?? "GET"} ${redactUrl(url)} ${JSON.stringify(redactHeaders(init.headers))}`)
     // se busca en cada llamada (no al cargar el módulo): las pruebas espían globalThis.fetch
     const f = ctx.fetchImpl ?? globalThis.fetch
+    onDispatch?.()
     try {
       return await f(url.toString(), init)
     } catch (e) {
@@ -327,7 +333,7 @@ export function createEgress(ctx: EgressContext): Egress {
           init = { ...init, body: r.text }
         }
       }
-      return send(url, { ...init, redirect: "error" }, purpose, p)
+      return send(url, { ...init, redirect: "error" }, purpose, p, req.onDispatch)
     }
     gate(purpose, undefined)
     // una petición de la web nunca lleva una llave cargada de 16+ caracteres (ni en la URL, ni en un encabezado, ni en

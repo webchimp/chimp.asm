@@ -1,20 +1,34 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import type { Msg } from "../src/core/conversation"
+import { CALL_ID_RE, sanitizeMsg, type Msg } from "../src/core/conversation"
 import { createEgress } from "../src/net/egress"
-import { OpenAICompatProvider } from "../src/providers/openai-compat"
+import { OpenAICompatProvider, safeCallId } from "../src/providers/openai-compat"
 import { genericParseError, retryAfterMs } from "../src/providers/profiles/common"
-import { openrouterProfile } from "../src/providers/profiles/openrouter"
+import { nextUtcMidnight, openrouterParseError, openrouterProfile } from "../src/providers/profiles/openrouter"
+import type { ProviderProfile } from "../src/providers/profiles/types"
 import { ProviderError, type GenRequest, type StreamEvent } from "../src/providers/types"
 import { chunk, DONE, startFakeOpenAI, usageChunk, type FakeServer } from "./fixtures/fake-openai"
 
 let server: FakeServer | null = null
 afterEach(() => server?.stop())
 
-function provider(steps: Parameters<typeof startFakeOpenAI>[0], o: { level?: "no-train" | "any"; timeouts?: { firstEventMs: number; idleMs: number }; models?: unknown } = {}) {
-  server = startFakeOpenAI(steps, { models: o.models })
-  const egress = createEgress({ level: () => o.level ?? "any", consent: async () => true, secretValues: () => ["sk-or-v1-test-key-123456"], webInLocal: false })
-  return new OpenAICompatProvider({ profile: openrouterProfile, key: "sk-or-v1-test-key-123456", egress, level: () => o.level ?? "any", baseUrl: server.url, timeouts: o.timeouts })
+const KEY = "sk-or-v1-test-key-123456"
+type Opts = { level?: "no-train" | "any"; timeouts?: { firstEventMs: number; idleMs: number; catalogMs?: number }; models?: unknown; key?: unknown; consent?: () => Promise<boolean>; profile?: ProviderProfile; baseUrl?: string }
+function provider(steps: Parameters<typeof startFakeOpenAI>[0], o: Opts = {}) {
+  server = startFakeOpenAI(steps, { models: o.models, key: o.key })
+  const egress = createEgress({ level: () => o.level ?? "any", consent: o.consent ?? (async () => true), secretValues: () => [KEY], webInLocal: false })
+  return new OpenAICompatProvider({ profile: o.profile ?? openrouterProfile, key: KEY, egress, level: () => o.level ?? "any", baseUrl: o.baseUrl ?? server.url, timeouts: o.timeouts })
 }
+/** El error con el que termina `p`, o un fallo de la prueba si no lanzó. */
+async function errorOf(p: Promise<unknown>): Promise<ProviderError> {
+  try {
+    await p
+  } catch (e) {
+    if (e instanceof ProviderError) return e
+    throw e
+  }
+  throw new Error("expected a ProviderError")
+}
+const writeTool = [{ name: "write_file", description: "w", parameters: { type: "object" as const, properties: {} } }]
 const conv = (msgs: Msg[]) => ({ messages: [{ role: "system" as const, content: "s" }, ...msgs] })
 const req = (o: Partial<GenRequest> = {}): GenRequest => ({ conv: conv([{ role: "user", content: "hi" }]), model: "m:free", tools: [], maxTokens: 8192, think: true, class: "heavy", system: "SYS", ...o })
 
@@ -133,9 +147,219 @@ describe("openai-compatible client (OpenRouter profile)", () => {
   })
 
   test("helpers: retry-after in seconds, as a date and x-ratelimit-reset in ms", () => {
-    const now = 1_000_000
+    const now = Date.UTC(2026, 11, 1, 23, 30, 0)
     expect(retryAfterMs(new Headers({ "retry-after": "7" }), now)).toBe(7000)
     expect(retryAfterMs(new Headers({ "x-ratelimit-reset": String(now + 4000) }), now)).toBe(4000)
     expect(genericParseError(400, new Headers(), { error: { message: "This model's maximum context length is 8192 tokens" } }, now)).toEqual({ kind: "size" })
+  })
+
+  test("retryAfterMs with a real clock: ms epoch, s epoch, relative seconds, dates, Groq durations, junk", () => {
+    const now = Date.UTC(2026, 11, 1, 23, 30, 0)
+    const cases: [Record<string, string>, number | undefined][] = [
+      [{ "x-ratelimit-reset": String(now + 4000) }, 4000],
+      [{ "x-ratelimit-reset": String(Date.UTC(2026, 11, 2)) }, 30 * 60_000],
+      [{ "x-ratelimit-reset": String(Math.floor(now / 1000) + 30) }, 30_000],
+      [{ "x-ratelimit-reset": String(now / 1000 + 30.5) }, 30_500],
+      [{ "x-ratelimit-reset": "30" }, 30_000],
+      [{ "x-ratelimit-reset": "0.5" }, 500],
+      [{ "x-ratelimit-reset": String(now - 2000) }, 0],
+      [{ "x-ratelimit-reset": String(Math.floor(now / 1000) - 5) }, 0],
+      [{ "retry-after": "3" }, 3000],
+      [{ "retry-after": new Date(now + 10_000).toUTCString() }, 10_000],
+      [{ "retry-after": "-1" }, undefined],
+      [{ "retry-after": "abc", "x-ratelimit-reset": "5" }, 5000],
+      [{ "x-ratelimit-reset-requests": "2m59.56s" }, 179_560],
+      [{ "x-ratelimit-reset-requests": "500ms" }, 500],
+      [{ "x-ratelimit-reset-requests": "1h2m3s" }, 3_723_000],
+      [{ "x-ratelimit-reset-requests": "soon" }, undefined],
+    ]
+    for (const [h, want] of cases) expect([h, retryAfterMs(new Headers(h), now)]).toEqual([h, want])
+    // relativos aunque el reloj sea chico
+    expect(retryAfterMs(new Headers({ "x-ratelimit-reset": "30" }), 0)).toBe(30_000)
+    expect(retryAfterMs(new Headers({ "x-ratelimit-reset": "30" }), 1000)).toBe(30_000)
+  })
+
+  test("a finish_reason length in the middle of a call's arguments never returns a runnable call", async () => {
+    const p = provider([
+      {
+        kind: "sse",
+        events: [
+          chunk({ tool_calls: [{ index: 0, id: "call_ok", type: "function", function: { name: "write_file", arguments: '{"path":"b.txt","content":"x"}' } }] }),
+          chunk({ tool_calls: [{ index: 1, id: "call_1", type: "function", function: { name: "write_file", arguments: '{"path":"a.txt","content":"line1\\nline2\\nli' } }] }),
+          chunk({}, "length"),
+          DONE,
+        ],
+      },
+    ])
+    const r = await p.generate(req({ tools: writeTool }), () => {}, new AbortController().signal)
+    expect(r.finish).toBe("length")
+    expect(r.msg.toolCalls).toEqual([
+      { id: "call_ok", name: "write_file", arguments: { path: "b.txt", content: "x" } },
+      { id: "call_1", name: "", arguments: "", invalidRaw: '{"path":"a.txt","content":"line1\\nline2\\nli' },
+    ])
+  })
+
+  test("a stream closed without [DONE] nor finish_reason is a transient error (visible once something was shown)", async () => {
+    let p = provider([{ kind: "sse", events: [chunk({ content: "ok " }), chunk({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "write_file", arguments: '{"path":"a.txt","content":"hello wor' } }] })] }])
+    let e = await errorOf(p.generate(req({ tools: writeTool }), () => {}, new AbortController().signal))
+    expect([e.cls, e.visible]).toEqual([{ kind: "transient" }, true])
+    server!.stop()
+    p = provider([{ kind: "sse", events: [chunk({ content: "The answer is" })] }])
+    e = await errorOf(p.generate(req(), () => {}, new AbortController().signal))
+    expect([e.cls, e.visible]).toEqual([{ kind: "transient" }, true])
+    server!.stop()
+    p = provider([{ kind: "sse", events: [": OPENROUTER PROCESSING\n\n"] }])
+    e = await errorOf(p.generate(req(), () => {}, new AbortController().signal))
+    expect([e.cls, e.visible]).toEqual([{ kind: "transient" }, false])
+    server!.stop()
+    // con finish_reason pero sin [DONE] la respuesta está completa
+    p = provider([{ kind: "sse", events: [chunk({ content: "Done." }, "stop")] }])
+    expect(await p.generate(req(), () => {}, new AbortController().signal)).toMatchObject({ finish: "stop", msg: { content: "Done." } })
+  })
+
+  test("the first-event timer starts after consent: a slow consent dialog is not a timeout", async () => {
+    const p = provider([{ kind: "sse", events: [chunk({ content: "x" }, "stop"), DONE] }], { consent: () => new Promise((r) => setTimeout(() => r(true), 400)), timeouts: { firstEventMs: 150, idleMs: 150 } })
+    expect(await p.generate(req(), () => {}, new AbortController().signal)).toMatchObject({ finish: "stop", msg: { content: "x" } })
+  })
+
+  test("an already aborted signal returns interrupted without asking consent or sending anything", async () => {
+    let asked = 0
+    const p = provider([{ kind: "sse", events: [chunk({ content: "x" }, "stop"), DONE] }], {
+      consent: async () => {
+        asked++
+        return true
+      },
+    })
+    const ac = new AbortController()
+    ac.abort()
+    const r = await p.generate(req(), () => {}, ac.signal)
+    expect([r.finish, r.msg.content, r.msg.toolCalls, asked, server!.requests.length]).toEqual(["interrupted", "", undefined, 0, 0])
+  })
+
+  test("SSE error events are classified by their numeric code (429 daily or per minute, 400 size), 502 without one", async () => {
+    const cases: [object, unknown][] = [
+      [{ error: { code: 429, message: "Rate limit exceeded: free-models-per-day" } }, "daily"],
+      [{ error: { code: 429, message: "Rate limit exceeded: free-models-per-min." } }, { kind: "minute" }],
+      [{ error: { code: 400, message: "This endpoint's maximum context length is 131072 tokens" } }, { kind: "size" }],
+      [{ error: { message: "upstream" } }, { kind: "transient" }],
+    ]
+    for (const [err, want] of cases) {
+      const p = provider([{ kind: "sse", events: [chunk({}, "error", err)] }])
+      const e = await errorOf(p.generate(req(), () => {}, new AbortController().signal))
+      if (want === "daily") {
+        expect(e.cls.kind).toBe("daily")
+        const at = (e.cls as { resetAt?: number }).resetAt!
+        expect(at > Date.now() && at % 86_400_000 === 0).toBe(true)
+        expect(e.status).toBe(429)
+      } else expect(e.cls).toEqual(want as never)
+      server!.stop()
+    }
+  })
+
+  test("OpenRouter: 404 data policy is privacy, 403 moderation is not auth, other 403 is auth", async () => {
+    const cases: [object, string, string][] = [
+      [{ kind: "json", status: 404, body: { error: { message: "No endpoints found matching your data policy (Free model training). Configure: https://openrouter.ai/settings/privacy", code: 404 } } }, "privacy", "data policy"],
+      [{ kind: "json", status: 403, body: { error: { message: "Your input was flagged", code: 403, metadata: { reasons: ["x"] } } } }, "transient", "moderation"],
+      [{ kind: "json", status: 403, body: { error: { message: "forbidden" } } }, "auth", "HTTP 403"],
+    ]
+    for (const [step, kind, msg] of cases) {
+      const p = provider([step as never])
+      const e = await errorOf(p.generate(req(), () => {}, new AbortController().signal))
+      expect([e.cls.kind as string, e.message.includes(msg)]).toEqual([kind, true])
+      server!.stop()
+    }
+  })
+
+  test("OpenRouter 429: reset from error.metadata.headers, else the HTTP headers, else the next UTC midnight", () => {
+    const now = Date.UTC(2026, 11, 1, 23, 0, 0)
+    const mid = Date.UTC(2026, 11, 2)
+    expect(openrouterProfile.dailyResetAt!(now)).toBe(mid)
+    expect(nextUtcMidnight(Date.UTC(2026, 11, 31, 0, 0, 0))).toBe(Date.UTC(2027, 0, 1))
+    const meta = { error: { message: "Rate limit exceeded: free-models-per-day. Add 10 credits", code: 429, metadata: { headers: { "X-RateLimit-Limit": "50", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": String(mid + 5000) } } } }
+    expect(openrouterParseError(429, new Headers(), meta, now)).toEqual({ kind: "daily", resetAt: mid + 5000 })
+    expect(openrouterParseError(429, new Headers({ "x-ratelimit-reset": String(mid) }), { error: { message: "Rate limit exceeded: free-models-per-day" } }, now)).toEqual({ kind: "daily", resetAt: mid })
+    expect(openrouterParseError(429, new Headers(), { error: { message: "Rate limit exceeded: free-models-per-day" } }, now)).toEqual({ kind: "daily", resetAt: mid })
+    const perMin = { error: { message: "Rate limit exceeded: free-models-per-min.", code: 429, metadata: { headers: { "X-RateLimit-Reset": String(now + 20_000) } } } }
+    expect(openrouterParseError(429, new Headers(), perMin, now)).toEqual({ kind: "minute", retryAfterMs: 20_000 })
+    expect(openrouterParseError(429, new Headers(), { error: { message: "nvidia/x:free is temporarily rate-limited upstream.", code: 429, metadata: { raw: "Quota exceeded per day", provider_name: "NVIDIA" } } }, now)).toEqual({ kind: "minute" })
+  })
+
+  test("/models and /key have a time limit and follow the caller's signal", async () => {
+    const hang = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Promise<Response>(() => {}) })
+    try {
+      const p = provider([], { baseUrl: `http://127.0.0.1:${hang.port}/v1`, timeouts: { firstEventMs: 1000, idleMs: 1000, catalogMs: 150 } })
+      const t = Date.now()
+      const e = await errorOf(p.refreshModels())
+      expect([e.cls.kind, e.message.includes("time limit"), Date.now() - t < 1500]).toEqual(["transient", true, true])
+      const ac = new AbortController()
+      setTimeout(() => ac.abort(), 50)
+      const k = await errorOf(new OpenAICompatProvider({ profile: openrouterProfile, key: KEY, egress: createEgress({ level: () => "any", consent: async () => true, secretValues: () => [KEY], webInLocal: false }), level: () => "any", baseUrl: `http://127.0.0.1:${hang.port}/v1` }).keyInfo(ac.signal))
+      expect([k.cls.kind, k.message.includes("cancelled")]).toEqual(["transient", true])
+    } finally {
+      hang.stop(true)
+    }
+  })
+
+  test("/key: free_model_daily_requests, else a daily rate_limit, else is_free_tier (credits in limit_remaining are not requests)", async () => {
+    const shapes: [unknown, object][] = [
+      [{ data: { free_model_daily_requests: { count: 3, limit: 1000, remaining: 997 } } }, { rpdLimit: 1000, rpdRemaining: 997 }],
+      [{ data: { label: "k", usage: 0, limit: null, is_free_tier: false, limit_remaining: null, rate_limit: { requests: 20, interval: "1m" } } }, { rpdLimit: 1000 }],
+      [{ data: { is_free_tier: true, limit_remaining: 0 } }, { rpdLimit: 50 }],
+      [{ data: { rate_limit: { requests: 200, interval: "1d" } } }, { rpdLimit: 200 }],
+      [{ data: {} }, {}],
+    ]
+    for (const [key, want] of shapes) {
+      const p = provider([], { key })
+      expect(await p.keyInfo()).toEqual(want)
+      expect(server!.requests.at(-1)).toMatchObject({ method: "GET", path: "/v1/key", headers: { authorization: `Bearer ${KEY}` } })
+      server!.stop()
+    }
+  })
+
+  test("catalog: a model without context_length keeps no window, so window() uses its default", async () => {
+    const p = provider([], { models: { data: [{ id: "a/b:free", supported_parameters: ["tools"] }, { id: "c/d:free", context_length: 0 }] } })
+    const ms = await p.refreshModels()
+    expect(ms.map((m) => m.context)).toEqual([undefined, undefined])
+    expect(p.window("a/b:free").context).toBe(32768)
+  })
+
+  test("ids of a new answer are kept as the provider sent them, never mapped through the ids of the history", async () => {
+    const profile: ProviderProfile = { ...openrouterProfile, idFormat: (n) => `tc${n}` }
+    const p = provider([{ kind: "sse", events: [chunk({ tool_calls: [{ index: 0, id: "tc1", type: "function", function: { name: "read_file", arguments: "{}" } }] }), chunk({}, "tool_calls"), DONE] }], { profile })
+    const conv: Msg[] = [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "", toolCalls: [{ id: "abc", name: "read_file", arguments: {} }] },
+      { role: "tool", content: "r", toolCallId: "abc" },
+    ]
+    const r = await p.generate(req({ conv: { messages: [{ role: "system", content: "s" }, ...conv] }, tools: [{ name: "read_file", description: "r", parameters: { type: "object", properties: {} } }] }), () => {}, new AbortController().signal)
+    // la historia salió con el id del formato del perfil…
+    expect(server!.requests[0]!.body.messages[2].tool_calls[0].id).toBe("tc1")
+    // …y la llamada nueva conserva el suyo, aunque coincida con uno enviado
+    expect(r.msg.toolCalls?.[0]?.id).toBe("tc1")
+  })
+
+  test("provider call ids that the conversation would drop are replaced by a safe deterministic id (also for extras)", async () => {
+    const bad = ["call abc", "call/abc+def=", "x".repeat(129)]
+    const run = async () => {
+      const p = provider([
+        {
+          kind: "sse",
+          events: [chunk({ tool_calls: bad.map((id, index) => ({ index, id, type: "function", function: { name: "read_file", arguments: "{}" }, thought_signature: `sig${index}` })) }), chunk({}, "tool_calls"), DONE],
+        },
+      ])
+      const r = await p.generate(req({ tools: [{ name: "read_file", description: "r", parameters: { type: "object", properties: {} } }] }), () => {}, new AbortController().signal)
+      server!.stop()
+      return r
+    }
+    const r1 = await run()
+    const r2 = await run()
+    const ids = r1.msg.toolCalls!.map((c) => c.id!)
+    expect(ids.every((id) => CALL_ID_RE.test(id))).toBe(true)
+    expect(new Set(ids).size).toBe(3)
+    expect(r2.msg.toolCalls!.map((c) => c.id)).toEqual(ids)
+    expect(Object.keys((r1.msg.extras!.data as { calls: object }).calls)).toEqual(ids)
+    // sobreviven a la restauración de la sesión
+    expect((sanitizeMsg(r1.msg) as { toolCalls: { id?: string }[] }).toolCalls.map((c) => c.id)).toEqual(ids)
+    expect(safeCallId("call_ok-1", 4)).toBe("call_ok-1")
   })
 })

@@ -24,7 +24,8 @@ export interface ModelInfo {
   vision: boolean
   reasoning: boolean
   parallelCalls: boolean
-  context: number
+  /** Ventana en tokens; undefined si el catálogo no la dice (window() usa su valor por omisión). */
+  context?: number
   maxOutput: number
   deprecated?: boolean
 }

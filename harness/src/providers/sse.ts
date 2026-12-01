@@ -8,7 +8,11 @@ import { ProviderError, type RunCall, type StreamEvent } from "./types"
 /** Tope de un solo evento SSE (y del búfer pendiente): un servidor que no cierra el evento no puede hacer crecer la memoria. */
 export const MAX_SSE_EVENT = 8 * 1024 * 1024
 
-export async function* sseData(body: ReadableStream<Uint8Array>, onActivity: () => void = () => {}): AsyncGenerator<string> {
+/**
+ * Los datos de cada evento SSE, hasta `[DONE]` o el fin del stream. `state.done` queda en true si llegó `[DONE]`: así
+ * quien lee distingue un stream completo de uno que el servidor (o un proxy) cerró a medias.
+ */
+export async function* sseData(body: ReadableStream<Uint8Array>, onActivity: () => void = () => {}, state?: { done: boolean }): AsyncGenerator<string> {
   const dec = new TextDecoder()
   const reader = body.getReader()
   let buf = ""
@@ -48,7 +52,10 @@ export async function* sseData(body: ReadableStream<Uint8Array>, onActivity: () 
         const d = block(buf.slice(0, i))
         buf = buf.slice(i + 2)
         if (d !== null) {
-          if (d === "[DONE]") return
+          if (d === "[DONE]") {
+            if (state) state.done = true
+            return
+          }
           yield d
         }
         i = buf.indexOf("\n\n")
@@ -61,7 +68,9 @@ export async function* sseData(body: ReadableStream<Uint8Array>, onActivity: () 
     const rest = norm(buf + dec.decode(), true)
     if (rest.length > MAX_SSE_EVENT) throw tooBig()
     const d = block(rest)
-    if (d !== null && d !== "[DONE]") yield d
+    if (d === "[DONE]") {
+      if (state) state.done = true
+    } else if (d !== null) yield d
   } finally {
     // salida temprana ([DONE], error, el consumidor dejó de leer): se cancela para soltar la conexión
     if (!finished) await reader.cancel().catch(() => {})

@@ -67,6 +67,18 @@ describe("SSE framing", () => {
     expect(n).toBeGreaterThanOrEqual(1)
     expect(cancelled).toBe(true)
   })
+  test("state.done says whether [DONE] arrived (in the middle, as the unterminated last event, or never)", async () => {
+    const run = async (parts: string[]) => {
+      const st = { done: false }
+      const out: string[] = []
+      for await (const d of sseData(body(parts), () => {}, st)) out.push(d)
+      return [out, st.done]
+    }
+    expect(await run(["data: a\n\n", DONE])).toEqual([["a"], true])
+    expect(await run(["data: a\n\n", "data: [DONE]"])).toEqual([["a"], true])
+    expect(await run(["data: a\n\n", "data: b"])).toEqual([["a", "b"], false])
+    expect(await run([])).toEqual([[], false])
+  })
 })
 
 describe("stream assembly", () => {

@@ -21,33 +21,57 @@ export function errorBody(body: unknown): { message: string; code?: unknown; det
   return { message: "" }
 }
 
-/** Milisegundos a esperar según retry-after (s o fecha HTTP) o x-ratelimit-reset (ms epoch, s epoch o s relativos). */
+/** "1h2m3s", "2m59.56s", "500ms" (Groq) en milisegundos; undefined si no tiene esa forma. */
+function durationMs(s: string): number | undefined {
+  const m = /^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m(?!s))?(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?$/.exec(s)
+  if (!m || (m[1] ?? m[2] ?? m[3] ?? m[4]) === undefined) return undefined
+  return Math.round(Number(m[1] ?? 0) * 3_600_000 + Number(m[2] ?? 0) * 60_000 + Number(m[3] ?? 0) * 1000 + Number(m[4] ?? 0))
+}
+
+/**
+ * Milisegundos a esperar según retry-after (s o fecha HTTP) o x-ratelimit-reset (ms epoch > 1e12, s epoch > 1e9 o s
+ * relativos; o una duración "1m30s"). `now` es el reloj real en ms epoch. undefined si no hay un valor que se entienda.
+ */
 export function retryAfterMs(h: Headers, now: number): number | undefined {
-  const ra = h.get("retry-after")
+  const ra = h.get("retry-after")?.trim()
   if (ra) {
     if (/^\d+(\.\d+)?$/.test(ra)) return Math.round(Number(ra) * 1000)
-    const t = Date.parse(ra)
+    // solo una fecha HTTP ("Wed, 02 Dec 2026 00:00:00 GMT"): Date.parse("-1") daría el año -1
+    const t = /[a-z]/i.test(ra) ? Date.parse(ra) : Number.NaN
     if (!Number.isNaN(t)) return Math.max(0, t - now)
   }
-  const reset = h.get("x-ratelimit-reset") ?? h.get("x-ratelimit-reset-requests")
-  if (reset && /^\d+(\.\d+)?$/.test(reset)) {
+  const reset = (h.get("x-ratelimit-reset") ?? h.get("x-ratelimit-reset-requests"))?.trim()
+  if (!reset) return undefined
+  if (/^\d+(\.\d+)?$/.test(reset)) {
     const v = Number(reset)
-    // ms epoch: más de 1e12, o ya en el futuro respecto a `now` (un reloj de prueba con `now` chico)
-    if (v > 1e12 || v >= now) return Math.max(0, v - now)
-    if (v > 1e9) return Math.max(0, v * 1000 - now) // s epoch
-    return Math.round(v * 1000)
+    if (v > 1e12) return Math.max(0, Math.round(v - now)) // ms epoch
+    if (v > 1e9) return Math.max(0, Math.round(v * 1000 - now)) // s epoch
+    return Math.round(v * 1000) // s relativos
   }
-  const m = reset ? /^(?:(\d+)m)?(\d+(?:\.\d+)?)s$/.exec(reset) : null // "1m30s" (Groq)
-  if (m) return Math.round((Number(m[1] ?? 0) * 60 + Number(m[2])) * 1000)
-  return undefined
+  return durationMs(reset)
 }
 
 const SIZE_RE = /context length|context window|maximum context|too many tokens|request too large|prompt is too long|reduce the length/i
+const MODERATION_RE = /flagged|moderation/i
+const DATA_POLICY_RE = /data policy/i
+
+/** Un 403 de moderación o un 404 por política de datos: quien arma el mensaje del error lo dice (sin el cuerpo). */
+export function refusalNote(status: number, body: unknown): string {
+  const m = errorBody(body).message
+  if (status === 403 && MODERATION_RE.test(m)) return " (refused by the provider's moderation)"
+  if (status === 404 && DATA_POLICY_RE.test(m)) return " (no endpoint of this model matches the data policy)"
+  return ""
+}
 
 export function genericParseError(status: number, headers: Headers, body: unknown, now: number): ErrorClass {
   const e = errorBody(body)
+  // 403 de moderación (OpenRouter: "Your input was flagged"): la llave sirve, así que no es auth (deshabilitaría el
+  // proveedor). No hay una clase "rechazado" en §8.6: transitorio, para que el ruteo pase a otro modelo.
+  if (status === 403 && MODERATION_RE.test(e.message)) return { kind: "transient" }
   if (status === 401 || status === 403) return { kind: "auth" }
   if (status === 402) return { kind: "payment" }
+  // OpenRouter: ningún endpoint de ese modelo cumple la política de datos (data_collection: "deny"): es privacidad, no catálogo
+  if (status === 404 && DATA_POLICY_RE.test(e.message)) return { kind: "privacy" }
   if (status === 404) return { kind: "catalog" }
   if (status === 413) return { kind: "size" }
   if (status === 429) {
