@@ -5,6 +5,7 @@
 import type { Chains } from "../config-sections"
 import { levelAllows, type DataPolicy, type PrivacyLevel, type TaskClass } from "../providers/types"
 import { DEFAULT_CHAINS } from "./default-chains"
+import { health, reorderByHealth } from "./health"
 import type { RouterState } from "./state"
 
 export interface Candidate {
@@ -35,6 +36,8 @@ export interface SelectContext {
   exclude?: Set<string>
   /** ¿El modelo ve imágenes? (ModelInfo.vision). Lo usa "<proveedor>:*vision"; sin esto ese comodín no da ninguno. */
   vision?(provider: string, model: string): boolean
+  /** Hora (ms) para la puntuación de salud; por omisión Date.now(). */
+  now?: number
 }
 
 export function expandChain(cls: TaskClass, level: PrivacyLevel, chains: Chains, depth = 0): string[] {
@@ -130,5 +133,7 @@ export function candidates(c: SelectContext): { ok: Candidate[]; skipped: { ref:
     }
     ok.push({ ref, provider, model, local: false })
   }
-  return { ok, skipped }
+  // salud (§8.7): solo desempata dentro de la cadena ya filtrada por privacidad; los poco sanos pasan después de los sanos
+  const now = c.now ?? Date.now()
+  return { ok: reorderByHealth(ok, (ref) => health(c.state.telemetry(ref), now)), skipped }
 }

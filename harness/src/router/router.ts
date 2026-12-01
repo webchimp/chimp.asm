@@ -311,6 +311,7 @@ export class Router {
       localReady: this.d.localReady(),
       startOfTask: this.fresh,
       exclude: R.exclude,
+      now: this.d.now(),
       ...(this.d.vision ? { vision: this.d.vision } : {}),
     })
     const fits = (ref: string) => Math.min(this.windowOf(ref), this.d.state.windowCap(ref) ?? Infinity) >= need

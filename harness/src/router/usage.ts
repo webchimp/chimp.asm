@@ -3,6 +3,7 @@
 import { effectiveWindow } from "../providers/estimate"
 import type { ProviderSet } from "../providers/registry"
 import { levelAllows, type PrivacyLevel } from "../providers/types"
+import { health } from "./health"
 import type { Limiter } from "./limiter"
 import type { RouterState } from "./state"
 
@@ -241,7 +242,7 @@ export function usageText(o: { state: RouterState; session: SessionUsage; keyInf
       const s = o.session.get(ref)
       const speed = t.ok > 0 ? `TTFT ${t.ttftMs < 1000 ? `${Math.round(t.ttftMs)} ms` : `${(t.ttftMs / 1000).toFixed(1)} s`} · ${t.tokPerSec.toFixed(t.tokPerSec < 10 ? 1 : 0)} tok/s` : "no answer yet"
       const counts = `${t.ok} ok${t.fail ? ` · ${t.fail} failed` : ""}${s ? ` · session ${s.requests} req, ${num(s.prompt + s.completion)} tokens` : ""}`
-      lines.push(`  ${ref.padEnd(wm)}  ${speed} · ${counts}`)
+      lines.push(`  ${ref.padEnd(wm)}  ${speed} · ${counts} · health ${health(t, now).toFixed(2)}`)
     }
   }
   if (Object.hasOwn(o.keyInfo, "openrouter"))
