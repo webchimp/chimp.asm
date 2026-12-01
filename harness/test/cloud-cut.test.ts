@@ -137,6 +137,30 @@ describe("cloud: a reply cut by the output limit with nothing to run", () => {
   })
 })
 
+describe("cloud: a fast task cut at the limit escalates to heavy", () => {
+  test("automatic routing: the continuation after a cut gets the heavy output budget", async () => {
+    server = startFakeOpenAI([cutStep(), answer("Listo.")])
+    const dir = tempDir()
+    const config = defaultConfig({ HOME: dir })
+    const engine = await startFake({ responses: [], ctx: 32768 })
+    const events: AgentEvent[] = []
+    const egress = createEgress({ level: () => "any", consent: async () => true, secretValues: () => [], webInLocal: false })
+    const provider = new OpenAICompatProvider({ profile: openrouterProfile, key: "k".repeat(20), egress, level: () => "any", baseUrl: server.url, info: info(1_000_000, 65536) })
+    const ref = `openrouter:${MODEL}`
+    const router = pinnedRouter(provider, ref, (e) => events.push(e))
+    const agent = new Agent({ engine, tools: new ToolRegistry(), policy: new PermissionPolicy(config.permissions, dir), config, cwd: dir, system: "LOCAL", envNote: "<environment>\nx\n</environment>\n\n", ask: async () => "once", emit: (e) => events.push(e), router })
+    await agent.init()
+    agent.useSession((h) => new CloudSession(h, { router, system: () => "CLOUD SYS", maxTokens: config.maxTokensPerTurn }))
+    // la tarea quedó clasificada fast (una pregunta corta); el candidato es el mismo modelo
+    router.startTask("fast")
+    expect(await agent.send("¿qué es un perro salchicha?")).toBe("done")
+    expect(server.requests[0]!.body.max_tokens).toBe(FAST_MAX_OUTPUT_TOKENS)
+    expect(server.requests[1]!.body.max_tokens).toBe(32768)
+    expect(router.cls).toBe("heavy")
+    await engine.quit()
+  })
+})
+
 describe("cloud: max_tokens per model", () => {
   test("heavy sends min(maxOutput, cloudMaxTokens): 65,536 → 32,768; 16,384 → 16,384", async () => {
     let r = await rig([answer("a")], { info: info(1_000_000, 65536) })

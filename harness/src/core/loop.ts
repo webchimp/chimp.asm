@@ -681,6 +681,8 @@ export class Agent {
    */
   private async continueAfterCut(s: ProviderSession, limit: number, n: number, note: boolean): Promise<boolean> {
     if (n > MAX_AUTO_CONTINUES) return false
+    // una respuesta cortada no era una tarea corta: la clase heavy da el presupuesto de salida completo del modelo
+    if (this.o.router?.cls === "fast") this.o.router.escalate("the reply was cut at the output limit")
     this.notice("info", `Reply cut at ${limit} tokens; asking the model to continue in smaller steps.`)
     if (note) await s.appendUser(cutNote(limit))
     return true

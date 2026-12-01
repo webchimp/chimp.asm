@@ -29,6 +29,12 @@ describe("classification and chains", () => {
     expect(classify({ text: "fix @a.ts", mentions: true, skill: false, estimate: 100 })).toBe("heavy")
     expect(classify({ text: "go", mentions: false, skill: true, estimate: 100 })).toBe("heavy")
     expect(classify({ text: "go", mentions: false, skill: false, estimate: 7001 })).toBe("heavy")
+    // un pedido de trabajo corto no es una pregunta rápida (caso real: el sitio se cortaba a 2,048 tokens)
+    expect(classify({ text: "haz un sitio web de perros salchicha, inventa todo y ponle fotos de unsplash", mentions: false, skill: false, estimate: 3000 })).toBe("heavy")
+    expect(classify({ text: "Añade un botón de contacto", mentions: false, skill: false, estimate: 3000 })).toBe("heavy")
+    expect(classify({ text: "please refactor utils", mentions: false, skill: false, estimate: 3000 })).toBe("heavy")
+    expect(classify({ text: "hola", mentions: false, skill: false, estimate: 3000 })).toBe("fast")
+    expect(classify({ text: "¿qué hace este proyecto?", mentions: false, skill: false, estimate: 3000 })).toBe("fast")
   })
 
   test("default chains follow the spec order; @heavy expands; config overrides one class and level", () => {
