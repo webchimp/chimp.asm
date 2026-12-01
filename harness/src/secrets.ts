@@ -182,8 +182,10 @@ export function scrubEnv(env: Record<string, string | undefined>, names: readonl
 }
 
 /** Patrones de llaves conocidas. `keep`: el grupo 1 (el nombre del encabezado o del parámetro) se conserva. Los
- * valores genéricos excluyen `[` y `]`: un [REDACTED:…] anterior no se vuelve a contar. */
-export const SECRET_PATTERNS: { type: string; re: RegExp; keep?: boolean }[] = [
+ * valores genéricos excluyen `[` y `]`: un [REDACTED:…] anterior no se vuelve a contar. `generic`: heurística por
+ * contexto (Authorization:, Bearer, ?key=, api-key:) que solo se aplica a los logs, nunca a lo que se manda al
+ * proveedor (redactProviderKeys): ahí cambiaría código y documentación sin ninguna llave real. */
+export const SECRET_PATTERNS: { type: string; re: RegExp; keep?: boolean; generic?: boolean }[] = [
   { type: "private-key", re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g },
   { type: "openrouter", re: /\bsk-or-[A-Za-z0-9_-]{20,}/g },
   { type: "anthropic", re: /\bsk-ant-[A-Za-z0-9_-]{20,}/g },
@@ -197,15 +199,16 @@ export const SECRET_PATTERNS: { type: string; re: RegExp; keep?: boolean }[] = [
   { type: "aws", re: /\bAKIA[0-9A-Z]{16}\b/g },
   { type: "slack", re: /\bxox[bp]-[A-Za-z0-9-]{10,}/g },
   // Authorization: Bearer|Basic|Token … (el valor lleva una cifra y no es una variable de shell como $TOKEN)
-  { type: "authorization", keep: true, re: /(\bauthorization["']?\s*[:=]\s*["']?(?:(?:bearer|basic|token|bot)\s+)?)(?![$<{])(?=[^\s"',;[\]]*\d)[^\s"',;[\]]{8,}/gi },
-  { type: "bearer", keep: true, re: /(\bBearer\s+)(?![$<{])(?=[A-Za-z0-9._~+/-]*\d)[A-Za-z0-9._~+/-]{16,}=*/g },
+  { type: "authorization", keep: true, generic: true, re: /(\bauthorization["']?\s*[:=]\s*["']?(?:(?:bearer|basic|token|bot)\s+)?)(?![$<{])(?=[^\s"',;[\]]*\d)[^\s"',;[\]]{8,}/gi },
+  { type: "bearer", keep: true, generic: true, re: /(\bBearer\s+)(?![$<{])(?=[A-Za-z0-9._~+/-]*\d)[A-Za-z0-9._~+/-]{16,}=*/g },
   // ?key=… &api_key=… &access_token=… en una URL
-  { type: "url-key", keep: true, re: /([?&](?:key|api[-_]?key|token|access[-_]?token|auth[-_]?token|sig|signature)=)(?![$<{])[^&\s#"'<>[\]]{8,}/gi },
+  { type: "url-key", keep: true, generic: true, re: /([?&](?:key|api[-_]?key|token|access[-_]?token|auth[-_]?token|sig|signature)=)(?![$<{])[^&\s#"'<>[\]]{8,}/gi },
   // x-api-key: …, "apiKey": "…", GROQ_API_KEY=…: 16+ caracteres con una cifra, o 20+ sin puntos (no
   // process.env.X), y nunca una llamada (nombre seguido de "(")
   {
     type: "api-key",
     keep: true,
+    generic: true,
     re: /((?:api[-_]?key|apikey|api[-_]?token|access[-_]?token|auth[-_]?token|secret[-_]?key|client[-_]?secret)["']?\s*[:=]\s*["']?)(?![$<{])(?:(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{16,}|[A-Za-z0-9_~+/=-]{20,})(?![A-Za-z0-9._~+/=(-])/gi,
   },
 ]
@@ -215,12 +218,19 @@ export const LOADED_MIN_CHARS = 6
 /** Pedazos truncados: desde 12 caracteres, el principio o el final de un valor cargado de 12 o más también se cambia. */
 export const LOADED_FRAGMENT_CHARS = 12
 
+/**
+ * Lo que se manda a un proveedor (cuerpos llm) y la negación de una petición de la web que lleva una llave solo
+ * consideran valores cargados de 16+ caracteres: un valor corto ("ollama", "lm-studio", la llave de relleno de un
+ * servidor local) aparece en texto normal y cambiarlo rompería la conversación sin proteger nada.
+ */
+export const PROVIDER_LOADED_MIN_CHARS = 16
+
 /** Tramos [inicio, fin) de `text` que son un valor cargado o un principio/final de 12+ caracteres de uno (unidos). */
-function loadedRanges(text: string, values: string[]): [number, number][] {
+function loadedRanges(text: string, values: string[], min = LOADED_MIN_CHARS): [number, number][] {
   const r: [number, number][] = []
   const F = LOADED_FRAGMENT_CHARS
   for (const v of new Set(values)) {
-    if (v.length < LOADED_MIN_CHARS) continue
+    if (v.length < min) continue
     if (v.length < F) {
       for (let i = text.indexOf(v); i >= 0; i = text.indexOf(v, i + v.length)) r.push([i, i + v.length])
       continue
@@ -257,21 +267,43 @@ function loadedRanges(text: string, values: string[]): [number, number][] {
  * Un pedazo de en medio de un valor cargado no se detecta.
  */
 export function redactSecrets(text: string, values: string[]): { text: string; count: number } {
+  return redactWith(text, values, LOADED_MIN_CHARS, SECRET_PATTERNS)
+}
+
+function redactWith(text: string, values: string[], min: number, patterns: typeof SECRET_PATTERNS): { text: string; count: number } {
   let count = 0
   let out = ""
   let at = 0
-  for (const [a, b] of loadedRanges(text, values)) {
+  for (const [a, b] of loadedRanges(text, values, min)) {
     out += text.slice(at, a) + "[REDACTED:loaded-key]"
     at = b
     count++
   }
   out += text.slice(at)
-  for (const p of SECRET_PATTERNS)
+  for (const p of patterns)
     out = out.replace(p.re, (_m: string, g1: unknown) => {
       count++
       return (p.keep && typeof g1 === "string" ? g1 : "") + `[REDACTED:${p.type}]`
     })
   return { text: out, count }
+}
+
+/** Los patrones para lo que va al proveedor: el PEM exige un cuerpo de PEM; los demás son los prefijos conocidos. */
+const PROVIDER_PATTERNS: typeof SECRET_PATTERNS = [
+  { type: "private-key", re: /-----BEGIN ([A-Z0-9 ]*)PRIVATE KEY-----[A-Za-z0-9+/=\s:,.\\-]*?-----END \1PRIVATE KEY-----/g },
+  ...SECRET_PATTERNS.filter((p) => !p.generic && p.type !== "private-key"),
+]
+
+/**
+ * Para lo que se manda al proveedor: solo los prefijos de llaves conocidas (sk-or-, sk-ant-, sk-proj-, nvapi-, gsk_,
+ * AIza…, ghp_/github_pat_…, AKIA…, xox…), un bloque PEM de llave privada con cuerpo de PEM (base64, encabezados
+ * Proc-Type/DEK-Info y escapes \n; nunca un código que solo menciona BEGIN y END) y los valores cargados de
+ * PROVIDER_LOADED_MIN_CHARS o más (completos o su principio/final truncado de 12+). Sin las heurísticas genéricas.
+ * Se aplica a una sola cadena ya decodificada (egress la usa sobre cada valor de texto del JSON, nunca sobre el JSON
+ * serializado), así que un BEGIN de un mensaje y un END de otro nunca se juntan.
+ */
+export function redactProviderKeys(text: string, values: string[]): { text: string; count: number } {
+  return redactWith(text, values, PROVIDER_LOADED_MIN_CHARS, PROVIDER_PATTERNS)
 }
 
 function readForRewrite(path: string): Record<string, unknown> {

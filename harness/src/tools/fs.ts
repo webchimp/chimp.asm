@@ -219,6 +219,20 @@ function noteSuffix(d: Preview): string {
   return d.kind === "diff" && d.note ? ` ${d.note}` : ""
 }
 
+/**
+ * El modelo ve [REDACTED:<tipo>] donde había una llave (net/egress.ts la quita de lo que se manda al proveedor). Si lo
+ * copiara al escribir, el archivo perdería la llave real: se rechaza cualquier marcador (o un "[REDACTED:" suelto) que
+ * no estuviera ya, tal cual, en el contenido anterior del archivo (nada, si el archivo es nuevo).
+ */
+function checkRedactionMarkers(text: string, before: string, abs: string, ctx: ToolContext): void {
+  for (const m of new Set(text.match(/\[REDACTED:[A-Za-z0-9_-]*\]?/g) ?? []))
+    if (!before.includes(m))
+      throw new ToolError(
+        `${m} is a redaction placeholder (a secret was hidden from you there), not real text; do not write it to ${displayPath(abs, ctx.cwd)}. ` +
+          "Leave the lines that contain it unchanged (with edit_file, choose an old_string that does not include them) or ask the user to edit them",
+      )
+}
+
 function writeTarget(a: Args, ctx: ToolContext): string {
   const p = str(a, "path")
   if (/[/\\]$/.test(p)) throw new ToolError(`"${p}" ends with a slash, so it is a directory; give a file path`)
@@ -249,6 +263,7 @@ export const writeFile: Tool = {
       const abs = writeTarget(a, ctx)
       const existed = existsSync(abs)
       const before = existed ? readText(abs) : ""
+      checkRedactionMarkers(str(a, "content"), before, abs, ctx)
       return diffPreview(abs, before, str(a, "content"), ctx.cwd, contentHash(abs, existed ? before : null))
     } catch (err) {
       return { kind: "error", message: (err as Error).message }
@@ -260,6 +275,7 @@ export const writeFile: Tool = {
     const before = existed ? readText(abs) : ""
     checkBase(opts?.expectedHash, abs, existed ? before : null)
     const content = str(a, "content")
+    checkRedactionMarkers(content, before, abs, ctx)
     mkdirSync(dirname(abs), { recursive: true })
     const wnote = writeAtomic(abs, content)
     const display = diffPreview(abs, before, content, ctx.cwd, contentHash(abs, existed ? before : null))
@@ -286,6 +302,7 @@ function applyEdit(a: Args, ctx: ToolContext): { abs: string; before: string; af
   let newS = str(a, "new_string")
   if (oldS === "") throw new ToolError("old_string is empty; use write_file to create a file")
   if (oldS === newS) throw new ToolError("old_string and new_string are identical")
+  checkRedactionMarkers(newS, before, abs, ctx)
   // Archivo con CRLF: el modelo escribe LF; se adapta para que el reemplazo coincida y se conserve el CRLF.
   if (before.includes("\r\n")) {
     oldS = oldS.replace(/\r?\n/g, "\r\n")

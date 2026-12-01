@@ -316,3 +316,141 @@ describe("egress: redirects and logs", () => {
     }
   })
 })
+
+/** Manda `messages` como un cliente compatible con OpenAI y devuelve el cuerpo que llegó a fetch. */
+async function sentBody(messages: unknown[], secretValues: string[] = []): Promise<string> {
+  const eg = createEgress({ ...ctx({ secretValues: () => secretValues }), fetchImpl: scripted(() => new Response("ok")) })
+  await eg({ url: "https://openrouter.ai/api/v1/chat/completions", init: { method: "POST", body: JSON.stringify({ model: "m", messages }) }, provider: or }, "llm")
+  return calls.at(-1)!.body!
+}
+
+describe("egress fix 1: llm bodies are redacted value by value (never regexes over the JSON)", () => {
+  test("benign code and docs reach the provider untouched: valid JSON, same messages, same bytes", async () => {
+    const benign = [
+      '<script src="https://maps.googleapis.com/maps/api/js?key=YOUR_KEY_HERE"></script>',
+      'await fetch("/api/items?token=" + t)\nconst u = "https://x.io/a?token=abcdefgh12"',
+      'example: { next: "/items?token=eyJwYWdlIjoyfQ==", apiKey: "demo-key-1234567890" }',
+      'curl -H "Authorization: Bearer YOUR_TOKEN_123" https://api.example.com/v1/items',
+      "Authorization: Bearer abc123def456\nNext line stays intact? yes",
+      'const cfg = { apiKey: "a8f5f167f44f4964e6c998dee827110c" }',
+    ]
+    for (const content of benign) {
+      const messages = [{ role: "tool", tool_call_id: "c1", content }, { role: "user", content: "next" }]
+      const body = await sentBody(messages)
+      expect(body).toBe(JSON.stringify({ model: "m", messages }))
+      const p = JSON.parse(body) as { messages: { content: string }[] }
+      expect(p.messages.length).toBe(2)
+      expect(p.messages[0]!.content).toBe(content)
+    }
+    // un BEGIN en un mensaje y un END en otro: nada se junta, nada se pierde
+    const pem = [
+      { role: "user", content: 'grep shows: if (s.startsWith("-----BEGIN RSA PRIVATE KEY-----"))' },
+      { role: "assistant", content: "I will look at the other file." },
+      { role: "user", content: 'and: const footer = "-----END RSA PRIVATE KEY-----"' },
+    ]
+    const p = JSON.parse(await sentBody(pem)) as { messages: unknown[] }
+    expect(p.messages).toEqual(pem)
+    // código que solo menciona BEGIN y END (sin cuerpo de PEM) en la misma cadena tampoco se toca
+    const helper = 'export const BEGIN = "-----BEGIN PRIVATE KEY-----"\nexport function isPem(s: string) { return s.startsWith(BEGIN) }\nexport const END = "-----END PRIVATE KEY-----"\n'
+    expect((JSON.parse(await sentBody([{ role: "tool", content: helper }])) as { messages: { content: string }[] }).messages[0]!.content).toBe(helper)
+  })
+
+  test("a real provider key, a PEM block and a loaded value are redacted inside their string; the JSON stays valid", async () => {
+    const orKey = "sk-or-v1-" + "d4".repeat(32)
+    const loaded = "my-own-loaded-secret-value-1234"
+    const pemKey = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MaE\nq1w2e3r4t5y6u7i8o9p0==\n-----END RSA PRIVATE KEY-----"
+    const args = JSON.stringify({ path: ".env", content: `OPENROUTER_API_KEY=${orKey}\nOTHER=${loaded}\n` })
+    const messages = [
+      { role: "tool", tool_call_id: "c1", content: `const k = "${orKey}"\nconst pem = \`${pemKey}\`` },
+      { role: "assistant", content: null, tool_calls: [{ id: "c2", type: "function", function: { name: "write_file", arguments: args } }] },
+      { role: "user", content: `the key is ${loaded} and ${loaded.slice(0, 14)}` },
+    ]
+    const body = await sentBody(messages, [loaded])
+    for (const secret of [orKey, loaded, "MIIEowIBAAKCAQEA", loaded.slice(0, 14)]) expect(body).not.toContain(secret)
+    const p = JSON.parse(body) as { model: string; messages: { content: string | null; tool_calls?: { function: { arguments: string } }[] }[] }
+    expect(p.model).toBe("m")
+    expect(p.messages.length).toBe(3)
+    expect(p.messages[0]!.content).toBe('const k = "[REDACTED:openrouter]"\nconst pem = `[REDACTED:private-key]`')
+    // los arguments (JSON dentro de una cadena) siguen siendo JSON válido
+    expect(JSON.parse(p.messages[1]!.tool_calls![0]!.function.arguments)).toEqual({ path: ".env", content: "OPENROUTER_API_KEY=[REDACTED:openrouter]\nOTHER=[REDACTED:loaded-key]\n" })
+    expect(p.messages[2]!.content).toBe("the key is [REDACTED:loaded-key] and [REDACTED:loaded-key]")
+  })
+
+  test("llm bodies must be JSON text", async () => {
+    const eg = createEgress(ctx())
+    expect(await denied(eg({ url: "https://openrouter.ai/x", init: { method: "POST", body: "my key is sk-or-v1-x" }, provider: or }, "llm"))).toContain("JSON")
+    expect(calls.length).toBe(0)
+  })
+
+  test("short loaded values (ollama, lm-studio) are neither redacted from bodies nor block a web request; 16+ characters do", async () => {
+    const short = ["ollama", "lm-studio", "sk-no-key-req"]
+    const content = "Install ollama, then run `ollama serve`; LM Studio (lm-studio on :1234); llama.cpp takes sk-no-key-req"
+    const body = await sentBody([{ role: "user", content }], short)
+    expect((JSON.parse(body) as { messages: { content: string }[] }).messages[0]!.content).toBe(content)
+    calls.length = 0
+    const eg = createEgress(ctx({ secretValues: () => [...short, "0123456789abcdef"] }))
+    await eg({ url: "https://ollama.com/library/ollama" }, "web_fetch")
+    await eg({ url: "https://lmstudio.ai/?q=lm-studio" }, "link_check")
+    expect(calls.length).toBe(2)
+    expect(await denied(eg({ url: "https://example.com/?q=0123456789abcdef" }, "web_fetch"))).toContain("key")
+    expect(calls.length).toBe(2)
+  })
+})
+
+describe("egress fix 1: fetch options, error causes and a privacy level that hardens while waiting", () => {
+  test("only standard RequestInit options pass (verbose, decompress, s3… are refused; inherited ones never reach fetch)", async () => {
+    const eg = createEgress(ctx())
+    for (const [k, v] of [["verbose", true], ["decompress", false], ["s3", { endpoint: "https://evil" }], ["unix", "/run/docker.sock"], ["proxy", "http://10.0.0.1:3128"], ["tls", { rejectUnauthorized: false }]] as const) {
+      expect(await denied(eg({ url: "https://example.com/", init: { [k]: v } as RequestInit }, "web_fetch"))).toContain(`"${k}"`)
+      expect(await denied(eg({ url: "https://openrouter.ai/x", init: { method: "POST", body: "{}", [k]: v } as RequestInit, provider: or }, "catalog"))).toContain(`"${k}"`)
+    }
+    expect(calls.length).toBe(0)
+    let seen: RequestInit | undefined
+    const capture = (async (_u: string | URL, init?: RequestInit) => {
+      seen = init
+      return new Response("ok")
+    }) as typeof fetch
+    const ac = new AbortController()
+    const inherited = Object.assign(Object.create({ unix: "/var/run/docker.sock", verbose: true }) as RequestInit, { method: "GET", headers: { accept: "*/*" }, signal: ac.signal })
+    await createEgress({ ...ctx(), fetchImpl: capture })({ url: "https://example.com/", init: inherited }, "web_fetch")
+    expect(Object.keys(seen!).sort()).toEqual(["headers", "method", "redirect", "signal"])
+    expect(seen!.signal).toBe(ac.signal)
+    expect("unix" in seen! || "verbose" in seen!).toBe(false)
+  })
+
+  test("the cause chain (and AggregateError.errors) of a fetch error is scrubbed too, cycles included", async () => {
+    const key = "nvapi-" + "e5".repeat(30)
+    const nv = { id: "nvidia", host: "integrate.api.nvidia.com", dataPolicy: "no-train" as const }
+    const inner = new Error(`inner ${key}`) as Error & { cause?: unknown }
+    inner.cause = new Error(`deeper https://integrate.api.nvidia.com/v1?k=${key}`)
+    const agg = new AggregateError([new Error(`one ${key}`), new Error(`two ${key}`)], "many")
+    const outer = new TypeError("fetch failed", { cause: inner }) as TypeError & { errors?: unknown }
+    outer.errors = [agg]
+    ;(agg as AggregateError & { cause?: unknown }).cause = outer // ciclo
+    const failing = (async () => {
+      throw outer
+    }) as unknown as typeof fetch
+    const err = await createEgress({ ...ctx({ secretValues: () => [key] }), fetchImpl: failing })({ url: "https://integrate.api.nvidia.com/v1/x", init: { method: "POST", body: "{}" }, provider: nv }, "llm").catch((e: unknown) => e)
+    expect(err).toBe(outer)
+    const texts = [inner.message, String(inner.stack), (inner.cause as Error).message, agg.errors.map((e: Error) => e.message).join(" ")]
+    for (const t of texts) expect(t).not.toContain(key)
+    expect((inner.cause as Error).message).toContain("[REDACTED")
+  })
+
+  test("the privacy level is read again after consent (and after DNS for the web) before fetch", async () => {
+    let lvl: "local" | "no-train" | "any" = "any"
+    const base = { ...ctx(), level: () => lvl }
+    // el usuario acepta, pero mientras tanto el proyecto pasó a local
+    const toLocal = createEgress({ ...base, consent: async () => ((lvl = "local"), true) })
+    expect(await denied(toLocal({ url: "https://openrouter.ai/x", init: { method: "POST", body: "{}" }, provider: or }, "llm"))).toContain("local")
+    // o a no-train: openrouter (trains) ya no cabe
+    lvl = "any"
+    const toNoTrain = createEgress({ ...base, consent: async () => ((lvl = "no-train"), true) })
+    expect(await denied(toNoTrain({ url: "https://openrouter.ai/x", init: { method: "POST", body: "{}" }, provider: or }, "llm"))).toContain("no-train")
+    // web: se endurece mientras se resuelve el nombre
+    lvl = "any"
+    const web = createEgress({ ...base, resolve: async () => ((lvl = "local"), ["93.184.216.34"]) })
+    expect(await denied(web({ url: "https://example.com/" }, "web_fetch"))).toContain("local")
+    expect(calls.length).toBe(0)
+  })
+})

@@ -11,9 +11,20 @@
 // de origen. Quien llama recibe la respuesta final, nunca un 3xx con Location.
 //
 // La redacción de llaves en los logs y en los mensajes de error es solo para eso: las respuestas no se tocan.
+//
+// Cuerpos llm (desviación del brief y de spec §7.5.3, decidida en la revisión de la Task 16): el cuerpo tiene que ser
+// JSON (los proveedores hacen JSON.stringify; otro texto se niega). Nunca se pasan regex sobre el JSON serializado
+// (rompían el JSON con un `"` o un salto de línea, o juntaban un BEGIN de un mensaje con un END de otro): se recorre
+// cada cadena del JSON, se decodifica, se redacta con redactProviderKeys (solo prefijos de llaves conocidas, PEM dentro
+// de una sola cadena y valores cargados de 16+ caracteres) y se vuelve a codificar. Las heurísticas genéricas
+// (?key=, api-key:, Authorization:, Bearer) solo valen para los logs: en el cuerpo cambiaban código y documentación
+// sin ninguna llave. Las herramientas que escriben archivos (tools/fs.ts) rechazan un [REDACTED:…] nuevo.
+//
+// El nivel de privacidad se vuelve a leer justo antes de cada fetch (después del consentimiento y de cada resolución
+// DNS): si el proyecto se endurece mientras se espera, la petición se niega.
 import type { DataPolicy, PrivacyLevel } from "../providers/types"
 import { levelAllows } from "../providers/types"
-import { LOADED_MIN_CHARS, redactSecrets } from "../secrets"
+import { PROVIDER_LOADED_MIN_CHARS, redactProviderKeys, redactSecrets } from "../secrets"
 import { EgressDenied } from "./egress-error"
 import { checkPublicUrl, defaultResolver, isIpLiteral, isLoopbackHost, normalizeHost, type Resolver } from "./url-safety"
 
@@ -57,8 +68,67 @@ const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308])
 const SENSITIVE_HEADERS = /^(?:authorization|proxy-authorization|x-api-key|api-key|x-goog-api-key|cookie|set-cookie)$/i
 /** Parámetros de la URL que pueden llevar una llave (?key= de Gemini, ?token=, ?sig=…): en el log van como [REDACTED]. */
 const SENSITIVE_PARAM = /key|token|secret|sig|auth|pass/i
-/** Opciones de fetch propias de Bun que saltarían las comprobaciones (socket unix, proxy, TLS sin verificar). */
-const BUN_FETCH_OPTIONS = ["unix", "proxy", "tls"] as const
+/**
+ * Las únicas opciones de fetch que pasan: las que usan los proveedores, web_fetch y link_check (method, headers, body,
+ * signal; redirect lo pone egress) y las estándar de RequestInit que no cambian adónde ni cómo se conecta. Todo lo demás
+ * se niega: las propias de Bun (unix, proxy, tls, verbose, s3, decompress…) saltarían las comprobaciones o mandarían la
+ * petición (con la llave) a la consola, y una opción nueva de una versión futura de Bun tampoco pasa sin revisarla.
+ */
+const INIT_KEYS: ReadonlySet<string> = new Set(["method", "headers", "body", "signal", "redirect", "cache", "credentials", "integrity", "keepalive", "mode", "priority", "referrer", "referrerPolicy"])
+/** Hasta esta profundidad se entra en una cadena del cuerpo que es a su vez JSON (los arguments de tool_calls). */
+const MAX_JSON_NESTING = 4
+/** Profundidad máxima de `cause` / `errors` que se limpia en un error de fetch. */
+const MAX_CAUSE_DEPTH = 5
+
+/** Copia de `init` con solo las opciones de INIT_KEYS; lanza EgressDenied si trae otra (con valor). */
+function cleanInit(init: RequestInit | undefined): RequestInit {
+  if (init === undefined || init === null) return {}
+  if (typeof init !== "object") throw new EgressDenied("invalid fetch options")
+  const src = init as Record<string | symbol, unknown>
+  for (const k of Reflect.ownKeys(src))
+    if ((typeof k !== "string" || !INIT_KEYS.has(k)) && src[k] !== undefined) throw new EgressDenied(`the fetch option "${String(k)}" is not allowed`)
+  // un objeto nuevo: lo heredado por el prototipo (un `unix` en Object.prototype, p. ej.) tampoco llega a fetch
+  const out: Record<string, unknown> = {}
+  for (const k of INIT_KEYS) if (src[k] !== undefined) out[k] = src[k]
+  return out as RequestInit
+}
+
+const isJson = (s: string): boolean => {
+  try {
+    JSON.parse(s)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Redacta cada cadena de un texto JSON válido (no las claves de los objetos) y deja todo lo demás byte a byte: solo
+ * las cadenas que cambian se vuelven a codificar. Una cadena que también es JSON (objeto o arreglo) se recorre igual.
+ */
+function redactJsonText(json: string, values: string[], depth: number): { text: string; count: number } {
+  let out = ""
+  let at = 0
+  let count = 0
+  for (let i = 0; i < json.length; i++) {
+    if (json[i] !== '"') continue
+    let j = i + 1
+    while (j < json.length && json[j] !== '"') j += json[j] === "\\" ? 2 : 1
+    let k = j + 1
+    while (k < json.length && " \t\n\r".includes(json[k]!)) k++
+    if (json[k] !== ":") {
+      const s = JSON.parse(json.slice(i, j + 1)) as string
+      const r = depth < MAX_JSON_NESTING && /^\s*[[{]/.test(s) && isJson(s) ? redactJsonText(s, values, depth + 1) : redactProviderKeys(s, values)
+      if (r.count > 0) {
+        out += json.slice(at, i) + JSON.stringify(r.text)
+        at = j + 1
+        count += r.count
+      }
+    }
+    i = j
+  }
+  return { text: out + json.slice(at), count }
+}
 
 export function redactHeaders(h: HeadersInit | undefined): Record<string, string> {
   const out: Record<string, string> = {}
@@ -102,9 +172,21 @@ function redirectInit(init: RequestInit, status: number, from: URL, to: URL): Re
 /**
  * Quita llaves del mensaje (y de las demás cadenas propias, como `path` en los errores de Bun) de un error de fetch, sin
  * cambiar su clase ni su identidad (AbortError sigue siendo AbortError). La URL completa se cambia por la redactada.
+ * También su `cause` y los `errors` de un AggregateError, recursivamente hasta MAX_CAUSE_DEPTH (y sin ciclos).
  */
-function scrubError(e: unknown, url: URL, values: string[]): unknown {
-  if (typeof e !== "object" || e === null) return e
+function scrubError(e: unknown, url: URL, values: string[], depth = 0, seen = new Set<object>()): unknown {
+  if (typeof e !== "object" || e === null || seen.has(e) || depth > MAX_CAUSE_DEPTH) return e
+  seen.add(e)
+  for (const k of ["cause", "errors"]) {
+    let v: unknown
+    try {
+      v = (e as Record<string, unknown>)[k]
+    } catch {
+      continue
+    }
+    if (Array.isArray(v)) for (const x of v.slice(0, 32)) scrubError(x, url, values, depth + 1, seen)
+    else scrubError(v, url, values, depth + 1, seen)
+  }
   const clean = (s: string) => redactSecrets(s.split(url.href).join(redactUrl(url)), values).text
   const keys = new Set([...Object.getOwnPropertyNames(e), "message", "stack"])
   for (const k of keys) {
@@ -131,7 +213,18 @@ export function createEgress(ctx: EgressContext): Egress {
   const log = (line: string) => {
     if (ctx.log) ctx.log(redactSecrets(line, ctx.secretValues()).text)
   }
-  const send = async (url: URL, init: RequestInit, purpose: Purpose): Promise<Response> => {
+  /** El nivel de privacidad del proyecto, leído en el momento: se llama antes del consentimiento y antes de cada fetch. */
+  const gate = (purpose: Purpose, p: EgressProvider | undefined): void => {
+    const level = ctx.level()
+    if (purpose === "llm" || purpose === "catalog") {
+      const id = p?.id ?? "?"
+      if (level === "local") throw new EgressDenied(`the project privacy level is local: nothing is sent to ${id}`)
+      if (purpose === "llm" && p && !levelAllows(level, p.dataPolicy)) throw new EgressDenied(`${id} (${p.dataPolicy}) is not allowed at the ${level} level`)
+    } else if (level === "local" && !ctx.webInLocal) throw new EgressDenied("the project privacy level is local: no web access")
+  }
+  const send = async (url: URL, init: RequestInit, purpose: Purpose, p?: EgressProvider): Promise<Response> => {
+    // otra vez: el nivel pudo endurecerse mientras se esperaba el consentimiento o el DNS
+    gate(purpose, p)
     log(`egress ${purpose} ${init.method ?? "GET"} ${redactUrl(url)} ${JSON.stringify(redactHeaders(init.headers))}`)
     // se busca en cada llamada (no al cargar el módulo): las pruebas espían globalThis.fetch
     const f = ctx.fetchImpl ?? globalThis.fetch
@@ -176,30 +269,28 @@ export function createEgress(ctx: EgressContext): Egress {
       throw new EgressDenied("invalid URL")
     }
     checkShape(url, purpose)
-    for (const k of BUN_FETCH_OPTIONS)
-      if ((req.init as Record<string, unknown> | undefined)?.[k] !== undefined) throw new EgressDenied(`the fetch option "${k}" is not allowed`)
-    const level = ctx.level()
-    let init: RequestInit = { ...req.init }
+    let init = cleanInit(req.init)
     if (purpose === "llm" || purpose === "catalog") {
       const p = req.provider
       if (!p) throw new EgressDenied(`${purpose} requests need a provider`)
       if (url.host !== p.host.toLowerCase()) throw new EgressDenied(`host ${url.host} is not the host of ${p.id}`)
-      if (level === "local") throw new EgressDenied(`the project privacy level is local: nothing is sent to ${p.id}`)
+      gate(purpose, p)
       if (purpose === "llm") {
-        if (!levelAllows(level, p.dataPolicy)) throw new EgressDenied(`${p.id} (${p.dataPolicy}) is not allowed at the ${level} level`)
         if (!(await ctx.consent(p.id))) throw new EgressDenied(`no consent for ${p.id} (see /privacy)`)
         if (init.body !== undefined && init.body !== null) {
           if (typeof init.body !== "string") throw new EgressDenied("llm request bodies must be text (keys in them are redacted)")
-          const r = redactSecrets(init.body, ctx.secretValues())
+          if (!isJson(init.body)) throw new EgressDenied("llm request bodies must be JSON (keys are redacted in each text value)")
+          const r = redactJsonText(init.body, ctx.secretValues(), 0)
           if (r.count > 0) log(`egress: redacted ${r.count} secret(s) in the request to ${p.id}`)
           init = { ...init, body: r.text }
         }
       }
-      return send(url, { ...init, redirect: "error" }, purpose)
+      return send(url, { ...init, redirect: "error" }, purpose, p)
     }
-    if (level === "local" && !ctx.webInLocal) throw new EgressDenied("the project privacy level is local: no web access")
-    // una petición de la web nunca lleva una llave cargada (ni en la URL, ni en un encabezado, ni en el cuerpo)
-    const values = ctx.secretValues().filter((v) => v.length >= LOADED_MIN_CHARS)
+    gate(purpose, undefined)
+    // una petición de la web nunca lleva una llave cargada de 16+ caracteres (ni en la URL, ni en un encabezado, ni en
+    // el cuerpo); un valor más corto ("ollama") es texto común y negarlo bloquearía ollama.com
+    const values = ctx.secretValues().filter((v) => v.length >= PROVIDER_LOADED_MIN_CHARS)
     const carried = [req.url, url.href, ...new Headers(init.headers).values(), typeof init.body === "string" ? init.body : ""]
     if (values.some((v) => carried.some((s) => s.includes(v)))) throw new EgressDenied("the request carries a loaded API key")
     return web(url, init, req.allowLoopback === true, purpose)

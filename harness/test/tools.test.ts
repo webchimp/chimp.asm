@@ -536,3 +536,31 @@ describe("fix round 1: bash", () => {
     expect(r.output).toBe("1|unset|less")
   })
 })
+
+describe("write_file and edit_file never write a new [REDACTED:…] placeholder", () => {
+  test("a new marker is refused (new file, overwrite, edit); one already in the file may stay", async () => {
+    const neu = await reg.run("write_file", { path: "conf/.env", content: "OPENROUTER_API_KEY=[REDACTED:openrouter]\n" }, ctx)
+    expect(neu.ok).toBe(false)
+    expect(neu.output).toContain("[REDACTED:openrouter] is a redaction placeholder")
+    expect(existsSync(join(dir, "conf"))).toBe(false)
+    writeFileSync(join(dir, ".env"), "OPENROUTER_API_KEY=sk-or-v1-real\nPORT=1\n")
+    const over = await reg.run("write_file", { path: ".env", content: "OPENROUTER_API_KEY=[REDACTED:openrouter]\nPORT=2\n" }, ctx)
+    expect([over.ok, readFileSync(join(dir, ".env"), "utf8")]).toEqual([false, "OPENROUTER_API_KEY=sk-or-v1-real\nPORT=1\n"])
+    const edit = await reg.run("edit_file", { path: ".env", old_string: "PORT=1", new_string: "PORT=2\nGROQ=[REDACTED:loaded-key]" }, ctx)
+    expect(edit.ok).toBe(false)
+    expect(edit.output).toContain("do not write it")
+    // una "[REDACTED:" suelta (p. ej. en una plantilla) en un archivo nuevo también
+    expect((await reg.run("write_file", { path: "r.ts", content: "const m = `[REDACTED:${t}]`\n" }, ctx)).ok).toBe(false)
+    // el mismo marcador ya estaba en el archivo (documentación, pruebas): se conserva y se puede repetir
+    writeFileSync(join(dir, "doc.md"), "Keys show up as [REDACTED:openrouter].\n")
+    const keep = await reg.run("edit_file", { path: "doc.md", old_string: "show up as", new_string: "appear as [REDACTED:openrouter] or" }, ctx)
+    expect(keep.ok).toBe(true)
+    expect((await reg.run("write_file", { path: "doc.md", content: "Only [REDACTED:openrouter].\n" }, ctx)).ok).toBe(true)
+    // otro tipo de marcador no estaba
+    expect((await reg.run("edit_file", { path: "doc.md", old_string: "Only", new_string: "[REDACTED:github] and" }, ctx)).ok).toBe(false)
+    expect(readFileSync(join(dir, "doc.md"), "utf8")).toBe("Only [REDACTED:openrouter].\n")
+    // la vista previa (el diálogo de permiso) muestra el mismo error
+    const pv = await reg.get("write_file")!.preview!({ path: "n.txt", content: "[REDACTED:aws]" }, ctx)
+    expect(pv).toMatchObject({ kind: "error", message: expect.stringContaining("redaction placeholder") })
+  })
+})
