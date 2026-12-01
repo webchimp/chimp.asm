@@ -40,6 +40,14 @@ export const CHECKPOINT_LIMITS = {
 const SHA = /^[0-9a-f]{64}$/
 const SAFE_ID = /^[A-Za-z0-9_-]{1,100}$/
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/
+/**
+ * Fecha tal como la escribe toISOString (UTC con milisegundos) y que vuelve igual: así se rechazan fechas que Date
+ * acomoda en silencio (2026-02-30 pasa a marzo, T24:00 al día siguiente).
+ */
+function isoDate(s: string): boolean {
+  if (!ISO.test(s) || Number.isNaN(Date.parse(s))) return false
+  return new Date(s).toISOString() === s
+}
 const hashOrNull = (v: unknown): v is string | null => v === null || (typeof v === "string" && SHA.test(v))
 /** Permisos y sticky; nunca setuid/setgid (0o4000/0o2000), que un archivo de sesión alterado no debe poder reponer. */
 const mode = (v: unknown) => v === undefined || (typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 0o1777)
@@ -79,7 +87,7 @@ function checkpoint(v: unknown, messages: number | undefined): Checkpoint | null
   const c = v as Record<string, unknown>
   const L = CHECKPOINT_LIMITS
   if (typeof c.id !== "string" || !SAFE_ID.test(c.id)) return null
-  if (typeof c.at !== "string" || !ISO.test(c.at) || Number.isNaN(Date.parse(c.at))) return null
+  if (typeof c.at !== "string" || !isoDate(c.at)) return null
   if (typeof c.question !== "string" || c.question.length > L.questionChars) return null
   const i = c.msgIndex
   if (typeof i !== "number" || !Number.isInteger(i) || i < -1 || i > L.msgIndex) return null

@@ -1,39 +1,69 @@
 // La raíz del proyecto (spec SP5 §7.3): la raíz de git (`git rev-parse --show-toplevel` con el git confiable y el entorno
 // endurecido de permissions.ts) o la carpeta misma si no hay repositorio. Siempre en realpath.
-import { realpathSync } from "node:fs"
-import { isAbsolute } from "node:path"
-import { GIT_PROBE_TIMEOUT_MS, gitHardeningEnv, trustedProgram } from "./permissions"
+//
+// La raíz decide qué puede tocar /undo, así que nunca se acepta una más amplia de lo que es el repositorio de verdad:
+// - git debe confirmar la carpeta más cercana (cwd o un ancestro) que tiene `.git` (carpeta o archivo `gitdir:`); un
+//   `core.worktree` del repositorio o un GIT_WORK_TREE que digan otra cosa no cuentan (se usa la carpeta);
+// - `/` y $HOME nunca son la raíz de un proyecto (el usuario arrancó en una subcarpeta: respaldos por ruta, sin más);
+// - el git es el confiable de permissions.ts (PATH absoluto, fuera de la carpeta) y además no puede estar dentro de la
+//   raíz que confirmaría (un `bin/git` plantado en el repositorio no decide su propia raíz);
+// - dentro de una carpeta `.git`, la raíz es la del repositorio (o la carpeta que contiene a `.git`), nunca `.git`.
+import { lstatSync, realpathSync } from "node:fs"
+import { homedir } from "node:os"
+import { dirname, join } from "node:path"
+import { GIT_PROBE_TIMEOUT_MS, gitHardeningEnv, runBounded, trustedProgram } from "./permissions"
 import { isInside } from "./tools/util"
 
+const exists = (p: string): boolean => {
+  try {
+    lstatSync(p)
+    return true
+  } catch {
+    return false
+  }
+}
+
+const realOrNull = (p: string | undefined): string | null => {
+  if (!p) return null
+  try {
+    return realpathSync(p)
+  } catch {
+    return null
+  }
+}
+
+/** La carpeta más cercana (`dir` o un ancestro) que contiene `.git`, o null. */
+function nearestGitParent(dir: string): string | null {
+  for (let x = dir; ; x = dirname(x)) {
+    if (exists(join(x, ".git"))) return x
+    if (dirname(x) === x) return null
+  }
+}
+
 /**
- * La raíz del proyecto de `cwd`. Sin git confiable (fuera del PATH absoluto o dentro de la carpeta), sin repositorio,
- * con error o pasado el tope de tiempo: la carpeta misma. La raíz de git solo se acepta si contiene a `cwd`.
+ * La raíz del proyecto de `cwd`. Sin repositorio, sin git confiable, con error, con una respuesta de git que no es la
+ * carpeta con `.git` más cercana, con `/` o $HOME, o pasado el tope de tiempo: la carpeta misma (fuera de `.git`).
  */
 export async function projectRoot(cwd: string, o: { timeoutMs?: number } = {}): Promise<string> {
   const real = realpathSync(cwd)
-  const git = trustedProgram("git", real)
-  if (!git) return real
+  // Dentro de una carpeta .git: se parte de la carpeta que la contiene.
+  const parts = real.split("/")
+  const g = parts.indexOf(".git")
+  const base = g > 0 ? parts.slice(0, g).join("/") || "/" : real
+  const candidate = nearestGitParent(base)
+  if (candidate === null) return base
+  const home = realOrNull(process.env.HOME) ?? realOrNull(homedir())
+  if (candidate === "/" || candidate === home) return base
+  const git = trustedProgram("git", base)
+  if (!git) return base
+  const gitReal = realOrNull(git)
+  if (!gitReal || isInside(gitReal, candidate)) return base
   // GIT_DIR, GIT_WORK_TREE y compañía se quitan: la raíz es la del repositorio de la carpeta, no la del entorno.
   const env: Record<string, string> = {}
   for (const [k, v] of Object.entries({ ...process.env, ...gitHardeningEnv() })) if (v !== undefined) env[k] = v
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    const p = Bun.spawn([git, "-C", real, "rev-parse", "--show-toplevel"], { cwd: real, stdin: "ignore", stdout: "pipe", stderr: "ignore", env })
-    let timedOut = false
-    timer = setTimeout(() => {
-      timedOut = true
-      p.kill("SIGKILL")
-    }, o.timeoutMs ?? GIT_PROBE_TIMEOUT_MS)
-    const [out, code] = await Promise.all([new Response(p.stdout).text(), p.exited])
-    const top = out.replace(/\r?\n$/, "")
-    if (!timedOut && code === 0 && top && !top.includes("\n") && isAbsolute(top)) {
-      const root = realpathSync(top)
-      if (isInside(real, root)) return root
-    }
-  } catch {
-    // sin git utilizable: la carpeta
-  } finally {
-    clearTimeout(timer)
-  }
-  return real
+  const out = await runBounded([git, "-C", base, "rev-parse", "--show-toplevel"], { cwd: base, env, timeoutMs: o.timeoutMs ?? GIT_PROBE_TIMEOUT_MS })
+  if (out === null) return base
+  const top = out.replace(/\r?\n$/, "")
+  if (!top.startsWith("/") || top.includes("\n")) return base
+  return realOrNull(top) === candidate ? candidate : base
 }

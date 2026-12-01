@@ -1,13 +1,45 @@
 import { describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { BackupFailed, ensurePrivateDir, sha256Hex, SnapshotStore, TargetChanged, TooLarge, UnsafeTarget, writeBytesAtomic } from "../src/control/snapshots"
+import {
+  BackupFailed,
+  ensurePrivateDir,
+  FORGET_GRACE_MS,
+  sha256Hex,
+  SnapshotStore,
+  TargetChanged,
+  TooLarge,
+  UnsafeTarget,
+  writeBytesAtomic,
+} from "../src/control/snapshots"
 import { projectRoot } from "../src/project"
 import { tempDir } from "./helpers"
 
 const store = (max = 1 << 20) => new SnapshotStore(join(tempDir(), "snap"), max)
 const enc = (s: string) => new TextEncoder().encode(s)
 const hasMkfifo = Bun.spawnSync(["sh", "-c", "command -v mkfifo"]).exitCode === 0
+const objPath = (s: SnapshotStore, sha: string) => join(s.root, "objects", sha.slice(0, 2), sha)
+/** Deja un objeto como si nadie lo usara hace dos horas (más que FORGET_GRACE_MS). */
+const age = (s: SnapshotStore, sha: string) => {
+  const t = new Date(Date.now() - 2 * FORGET_GRACE_MS)
+  utimesSync(objPath(s, sha), t, t)
+}
 
 describe("snapshot store", () => {
   test("bytes come back exactly: CRLF, binary, empty, exec mode", () => {
@@ -47,15 +79,17 @@ describe("snapshot store", () => {
     expect(statSync(join(s.root, "objects")).mode & 0o777).toBe(0o700)
   })
 
-  test("a corrupt object fails verification on put and on get", () => {
+  test("a corrupt object fails verification on get; put rewrites it and verifies it again", () => {
     const s = store()
     const bytes = enc("hello")
     const sha = sha256Hex(bytes)
     const obj = join(s.root, "objects", sha.slice(0, 2), sha)
     mkdirSync(join(s.root, "objects", sha.slice(0, 2)), { recursive: true })
     writeFileSync(obj, "not hello")
-    expect(() => s.put(bytes)).toThrow(BackupFailed)
     expect(() => s.get(sha)).toThrow(BackupFailed)
+    expect(s.put(bytes)).toBe(sha)
+    expect(new TextDecoder().decode(s.get(sha))).toBe("hello")
+    expect(statSync(obj).mode & 0o777).toBe(0o600)
     expect(() => s.get("0".repeat(64))).toThrow(BackupFailed)
     expect(() => s.get("../../etc/passwd")).toThrow(BackupFailed)
     expect(s.has("../x")).toBe(false)
@@ -162,16 +196,21 @@ describe("snapshot store: data safety", () => {
     expect(existsSync(join(dir, "missing-target"))).toBe(false)
   })
 
-  test("restoring through a symlink writes its target and keeps the link", () => {
+  test("restore and current never go through a symlink: the recorded real path is restored, the link is TargetChanged", () => {
     const s = store()
-    const dir = tempDir()
+    const dir = realpathSync(tempDir())
     writeFileSync(join(dir, "t"), "old")
     symlinkSync(join(dir, "t"), join(dir, "link"))
     const st = s.capture(join(dir, "link"))!
     writeFileSync(join(dir, "t"), "new")
-    s.restore(join(dir, "link"), st, sha256Hex("new"))
+    expect(() => s.current(join(dir, "link"))).toThrow(TargetChanged)
+    expect(() => s.restore(join(dir, "link"), st, sha256Hex("new"))).toThrow(TargetChanged)
+    expect(() => s.restore(join(dir, "link"), null, sha256Hex("new"))).toThrow(TargetChanged)
+    expect(readFileSync(join(dir, "t"), "utf8")).toBe("new")
+    // por la ruta real (la que registra la Task 9 con targetIdentity) sí
+    s.restore(join(dir, "t"), st, s.current(join(dir, "t")))
     expect(readFileSync(join(dir, "t"), "utf8")).toBe("old")
-    expect(realpathSync(join(dir, "link"))).toBe(realpathSync(join(dir, "t")))
+    expect(lstatSync(join(dir, "link")).isSymbolicLink()).toBe(true)
   })
 
   test("setuid and setgid are never recorded nor restored; invalid modes are refused", () => {
@@ -212,6 +251,11 @@ describe("snapshot store: data safety", () => {
     writeFileSync(join(s.root, "index.json"), "[]")
     writeFileSync(join(s.root, "objects", a.slice(0, 2), "notes.txt"), "not an object")
     expect(s.objectBytes()).toBe(6)
+    // recién usados: dentro de la gracia nada se borra (otra instancia puede estar usándolos)
+    expect(s.forget(new Set([a]))).toBe(0)
+    expect(s.has(b)).toBe(true)
+    age(s, a)
+    age(s, b)
     expect(s.forget(new Set([a]))).toBe(1)
     expect(s.has(a)).toBe(true)
     expect(s.has(b)).toBe(false)
@@ -256,4 +300,427 @@ describe("snapshot store: data safety", () => {
       else process.env.GIT_DIR = saved
     }
   })
+})
+
+// Revisión adversarial de la Task 7 (rv-m7: adv.test.ts, probe2.test.ts, conc.ts, efbig.ts), ronda de arreglos 1.
+const real = (prefix?: string) => realpathSync(tempDir(prefix))
+const isRoot = process.getuid?.() === 0
+const gitOk = Bun.spawnSync(["git", "--version"]).exitCode === 0
+
+describe("snapshot store: symlinks at the recorded path (C1)", () => {
+  test("Task 9/10 flow: the turn creates new.txt, then swaps it for a link to victim.txt; /undo must not delete victim.txt", () => {
+    const P = real()
+    const s = new SnapshotStore(join(real(), "snap"), 1 << 20, P)
+    writeFileSync(join(P, "victim.txt"), "precious user data")
+    const path = join(P, "new.txt")
+    expect(s.capture(path)).toBeNull()
+    writeFileSync(path, "model output")
+    // mismo turno, bash: rm new.txt && ln -s victim.txt new.txt
+    unlinkSync(path)
+    symlinkSync("victim.txt", path)
+    // current() distingue "ahora es un enlace" de "no existe"
+    expect(() => s.current(path)).toThrow(TargetChanged)
+    expect(() => s.restore(path, null, sha256Hex("precious user data"))).toThrow(TargetChanged)
+    expect(() => s.restore(path, null, null)).toThrow(TargetChanged)
+    expect(readFileSync(join(P, "victim.txt"), "utf8")).toBe("precious user data")
+    expect(lstatSync(path).isSymbolicLink()).toBe(true)
+  })
+
+  test("restoring content when the path became a symlink later is TargetChanged; the link's target is not written", () => {
+    const P = real()
+    const s = new SnapshotStore(join(real(), "snap"), 1 << 20, P)
+    writeFileSync(join(P, "a.txt"), "A original")
+    writeFileSync(join(P, "other.txt"), "other content")
+    const st = s.capture(join(P, "a.txt"))!
+    unlinkSync(join(P, "a.txt"))
+    symlinkSync("other.txt", join(P, "a.txt"))
+    expect(() => s.restore(join(P, "a.txt"), st, sha256Hex("other content"))).toThrow(TargetChanged)
+    expect(readFileSync(join(P, "other.txt"), "utf8")).toBe("other content")
+  })
+
+  test("a folder of the path swapped for a symlink (inside the project) is TargetChanged for current and restore", () => {
+    const P = real()
+    const s = new SnapshotStore(join(real(), "snap"), 1 << 20, P)
+    mkdirSync(join(P, "d"))
+    mkdirSync(join(P, "elsewhere"))
+    writeFileSync(join(P, "d", "f"), "mine")
+    writeFileSync(join(P, "elsewhere", "f"), "theirs")
+    const st = s.capture(join(P, "d", "f"))!
+    renameSync(join(P, "d"), join(P, "d.real"))
+    symlinkSync(join(P, "elsewhere"), join(P, "d"))
+    expect(() => s.current(join(P, "d", "f"))).toThrow(TargetChanged)
+    expect(() => s.restore(join(P, "d", "f"), st, sha256Hex("theirs"))).toThrow(TargetChanged)
+    expect(() => s.restore(join(P, "d", "f"), null, sha256Hex("theirs"))).toThrow(TargetChanged)
+    expect(readFileSync(join(P, "elsewhere", "f"), "utf8")).toBe("theirs")
+  })
+
+  test("links to devices are refused without opening them", () => {
+    const P = real()
+    const s = new SnapshotStore(join(real(), "snap"), 1 << 20)
+    symlinkSync("/dev/null", join(P, "null"))
+    symlinkSync("/dev/zero", join(P, "zero"))
+    for (const n of ["null", "zero"]) {
+      expect(() => s.capture(join(P, n))).toThrow(UnsafeTarget)
+      expect(() => s.capture(join(P, n), { store: false })).toThrow(UnsafeTarget)
+      expect(() => s.current(join(P, n))).toThrow(BackupFailed)
+      expect(() => s.restore(join(P, n), null, sha256Hex(""))).toThrow(BackupFailed)
+    }
+  })
+
+  test("a dangling folder link pointing outside: restore creates nothing outside the project", () => {
+    const P = real()
+    const O = real("chimp-outside-")
+    symlinkSync(join(O, "made", "deep"), join(P, "d"))
+    for (const s of [new SnapshotStore(join(real(), "snap"), 1 << 20, P), new SnapshotStore(join(real(), "snap"), 1 << 20)]) {
+      const sha = s.put(enc("x"))
+      expect(() => s.restore(join(P, "d", "f"), { sha, mode: 0o644 }, null)).toThrow(BackupFailed)
+    }
+    expect(existsSync(join(O, "made"))).toBe(false)
+  })
+})
+
+describe("snapshot store: paths must be normalized (M3)", () => {
+  test("`.`, `..`, `//` and a trailing slash are refused instead of being collapsed", () => {
+    const P = real()
+    const O = real("chimp-outside-")
+    mkdirSync(join(O, "sub"))
+    symlinkSync(O, join(P, "out"))
+    writeFileSync(join(P, "f"), "real")
+    const s = new SnapshotStore(join(real(), "snap"), 1 << 20, P)
+    const sha = s.put(enc("restored"))
+    for (const p of [`${P}/nope/../f`, `${P}/./f`, `${P}//f`, `${P}/f/`, `${P}/out/sub/../../x`, `${P}/nope/../g`]) {
+      expect(() => s.capture(p)).toThrow(UnsafeTarget)
+      expect(() => s.current(p)).toThrow(UnsafeTarget)
+      expect(() => s.restore(p, { sha, mode: 0o644 }, null)).toThrow(UnsafeTarget)
+      expect(() => s.restore(p, null, sha256Hex("real"))).toThrow(UnsafeTarget)
+    }
+    expect(readdirSync(P).sort()).toEqual(["f", "out"])
+    expect(readdirSync(O)).toEqual(["sub"])
+    expect(existsSync(join(O, "..", "x"))).toBe(false)
+    expect(readFileSync(join(P, "f"), "utf8")).toBe("real")
+  })
+})
+
+describe("snapshot store: hard links (I1)", () => {
+  test("a file with nlink > 1 is restored in place: every name gets the content and the mode", () => {
+    const P = real()
+    const s = new SnapshotStore(join(real(), "snap"), 1 << 20, P)
+    writeFileSync(join(P, "a"), "original")
+    chmodSync(join(P, "a"), 0o640)
+    linkSync(join(P, "a"), join(P, "b"))
+    const ino = statSync(join(P, "a")).ino
+    const st = s.capture(join(P, "a"))!
+    // el turno edita en el sitio (como writeAtomic con nlink > 1): cambian los dos nombres
+    writeFileSync(join(P, "a"), "the turn wrote something longer")
+    chmodSync(join(P, "a"), 0o600)
+    s.restore(join(P, "a"), st, sha256Hex("the turn wrote something longer"))
+    expect(readFileSync(join(P, "a"), "utf8")).toBe("original")
+    expect(readFileSync(join(P, "b"), "utf8")).toBe("original")
+    expect(statSync(join(P, "a")).ino).toBe(ino)
+    expect(statSync(join(P, "a")).nlink).toBe(2)
+    expect(statSync(join(P, "b")).mode & 0o777).toBe(0o640)
+    // crecer en el sitio también
+    const big = s.put(enc("x".repeat(5000)))
+    s.restore(join(P, "b"), { sha: big, mode: 0o644 }, sha256Hex("original"))
+    expect(readFileSync(join(P, "a"), "utf8")).toBe("x".repeat(5000))
+    expect(readdirSync(P).sort()).toEqual(["a", "b"])
+  })
+})
+
+describe("snapshot store: sizes (M6)", () => {
+  test("exact limits, and get() never reads past maxFileBytes plus a small margin", () => {
+    const P = real()
+    const s5 = new SnapshotStore(join(real(), "snap"), 5)
+    writeFileSync(join(P, "five"), "12345")
+    writeFileSync(join(P, "six"), "123456")
+    expect(s5.capture(join(P, "five"))!.sha).toBe(sha256Hex("12345"))
+    expect(() => s5.capture(join(P, "six"))).toThrow(TooLarge)
+    const s0 = new SnapshotStore(join(real(), "snap"), 0)
+    writeFileSync(join(P, "empty"), "")
+    writeFileSync(join(P, "one"), "1")
+    expect(s0.capture(join(P, "empty"))!.sha).toBe(sha256Hex(""))
+    expect(() => s0.capture(join(P, "one"))).toThrow(TooLarge)
+    // un objeto grande (de otra configuración) no se carga entero con un tope chico
+    const root = join(real(), "snap")
+    const bigSha = new SnapshotStore(root, 1 << 20).put(new Uint8Array(200 * 1024).fill(7))
+    expect(() => new SnapshotStore(root, 1024).get(bigSha)).toThrow(BackupFailed)
+    expect(new SnapshotStore(root, 1 << 20).get(bigSha).length).toBe(200 * 1024)
+  })
+})
+
+describe("snapshot store: object integrity (M2)", () => {
+  test("a damaged, linked or FIFO object fails before the file is touched, and put repairs it", () => {
+    const P = real()
+    const s = new SnapshotStore(join(real(), "snap"), 1 << 20, P)
+    writeFileSync(join(P, "f"), "orig")
+    const st = s.capture(join(P, "f"))!
+    writeFileSync(join(P, "f"), "turn")
+    const obj = objPath(s, st.sha)
+    // dañado
+    writeFileSync(obj, "orIg")
+    expect(() => s.restore(join(P, "f"), st, sha256Hex("turn"))).toThrow(BackupFailed)
+    expect(readFileSync(join(P, "f"), "utf8")).toBe("turn")
+    writeFileSync(join(P, "g"), "orig")
+    expect(s.capture(join(P, "g"))!.sha).toBe(st.sha)
+    expect(readFileSync(obj, "utf8")).toBe("orig")
+    // enlace a un archivo del usuario con el contenido correcto: no se usa, y put lo cambia por un objeto propio
+    unlinkSync(obj)
+    writeFileSync(join(P, "h"), "orig")
+    symlinkSync(join(P, "h"), obj)
+    expect(() => s.restore(join(P, "f"), st, sha256Hex("turn"))).toThrow(BackupFailed)
+    expect(readFileSync(join(P, "f"), "utf8")).toBe("turn")
+    expect(s.put(enc("orig"))).toBe(st.sha)
+    expect(lstatSync(obj).isFile()).toBe(true)
+    expect(lstatSync(join(P, "h")).isFile()).toBe(true)
+    // FIFO
+    if (hasMkfifo) {
+      unlinkSync(obj)
+      expect(Bun.spawnSync(["mkfifo", obj]).exitCode).toBe(0)
+      expect(() => s.restore(join(P, "f"), st, sha256Hex("turn"))).toThrow(BackupFailed)
+      expect(readFileSync(join(P, "f"), "utf8")).toBe("turn")
+      expect(s.put(enc("orig"))).toBe(st.sha)
+      expect(lstatSync(obj).isFile()).toBe(true)
+    }
+    s.restore(join(P, "f"), st, sha256Hex("turn"))
+    expect(readFileSync(join(P, "f"), "utf8")).toBe("orig")
+  })
+
+  test("store permissions with umask 0 and pre-existing open folders; restore keeps the exact mode under umask 077", () => {
+    const old = process.umask(0)
+    try {
+      const root = join(real(), "snap")
+      mkdirSync(join(root, "objects"), { recursive: true, mode: 0o777 })
+      chmodSync(root, 0o777)
+      chmodSync(join(root, "objects"), 0o777)
+      const s = new SnapshotStore(root, 1 << 20)
+      const sha = s.put(enc("q"))
+      expect(statSync(objPath(s, sha)).mode & 0o777).toBe(0o600)
+      expect(statSync(join(root, "objects", sha.slice(0, 2))).mode & 0o777).toBe(0o700)
+      expect(statSync(join(root, "objects")).mode & 0o777).toBe(0o700)
+      expect(statSync(root).mode & 0o777).toBe(0o700)
+      process.umask(0o077)
+      const P = real()
+      s.restore(join(P, "x"), { sha, mode: 0o664 }, null)
+      expect(statSync(join(P, "x")).mode & 0o777).toBe(0o664)
+    } finally {
+      process.umask(old)
+    }
+  })
+
+  test("a folder without write permission: restore fails cleanly and the original stays", () => {
+    if (isRoot) return
+    const P = real()
+    const s = new SnapshotStore(join(real(), "snap"), 1 << 20, P)
+    mkdirSync(join(P, "ro"))
+    writeFileSync(join(P, "ro", "f"), "orig")
+    const st = s.capture(join(P, "ro", "f"))!
+    writeFileSync(join(P, "ro", "f"), "turn")
+    chmodSync(join(P, "ro"), 0o555)
+    try {
+      expect(() => s.restore(join(P, "ro", "f"), st, sha256Hex("turn"))).toThrow(BackupFailed)
+      expect(() => s.restore(join(P, "ro", "f"), null, sha256Hex("turn"))).toThrow(BackupFailed)
+      expect(readFileSync(join(P, "ro", "f"), "utf8")).toBe("turn")
+      expect(readdirSync(join(P, "ro"))).toEqual(["f"])
+    } finally {
+      chmodSync(join(P, "ro"), 0o755)
+    }
+  })
+
+  test("a full disk (EFBIG under ulimit -f): the original stays and no temporary file is left, by rename and in place", () => {
+    for (const mode of ["rename", "link"]) {
+      const D = real("chimp-efbig-")
+      mkdirSync(join(D, "proj"))
+      const script = join(import.meta.dir, "fixtures", "snapshot-efbig.ts")
+      expect(Bun.spawnSync([process.execPath, script, D, "prep", mode]).exitCode).toBe(0)
+      const r = Bun.spawnSync(["bash", "-c", `trap '' XFSZ; ulimit -f 200; exec "$0" "$@"`, process.execPath, script, D, "run"])
+      const out = JSON.parse(r.stdout.toString().trim())
+      expect(out.error).toMatch(/^BackupFailed: .*EFBIG.*the file was not changed/)
+      expect(out.content).toBe("turn content")
+      expect(out.files).toEqual(mode === "link" ? ["f", "g"] : ["f"])
+    }
+  }, 30000)
+})
+
+describe("snapshot store: several instances (I2)", () => {
+  test("forget only deletes objects unused for the grace period; put of an existing object renews it", () => {
+    const s = store()
+    const a = s.put(enc("a"))
+    const b = s.put(enc("b"))
+    age(s, a)
+    age(s, b)
+    // otra instancia vuelve a guardar `a`: queda renovado y forget no lo borra
+    expect(new SnapshotStore(s.root, 1 << 20).put(enc("a"))).toBe(a)
+    expect(Date.now() - statSync(objPath(s, a)).mtimeMs).toBeLessThan(60_000)
+    expect(s.forget(new Set())).toBe(1)
+    expect(s.has(a)).toBe(true)
+    expect(s.has(b)).toBe(false)
+    // un temporal huérfano viejo se borra; las carpetas de prefijo vacías también
+    const tmp = join(s.root, "objects", a.slice(0, 2), ".chimp-1-abcdef.tmp")
+    writeFileSync(tmp, "x")
+    const t = new Date(Date.now() - 2 * FORGET_GRACE_MS)
+    utimesSync(tmp, t, t)
+    age(s, a)
+    expect(s.forget(new Set())).toBe(1)
+    expect(existsSync(join(s.root, "objects", a.slice(0, 2)))).toBe(false)
+    expect(existsSync(join(s.root, "objects", b.slice(0, 2)))).toBe(false)
+    // put vuelve a crear la carpeta de prefijo que forget quitó
+    expect(s.put(enc("a"))).toBe(a)
+    expect(s.get(a)).toEqual(enc("a"))
+  })
+
+  test("6 instances putting and 1 forgetting at the same time: no failures and no leftover temporary files", async () => {
+    const root = join(real(), "snap")
+    // el objeto compartido ya existe y es viejo: forget compite con put para renovarlo
+    const shared = new SnapshotStore(root, 1 << 20).put(enc("shared content"))
+    const t = new Date(Date.now() - 2 * FORGET_GRACE_MS)
+    utimesSync(join(root, "objects", shared.slice(0, 2), shared), t, t)
+    const script = join(import.meta.dir, "fixtures", "snapshot-conc.ts")
+    const run = (role: string, id: number) => Bun.spawn([process.execPath, script, root, role, String(id), "1500"], { stdout: "pipe", stderr: "pipe" })
+    const procs = [1, 2, 3, 4, 5, 6].map((i) => run("put", i)).concat(run("forget", 0))
+    const results = await Promise.all(procs.map(async (p) => JSON.parse((await new Response(p.stdout).text()).trim())))
+    for (const r of results) {
+      expect(r.errs).toEqual([])
+      expect(r.fail).toBe(0)
+      expect(r.ok).toBeGreaterThan(0)
+    }
+    const left = readdirSync(join(root, "objects"), { recursive: true }).map(String).filter((f) => f.includes(".chimp-"))
+    expect(left).toEqual([])
+  }, 30000)
+})
+
+describe("snapshot store: a racing folder swap", () => {
+  test("a process swapping the folder for a link outside while restore runs: nothing is written outside", async () => {
+    const P = real()
+    const O = real("chimp-outside-")
+    mkdirSync(join(P, "d"))
+    const s = new SnapshotStore(join(real(), "snap"), 1 << 20, P)
+    const script = join(real(), "racer.ts")
+    writeFileSync(
+      script,
+      `import { renameSync, symlinkSync, unlinkSync } from "node:fs"
+const [P, O] = process.argv.slice(2)
+const end = Date.now() + 1500
+while (Date.now() < end) {
+  try { renameSync(P + "/d", P + "/d.real"); symlinkSync(O, P + "/d"); unlinkSync(P + "/d"); renameSync(P + "/d.real", P + "/d") } catch {}
+}
+`,
+    )
+    const r = Bun.spawn([process.execPath, script, P, O], { stdout: "ignore", stderr: "ignore" })
+    const end = Date.now() + 1200
+    let i = 0
+    let ok = 0
+    while (Date.now() < end) {
+      // un nombre nuevo cada vez: nada se borra, así un archivo escrito fuera no puede quedar oculto
+      const sha = s.put(enc(`v${i}`))
+      try {
+        s.restore(join(P, "d", `f${i++}`), { sha, mode: 0o644 }, null)
+        ok++
+      } catch (e) {
+        expect(e).toBeInstanceOf(BackupFailed)
+      }
+    }
+    await r.exited
+    expect(readdirSync(O)).toEqual([])
+    expect(ok).toBeGreaterThan(0)
+  }, 15000)
+})
+
+describe("projectRoot: hostile repositories and environments (I3, M1, M4)", () => {
+  test("core.worktree in the repository (or behind a .git file) never widens the root", async () => {
+    if (!gitOk) return
+    const P = real()
+    mkdirSync(join(P, "sub"))
+    Bun.spawnSync(["git", "init", "-q", P])
+    expect(await projectRoot(join(P, "sub"))).toBe(P)
+    Bun.spawnSync(["git", "-C", P, "config", "core.worktree", "/"])
+    expect(await projectRoot(join(P, "sub"))).toBe(join(P, "sub"))
+    Bun.spawnSync(["git", "-C", P, "config", "core.worktree", realpathSync(tmpdir())])
+    expect(await projectRoot(join(P, "sub"))).toBe(join(P, "sub"))
+    const Q = real()
+    const R = real()
+    Bun.spawnSync(["git", "init", "-q", R])
+    Bun.spawnSync(["git", "-C", R, "config", "core.worktree", "/"])
+    writeFileSync(join(Q, ".git"), `gitdir: ${join(R, ".git")}\n`)
+    expect(await projectRoot(Q)).toBe(Q)
+  })
+
+  test("inside .git the root is the worktree, never the .git folder; GIT_WORK_TREE and GIT_DIR are ignored", async () => {
+    if (!gitOk) return
+    const P = real()
+    Bun.spawnSync(["git", "init", "-q", P])
+    expect(await projectRoot(join(P, ".git"))).toBe(P)
+    expect(await projectRoot(join(P, ".git", "objects"))).toBe(P)
+    mkdirSync(join(P, "x"))
+    const saved = { GIT_WORK_TREE: process.env.GIT_WORK_TREE, GIT_DIR: process.env.GIT_DIR }
+    try {
+      process.env.GIT_WORK_TREE = "/"
+      process.env.GIT_DIR = join(P, ".git")
+      expect(await projectRoot(join(P, "x"))).toBe(P)
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+    }
+  })
+
+  test("$HOME as the git top level is not a project root: the folder itself", async () => {
+    if (!gitOk) return
+    const H = real("chimp-home-")
+    mkdirSync(join(H, "work"))
+    Bun.spawnSync(["git", "init", "-q", H])
+    const saved = process.env.HOME
+    try {
+      process.env.HOME = H
+      expect(await projectRoot(join(H, "work"))).toBe(join(H, "work"))
+    } finally {
+      if (saved === undefined) delete process.env.HOME
+      else process.env.HOME = saved
+    }
+    expect(await projectRoot(join(H, "work"))).toBe(H)
+  })
+
+  test("a git planted inside the repository (first on PATH) is not used", async () => {
+    const P = real()
+    mkdirSync(join(P, "bin"))
+    mkdirSync(join(P, "inner"))
+    mkdirSync(join(P, ".git"))
+    writeFileSync(join(P, "bin", "git"), "#!/bin/sh\necho /\n")
+    chmodSync(join(P, "bin", "git"), 0o755)
+    const saved = process.env.PATH
+    try {
+      process.env.PATH = `${join(P, "bin")}:${saved}`
+      expect(await projectRoot(join(P, "inner"))).toBe(join(P, "inner"))
+      process.env.PATH = `bin:${saved}`
+      expect(await projectRoot(join(P, "inner"))).toBe(join(P, "inner"))
+    } finally {
+      process.env.PATH = saved
+    }
+  })
+
+  test("the timeout holds for a slow git and for one whose grandchild keeps stdout open; the group is killed", async () => {
+    const P = real()
+    mkdirSync(join(P, "inner"))
+    mkdirSync(join(P, ".git"))
+    const F = real("chimp-fakegit-")
+    const pidFile = join(F, "grandchild.pid")
+    const saved = process.env.PATH
+    try {
+      process.env.PATH = `${F}:${saved}`
+      writeFileSync(join(F, "git"), `#!/bin/sh\nsleep 5\necho ${P}\n`)
+      chmodSync(join(F, "git"), 0o755)
+      let t0 = Date.now()
+      expect(await projectRoot(join(P, "inner"), { timeoutMs: 300 })).toBe(join(P, "inner"))
+      expect(Date.now() - t0).toBeLessThan(2000)
+      writeFileSync(join(F, "git"), `#!/bin/sh\n(sleep 4; echo ${P}) &\necho $! > ${pidFile}\nsleep 6\n`)
+      t0 = Date.now()
+      expect(await projectRoot(join(P, "inner"), { timeoutMs: 300 })).toBe(join(P, "inner"))
+      expect(Date.now() - t0).toBeLessThan(2000)
+      const pid = Number(readFileSync(pidFile, "utf8").trim())
+      await Bun.sleep(100)
+      expect(() => process.kill(pid, 0)).toThrow()
+    } finally {
+      process.env.PATH = saved
+    }
+  }, 20000)
 })

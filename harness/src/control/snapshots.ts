@@ -3,13 +3,19 @@
 // Cada objeto se verifica al guardarlo y al leerlo: un respaldo que no coincide nunca se usa en silencio.
 //
 // Seguridad de los datos del usuario (lo que opencode hace mal: #38672, #10589, #15391):
-// - Toda ruta se resuelve a su destino físico (sigue enlaces como lo haría una escritura) y, si el almacén conoce la
-//   raíz del proyecto, nada fuera de ella se lee, se escribe ni se borra. Un enlace colgante se rechaza.
+// - Las rutas deben venir normalizadas (sin `.`, `..` ni `//`). capture() sigue los enlaces como lo haría una escritura;
+//   current() y restore() trabajan sobre la ruta REAL registrada y nunca atraviesan un enlace: si ahora es un enlace o
+//   alguna carpeta del camino cambió (el destino físico ya no es la ruta registrada), TargetChanged y no se toca nada.
+//   Si el almacén conoce la raíz del proyecto, nada fuera de ella se lee, se escribe ni se borra. Un enlace colgante se
+//   rechaza.
 // - Solo archivos regulares: una carpeta, un FIFO o un dispositivo se rechazan sin abrirse (un FIFO bloquearía).
 // - restore() exige el estado actual esperado (sha o null = no existe) y lo comprueba justo antes de escribir o borrar:
 //   nunca pisa ni borra algo que cambió desde que el llamador lo revisó.
 // - Escritura atómica por archivo (temporal en la misma carpeta + fsync + rename), bytes exactos y modo restaurado;
-//   setuid y setgid nunca se registran ni se reponen.
+//   setuid y setgid nunca se registran ni se reponen. Con enlaces duros (nlink > 1) se escribe en el sitio para que
+//   todos los nombres queden restaurados.
+// - Varias instancias pueden compartir el almacén: forget() solo borra objetos viejos (más de una hora sin usarse) y
+//   put() renueva la fecha del objeto que reutiliza.
 import { createHash, randomBytes } from "node:crypto"
 import {
   chmodSync,
@@ -19,6 +25,9 @@ import {
   fchmodSync,
   fstatSync,
   fsyncSync,
+  ftruncateSync,
+  futimesSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -30,9 +39,11 @@ import {
   statSync,
   unlinkSync,
   writeSync,
+  type Stats,
 } from "node:fs"
-import { dirname, isAbsolute, join } from "node:path"
+import { dirname, join } from "node:path"
 import { isInside, targetIdentity } from "../tools/util"
+import { isCleanAbsolutePath } from "./types"
 
 export const sha256Hex = (b: Uint8Array | string): string => createHash("sha256").update(b).digest("hex")
 
@@ -40,9 +51,12 @@ export const sha256Hex = (b: Uint8Array | string): string => createHash("sha256"
 export class TooLarge extends Error {}
 /** No se pudo guardar, leer o verificar un respaldo. */
 export class BackupFailed extends Error {}
-/** La ruta no es un archivo regular, es un enlace colgante o queda fuera del proyecto: no se toca. */
+/** La ruta no es absoluta y normalizada, no es un archivo regular, es un enlace colgante o queda fuera del proyecto. */
 export class UnsafeTarget extends BackupFailed {}
-/** El archivo no está en el estado que el llamador esperaba: restore() no lo toca. */
+/**
+ * El archivo no está como el llamador esperaba (otro contenido, ahora es un enlace simbólico o una carpeta de su
+ * camino cambió): restore() no lo toca y /undo pregunta.
+ */
 export class TargetChanged extends BackupFailed {}
 
 export interface FileState {
@@ -53,6 +67,7 @@ export interface FileState {
 
 const SHA = /^[0-9a-f]{64}$/
 const PREFIX = /^[0-9a-f]{2}$/
+const TMP = /^\.chimp-\d+-[0-9a-f]+\.tmp$/
 /** Bits de modo que se conservan: permisos y sticky; nunca setuid/setgid. */
 const MODE_BITS = 0o1777
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0
@@ -60,10 +75,26 @@ const NONBLOCK = constants.O_NONBLOCK ?? 0
 const CHUNK = 1 << 20
 /** Un temporal huérfano (proceso muerto) en la carpeta de objetos se borra en forget() pasada esta edad. */
 const STALE_TMP_MS = 60 * 60 * 1000
+/** forget() no borra un objeto usado (escrito o reutilizado por put) hace menos de esto: otra instancia puede necesitarlo. */
+export const FORGET_GRACE_MS = 60 * 60 * 1000
+/** get() lee a lo más maxFileBytes más este margen (un objeto más grande no lo produjo capture). */
+const GET_MARGIN = 64 * 1024
+/** Reintentos de put() si forget() de otra instancia quitó la carpeta de prefijo o el objeto a medio guardar. */
+const PUT_RETRIES = 3
 
 const errCode = (e: unknown): string => (e as NodeJS.ErrnoException | undefined)?.code ?? ""
 const why = (e: unknown): string => errCode(e) || (e instanceof Error ? e.message : String(e))
 const sizeText = (n: number): string => (n >= 1048576 ? `${Math.round((n / 1048576) * 10) / 10} MB` : `${n} bytes`)
+const tmpName = (): string => `.chimp-${process.pid}-${randomBytes(6).toString("hex")}.tmp`
+
+function lstatOrNull(p: string): Stats | null {
+  try {
+    return lstatSync(p)
+  } catch (e) {
+    if (errCode(e) === "ENOENT" || errCode(e) === "ENOTDIR") return null
+    throw e
+  }
+}
 
 /** Crea la carpeta (0700) o le cierra los permisos si ya existía más abierta. Falla si existe y no es carpeta. */
 export function ensurePrivateDir(dir: string): void {
@@ -90,6 +121,17 @@ function fsyncDir(dir: string): void {
   }
 }
 
+/** writeSync en bucle hasta escribir `len` bytes de bytes[off..] en la posición `pos` (null: la actual). */
+function writeAll(fd: number, bytes: Uint8Array, off: number, len: number, pos: number | null): void {
+  while (len > 0) {
+    const n = writeSync(fd, bytes, off, len, pos)
+    if (n <= 0) throw Object.assign(new Error("short write"), { code: "EIO" })
+    off += n
+    len -= n
+    if (pos !== null) pos += n
+  }
+}
+
 /**
  * Escribe bytes exactos (sin conversión de fin de línea): temporal nuevo (O_EXCL, 0600) en la misma carpeta, escritura
  * completa, permisos `mode` (sin setuid/setgid), fsync y rename. Si algo falla, el temporal se borra y `path` queda como
@@ -97,16 +139,11 @@ function fsyncDir(dir: string): void {
  */
 export function writeBytesAtomic(path: string, bytes: Uint8Array, mode: number): void {
   const dir = dirname(path)
-  const tmp = join(dir, `.chimp-${process.pid}-${randomBytes(6).toString("hex")}.tmp`)
+  const tmp = join(dir, tmpName())
   const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW, 0o600)
   try {
     try {
-      let off = 0
-      while (off < bytes.length) {
-        const n = writeSync(fd, bytes, off, bytes.length - off)
-        if (n <= 0) throw Object.assign(new Error("short write"), { code: "EIO" })
-        off += n
-      }
+      writeAll(fd, bytes, 0, bytes.length, null)
       // Después de escribir (escribir borra setuid/setgid; aquí además nunca se ponen).
       fchmodSync(fd, mode & MODE_BITS)
       fsyncSync(fd)
@@ -125,43 +162,89 @@ export function writeBytesAtomic(path: string, bytes: Uint8Array, mode: number):
   fsyncDir(dir)
 }
 
+/**
+ * Escritura en el sitio de un archivo con enlaces duros (como writeInPlace de tools/util.ts): así todos sus nombres
+ * quedan restaurados. Se abre sin seguir enlaces y debe ser el mismo inodo que se revisó. Primero se escribe lo que
+ * CRECE el archivo y se hace fsync: si eso falla (disco lleno, EFBIG…) se trunca al tamaño viejo y el original queda
+ * intacto. Después se sobrescriben los bytes ya reservados y se trunca si el contenido es más corto.
+ */
+function writeBytesInPlace(path: string, bytes: Uint8Array, mode: number, seen: { dev: number; ino: number }): void {
+  let fd: number
+  try {
+    fd = openSync(path, constants.O_RDWR | NOFOLLOW | NONBLOCK)
+  } catch (e) {
+    if (errCode(e) === "ELOOP") throw new TargetChanged(`${path} is now a symbolic link; it was left as it is`)
+    throw new BackupFailed(`could not restore ${path} (${why(e)}); the file was not changed`)
+  }
+  try {
+    const st = fstatSync(fd)
+    if (!st.isFile() || st.dev !== seen.dev || st.ino !== seen.ino) throw new TargetChanged(`${path} changed since it was checked; it was left as it is`)
+    const oldLen = st.size
+    if (bytes.length > oldLen) {
+      try {
+        writeAll(fd, bytes, oldLen, bytes.length - oldLen, oldLen)
+        fsyncSync(fd)
+      } catch (e) {
+        try {
+          ftruncateSync(fd, oldLen)
+        } catch {
+          // si ni siquiera se puede truncar, el error de abajo lo dice
+        }
+        throw new BackupFailed(`could not restore ${path} (${why(e)}); the file was not changed`)
+      }
+    }
+    try {
+      writeAll(fd, bytes, 0, Math.min(oldLen, bytes.length), 0)
+      if (bytes.length < oldLen) ftruncateSync(fd, bytes.length)
+      if ((fstatSync(fd).mode & 0o7777) !== (mode & MODE_BITS)) fchmodSync(fd, mode & MODE_BITS)
+      fsyncSync(fd)
+    } catch (e) {
+      throw new BackupFailed(`could not restore ${path} (${why(e)}); it was written in place and may be incomplete`)
+    }
+  } finally {
+    closeSync(fd)
+  }
+}
+
 interface OpenFile {
   fd: number
-  size: number
-  mode: number
+  st: Stats
 }
 
 /**
  * Abre `path` para leer si es un archivo regular, sin seguir un enlace en el último componente (la ruta ya viene
  * resuelta) y sin bloquearse si alguien lo cambió por un FIFO. null si no existe. Lo que no es regular se rechaza
- * antes de abrirlo (abrir un dispositivo puede tener efectos).
+ * antes de abrirlo (abrir un dispositivo puede tener efectos); un enlace en su lugar es TargetChanged.
  */
 function openRegular(path: string): OpenFile | null {
   let lst
   try {
-    lst = lstatSync(path)
+    lst = lstatOrNull(path)
   } catch (e) {
-    if (errCode(e) === "ENOENT" || errCode(e) === "ENOTDIR") return null
     throw new BackupFailed(`cannot read ${path} (${why(e)})`)
   }
+  if (!lst) return null
+  if (lst.isSymbolicLink()) throw new TargetChanged(`${path} changed into a symbolic link`)
   if (!lst.isFile()) throw new UnsafeTarget(`${path} is not a regular file`)
   let fd: number
   try {
     fd = openSync(path, constants.O_RDONLY | NOFOLLOW | NONBLOCK)
   } catch (e) {
-    if (errCode(e) === "ELOOP") throw new UnsafeTarget(`${path} changed into a symbolic link`)
+    if (errCode(e) === "ELOOP") throw new TargetChanged(`${path} changed into a symbolic link`)
+    if (errCode(e) === "ENOENT") return null
     throw new BackupFailed(`cannot read ${path} (${why(e)})`)
   }
   const st = fstatSync(fd)
   if (!st.isFile() || st.ino !== lst.ino || st.dev !== lst.dev) {
     closeSync(fd)
-    throw new UnsafeTarget(`${path} changed while it was being read`)
+    throw new TargetChanged(`${path} changed while it was being read`)
   }
-  return { fd, size: st.size, mode: st.mode }
+  return { fd, st }
 }
 
 /** Lee todo el archivo abierto; TooLarge si pasa de `limit` (también si creció mientras se leía). */
 function readAll(f: OpenFile, limit: number, path: string): Uint8Array {
+  if (f.st.size > limit) throw new TooLarge(`${path} is larger than ${sizeText(limit)}`)
   const chunks: Buffer[] = []
   let total = 0
   for (;;) {
@@ -187,12 +270,19 @@ function hashOpen(f: OpenFile): string {
   return h.digest("hex")
 }
 
-/** Estado (sha y modo) del archivo regular en `path` ya resuelto, o null si no existe. */
-function stateOf(path: string): FileState | null {
+/** Lo que se observó de un archivo: su estado y su identidad (para comprobar que sigue siendo él al escribir o borrar). */
+interface Observed extends FileState {
+  dev: number
+  ino: number
+  nlink: number
+}
+
+/** Estado e identidad del archivo regular en `path` ya resuelto, o null si no existe. */
+function stateOf(path: string): Observed | null {
   const f = openRegular(path)
   if (!f) return null
   try {
-    return { sha: hashOpen(f), mode: f.mode & MODE_BITS }
+    return { sha: hashOpen(f), mode: f.st.mode & MODE_BITS, dev: f.st.dev, ino: f.st.ino, nlink: f.st.nlink }
   } catch (e) {
     throw e instanceof BackupFailed ? e : new BackupFailed(`cannot read ${path} (${why(e)})`)
   } finally {
@@ -222,15 +312,42 @@ export class SnapshotStore {
 
   /**
    * El destino físico de `path` (lo que abriría una escritura: sigue los enlaces de las carpetas y del último
-   * componente). UnsafeTarget si la ruta no es absoluta, es un enlace colgante o queda fuera del proyecto.
+   * componente). UnsafeTarget si la ruta no es absoluta y normalizada (sin `.`, `..`, `//` ni `/` final), es un enlace
+   * colgante o queda fuera del proyecto.
    */
   private target(path: string): string {
-    if (typeof path !== "string" || !isAbsolute(path) || path.includes("\0")) throw new UnsafeTarget(`${path} is not an absolute path`)
-    const t = targetIdentity(path)
+    if (!isCleanAbsolutePath(path)) throw new UnsafeTarget(`${JSON.stringify(String(path).slice(0, 200))} is not a clean absolute path`)
+    let t: string
+    let inside: boolean
+    try {
+      t = targetIdentity(path)
+      inside = this.project === undefined || isInside(t, this.project)
+    } catch (e) {
+      // Una carpeta del camino cambió mientras se resolvía (existía y ya no).
+      throw new TargetChanged(`${path} changed while it was being checked (${why(e)}); it was left as it is`)
+    }
     // targetIdentity describe un enlace colgante con un texto que no es una ruta absoluta.
-    if (!isAbsolute(t)) throw new UnsafeTarget(`${path} is a symbolic link to a missing file`)
-    if (this.project !== undefined && !isInside(t, this.project)) throw new UnsafeTarget(`${path} is outside the project`)
+    if (!t.startsWith("/")) throw new UnsafeTarget(`${path} is a symbolic link to a missing file`)
+    if (!inside) throw new UnsafeTarget(`${path} is outside the project`)
     return t
+  }
+
+  /**
+   * La ruta registrada tal cual, sin atravesar nada: además de lo que exige target(), el último componente no puede ser
+   * un enlace y el destino físico debe ser la ruta misma (ninguna carpeta del camino se cambió por un enlace). Si no,
+   * TargetChanged: no es el archivo que se registró.
+   */
+  private exact(path: string): string {
+    const t = this.target(path)
+    let lst: Stats | null
+    try {
+      lst = lstatOrNull(path)
+    } catch (e) {
+      throw new BackupFailed(`cannot read ${path} (${why(e)})`)
+    }
+    if (lst?.isSymbolicLink()) throw new TargetChanged(`${path} is now a symbolic link; it was left as it is`)
+    if (t !== path) throw new TargetChanged(`a folder in the path of ${path} changed (it now leads to ${t}); it was left as it is`)
+    return path
   }
 
   has(sha: string): boolean {
@@ -242,23 +359,71 @@ export class SnapshotStore {
     }
   }
 
-  /** Guarda los bytes y verifica el objeto (existe y su hash coincide). Devuelve el sha256. BackupFailed si no se pudo. */
+  /**
+   * ¿El objeto en `p` es un archivo regular con el contenido `sha` (a lo más `limit` bytes)? "missing" si no existe,
+   * "bad" si no es regular o no coincide. Con `touch`, un objeto bueno queda con fecha de ahora (forget lo respeta) y se
+   * comprueba que el nombre siga apuntando a ese mismo objeto (forget de otra instancia pudo apartarlo).
+   */
+  private checkObject(p: string, sha: string, limit: number, touch: boolean): "ok" | "missing" | "bad" {
+    let f: OpenFile | null
+    try {
+      f = openRegular(p)
+    } catch {
+      return "bad"
+    }
+    if (!f) return "missing"
+    try {
+      let b: Uint8Array
+      try {
+        b = readAll(f, limit, p)
+      } catch (e) {
+        if (e instanceof TooLarge) return "bad"
+        throw e
+      }
+      if (sha256Hex(b) !== sha) return "bad"
+      if (touch) {
+        const now = new Date()
+        futimesSync(f.fd, now, now)
+        const again = lstatOrNull(p)
+        if (!again || again.ino !== f.st.ino || again.dev !== f.st.dev) return "missing"
+      }
+      return "ok"
+    } finally {
+      closeSync(f.fd)
+    }
+  }
+
+  /**
+   * Guarda los bytes y verifica el objeto (existe y su hash coincide). Devuelve el sha256. Si el objeto ya estaba, se
+   * verifica y se renueva su fecha; si estaba dañado (o no es un archivo regular) se reescribe de forma atómica y se
+   * vuelve a verificar. BackupFailed si no se pudo.
+   */
   put(bytes: Uint8Array): string {
     const sha = sha256Hex(bytes)
     const p = this.objPath(sha)
-    try {
-      ensurePrivateDir(this.root)
-      ensurePrivateDir(join(this.root, "objects"))
-      ensurePrivateDir(dirname(p))
-      if (!existsSync(p)) writeBytesAtomic(p, bytes, 0o600)
-    } catch (e) {
-      throw new BackupFailed(`could not save the backup ${sha.slice(0, 12)} (${why(e)})`)
+    const fail = (e: unknown) => new BackupFailed(`could not save the backup ${sha.slice(0, 12)} (${why(e)})`)
+    for (let attempt = 0; ; attempt++) {
+      try {
+        ensurePrivateDir(this.root)
+        ensurePrivateDir(join(this.root, "objects"))
+        ensurePrivateDir(dirname(p))
+        if (this.checkObject(p, sha, bytes.length, true) === "ok") return sha
+        writeBytesAtomic(p, bytes, 0o600)
+        const v = this.checkObject(p, sha, bytes.length, true)
+        if (v === "ok") return sha
+        if (v === "bad") throw new BackupFailed(`backup ${sha.slice(0, 12)} is damaged right after saving it`)
+      } catch (e) {
+        if (e instanceof BackupFailed) throw e
+        // ENOENT: otra instancia quitó la carpeta de prefijo vacía entre mkdir y la escritura.
+        if (errCode(e) !== "ENOENT" || attempt >= PUT_RETRIES) throw fail(e)
+        continue
+      }
+      // El objeto desapareció justo después de guardarlo (forget de otra instancia): se vuelve a guardar.
+      if (attempt >= PUT_RETRIES) throw fail(new Error("it disappeared while it was being saved"))
     }
-    this.get(sha)
-    return sha
   }
 
-  /** Los bytes de un objeto, verificados. BackupFailed si no está o no coincide con su hash. */
+  /** Los bytes de un objeto, verificados (a lo más maxFileBytes más un margen). BackupFailed si no está o no coincide. */
   get(sha: string): Uint8Array {
     if (!SHA.test(sha)) throw new BackupFailed(`invalid backup id ${JSON.stringify(String(sha).slice(0, 80))}`)
     const p = this.objPath(sha)
@@ -271,9 +436,9 @@ export class SnapshotStore {
     if (!f) throw new BackupFailed(`backup ${sha.slice(0, 12)} is no longer available`)
     let b: Uint8Array
     try {
-      b = readAll(f, Number.MAX_SAFE_INTEGER, p)
+      b = readAll(f, this.maxFileBytes + GET_MARGIN, p)
     } catch (e) {
-      throw new BackupFailed(`backup ${sha.slice(0, 12)} cannot be read (${why(e)})`)
+      throw new BackupFailed(`backup ${sha.slice(0, 12)} cannot be read (${e instanceof TooLarge ? "larger than the backup size limit" : why(e)})`)
     } finally {
       closeSync(f.fd)
     }
@@ -284,48 +449,84 @@ export class SnapshotStore {
   /**
    * Estado actual de un archivo (sigue enlaces: se respalda lo que una herramienta escribiría), o null si no existe.
    * Con `store` (por omisión) el contenido queda en el almacén. TooLarge si pasa de maxFileBytes y se pidió guardar;
-   * UnsafeTarget si no es un archivo regular, es un enlace colgante o queda fuera del proyecto; BackupFailed si no se
-   * puede leer o guardar.
+   * UnsafeTarget si la ruta no es absoluta y normalizada, no es un archivo regular, es un enlace colgante o queda fuera
+   * del proyecto; BackupFailed si no se puede leer o guardar.
    */
   capture(path: string, o: { store?: boolean } = {}): FileState | null {
     const t = this.target(path)
-    if (o.store === false) return stateOf(t)
+    if (o.store === false) {
+      const s = stateOf(t)
+      return s && { sha: s.sha, mode: s.mode }
+    }
     const f = openRegular(t)
     if (!f) return null
     try {
-      if (f.size > this.maxFileBytes) throw new TooLarge(`${path} is larger than ${sizeText(this.maxFileBytes)}`)
+      if (f.st.size > this.maxFileBytes) throw new TooLarge(`${path} is larger than ${sizeText(this.maxFileBytes)}`)
       let bytes: Uint8Array
       try {
         bytes = readAll(f, this.maxFileBytes, path)
       } catch (e) {
         throw e instanceof TooLarge ? e : new BackupFailed(`cannot read ${path} (${why(e)})`)
       }
-      return { sha: this.put(bytes), mode: f.mode & MODE_BITS }
+      return { sha: this.put(bytes), mode: f.st.mode & MODE_BITS }
     } finally {
       closeSync(f.fd)
     }
   }
 
-  /** sha256 del contenido actual, o null si no existe (no guarda nada). Mismos rechazos que capture(). */
+  /**
+   * sha256 del contenido actual de la ruta registrada (real), o null si no existe (no guarda nada). No sigue enlaces:
+   * si ahora es un enlace o una carpeta de su camino cambió, TargetChanged (distinto de "no existe"). Mismos rechazos
+   * que capture() para lo demás.
+   */
   current(path: string): string | null {
-    return stateOf(this.target(path))?.sha ?? null
+    return stateOf(this.exact(path))?.sha ?? null
   }
 
   /**
-   * Deja `path` como en `state` (null: lo borra), solo si ahora está como dice `expected` (sha del contenido actual que
-   * el llamador revisó, o null = no existe); si no, TargetChanged y no se toca nada. Escribe los bytes exactos del
-   * almacén de forma atómica con el modo de `state` (sin setuid/setgid), o borra el archivo regular. El objeto se lee
-   * y verifica antes de tocar el archivo. Si ya está como en `state`, no se reescribe.
+   * Deja `path` (la ruta real registrada) como en `state` (null: lo borra), solo si ahora está como dice `expected`
+   * (sha del contenido actual que el llamador revisó, o null = no existe); si no, TargetChanged y no se toca nada.
+   * Nunca atraviesa un enlace: si `path` es ahora un enlace o una carpeta de su camino cambió, TargetChanged (no se
+   * borra ni se escribe el destino del enlace). Escribe los bytes exactos del almacén con el modo de `state` (sin
+   * setuid/setgid): de forma atómica, o en el sitio si el archivo tiene enlaces duros (así todos sus nombres quedan
+   * restaurados); o borra el archivo regular. El objeto se lee y verifica antes de tocar el archivo. Si ya está como
+   * en `state`, no se reescribe.
    */
   restore(path: string, state: FileState | null, expected: string | null): void {
     if (state !== null && (!Number.isInteger(state.mode) || state.mode < 0 || state.mode > 0o7777))
       throw new BackupFailed(`invalid file mode for ${path}`)
     const bytes = state === null ? null : this.get(state.sha)
-    const t = this.target(path)
+    const t = this.exact(path)
     const now = stateOf(t)
     if ((now?.sha ?? null) !== expected) throw new TargetChanged(`${path} changed since it was checked; it was left as it is`)
+    const dir = dirname(t)
+    /** Justo antes de tocar: la carpeta sigue siendo la misma (sin enlaces) y dentro del proyecto. */
+    const sameFolder = () => {
+      let real: string
+      let inside: boolean
+      try {
+        real = realpathSync(dir)
+        inside = this.project === undefined || isInside(t, this.project)
+      } catch (e) {
+        throw new TargetChanged(`the folder of ${path} changed (${why(e)}); it was left as it is`)
+      }
+      if (real !== dir) throw new TargetChanged(`the folder of ${path} changed; it was left as it is`)
+      if (!inside) throw new UnsafeTarget(`${path} is outside the project`)
+    }
+    /** Justo antes de tocar: en `path` sigue el mismo archivo que se revisó (no un enlace ni otro archivo). */
+    const sameFile = (seen: Observed) => {
+      let lst: Stats | null
+      try {
+        lst = lstatOrNull(t)
+      } catch (e) {
+        throw new BackupFailed(`cannot read ${path} (${why(e)})`)
+      }
+      if (!lst || !lst.isFile() || lst.dev !== seen.dev || lst.ino !== seen.ino) throw new TargetChanged(`${path} changed since it was checked; it was left as it is`)
+    }
     if (state === null || bytes === null) {
       if (now === null) return
+      sameFolder()
+      sameFile(now)
       try {
         unlinkSync(t)
       } catch (e) {
@@ -335,20 +536,17 @@ export class SnapshotStore {
     }
     const mode = state.mode & MODE_BITS
     if (now !== null && now.sha === state.sha && now.mode === mode) return
-    const dir = dirname(t)
     try {
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
     } catch (e) {
       throw new BackupFailed(`could not create the folder of ${path} (${why(e)})`)
     }
-    // La carpeta ya resuelta no debe haber cambiado por un enlace (ni apuntar fuera del proyecto) entre tanto.
-    let real: string
-    try {
-      real = realpathSync(dir)
-    } catch (e) {
-      throw new BackupFailed(`could not open the folder of ${path} (${why(e)})`)
+    sameFolder()
+    if (now !== null && now.nlink > 1) {
+      writeBytesInPlace(t, bytes, mode, now)
+      return
     }
-    if (real !== dir || (this.project !== undefined && !isInside(t, this.project))) throw new UnsafeTarget(`the folder of ${path} changed; it was left as it is`)
+    if (now !== null) sameFile(now)
     try {
       writeBytesAtomic(t, bytes, mode)
     } catch (e) {
@@ -367,8 +565,13 @@ export class SnapshotStore {
     }
     for (const d of dirs) {
       if (!d.isDirectory() || !PREFIX.test(d.name)) continue
-      for (const f of readdirSync(join(objs, d.name), { withFileTypes: true }))
-        if (f.isFile() && SHA.test(f.name) && f.name.startsWith(d.name)) fn(join(objs, d.name), f.name)
+      let files
+      try {
+        files = readdirSync(join(objs, d.name), { withFileTypes: true })
+      } catch {
+        continue // otra instancia la quitó entre tanto
+      }
+      for (const f of files) if (f.isFile() && SHA.test(f.name) && f.name.startsWith(d.name)) fn(join(objs, d.name), f.name)
     }
   }
 
@@ -386,18 +589,39 @@ export class SnapshotStore {
   }
 
   /**
-   * Borra los objetos que no están en `keep`; devuelve cuántos borró. Solo toca objetos (nunca otro archivo del
-   * almacén), más los temporales huérfanos viejos y las carpetas de prefijo que quedan vacías.
+   * Borra los objetos que no están en `keep` y que nadie usó en `graceMs` (por omisión una hora: otra instancia de chimp
+   * puede estar guardando o restaurando el mismo objeto); devuelve cuántos borró. Solo toca objetos (nunca otro archivo
+   * del almacén), más los temporales huérfanos viejos y las carpetas de prefijo que quedan vacías.
+   *
+   * Sin carrera con put(): el objeto se aparta primero con un rename (atómico) y su fecha se revisa DESPUÉS; si put()
+   * lo renovó entre tanto, vuelve a su nombre. put() renueva la fecha antes de comprobar que el nombre sigue ahí, así
+   * que o forget ve la fecha nueva, o put ve que el objeto se fue y lo vuelve a guardar.
    */
-  forget(keep: Set<string>): number {
+  forget(keep: Set<string>, o: { graceMs?: number } = {}): number {
+    const grace = o.graceMs ?? FORGET_GRACE_MS
+    const old = (st: Stats) => Date.now() - st.mtimeMs >= grace
     let n = 0
     this.eachObject((dir, name) => {
       if (keep.has(name)) return
+      const p = join(dir, name)
       try {
-        unlinkSync(join(dir, name))
+        if (!old(lstatSync(p))) return
+        const aside = join(dir, tmpName())
+        renameSync(p, aside)
+        const st = lstatSync(aside)
+        if (!st.isFile() || !old(st)) {
+          try {
+            linkSync(aside, p)
+          } catch {
+            // ya hay uno nuevo con ese nombre (mismo contenido)
+          }
+          unlinkSync(aside)
+          return
+        }
+        unlinkSync(aside)
         n++
       } catch {
-        // ya no existe
+        // ya no existe, o otra instancia lo está moviendo
       }
     })
     const objs = join(this.root, "objects")
@@ -411,7 +635,7 @@ export class SnapshotStore {
       const dir = join(objs, d)
       try {
         for (const f of readdirSync(dir)) {
-          if (!/^\.chimp-\d+-[0-9a-f]+\.tmp$/.test(f)) continue
+          if (!TMP.test(f)) continue
           const st = lstatSync(join(dir, f))
           if (st.isFile() && Date.now() - st.mtimeMs > STALE_TMP_MS) unlinkSync(join(dir, f))
         }

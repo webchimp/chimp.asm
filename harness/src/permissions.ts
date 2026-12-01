@@ -710,28 +710,63 @@ function launchTrusted(prog: string, cwd: string, extra?: GitEnv): boolean {
   return ["setsid", "bash", prog].every((p) => trustedProgram(p, cwd, extra) !== null)
 }
 
-/** Corre git (ruta absoluta) sin entrada, con tope de tiempo; la salida estándar si termina bien, o null. */
-async function runGit(git: string, args: string[], cwd: string, env: Record<string, string>): Promise<string | null> {
-  const spawn = () => Bun.spawn([git, ...args], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "ignore" })
+/** Tope de la salida que se lee de un git de la política. */
+const MAX_PROBE_OUTPUT = 1 << 20
+
+/**
+ * Corre `argv` (ruta absoluta) sin entrada, con tope de tiempo y de salida; la salida estándar si termina bien (código
+ * 0), o null. El proceso va en su propio grupo (setsid): al vencer el tope se mata el GRUPO entero y se deja de leer, así
+ * que un nieto que se queda con la salida abierta no alarga la espera.
+ */
+export async function runBounded(argv: string[], o: { cwd: string; env: Record<string, string>; timeoutMs: number }): Promise<string | null> {
+  const spawn = () => Bun.spawn(argv, { cwd: o.cwd, env: o.env, stdin: "ignore", stdout: "pipe", stderr: "ignore", detached: true })
   let proc: ReturnType<typeof spawn>
   try {
     proc = spawn()
   } catch {
     return null
   }
-  let timedOut = false
-  const timer = setTimeout(() => {
-    timedOut = true
+  const reader = proc.stdout.getReader()
+  let stopped = false
+  const stop = () => {
+    stopped = true
+    try {
+      process.kill(-proc.pid, "SIGKILL")
+    } catch {
+      // el grupo ya no existe
+    }
     proc.kill("SIGKILL")
-  }, GIT_PROBE_TIMEOUT_MS)
+    reader.cancel().catch(() => {})
+  }
+  const timer = setTimeout(stop, o.timeoutMs)
   try {
-    const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
-    return !timedOut && code === 0 ? out : null
+    const chunks: Uint8Array[] = []
+    let total = 0
+    for (;;) {
+      const r = await reader.read()
+      if (r.done || stopped) break
+      total += r.value.length
+      if (total > MAX_PROBE_OUTPUT) {
+        stop()
+        break
+      }
+      chunks.push(r.value)
+    }
+    if (stopped) return null
+    const code = await proc.exited
+    if (stopped || code !== 0) return null
+    return Buffer.concat(chunks).toString("utf8")
   } catch {
     return null
   } finally {
+    // Tras una salida normal no se mata el grupo: si ya no queda nadie en él, su número podría ser ya de otro proceso.
     clearTimeout(timer)
   }
+}
+
+/** Corre git (ruta absoluta) sin entrada, con tope de tiempo; la salida estándar si termina bien, o null. */
+function runGit(git: string, args: string[], cwd: string, env: Record<string, string>): Promise<string | null> {
+  return runBounded([git, ...args], { cwd, env, timeoutMs: GIT_PROBE_TIMEOUT_MS })
 }
 
 const lst = (p: string): Stats | null => {
