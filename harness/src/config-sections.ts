@@ -38,7 +38,7 @@ export type Chains = Record<TaskClass, Partial<Record<PrivacyLevel, string[]>>>
 export interface Sections {
   providers: Record<string, ProviderEntry>
   privacy: { default: "ask" | PrivacyLevel; projects: Record<string, PrivacyLevel> }
-  routing: { pin: string | null; chains: Chains; maxAttempts: number; maxWaitMs: number; cloudCompactAtTokens: number }
+  routing: { pin: string | null; chains: Chains; maxAttempts: number; maxWaitMs: number; cloudCompactAtTokens: number; cloudMaxTokens: number }
   engine: { start: "auto" | "eager" | "never" }
   skills: { extraDirs: string[]; disabled: string[]; localMaxTokens: number; allow: Record<string, string[]> }
   hooks: {
@@ -62,7 +62,7 @@ export function defaultSections(): Sections {
   return {
     providers: { openrouter: { enabled: true }, nvidia: { enabled: true }, gemini: { enabled: true }, groq: { enabled: true }, cloudflare: { enabled: false } },
     privacy: { default: "ask", projects: {} },
-    routing: { pin: null, chains: { heavy: {}, fast: {}, aux: {}, vision: {} }, maxAttempts: 6, maxWaitMs: 60000, cloudCompactAtTokens: 96000 },
+    routing: { pin: null, chains: { heavy: {}, fast: {}, aux: {}, vision: {} }, maxAttempts: 6, maxWaitMs: 60000, cloudCompactAtTokens: 96000, cloudMaxTokens: 32768 },
     engine: { start: "auto" },
     skills: { extraDirs: [], disabled: [], localMaxTokens: 1500, allow: {} },
     hooks: { PostToolUse: [], Stop: [], builtin: { linkCheck: true, impeccable: "auto", verify: "auto", format: false }, importClaude: false },
@@ -156,6 +156,7 @@ const SPECS: Record<(typeof SECTION_NAMES)[number], S> = {
       maxAttempts: int(1, 20),
       maxWaitMs: int(0, 600000),
       cloudCompactAtTokens: int(4096, 2000000),
+      cloudMaxTokens: int(1024, 1000000),
     },
   },
   engine: { k: "obj", f: { start: one("auto", "eager", "never") } },

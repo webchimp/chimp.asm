@@ -22,7 +22,7 @@ import type { AgentHost, CallResult, PrivacyLevel, ProviderSession, TaskClass, T
 import { classify } from "../router/classify"
 import type { Router } from "../router/router"
 import type { ToolRegistry } from "../tools/registry"
-import { LOCAL_ORIGIN, sanitizeMsg, type Conversation, type Msg, type ToolResultStatus } from "./conversation"
+import { cutNote, isCutNote, LOCAL_ORIGIN, sanitizeMsg, type Conversation, type Msg, type ToolResultStatus } from "./conversation"
 import { EngineNotLoaded, errMsg, Interrupted, isInterrupt } from "./errors"
 import { SKIPPED_NOTE, ToolRunner, type ToolGuard } from "./tool-runner"
 
@@ -77,6 +77,8 @@ export type CloudLike = ProviderSession & { estimate?(): number; requestEstimate
 
 /** Pasos con herramientas tras los que una tarea fast escala a heavy (spec §8.2). */
 export const ESCALATE_AFTER_TOOL_STEPS = 3
+/** Respuestas de la nube cortadas sin llamadas que correr tras las que el turno sigue solo (continueAfterCut). */
+export const MAX_AUTO_CONTINUES = 2
 
 /** Recorta a n caracteres (sin partir un par sustituto) y agrega el aviso (para answerLost). */
 function cutTo(s: string, n: number): string {
@@ -573,6 +575,8 @@ export class Agent {
         reason = await this.turnFailed(e)
       }
       try {
+        // una nota de corte que se quedó sin respuesta (Esc o error en el paso siguiente) no se queda en la conversación
+        if (isCutNote(this.messages.at(-1))) await this.active.dropLast()
         await this.settleQuestion(t)
       } catch {
         // el resultado del turno es lo que importa
@@ -627,6 +631,7 @@ export class Agent {
     t.added = true
     this.runner.turnStart(t.text, this.messages.lastIndexOf(msg))
     let toolSteps = 0
+    let cuts = 0
     for (let step = 0; step < this.o.config.maxToolSteps; step++) {
       this.checkInterrupt()
       const g = await s.generateStep()
@@ -644,8 +649,12 @@ export class Agent {
         await this.closeUnansweredCalls(SKIPPED_NOTE, true)
         return "interrupted"
       }
+      // nube: cortada en el límite de salida sin ninguna llamada que correr (p. ej. un write_file enorme que el proveedor
+      // no llegó a mandar): el turno sigue, hasta MAX_AUTO_CONTINUES veces
+      const cut = g.cutAt !== undefined && g.atLimit && !g.calls.some((c) => c.ok)
       if (g.calls.length === 0) {
-        if (g.atLimit) this.notice("warn", `The answer stopped at the limit of ${this.o.config.maxTokensPerTurn} tokens.`)
+        if (cut && (await this.continueAfterCut(s, g.cutAt!, ++cuts, true))) continue
+        if (g.atLimit) this.notice("warn", `The answer stopped at the limit of ${g.cutAt ?? this.o.config.maxTokensPerTurn} tokens.`)
         s.afterAnswer()
         return "done"
       }
@@ -653,11 +662,28 @@ export class Agent {
       this.turn.pendingResults = results
       await s.appendResults(results)
       if (this.turn.interrupted) return "interrupted"
+      // las llamadas cortadas ya recibieron su error (con el mismo consejo que la nota)
+      if (cut && !(await this.continueAfterCut(s, g.cutAt!, ++cuts, false))) {
+        this.notice("warn", `The answer stopped at the limit of ${g.cutAt} tokens.`)
+        return "done"
+      }
       // una tarea fast con varios pasos de herramientas ya no es una pregunta corta (spec §8.2)
       if (++toolSteps >= ESCALATE_AFTER_TOOL_STEPS && s !== this.local) this.o.router?.escalate(`${ESCALATE_AFTER_TOOL_STEPS} tool steps`)
     }
     this.notice("warn", `Stopped after ${this.o.config.maxToolSteps} tool steps.`)
     return "limit"
+  }
+
+  /**
+   * Nube: la respuesta `n` del turno cortada en el límite de salida (`limit` tokens) sin llamadas que correr. Hasta
+   * MAX_AUTO_CONTINUES veces se avisa y el turno sigue; con `note`, antes se agrega la nota que le pide al modelo seguir en
+   * pasos más chicos (cutNote; sin llamadas no hay otro mensaje que se lo diga). false: ya no se sigue.
+   */
+  private async continueAfterCut(s: ProviderSession, limit: number, n: number, note: boolean): Promise<boolean> {
+    if (n > MAX_AUTO_CONTINUES) return false
+    this.notice("info", `Reply cut at ${limit} tokens; asking the model to continue in smaller steps.`)
+    if (note) await s.appendUser(cutNote(limit))
+    return true
   }
 
   /**

@@ -82,6 +82,18 @@ export type AssistantMsg = {
 export type ToolMsg = { role: "tool"; content: string; toolCallId?: string; name?: string; status?: ToolResultStatus; parts?: ContentPart[] }
 export type Msg = { role: "system"; content: string } | UserMsg | AssistantMsg | ToolMsg
 
+/** El consejo tras un corte en el límite de salida de la nube: en la nota de cutNote y en el error de una llamada cortada. */
+export const SMALLER_STEPS = "Write long files in several smaller steps (create the file with the first part, then add the rest with edit_file), and keep reasoning short"
+const CUT_NOTE_HEAD = "[chimp] Your previous reply was cut at the output limit of "
+/**
+ * La nota con la que el núcleo le pide a un modelo de la nube seguir tras una respuesta cortada sin llamadas que correr.
+ * Es una nota de sistema a media conversación (la convención de las notas de chimp): la transcripción, el título, el
+ * conteo de turnos y el resumen no la ven; la traducción a OpenAI la manda como un usuario "[note] …" (unido al usuario
+ * de junto si lo hay) y la plantilla local como un mensaje system.
+ */
+export const cutNote = (limit: number): Msg => ({ role: "system", content: `${CUT_NOTE_HEAD}${limit} tokens before you finished. Continue the task. ${SMALLER_STEPS}.` })
+export const isCutNote = (m: Msg | undefined): boolean => m?.role === "system" && m.content.startsWith(CUT_NOTE_HEAD)
+
 /** La conversación compartida por el núcleo y las sesiones (messages[0] es el sistema: Decisión 2 del plan). */
 export interface Conversation {
   messages: Msg[]

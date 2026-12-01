@@ -18,10 +18,15 @@
 //   modelo; nada se guarda en los mensajes). Antes de agregar la pregunta y antes de cada paso, si la petición pasaría del
 //   80 % de la ventana efectiva del modelo activo: una tarea fast escala a heavy; si aun así no cabe, se compacta con la
 //   cadena aux (Router.runAux). La salida de cada herramienta se recorta a mín(40,000 caracteres, 25 % de la ventana libre).
+// - max_tokens: el ruteo y la compactación cuentan con el de la clase (maxTokensFor: maxTokensPerTurn, fast 2,048); la
+//   petición heavy a un modelo manda más si cabe (maxTokensAt: mín(maxOutput del modelo, routing.cloudMaxTokens), nunca
+//   menos que maxTokensPerTurn, recortado a la ventana libre con piso de 4,096): un archivo grande en una sola llamada no
+//   se corta en los 8,192 pensados para el motor local. Un corte sin llamadas que correr lo reporta `cutAt` (el núcleo
+//   le pide al modelo seguir en pasos más chicos).
 import type { ParsedAssistant } from "../agent/parse"
 import { CONTINUE_TASK, PENDING_RESULTS_HEADER, PENDING_RESULTS_SEPARATOR, SUMMARY_ACK, SUMMARY_HEADER, SUMMARY_REQUEST } from "../agent/prompt"
 import type { ToolSpec } from "../agent/template"
-import type { AssistantMsg, Msg, ToolCallRecord } from "../core/conversation"
+import { SMALLER_STEPS, type AssistantMsg, type Msg, type ToolCallRecord } from "../core/conversation"
 import { errMsg, Interrupted, isInterrupt } from "../core/errors"
 import type { EndReason } from "../engine/protocol"
 import { FAST_MAX_OUTPUT_TOKENS } from "../router/classify"
@@ -49,6 +54,8 @@ export const CLOUD_OUTPUT_MIN_CHARS = 2000
 export const AUX_MAX_TOKENS = 1024
 /** Fracción de la ventana efectiva a la que se compacta (spec §9). */
 export const COMPACT_AT = 0.8
+/** Piso de max_tokens al recortarlo a la ventana libre de un modelo (en vez de saltarlo). */
+export const CLOUD_MIN_OUTPUT_TOKENS = 4096
 /** Herramientas que no se mandan en la clase fast (cada definición cuesta tokens contra los 8K de Groq, spec §9). */
 export const FAST_HIDDEN_TOOLS = ["screenshot", "view_image", "skill"]
 const NO_CAND: Candidate = { ref: "", provider: "", model: "", local: false }
@@ -106,9 +113,25 @@ export class CloudSession implements ProviderSession {
   private toolsChars(cls: TaskClass): number {
     return JSON.stringify(this.specsFor(cls)).length
   }
-  /** max_tokens de una petición de la clase (fast: a lo más FAST_MAX_OUTPUT_TOKENS). */
+  /** max_tokens con el que cuentan el ruteo y la compactación (fast: a lo más FAST_MAX_OUTPUT_TOKENS). */
   private maxTokensFor(cls: TaskClass): number {
     return cls === "fast" ? Math.min(this.o.maxTokens, FAST_MAX_OUTPUT_TOKENS) : this.o.maxTokens
+  }
+  /**
+   * max_tokens de la petición a `c` con un prompt de `prompt` tokens. fast: el de la clase. Si no: mín(maxOutput del
+   * modelo —si se sabe—, routing.cloudMaxTokens), nunca menos que maxTokensFor; si la ventana efectiva no deja tanto, lo
+   * que deja (piso CLOUD_MIN_OUTPUT_TOKENS): el modelo se usa con menos salida en vez de saltarse.
+   */
+  maxTokensAt(c: Candidate, cls: TaskClass, prompt: number): number {
+    const base = this.maxTokensFor(cls)
+    const p = cls === "fast" || c.local ? null : this.o.router.provider(c.provider)
+    if (!p) return base
+    const out = p.window(c.model).maxOutput
+    const cap = this.h.config.routing.cloudMaxTokens
+    const budget = Math.max(base, out > 0 ? Math.min(out, cap) : cap)
+    const w = this.windowOf(c)
+    if (w <= 0) return budget
+    return Math.min(budget, Math.max(Math.min(base, CLOUD_MIN_OUTPUT_TOKENS), w - prompt))
   }
   private systemFor(c: Candidate | null): string {
     return this.o.system(c ?? NO_CAND)
@@ -226,9 +249,7 @@ export class CloudSession implements ProviderSession {
 
   /** El error de una llamada inválida: cortada por el límite de salida, o con argumentos que no son JSON. */
   private invalidError(finish: GenFinish): string {
-    return finish === "length"
-      ? `the answer reached the output limit of ${this.lastMax} tokens and this call was cut off before its arguments were complete; write less in one call (for example, a long file in several edits)`
-      : "the arguments are not valid JSON"
+    return finish === "length" ? `the reply was cut at the output limit of ${this.lastMax} tokens before this call's arguments were complete. ${SMALLER_STEPS}` : "the arguments are not valid JSON"
   }
 
   generateStep(): Promise<StepOutcome> {
@@ -280,7 +301,7 @@ export class CloudSession implements ProviderSession {
       const tools = this.specsFor(cls)
       const system = this.o.system(c)
       sent = { system, toolsChars: JSON.stringify(tools).length }
-      this.lastMax = this.maxTokensFor(cls)
+      this.lastMax = this.maxTokensAt(c, cls, this.est.estimate(c.ref, this.body(), system, sent.toolsChars))
       return {
         conv: this.h.conv,
         model: c.model,
@@ -353,7 +374,7 @@ export class CloudSession implements ProviderSession {
         ? { ok: false, raw: c.invalidRaw, error, ...(c.id ? { callId: c.id } : {}) }
         : { ok: true, name: c.name, arguments: c.arguments as Record<string, unknown>, raw: "", ...(c.id ? { callId: c.id } : {}) },
     )
-    return { kind: "answer", calls, interrupted: res.finish === "interrupted", atLimit: res.finish === "length" }
+    return { kind: "answer", calls, interrupted: res.finish === "interrupted", atLimit: res.finish === "length", ...(res.finish === "length" ? { cutAt: this.lastMax } : {}) }
   }
 
   async appendResults(results: CallResult[]): Promise<void> {
