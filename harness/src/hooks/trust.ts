@@ -55,7 +55,7 @@ export function parseBare(text: string): unknown {
  * Lee un archivo con las guardas de las skills: regular (lstat; un enlace solo con `followLink`), O_NONBLOCK, tope de
  * tamaño. null si no existe; `problem` si existe y no se lee.
  */
-function readGuarded(path: string, max: number, followLink: boolean): { text: string } | { problem: string } | null {
+export function readGuarded(path: string, max: number, followLink: boolean): { text: string } | { problem: string } | null {
   let st
   try {
     st = lstatSync(path)

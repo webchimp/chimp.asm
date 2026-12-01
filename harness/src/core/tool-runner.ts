@@ -103,6 +103,9 @@ export interface ToolGuard {
   turnStart?(question: string, msgIndex: number): void
   /** Termina el turno del usuario. */
   turnEnd?(): void
+  /** Al terminar la respuesta (sin llamadas, y sin que un hook Stop siga el turno): una nota que solo se muestra al
+   * usuario (p. ej. la pasada profunda de impeccable); null si no hay nada. Nunca sigue el turno. */
+  stopPass?(): Promise<string | null>
 }
 
 type Finish = (ok: boolean, output: string, extra?: { denied?: boolean; skipped?: boolean; display?: Preview }) => void
@@ -143,6 +146,20 @@ export class ToolRunner {
         g.turnEnd?.()
       } catch {
         // ignorado a propósito: el cierre del turno no falla por una guardia
+      }
+    }
+  }
+
+  /** Las pasadas de Stop de las guardias (stopPass), en orden; con Esc no se lanza ninguna más. Una guardia que lanza no
+   * detiene a las demás ni el final del turno. */
+  async stopPasses(notice: (text: string) => void): Promise<void> {
+    for (const g of this.guards) {
+      if (!g.stopPass || this.h.interrupted) continue
+      try {
+        const t = await g.stopPass()
+        if (t && !this.h.interrupted) notice(t)
+      } catch {
+        // la pasada solo informa: su fallo no cambia el turno
       }
     }
   }

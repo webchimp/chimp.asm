@@ -40,6 +40,7 @@ import { EngineClient, type EngineCrashed } from "../engine/client"
 import { findOtherEngines } from "../engine/others"
 import type { Catalog } from "../catalog/models-dev"
 import { FormatGuard } from "../hooks/format-on-edit"
+import { ImpeccableGuard, impeccableStatus, type ImpeccableStatus } from "../hooks/impeccable"
 import { LinkCheckGuard } from "../hooks/link-check"
 import { shownArgv, VerifyGuard, type VerifyCmd } from "../hooks/verify"
 import { specsFrom, type HookSpec } from "../hooks/runner"
@@ -295,6 +296,11 @@ export class Controller implements AppActions {
   private commands: CustomCommand[] = []
   private commandCollisions: { name: string; kept: string; ignored: string }[] = []
   private commandProblems: string[] = []
+  /** El detector de impeccable (Task 46): la guardia (apagada hasta que impeccableStatus la enciende) y lo que /hooks dice. */
+  private impeccable: ImpeccableGuard | null = null
+  private impeccableWhy = "checking…"
+  /** La revisión más reciente (una vieja que termina tarde no pisa a la nueva). */
+  private impeccableSeq = 0
   /** Los comandos "/": los de chimp, las skills y los comandos propios. */
   readonly registry: CommandRegistry = new CommandRegistry({ builtin: COMMANDS, skills: () => this.skills, custom: () => this.commands })
   private sessionId = newSessionId()
@@ -675,6 +681,17 @@ export class Controller implements AppActions {
               }),
             ]
           : []),
+        // impeccable (Task 46): tras ediciones de interfaz, el verbo hook del lanzador de la skill PERSONAL (o detect --json);
+        // empieza apagado y lo enciende refreshImpeccable cuando el saludo responde
+        (this.impeccable = new ImpeccableGuard({
+          project: this.memoryRoot ?? this.o.cwd,
+          cwd: this.o.cwd,
+          sessionId: () => this.sessionId,
+          emit: (e) => this.onAgentEvent(e),
+          notice: (t, level) => this.info(t, level),
+          signal: () => this.agent?.signal ?? NEVER_ABORTED,
+          providers: this.o.config.providers ?? {},
+        })),
         // verificación después de editar (Task 44): tsc/ruff/cargo check/go vet o un comando propio de la configuración
         // del usuario (nunca de <proyecto>/.chimp/config.json), una vez por respuesta, con permiso la primera vez
         new VerifyGuard({
@@ -710,6 +727,8 @@ export class Controller implements AppActions {
     })
     this.agent.think = this.store.getState().think
     this.agent.mode = this.mode
+    // impeccable: el saludo a su lanzador va en segundo plano (no retrasa el arranque); hasta entonces, apagado
+    void this.refreshImpeccable()
     // sin motor: la sesión de la nube queda activa (el ruteo elige de todos modos en cada mensaje)
     if (!this.engine) {
       const cloud = this.agent.cloudSession()
@@ -1007,6 +1026,7 @@ export class Controller implements AppActions {
     const b = this.o.config.hooks.builtin
     const ext = (v: boolean | "auto" | readonly unknown[]) => (v === "auto" ? "auto" : v === true ? "on" : v === false ? "off" : `custom (${v.length})`)
     out.push(`  Built-in: link-check ${b.linkCheck ? "on" : "off"} · verify ${ext(b.verify)} · format ${ext(b.format)} · impeccable ${ext(b.impeccable)}`)
+    out.push(`  impeccable: ${this.impeccableWhy}`)
     if (!this.o.config.hooks.importClaude) out.push("  Claude Code settings (.claude/settings*.json) are not read: hooks.importClaude is off.")
     if (waiting > 0)
       out.push(
@@ -1022,11 +1042,18 @@ export class Controller implements AppActions {
     // se vuelve a leer: lo que se muestra (y se confía) es lo que hay ahora en los archivos
     this.loadHooks(false)
     if (!arg) {
+      // impeccable también se revisa otra vez (la skill, .impeccable/config.json, el saludo)
+      await this.refreshImpeccable()
       this.info(this.hooksReport())
       return
     }
+    const words = arg.trim().split(/\s+/)
+    if (words[0]!.toLowerCase() === "impeccable" && words.length <= 2) {
+      await this.impeccableCommand((words[1] ?? "").toLowerCase())
+      return
+    }
     if (arg.toLowerCase() !== "trust") {
-      this.info(`Unknown argument "${looksSecret(arg) ? "<argument hidden>" : arg}". Use /hooks to list the hooks or /hooks trust to run the ones waiting for trust.`, "warn")
+      this.info(`Unknown argument "${looksSecret(arg) ? "<argument hidden>" : arg}". Use /hooks to list the hooks, /hooks trust to run the ones waiting for trust or /hooks impeccable on|off.`, "warn")
       return
     }
     const store = this.trustStore()
@@ -1067,6 +1094,47 @@ export class Controller implements AppActions {
     this.info(`Trusted: ${pending.map((s) => s.source).join(", ")}. Their hooks run from now on.`)
   }
 
+  /**
+   * Revisa impeccable (Task 46) y enciende o apaga su guardia: la skill llamada impeccable que ganó el descubrimiento (las
+   * personales van primero; una del proyecto no corre), hooks.builtin.impeccable, .impeccable/config.json y el saludo.
+   */
+  private async refreshImpeccable(): Promise<void> {
+    const seq = ++this.impeccableSeq
+    let st: ImpeccableStatus
+    try {
+      st = await impeccableStatus({
+        skill: this.skills.find((s) => s.name === "impeccable"),
+        project: this.memoryRoot ?? this.o.cwd,
+        setting: this.o.config.hooks.builtin.impeccable,
+        providers: this.o.config.providers ?? {},
+      })
+    } catch (e) {
+      st = { active: false, why: `could not be checked: ${errMsg(e)}`, exts: [] }
+    }
+    if (seq !== this.impeccableSeq) return
+    this.impeccableWhy = st.why
+    this.impeccable?.set(st.active && st.launcher ? { launcher: st.launcher, exts: st.exts } : null)
+  }
+
+  /** /hooks impeccable [on|off]: el estado, o encenderlo/apagarlo (hooks.builtin.impeccable en la configuración del usuario). */
+  private async impeccableCommand(v: string): Promise<void> {
+    if (v !== "" && v !== "on" && v !== "off") {
+      this.info(`Unknown argument "${looksSecret(v) ? "<argument hidden>" : v}". Use /hooks impeccable on or /hooks impeccable off.`, "warn")
+      return
+    }
+    if (v !== "") {
+      const on = v === "on"
+      this.o.config.hooks = { ...this.o.config.hooks, builtin: { ...this.o.config.hooks.builtin, impeccable: on } }
+      try {
+        this.o.saveConfigPatch?.({ hooks: { builtin: { impeccable: on } } } as never)
+      } catch (e) {
+        this.info(`impeccable is ${v} for this session, but it could not be saved: ${errMsg(e)}`, "warn")
+      }
+    }
+    await this.refreshImpeccable()
+    this.info(`impeccable: ${this.impeccableWhy}`)
+  }
+
   /** Las skills de la conversación anterior ya no están en esta (/clear, /resume): sus skills.allow dejan de valer. */
   private forgetActiveSkills(): void {
     for (const n of this.skillsActive) this.policy.setSkillRules(n, null)
@@ -1096,6 +1164,8 @@ export class Controller implements AppActions {
     const before = new Set(this.skills.map((s) => s.name))
     this.applySkills(found, true)
     this.warnSkillPermissions(found.skills)
+    // impeccable puede haber llegado o desaparecido
+    void this.refreshImpeccable()
     // las activas que ya no están dejan de valer (sus skills.allow también)
     for (const n of [...this.skillsActive])
       if (!found.skills.some((s) => s.name === n)) {

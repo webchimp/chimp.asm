@@ -770,6 +770,9 @@ export class Agent {
         if (g.atLimit) this.notice("warn", `The answer stopped at the limit of ${g.cutAt ?? this.o.config.maxTokensPerTurn} tokens.`)
         // hooks Stop: un bloqueo con motivo sigue el turno UNA vez (los cortes de la nube tienen su propio tope)
         if (this.hooks && (await this.continueAfterStop(s))) continue
+        // las pasadas de Stop de las guardias (la profunda de impeccable, Task 46): solo una nota en la UI, al final real
+        // del turno (después de la única continuación por un hook Stop); nunca siguen el turno
+        await this.runner.stopPasses((text) => this.notice("info", text))
         s.afterAnswer()
         // Esc mientras corrían los hooks Stop: la respuesta ya está completa, pero el turno se cortó
         return this.turn.interrupted ? "interrupted" : "done"
