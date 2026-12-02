@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
+import * as fs from "node:fs"
 import {
   chmodSync,
   existsSync,
@@ -17,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import {
   BackupFailed,
   ensurePrivateDir,
@@ -631,6 +632,65 @@ describe("snapshot store: several instances (I2)", () => {
     // put vuelve a crear la carpeta de prefijo que forget quitó
     expect(s.put(enc("a"))).toBe(a)
     expect(s.get(a)).toEqual(enc("a"))
+  })
+
+  test("an object swapped for an identical copy between lstat and open (another instance saving it again) is not damaged for put nor unreadable for get", () => {
+    const s = store()
+    const bytes = enc("shared content")
+    const sha = s.put(bytes)
+    const p = objPath(s, sha)
+    // otra instancia guarda el mismo objeto (copia idéntica + rename atómico) justo antes de cada uno de los `swaps` open
+    let swaps = 0
+    const openSync = fs.openSync
+    const spy = spyOn(fs, "openSync").mockImplementation(((path: fs.PathLike, ...rest: never[]) => {
+      if (path === p && swaps > 0) {
+        swaps--
+        writeBytesAtomic(p, bytes, 0o600)
+      }
+      return (openSync as (...a: unknown[]) => number)(path, ...rest)
+    }) as typeof fs.openSync)
+    try {
+      // antes: el primer cambio hacía reescribir el objeto y el segundo lo daba por dañado "right after saving it"
+      swaps = 2
+      expect(s.put(bytes)).toBe(sha)
+      expect(swaps).toBe(0)
+      // antes: "changed while it was being read"
+      swaps = 1
+      expect(s.get(sha)).toEqual(bytes)
+      expect(swaps).toBe(0)
+    } finally {
+      spy.mockRestore()
+    }
+    expect(readdirSync(dirname(p)).filter((f) => f.includes(".chimp-"))).toEqual([])
+  })
+
+  test("a prefix folder created by another instance at the same moment (mkdir says EEXIST) does not fail put", () => {
+    const s = store()
+    const bytes = enc("shared content")
+    const prefix = dirname(objPath(s, sha256Hex(bytes)))
+    // forget de otra instancia quitó la carpeta de prefijo vacía y otra la vuelve a crear entre el lstat y el mkdir de
+    // esta: el mkdirSync recursivo de Bun dice EEXIST en esa carrera (se vio en "6 instances…": "could not save the
+    // backup … (EEXIST)")
+    const realMkdir = fs.mkdirSync
+    let raced = 0
+    const spy = spyOn(fs, "mkdirSync").mockImplementation(((path: fs.PathLike, o?: fs.MakeDirectoryOptions) => {
+      const r = (realMkdir as (...a: unknown[]) => string | undefined)(path, o)
+      if (path === prefix && raced++ === 0) throw Object.assign(new Error(`EEXIST: file already exists, mkdir '${path}'`), { code: "EEXIST" })
+      return r
+    }) as typeof fs.mkdirSync)
+    try {
+      expect(s.put(bytes)).toBe(sha256Hex(bytes))
+    } finally {
+      spy.mockRestore()
+    }
+    expect(raced).toBe(1)
+    expect(s.get(sha256Hex(bytes))).toEqual(bytes)
+    // lo que ya existía con ese nombre se sigue revisando: un archivo en lugar de la carpeta no se acepta
+    const other = store()
+    const otherPrefix = dirname(objPath(other, sha256Hex(bytes)))
+    mkdirSync(dirname(otherPrefix), { recursive: true })
+    writeFileSync(otherPrefix, "not a folder")
+    expect(() => other.put(bytes)).toThrow("is not a folder")
   })
 
   test("6 instances putting and 1 forgetting at the same time: no failures and no leftover temporary files", async () => {

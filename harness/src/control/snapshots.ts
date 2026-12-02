@@ -112,7 +112,12 @@ function lstatOrNull(p: string): Stats | null {
 export function ensurePrivateDir(dir: string): void {
   let st = lstatOrNull(dir)
   if (!st) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+    } catch (e) {
+      // otra instancia la creó en ese momento (el mkdir recursivo de Bun dice EEXIST en esa carrera): se revisa abajo
+      if (errCode(e) !== "EEXIST") throw e
+    }
     st = lstatSync(dir)
   }
   if (st.isSymbolicLink()) throw new Error(`${dir} is a symbolic link`)
@@ -212,6 +217,9 @@ interface OpenFile {
   st: Stats
 }
 
+/** Entre el lstat y el open, el nombre pasó a ser otro archivo regular (p. ej. un rename atómico encima). */
+class Replaced extends TargetChanged {}
+
 /**
  * Abre `path` para leer si es un archivo regular, sin seguir un enlace en el último componente (la ruta ya viene
  * resuelta) y sin bloquearse si alguien lo cambió por un FIFO. null si no existe. Lo que no es regular se rechaza
@@ -238,9 +246,28 @@ function openRegular(path: string): OpenFile | null {
   const st = fstatSync(fd)
   if (!st.isFile() || st.ino !== lst.ino || st.dev !== lst.dev) {
     closeSync(fd)
-    throw new TargetChanged(`${path} changed while it was being read`)
+    const msg = `${path} changed while it was being read`
+    throw st.isFile() ? new Replaced(msg) : new TargetChanged(msg)
   }
   return { fd, st }
+}
+
+/** Veces que openObject vuelve a abrir un objeto que otra instancia cambió por su copia entre el lstat y el open. */
+const OPEN_RETRIES = 3
+
+/**
+ * openRegular para un objeto del almacén. Los objetos tienen nombre por contenido y se escriben con rename atómico: si
+ * otra instancia vuelve a guardar el mismo objeto entre el lstat y el open, lo que hay ahora es una copia idéntica, no
+ * un daño; se vuelve a abrir (antes, put() lo daba por "damaged right after saving it" y get() por ilegible).
+ */
+function openObject(path: string): OpenFile | null {
+  for (let i = 0; ; i++) {
+    try {
+      return openRegular(path)
+    } catch (e) {
+      if (!(e instanceof Replaced) || i >= OPEN_RETRIES) throw e
+    }
+  }
 }
 
 /** Lee todo el archivo abierto; TooLarge si pasa de `limit` (también si creció mientras se leía). */
@@ -368,7 +395,7 @@ export class SnapshotStore {
   private checkObject(p: string, sha: string, limit: number, touch: boolean): "ok" | "missing" | "bad" {
     let f: OpenFile | null
     try {
-      f = openRegular(p)
+      f = openObject(p)
     } catch {
       return "bad"
     }
@@ -430,7 +457,7 @@ export class SnapshotStore {
     const p = this.objPath(sha)
     let f: OpenFile | null
     try {
-      f = openRegular(p)
+      f = openObject(p)
     } catch (e) {
       throw new BackupFailed(`backup ${sha.slice(0, 12)} cannot be read (${e instanceof Error ? e.message : String(e)})`)
     }
