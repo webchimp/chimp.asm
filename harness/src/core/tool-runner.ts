@@ -275,10 +275,16 @@ export class ToolRunner {
       if (a === "session") this.h.policy.remember(d.rule)
     }
     // aprobado: las guardias `exec` lo envuelven como a un bash del modelo (el respaldo de /undo antes y después); lo que
-    // contestó el usuario en el diálogo de una guardia vale como en el del permiso
+    // contestó el usuario en el diálogo de una guardia vale como en el del permiso. Una guardia que lanza aquí impide que
+    // corra (como en runCall), con el motivo
     for (const g of this.guards) {
       if (!g.exec || !g.beforeRun) continue
-      const v = await g.beforeRun(gc)
+      let v: GuardBefore | void
+      try {
+        v = await g.beforeRun(gc)
+      } catch (e) {
+        return { kind: "denied", reason: `guard ${g.name} failed: ${errMsg(e).slice(0, 200)}` }
+      }
       if (!v) continue
       if (v.kind === "deny") return { kind: "denied", reason: "the user chose not to run it" }
       if (v.kind === "cancelled") return { kind: "denied", reason: "the dialog was closed without an answer" }
@@ -293,19 +299,21 @@ export class ToolRunner {
     } catch (e) {
       r = { ok: false, output: `Error: ${errMsg(e)}` }
     }
-    let output = truncateMiddle(noNul(r.output), ctx.maxOutputChars)
-    // corrió (bien o mal): lo que cambió queda en el punto de control del turno; una guardia que lanza solo agrega su nota
+    // corrió (bien o mal): lo que cambió queda en el punto de control del turno. El texto de una guardia va con la salida
+    // (dentro del tope); una guardia que lanza no entra al texto de la skill o el comando: es un aviso aparte
+    let output = noNul(r.output)
     for (const g of this.guards) {
       if (!g.exec || !g.afterRun) continue
       let extra: string | void
       try {
         extra = await g.afterRun(gc, { ...r })
       } catch (e) {
-        extra = guardFailedNote(g, e)
+        this.h.safeEmit({ type: "notice", level: "warn", text: `The ! command \`${command.split("\n")[0]!.slice(0, 200)}\`: ${guardFailedNote(g, e)}` })
+        continue
       }
       if (typeof extra === "string" && extra) output += "\n\n" + noNul(extra)
     }
-    return { kind: r.ok ? "ok" : "error", output }
+    return { kind: r.ok ? "ok" : "error", output: truncateMiddle(output, ctx.maxOutputChars) }
   }
 
   /** Pregunta al usuario; null si llega un Esc antes de la respuesta (la señal se aborta para la UI). */

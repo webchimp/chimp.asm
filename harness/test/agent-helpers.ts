@@ -114,7 +114,7 @@ export async function makeAgent(o: {
   /** Caché de prefijo del agente. */
   prefixCache?: PrefixStore
   /** Respaldos de /undo (almacén y git aparte en temporales fuera de la carpeta de trabajo). */
-  snapshots?: true | { maxFileBytes: number }
+  snapshots?: true | { maxFileBytes?: number; /** false: sin git aparte (como sin git instalado). */ tree?: false }
   /** Skills (Task 37): las de esas raíces, o con "project" las de `<dir>/.claude/skills`; registra la herramienta skill (con
    * skillPrepare, como el controlador) y sus carpetas como raíces de solo lectura. */
   skills?: SkillRoot[] | "project"
@@ -228,10 +228,10 @@ export async function makeAgent(o: {
     })
   let snapshots: Snapshots | undefined
   if (o.snapshots) {
-    const maxFileBytes = o.snapshots === true ? 10 << 20 : o.snapshots.maxFileBytes
+    const maxFileBytes = o.snapshots === true ? 10 << 20 : (o.snapshots.maxFileBytes ?? 10 << 20)
     const project = realpathSync(dir)
     const store = new SnapshotStore(join(tempDir(), "snap"), maxFileBytes, project)
-    const tree = new TreeSnapshotter({ project, gitDir: join(tempDir(), "git"), maxTreeFiles: 20000, maxTreeBytes: 200 << 20, home: "/nonexistent-home" })
+    const tree = o.snapshots !== true && o.snapshots.tree === false ? null : new TreeSnapshotter({ project, gitDir: join(tempDir(), "git"), maxTreeFiles: 20000, maxTreeBytes: 200 << 20, home: "/nonexistent-home" })
     snapshots = { store, tree, recorder: new CheckpointRecorder(store), project }
   }
   const agent = new Agent({

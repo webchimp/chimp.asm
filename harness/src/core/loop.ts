@@ -757,7 +757,9 @@ export class Agent {
     const r = await expand(this.runner.toolCtx())
     this.checkInterrupt()
     if (!r.ok) {
-      this.notice("error", r.error)
+      // un `!` anterior ya cambió archivos: quedan en el punto de control de este turno (sin mensaje en la conversación)
+      const undo = this.o.snapshots?.recorder.hasBackedUpChanges ? "\nFiles changed by earlier ! lines can be restored with /undo." : ""
+      this.notice("error", r.error + undo)
       return null
     }
     if (this.cloudRequested && this.active === this.local) {

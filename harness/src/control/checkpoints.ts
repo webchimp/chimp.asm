@@ -116,6 +116,11 @@ export class CheckpointRecorder {
     return this.cur !== null
   }
 
+  /** ¿El turno abierto ya cambió algún archivo con respaldo (que /undo puede restaurar)? */
+  get hasBackedUpChanges(): boolean {
+    return this.cur !== null && this.cur.before.size > 0
+  }
+
   /** ¿Ya se sabe (o ya se perdió) el estado de `path` al empezar el turno? */
   known(path: string): boolean {
     return this.cur !== null && (this.cur.before.has(path) || this.cur.lost.has(path))

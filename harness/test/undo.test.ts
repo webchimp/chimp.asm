@@ -12,6 +12,7 @@ import { skillBody } from "../src/app/command-registry"
 import { expandCommand, type CustomCommand } from "../src/commands/custom"
 import { discoverSkills } from "../src/skills/discover"
 import { skillPrepare } from "../src/skills/prepare"
+import type { ToolGuard } from "../src/core/tool-runner"
 import type { ToolContext } from "../src/tools/types"
 import { makeAgent, reply, type AgentRig } from "./agent-helpers"
 import { fakeCommand, tempDir } from "./helpers"
@@ -113,6 +114,11 @@ describe("/undo and /redo", () => {
   })
 })
 
+/** Los avisos de error del agente (p. ej. por qué no se mandó un /comando). */
+const errors = (r: AgentRig) => r.events.filter((e) => e.type === "notice" && e.level === "error").map((e) => (e as { text: string }).text)
+/** El `expand` de un comando propio, como lo arma el controlador (sin @menciones). */
+const commandExpand = (r: AgentRig, cmd: CustomCommand) => (ctx: ToolContext) => expandCommand(cmd, "", { cwd: r.dir, exec: ctx.exec!, mentions: (t) => t })
+
 describe("/undo covers the ! commands of skills and commands", () => {
   const cmdOf = (body: string): CustomCommand => ({ name: "fix", file: "/c/fix.md", scope: "personal", allowedTools: [], body })
 
@@ -151,6 +157,7 @@ describe("/undo covers the ! commands of skills and commands", () => {
     expect(existsSync(join(r.dir, "made.txt"))).toBe(false)
     expect(r.agent.messages.map((m) => m.role)).toEqual(["system"])
     expect(r.events.filter((e) => e.type === "user-returned").at(-1)).toEqual({ type: "user-returned", text: "/fix" })
+    expect(await r.dump()).toBe(r.templateForNext())
     await r.engine.quit()
   })
 
@@ -176,8 +183,11 @@ describe("/undo covers the ! commands of skills and commands", () => {
     const expand = (ctx: ToolContext) => expandCommand(cmd, "", { cwd: r.dir, exec: ctx.exec!, mentions: (t) => t })
     expect(await r.agent.send("/fix", { expand })).toBe("error")
     expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("changed\n")
+    expect(errors(r)).toEqual(["/fix needs the command `rm -rf build`, which was not allowed (the user denied it)\nFiles changed by earlier ! lines can be restored with /undo."])
+    expect(r.agent.messages.map((m) => m.role)).toEqual(["system"])
     const rep = (await r.agent.undo(yes))!
-    expect(rep).toMatchObject({ edited: 1, failed: [], rewound: false })
+    expect(rep).toMatchObject({ edited: 1, failed: [], rewound: false, turns: 0 })
+    expect(r.agent.messages.map((m) => m.role)).toEqual(["system"])
     expect(summarize(rep, "undo")).toContain("its message never reached it")
     expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("# demo\nhello\n")
     await r.engine.quit()
@@ -190,8 +200,105 @@ describe("/undo covers the ! commands of skills and commands", () => {
     expect(await r.agent.send("/fix", { expand })).toBe("error")
     expect(r.asks).toEqual([])
     expect(existsSync(join(r.dir, "made.txt"))).toBe(false)
+    expect(errors(r)).toEqual(['/fix needs the command `touch made.txt`, which was not allowed (denied by rule "bash:touch" in config.json)'])
     expect(await r.agent.undo(yes)).toBeNull()
     await r.engine.quit()
+  })
+
+  test.skipIf(!hasGit)("read-only ! commands take no snapshot and leave nothing to undo", async () => {
+    const r = await makeAgent({ responses: [reply({ text: "Ok." })], snapshots: true })
+    let snaps = 0
+    const tree = r.snapshots!.tree!
+    const orig = tree.snapshot.bind(tree)
+    tree.snapshot = () => {
+      snaps++
+      return orig()
+    }
+    const cmd = cmdOf("A: !`echo ctx-ok`\nB: !`ls`\n")
+    expect(await r.agent.send("/fix", { expand: commandExpand(r, cmd) })).toBe("done")
+    expect(r.asks).toEqual([])
+    expect(snaps).toBe(0)
+    expect(await r.agent.undo(yes)).toBeNull()
+    await r.engine.quit()
+  })
+
+  test.skipIf(!hasGit)("Esc in the middle of a ! command of a custom command: what it already changed comes back with /undo", async () => {
+    const r = await makeAgent({ responses: [reply({ text: "never" })], snapshots: true })
+    const cmd = cmdOf("A: !`printf 'changed\\n' > README.md && sleep 20`\n")
+    const readme = join(r.dir, "README.md")
+    const esc = (async () => {
+      while (readFileSync(readme, "utf8") !== "changed\n") await Bun.sleep(10)
+      r.agent.interrupt()
+    })()
+    const t0 = Date.now()
+    expect(await r.agent.send("/fix", { expand: commandExpand(r, cmd) })).toBe("interrupted")
+    await esc
+    expect(Date.now() - t0).toBeLessThan(10_000)
+    expect(r.agent.messages.map((m) => m.role)).toEqual(["system"])
+    const rep = (await r.agent.undo(yes))!
+    expect(rep).toMatchObject({ edited: 1, failed: [], rewound: false })
+    expect(readFileSync(readme, "utf8")).toBe("# demo\nhello\n")
+    await r.engine.quit()
+  })
+
+  test("without git: the dialog of a ! command says /undo does not cover it, and the checkpoint is partial with the command", async () => {
+    const r = await makeAgent({ responses: [reply({ text: "Ok." })], snapshots: { tree: false } })
+    const cmd = cmdOf("A: !`printf 'changed\\n' > README.md`\n")
+    expect(await r.agent.send("/fix", { expand: commandExpand(r, cmd) })).toBe("done")
+    expect(r.asks.map((a) => a.note)).toEqual(["requested by a skill or command\n/undo does not cover what this command does (git is not installed)."])
+    const rep = (await r.agent.undo(yes))!
+    expect(rep).toMatchObject({ edited: 0, partial: true, rewound: true, uncovered: ["printf 'changed\\n' > README.md (git is not installed)"] })
+    expect(summarize(rep, "undo")).toContain("This turn was only partially backed up; /undo did not cover:\n  printf 'changed\\n' > README.md (git is not installed)")
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("changed\n")
+    await r.engine.quit()
+  })
+})
+
+describe("guards around approved ! commands", () => {
+  const cmdOf = (body: string): CustomCommand => ({ name: "fix", file: "/c/fix.md", scope: "personal", allowedTools: [], body })
+
+  test("an exec guard whose beforeRun says no, or throws: the ! command does not run and the reason is clear", async () => {
+    const deny: ToolGuard = { name: "fake", exec: true, beforeRun: async () => ({ kind: "deny", output: "Error: no." }) }
+    const boom: ToolGuard = {
+      name: "fake",
+      exec: true,
+      beforeRun: async () => {
+        throw new Error("boom")
+      },
+    }
+    for (const [g, why] of [
+      [deny, "the user chose not to run it"],
+      [boom, "guard fake failed: boom"],
+    ] as const) {
+      const r = await makeAgent({ responses: [reply({ text: "never" })], guards: () => [g] })
+      expect(await r.agent.send("/fix", { expand: commandExpand(r, cmdOf("A: !`touch made.txt`\n")) })).toBe("error")
+      expect(existsSync(join(r.dir, "made.txt"))).toBe(false)
+      expect(errors(r)).toEqual([`/fix needs the command \`touch made.txt\`, which was not allowed (${why})`])
+      await r.engine.quit()
+    }
+  })
+
+  test("an exec guard's afterRun text stays inside the output cap; one that throws is a separate notice, never part of the text", async () => {
+    const note: ToolGuard = { name: "fake", exec: true, afterRun: async () => "NOTE-FROM-GUARD" }
+    const r = await makeAgent({ responses: [reply({ text: "Ok." })], guards: () => [note] })
+    expect(await r.agent.send("/fix", { expand: commandExpand(r, cmdOf("Out: !`printf '%020000d' 0`")) })).toBe("done")
+    const sent = r.agent.messages.find((m) => m.role === "user")!.content
+    expect(sent).toContain("NOTE-FROM-GUARD")
+    expect(sent.length).toBeLessThan(8000 + 200)
+    await r.engine.quit()
+    const boom: ToolGuard = {
+      name: "fake",
+      exec: true,
+      afterRun: async () => {
+        throw new Error("boom")
+      },
+    }
+    const b = await makeAgent({ responses: [reply({ text: "Ok." })], guards: () => [boom] })
+    expect(await b.agent.send("/fix", { expand: commandExpand(b, cmdOf("Out: !`touch made.txt && echo made`")) })).toBe("done")
+    expect(existsSync(join(b.dir, "made.txt"))).toBe(true)
+    expect(b.agent.messages.find((m) => m.role === "user")!.content).toBe("Out: made")
+    expect(b.events.filter((e) => e.type === "notice" && e.level === "warn").map((e) => (e as { text: string }).text)).toEqual(["The ! command `touch made.txt && echo made`: [guard fake failed: boom]"])
+    await b.engine.quit()
   })
 })
 
