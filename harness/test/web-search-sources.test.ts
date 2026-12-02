@@ -11,7 +11,17 @@ import { GITHUB_PER_MINUTE, githubKinds, parseGithubIssues, parseGithubRepos } f
 import { parseStackExchange, SE_URL, stackExchangeUrl, throttleUntil } from "../src/search/stackexchange"
 import { parseWikipedia, wikipediaLang, wikipediaUrl, wikiPage } from "../src/search/wikipedia"
 import { ALL_TOOLS, sessionSpec, ToolRegistry } from "../src/tools/registry"
+import type { AgentEvent } from "../src/agent/events"
+import { defaultConfig } from "../src/config"
+import { Agent } from "../src/core/loop"
+import { PermissionPolicy } from "../src/permissions"
+import { CloudSession } from "../src/providers/cloud"
+import { OpenAICompatProvider } from "../src/providers/openai-compat"
+import { openrouterProfile } from "../src/providers/profiles/openrouter"
 import { makeAgent, reply } from "./agent-helpers"
+import { chunk, DONE, startFakeOpenAI, usageChunk } from "./fixtures/fake-openai"
+import { pinnedRouter } from "./fixtures/pinned-router"
+import { startFake, tempDir } from "./helpers"
 import type { Tool } from "../src/tools/types"
 import { WEB_HEADER } from "../src/tools/web-fetch"
 import { makeWebSearchTool, SEARCH_DEFAULTS } from "../src/tools/web-search"
@@ -154,20 +164,23 @@ describe("web_search sources: helpers", () => {
     await expect(readJson(new Response("<html>"), "X")).rejects.toThrow("X returned an answer that is not JSON")
   })
 
-  test("a hostile body (64 KiB of unclosed '<') is cut inside cleanText before any expression: fast for every source", () => {
+  test("a hostile body (64 KiB of unclosed '<'): linear expressions and the cut inside cleanText keep it fast for every source", () => {
     const hostile = "<".repeat(65_536)
     let t0 = performance.now()
     // los "<" sin cerrar son texto: quedan, cortados en el máximo
     expect(cleanText(hostile).length).toBeLessThanOrEqual(SNIPPET_MAX_CHARS)
     expect(cleanTitle(hostile + "x").length).toBeLessThanOrEqual(200)
-    expect(performance.now() - t0).toBeLessThan(50)
+    // sin recorte (un máximo enorme): las expresiones solas ya son lineales ([^<>]*)
+    expect(cleanText(hostile, 65_536).length).toBe(65_536)
+    // umbrales holgados (en una máquina cargada se midió hasta ~140 ms; el costo cuadrático de antes eran segundos)
+    expect(performance.now() - t0).toBeLessThan(500)
     // por fuente: cuerpo de issue, cuerpo de pregunta y fragmento de Wikipedia
     const big = (s: string) => `${s}${"<".repeat(65_536)}`
     t0 = performance.now()
     const gh = parseGithubIssues({ items: Array.from({ length: 5 }, () => ({ title: big("t"), html_url: "https://github.com/a/b/issues/1", state: "open", comments: 0, body: big("body") })) })
     const se = parseStackExchange({ items: Array.from({ length: 5 }, () => ({ title: big("t"), link: "https://stackoverflow.com/q/1", body: big("<p>body") })) }).results
     const wiki = parseWikipedia({ query: { search: Array.from({ length: 5 }, () => ({ title: "T", snippet: big("snip") })) } }, "en")
-    expect(performance.now() - t0).toBeLessThan(50)
+    expect(performance.now() - t0).toBeLessThan(500)
     expect(gh[0]!.snippet).toStartWith("issue · open · 0 comments — body<")
     expect(se[0]!.snippet).toStartWith("0 votes · 0 answers — body<")
     expect(wiki[0]!.snippet).toStartWith("snip<")
@@ -262,7 +275,7 @@ describe("web_search sources: Stack Exchange", () => {
       },
       { title: 'Q "two"', url: "https://stackoverflow.com/questions/2/x", snippet: "1 vote · 1 answer · closed" },
     ])
-    expect([p.quotaRemaining, p.quotaMax, p.backoff]).toEqual([297, 300, undefined])
+    expect([p.quotaRemaining, p.quotaMax]).toEqual([297, 300])
     expect(parseStackExchange({ items: "x" }).results).toEqual([])
   })
 
@@ -494,6 +507,37 @@ describe("web_search sources: the tool around them", () => {
     expect(await t.preview!({ query: "q", source: "web" }, ctx())).toEqual({ kind: "command", command: "search: q", cwd: "/tmp" })
     expect(t.summary({ query: "q", source: "stackoverflow" })).toBe("stackoverflow: q")
     expect(t.summary({ query: "q" })).toBe("q")
+  })
+
+  test("the agent with a cloud session: a web_search call with source wikipedia runs (no unknown-argument error)", async () => {
+    const server = startFakeOpenAI([
+      {
+        kind: "sse",
+        events: [chunk({ tool_calls: [{ index: 0, id: "call_w", function: { name: "web_search", arguments: '{"query":"dachshund","source":"wikipedia"}' } }] }), chunk({}, "tool_calls"), usageChunk(100, 10), DONE],
+      },
+      { kind: "sse", events: [chunk({ content: "Found it." }, "stop"), usageChunk(130, 8), DONE] },
+    ])
+    const dir = tempDir()
+    const config = defaultConfig({ HOME: dir })
+    const engine = await startFake({ responses: [], ctx: 32768 })
+    try {
+      const events: AgentEvent[] = []
+      // la del proveedor del modelo (loopback, sin red); la de la herramienta es la de prueba (fetch con guion)
+      const llm = createEgress({ level: () => "any", consent: async () => true, secretValues: () => [], webInLocal: false })
+      const provider = new OpenAICompatProvider({ profile: openrouterProfile, key: "k".repeat(20), egress: llm, level: () => "any", baseUrl: server.url })
+      const agent = new Agent({ engine, tools: new ToolRegistry([tool()]), policy: new PermissionPolicy(config.permissions, dir), config, cwd: dir, system: "LOCAL", ask: async () => "once", emit: (e) => events.push(e) })
+      await agent.init()
+      agent.useSession((h) => new CloudSession(h, { router: pinnedRouter(provider, "openrouter:m:free"), system: () => "CLOUD", maxTokens: 8192, outputLimit: () => ({ chars: 40000, lines: 2000 }) }))
+      expect(await agent.send("search")).toBe("done")
+      const end = events.find((e) => e.type === "tool-end") as { ok: boolean; output: string }
+      expect(end.ok).toBe(true)
+      expect(end.output).toContain('Results for "dachshund" (wikipedia en):')
+      expect(hosts()).toEqual(["en.wikipedia.org"])
+      expect(JSON.stringify(server.requests[1]!.body.messages.at(-1))).toContain("wikipedia en")
+    } finally {
+      server.stop()
+      await engine.quit()
+    }
   })
 
   test("the agent with the local engine: a web_search call with source is an argument error without asking, and nothing is sent", async () => {

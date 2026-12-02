@@ -32,7 +32,7 @@ export function stackExchangeUrl(query: string, max: number, site = SE_SITE): st
 }
 
 /** Los resultados de una respuesta de /search/advanced y lo que dice de la cuota (lo que no tiene enlace se salta). */
-export function parseStackExchange(data: unknown): { results: SearchResult[]; quotaRemaining?: number; quotaMax?: number; backoff?: number } {
+export function parseStackExchange(data: unknown): { results: SearchResult[]; quotaRemaining?: number; quotaMax?: number } {
   const items = isObj(data) && Array.isArray(data.items) ? data.items : []
   const results: SearchResult[] = []
   for (const q of items) {
@@ -49,7 +49,7 @@ export function parseStackExchange(data: unknown): { results: SearchResult[]; qu
     results.push({ title: cleanTitle(typeof q.title === "string" ? q.title : ""), url: q.link, snippet: cleanText(body.trim() ? `${extras} — ${body}` : extras) })
   }
   const d = isObj(data) ? data : {}
-  return { results, quotaRemaining: num(d.quota_remaining), quotaMax: num(d.quota_max), backoff: num(d.backoff) }
+  return { results, quotaRemaining: num(d.quota_remaining), quotaMax: num(d.quota_max) }
 }
 
 /** El estado de la cuota de una corrida: el backoff que pidió la API y la cuota diaria agotada. */

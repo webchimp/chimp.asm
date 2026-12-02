@@ -149,11 +149,12 @@ const clip = (s: string, max: number) => (s.length > max ? `${s.slice(0, max - 1
  * espacio; luego las entidades, los caracteres de control y los espacios repetidos.
  */
 export function cleanText(html0: string, max = SNIPPET_MAX_CHARS): string {
-  // primero el recorte (tarea B3): con muchos "<" sin cerrar las expresiones de abajo cuestan O(n²) (un cuerpo hostil de
-  // 64 KiB bloqueaba segundos el proceso, sin que el Esc ni el tope de tiempo lo cortaran). 4× el máximo basta para el
-  // texto que queda; una etiqueta que el recorte dejó abierta al final se quita.
+  // tarea B3: con muchos "<" sin cerrar, [^>]* costaba O(n²) (un cuerpo hostil de 64 KiB bloqueaba segundos el proceso,
+  // sin que el Esc ni el tope de tiempo lo cortaran). Dos defensas: las etiquetas no cruzan otro "<" ([^<>]*: lineal) y
+  // la entrada se recorta a 4× el máximo (basta para el texto que queda); una etiqueta que el recorte dejó abierta al
+  // final se quita.
   const html = html0.length > max * 4 ? html0.slice(0, max * 4).replace(/<[^<>]*$/, "") : html0
-  const text = decodeEntities(html.replace(/<\/?(?:b|strong|em|i|u|mark|span|a|small|code|wbr)\b[^>]*>/gi, "").replace(/<[^>]*>/g, " "))
+  const text = decodeEntities(html.replace(/<\/?(?:b|strong|em|i|u|mark|span|a|small|code|wbr)\b[^<>]*>/gi, "").replace(/<[^<>]*>/g, " "))
   return clip(text.replace(/[\u0000-\u001f\u007f \s]+/g, " ").trim(), max)
 }
 
