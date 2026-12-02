@@ -202,13 +202,18 @@ por fallback o por `/model`. Qué pasa en cada dirección:
 |---|---|---|
 | nube → local | El proveedor local recuerda hasta qué mensaje está sincronizada su caché KV y alimenta **solo los mensajes nuevos** (renderizados con la plantilla de Qwen3, llamadas con `pyJson` porque no hay `rawArguments`). Si cambió algo anterior (p. ej. una compactación hecha en la nube) reconstruye desde ahí (`staleFrom`, como hoy) | Razonamiento de la nube: se descarta (la plantilla de Qwen3 ya quita el razonamiento de turnos pasados). Imágenes: marcador de texto. Si lo pendiente pasa de `maxRefeedTokens`, primero se compacta (con el modelo auxiliar permitido) y se alimenta el resumen; mientras no exista SP3 eso evita minutos de prefill |
 | local → nube | Se traducen los mensajes a `messages[]` de OpenAI: `assistant.tool_calls[{id,type:"function",function:{name,arguments}}]` y `role:"tool", tool_call_id` | El razonamiento local no se manda. Las llamadas inválidas (`invalidRaw`) van como texto del asistente con su resultado de error |
-| nube A → nube B | Igual que local → nube; los `extras` de A no se mandan a B | Gemini exige `thought_signature` en las llamadas del turno en curso: si las de ese turno vienen de otro modelo, se **aplanan** (ver abajo). OpenRouter/NVIDIA: sin `reasoning_details` de otro modelo funcionan, con algo de pérdida de calidad |
+| nube A → nube B | Igual que local → nube; los `extras` de A no se mandan a B | Gemini exige `thought_signature` en las llamadas del turno en curso: si las de ese turno vienen de otro modelo, llevan la **firma de relleno** (ver abajo); el aplanado queda como respaldo ante un `400`. OpenRouter/NVIDIA: sin `reasoning_details` de otro modelo funcionan, con algo de pérdida de calidad |
 
 **Aplanado:** las llamadas y resultados del turno en curso que el proveedor destino no acepta se
 convierten en un solo mensaje de usuario con su transcripción en texto (`[tool call read_file {...}]
 → resultado`). Es el camino universal ante un `400` de historial ajeno (se reintenta una vez
 aplanado). La firma "de relleno" que documenta Google para historiales ajenos solo se usa si una
 prueba en vivo de M3 confirma que funciona en el endpoint compatible con OpenAI; si no, aplanado.
+**Resultado (2026-12-02, Task 34):** confirmada con `gemini-3.5-flash-lite`: el turno ajeno sin
+aplanar y con `extra_content.google.thought_signature: "skip_thought_signature_validator"` respondió
+bien (el aplanado también). Desde entonces el perfil de Gemini tiene `fillerSignature` con ese valor y
+las llamadas del turno en curso de un mensaje sin `extras` del mismo modelo la llevan en lugar de
+aplanar; las que traen su firma real la conservan y los demás perfiles no cambian.
 
 Ids de llamadas: si un perfil exige un formato (p. ej. alfanumérico de 9 caracteres), el adaptador
 los reasigna de forma determinista en la petición y los traduce de regreso; la conversación guarda
@@ -534,7 +539,7 @@ catálogo filtra los que no existan.
 
 | Clase | `any` | `no-train` | `local` |
 |---|---|---|---|
-| `heavy` | `nvidia:moonshotai/kimi-k3.1-pro` (si el primer uso confirma que es gratis) → `nvidia:nvidia/nemotron-3-ultra-550b-a55b` → `openrouter:nvidia/nemotron-3-ultra-550b-a55b:free` → `nvidia:z-ai/glm-5.3-flash` → `gemini:gemini-4-hydrogen` → `openrouter:particle-ai/particle-1:free` → `local` | `openrouter` con `data_collection:deny` (los que lo cumplan) → `cloudflare:@cf/openai/gpt-oss-120b` → `groq:qwen/qwen3.8-27b` (si cabe) → `local` | `local` |
+| `heavy` | `nvidia:moonshotai/kimi-k3.1-pro` (si el primer uso confirma que es gratis) → `nvidia:nvidia/nemotron-3-ultra-550b-a55b` → `openrouter:nvidia/nemotron-3-ultra-550b-a55b:free` → `nvidia:z-ai/glm-5.3-flash` → `gemini:gemini-4-hydrogen` → `local` (`openrouter:particle-ai/particle-1:free` salió el 2026-12-02: da 404, ya no existe) | `openrouter` con `data_collection:deny` (los que lo cumplan) → `cloudflare:@cf/openai/gpt-oss-120b` → `groq:qwen/qwen3.8-27b` (si cabe) → `local` | `local` |
 | `fast` | `groq:qwen/qwen3.8-27b` → `groq:openai/gpt-oss-120b` → `gemini:gemini-3.5-flash-lite` → cadena `heavy` | `groq:qwen/qwen3.8-27b` → `groq:openai/gpt-oss-120b` → `cloudflare:@cf/qwen/qwen3.8-27b` → `local` | `local` |
 | `aux` | `gemini:gemini-3.5-flash-lite` → `groq:openai/gpt-oss-20b` (si cabe) → `openrouter:nvidia/nemotron-3.5-lightning:free` → `local` | `groq:openai/gpt-oss-20b` → `cloudflare:@cf/openai/gpt-oss-120b` → `local` | `local` |
 | `vision` | `gemini:gemini-3.5-flash-lite` → `nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b` → `openrouter:nvidia/nemotron-3.5-super-vl:free` | modelos con visión de Groq/Cloudflare **si el sondeo encuentra alguno**; si no, sin visión (con aviso) | sin visión |

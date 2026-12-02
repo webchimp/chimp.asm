@@ -190,14 +190,16 @@ describe("routing with fallback (spec §8.5, §8.6)", () => {
 
 /**
  * Una configuración típica: solo una llave de OpenRouter, nivel any, las cadenas por omisión. El agente con el
- * ruteo automático (AgentOptions.router/cloud/level) y el motor falso cargado como respaldo.
+ * ruteo automático (AgentOptions.router/cloud/level) y el motor falso cargado como respaldo. `heavy` reemplaza la cadena
+ * heavy del nivel any (la de omisión tiene un solo :free de OpenRouter desde que particle-1 salió el 2 dic).
  */
-async function onlyOpenRouter(steps: FakeStep[], local: string[] = [], o: { noKey?: boolean } = {}) {
+async function onlyOpenRouter(steps: FakeStep[], local: string[] = [], o: { noKey?: boolean; heavy?: string[] } = {}) {
   const or = startFakeOpenAI(steps)
   servers.push(or)
   const dir = tempDir()
   writeFileSync(join(dir, "a.txt"), "hello\n")
   const config = defaultConfig({ HOME: dir })
+  if (o.heavy) config.routing.chains = { ...config.routing.chains, heavy: { any: o.heavy } }
   const { secrets } = Secrets.load({ env: o.noKey ? {} : { OPENROUTER_API_KEY: "sk-or-v1-" + "a7".repeat(32) }, path: join(dir, "none.json"), providers: config.providers })
   const egress = createEgress({ level: () => "any", consent: async () => true, secretValues: () => secrets.values(), webInLocal: false })
   const catalog = new Catalog({ bundledPath: join(dir, "b"), cachePath: join(dir, "c"), level: () => "any" })
@@ -246,34 +248,36 @@ async function onlyOpenRouter(steps: FakeStep[], local: string[] = [], o: { noKe
 }
 
 const NEMOTRON = "nvidia/nemotron-3-ultra-550b-a55b:free"
-const PARTICLE = "particle-ai/particle-1:free"
+const LIGHTNING = "nvidia/nemotron-3.5-lightning:free"
+/** La cadena heavy por omisión con un segundo :free de OpenRouter, para probar el paso de un modelo gratis al siguiente. */
+const HEAVY2 = [`openrouter:${NEMOTRON}`, `openrouter:${LIGHTNING}`, "local"]
 const callRead = (id: string): FakeStep => ({ kind: "sse", events: [chunk({ tool_calls: [{ index: 0, id, function: { name: "read_file", arguments: '{"path":"a.txt"}' } }] }), chunk({}, "tool_calls"), DONE] })
 
 describe("automatic routing with only an OpenRouter key (default chains, level any)", () => {
   test("fast and heavy skip the providers without a key and land on OpenRouter; a 429 at the start of a task falls to the next free model", async () => {
-    const r = await onlyOpenRouter([ok("Hola."), { kind: "json", status: 429, body: { error: { message: "Rate limit exceeded: free-models-per-min" } }, headers: { "retry-after": "30" } }, ok("Hola otra vez.")])
+    const r = await onlyOpenRouter([ok("Hola."), { kind: "json", status: 429, body: { error: { message: "Rate limit exceeded: free-models-per-min" } }, headers: { "retry-after": "30" } }, ok("Hola otra vez.")], [], { heavy: HEAVY2 })
     expect(await r.agent.send("hi")).toBe("done")
     expect(r.or.requests[0]!.body.model).toBe(NEMOTRON)
     expect(r.or.requests[0]!.body.messages[0].content).toBe(`CLOUD ${NEMOTRON}`)
     expect(r.events.find((e) => e.type === "route")).toMatchObject({ provider: "openrouter", model: NEMOTRON, class: "fast" })
     expect(r.agent.messages.at(-1)).toMatchObject({ content: "Hola.", origin: { provider: "openrouter", model: NEMOTRON } })
-    // otra tarea larga (heavy): nemotron en cooldown por el 429 al inicio, sin esperar; sigue particle
+    // otra tarea larga (heavy): nemotron en cooldown por el 429 al inicio, sin esperar; sigue lightning
     expect(await r.agent.send("explain this codebase to me in detail, file by file, ".repeat(8))).toBe("done")
-    expect(r.or.requests.slice(1).map((q) => q.body.model)).toEqual([NEMOTRON, PARTICLE])
-    expect(r.notices().some((t) => t.includes(`openrouter · ${NEMOTRON} busy (rate limited) → trying openrouter · ${PARTICLE}`))).toBe(true)
-    expect(r.agent.messages.at(-1)).toMatchObject({ content: "Hola otra vez.", origin: { model: PARTICLE } })
+    expect(r.or.requests.slice(1).map((q) => q.body.model)).toEqual([NEMOTRON, LIGHTNING])
+    expect(r.notices().some((t) => t.includes(`openrouter · ${NEMOTRON} busy (rate limited) → trying openrouter · ${LIGHTNING}`))).toBe(true)
+    expect(r.agent.messages.at(-1)).toMatchObject({ content: "Hola otra vez.", origin: { model: LIGHTNING } })
     await r.engine.quit()
   })
 
   test("a cut after visible text in the session: the shown answer is discarded and the next free model answers from scratch", async () => {
-    const r = await onlyOpenRouter([{ kind: "sse", events: [chunk({ content: "Half an ans" }), chunk({ content: "wer" })], cutAfter: 1, delayMs: 20 }, ok("A whole answer.")])
+    const r = await onlyOpenRouter([{ kind: "sse", events: [chunk({ content: "Half an ans" }), chunk({ content: "wer" })], cutAfter: 1, delayMs: 20 }, ok("A whole answer.")], [], { heavy: HEAVY2 })
     expect(await r.agent.send("hi")).toBe("done")
     const starts = r.events.filter((e): e is Extract<AgentEvent, { type: "assistant-start" }> => e.type === "assistant-start")
-    expect(starts.map((e) => e.origin?.model)).toEqual([NEMOTRON, PARTICLE])
+    expect(starts.map((e) => e.origin?.model)).toEqual([NEMOTRON, LIGHTNING])
     expect(r.events.some((e) => e.type === "assistant-discard" && e.id === starts[0]!.id)).toBe(true)
-    expect(r.notices().some((t) => t === `openrouter · ${NEMOTRON} stopped; openrouter · ${PARTICLE} continues.`)).toBe(true)
+    expect(r.notices().some((t) => t === `openrouter · ${NEMOTRON} stopped; openrouter · ${LIGHTNING} continues.`)).toBe(true)
     expect(r.agent.messages.map((m) => m.role)).toEqual(["system", "user", "assistant"])
-    expect(r.agent.messages.at(-1)).toMatchObject({ content: "A whole answer.", origin: { model: PARTICLE } })
+    expect(r.agent.messages.at(-1)).toMatchObject({ content: "A whole answer.", origin: { model: LIGHTNING } })
     expect(r.or.requests.length).toBe(2)
     await r.engine.quit()
   })
@@ -290,7 +294,7 @@ describe("automatic routing with only an OpenRouter key (default chains, level a
   })
 
   test("no cloud model answers and the local engine is loaded: the step goes to the local engine, which reads only the new messages", async () => {
-    const r = await onlyOpenRouter([ok("Cloud two."), { kind: "json", status: 401, body: "bad key" }, { kind: "json", status: 401, body: "bad key" }], [reply({ think: "t", text: "Local one." }), reply({ think: "u", text: "Local three." })])
+    const r = await onlyOpenRouter([ok("Cloud two."), { kind: "json", status: 401, body: "bad key" }], [reply({ think: "t", text: "Local one." }), reply({ think: "u", text: "Local three." })])
     r.router.pin = "local"
     expect(await r.agent.send("first question")).toBe("done")
     expect(r.agent.session).toBe(r.agent.local)
@@ -299,7 +303,8 @@ describe("automatic routing with only an OpenRouter key (default chains, level a
     expect(r.agent.messages.at(-1)).toMatchObject({ content: "Cloud two." })
     const before = r.feeds.length
     expect(await r.agent.send("third")).toBe("done")
-    expect(r.or.requests.map((q) => q.body.model)).toEqual([NEMOTRON, NEMOTRON, PARTICLE])
+    // la cadena heavy por omisión tiene un solo :free de OpenRouter: tras su 401 sigue el motor local
+    expect(r.or.requests.map((q) => q.body.model)).toEqual([NEMOTRON, NEMOTRON])
     expect(r.events.some((e) => e.type === "route" && e.provider === "local" && /fallback/.test(e.reason))).toBe(true)
     expect(r.agent.messages.map((m) => m.role)).toEqual(["system", "user", "assistant", "user", "assistant", "user", "assistant"])
     expect(r.agent.messages.at(-1)).toMatchObject({ content: "Local three." })
@@ -405,12 +410,12 @@ describe("controller wiring", () => {
     await c.command("model", "")
     expect(store.getState().picker?.active).toBe(`auto (last: openrouter:${NEMOTRON})`)
     c.pickModel(null)
-    await c.command("model", `openrouter:${PARTICLE}`)
-    expect(c.router!.pin).toBe(`openrouter:${PARTICLE}`)
+    await c.command("model", `openrouter:${LIGHTNING}`)
+    expect(c.router!.pin).toBe(`openrouter:${LIGHTNING}`)
     c.submit("otra")
     await answers(2)
-    expect(chats()[1]!.body.model).toBe(PARTICLE)
-    expect(sessions.load(sessions.list(root)[0]!.id).pin).toBe(`openrouter:${PARTICLE}`)
+    expect(chats()[1]!.body.model).toBe(LIGHTNING)
+    expect(sessions.load(sessions.list(root)[0]!.id).pin).toBe(`openrouter:${LIGHTNING}`)
     await c.command("model", "auto")
     expect(c.router!.pin).toBeNull()
     expect(notices().at(-1)).toContain("Automatic routing")
@@ -420,14 +425,14 @@ describe("controller wiring", () => {
     // lo negado por privacidad o consentimiento en esta sesión se vuelve a evaluar con un consentimiento o un nivel nuevo;
     // una llave rechazada no (se arregla con otra llave, que se lee al arrancar)
     const st = c["routerState"]!
-    st.set(`openrouter:${PARTICLE}`, { kind: "disabled", reason: "privacy" })
+    st.set(`openrouter:${LIGHTNING}`, { kind: "disabled", reason: "privacy" })
     st.set(`openrouter:${NEMOTRON}`, { kind: "disabled", reason: "auth" })
     await c.command("privacy", "consent openrouter on")
-    expect(st.get(`openrouter:${PARTICLE}`).kind).toBe("unknown")
+    expect(st.get(`openrouter:${LIGHTNING}`).kind).toBe("unknown")
     expect(st.get(`openrouter:${NEMOTRON}`)).toEqual({ kind: "disabled", reason: "auth" })
-    st.set(`openrouter:${PARTICLE}`, { kind: "disabled", reason: "consent" })
+    st.set(`openrouter:${LIGHTNING}`, { kind: "disabled", reason: "consent" })
     await c.command("privacy", "no-train")
-    expect(st.get(`openrouter:${PARTICLE}`).kind).toBe("unknown")
+    expect(st.get(`openrouter:${LIGHTNING}`).kind).toBe("unknown")
     await c.exit()
   })
 

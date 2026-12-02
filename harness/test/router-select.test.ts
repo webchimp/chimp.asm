@@ -40,6 +40,8 @@ describe("classification and chains", () => {
   test("default chains follow the spec order; @heavy expands; config overrides one class and level", () => {
     expect(DEFAULT_CHAINS.heavy.any[0]).toBe("nvidia:moonshotai/kimi-k3.1-pro")
     expect(DEFAULT_CHAINS.heavy.any.at(-1)).toBe("local")
+    // particle-1:free salió el 2 dic (404: ya no existe en OpenRouter)
+    expect(Object.values(DEFAULT_CHAINS).flatMap((c) => Object.values(c).flat())).not.toContain("openrouter:particle-ai/particle-1:free")
     expect(DEFAULT_CHAINS.heavy.local).toEqual(["local"])
     expect(DEFAULT_CHAINS.vision.local).toEqual([])
     const fast = expandChain("fast", "any", defaultSections().routing.chains)

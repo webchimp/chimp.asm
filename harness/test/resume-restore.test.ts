@@ -27,7 +27,7 @@ afterEach(() => {
   for (const s of servers.splice(0)) s.stop()
 })
 const ok = (text: string): FakeStep => ({ kind: "sse", events: [chunk({ content: text }, "stop"), DONE] })
-const PARTICLE = "particle-ai/particle-1:free"
+const GEMMA = "google/gemma-4-31b-it:free"
 const OR_KEY = "sk-or-v1-" + "b8".repeat(32)
 const MSGS: Msg[] = [
   { role: "system", content: "" },
@@ -108,22 +108,22 @@ describe("/resume restores the pinned model and the active skills", () => {
     const skills = tempDir()
     makeSkill(skills, "p", { frontmatter: "name: p\ndescription: d" })
     const r = rig({ responses: [ok("Pinned.")], skillsDir: skills, allow: { p: ["bash:git add"] } })
-    r.sessions.save(session(r.root, "s1", { pin: `openrouter:${PARTICLE}`, activeSkills: ["p"] }))
+    r.sessions.save(session(r.root, "s1", { pin: `openrouter:${GEMMA}`, activeSkills: ["p"] }))
     await r.c.start()
     const before = r.warnings().length
     await r.c.resume("s1")
-    expect(r.c.router!.pin).toBe(`openrouter:${PARTICLE}`)
+    expect(r.c.router!.pin).toBe(`openrouter:${GEMMA}`)
     expect(r.c.agent!.session.id).toBe("cloud")
     expect(r.active()).toEqual(["p"])
     expect(r.policy().activeSkillRules).toEqual({ p: ["bash:git add"] })
     expect(r.warnings().slice(before)).toEqual([])
-    expect(r.notices().at(-1)!.text).toBe(`Resumed session s1 (pinned: openrouter:${PARTICLE}; active skills: p).`)
-    expect(r.store.getState().route).toMatchObject({ provider: "openrouter", model: PARTICLE })
+    expect(r.notices().at(-1)!.text).toBe(`Resumed session s1 (pinned: openrouter:${GEMMA}; active skills: p).`)
+    expect(r.store.getState().route).toMatchObject({ provider: "openrouter", model: GEMMA })
     r.c.submit("otra")
     await r.answered("Pinned.")
-    expect(r.chats()[0]!.body.model).toBe(PARTICLE)
+    expect(r.chats()[0]!.body.model).toBe(GEMMA)
     await r.c.exit()
-    expect(r.sessions.load("s1")).toMatchObject({ pin: `openrouter:${PARTICLE}`, activeSkills: ["p"] })
+    expect(r.sessions.load("s1")).toMatchObject({ pin: `openrouter:${GEMMA}`, activeSkills: ["p"] })
   })
 
   test("a skill that no longer exists is not restored: one warning line; the others come back", async () => {
@@ -155,9 +155,9 @@ describe("/resume restores the pinned model and the active skills", () => {
     const auto = "automatic routing chooses the model"
     const cases: { name: string; pin: string; s?: Partial<Session>; o: Parameters<typeof rig>[0]; warn: string }[] = [
       { name: "no key", pin: "nvidia:some-model", o: {}, warn: `The resumed session's model nvidia:some-model is not available in this run (no key, or the provider is off), so it was not pinned (${auto}).` },
-      { name: "no consent", pin: `openrouter:${PARTICLE}`, o: { consent: {} }, warn: `No consent for openrouter is recorded, so the resumed session's model openrouter:${PARTICLE} was not pinned (${auto}); /model openrouter:${PARTICLE} asks for it.` },
-      { name: "consent no", pin: `openrouter:${PARTICLE}`, o: { consent: { openrouter: false } }, warn: `openrouter is excluded (consent: no), so the resumed session's model openrouter:${PARTICLE} was not pinned (${auto}); /privacy consent openrouter on gives it later.` },
-      { name: "local level", pin: `openrouter:${PARTICLE}`, o: { level: "local" }, warn: `The resumed session's model openrouter:${PARTICLE} is not allowed at the local privacy level of this project, so it was not pinned (the local engine answers).` },
+      { name: "no consent", pin: `openrouter:${GEMMA}`, o: { consent: {} }, warn: `No consent for openrouter is recorded, so the resumed session's model openrouter:${GEMMA} was not pinned (${auto}); /model openrouter:${GEMMA} asks for it.` },
+      { name: "consent no", pin: `openrouter:${GEMMA}`, o: { consent: { openrouter: false } }, warn: `openrouter is excluded (consent: no), so the resumed session's model openrouter:${GEMMA} was not pinned (${auto}); /privacy consent openrouter on gives it later.` },
+      { name: "local level", pin: `openrouter:${GEMMA}`, o: { level: "local" }, warn: `The resumed session's model openrouter:${GEMMA} is not allowed at the local privacy level of this project, so it was not pinned (the local engine answers).` },
       {
         name: "no-train level, a model that trains",
         pin: "nvidia:some-model",
@@ -166,17 +166,17 @@ describe("/resume restores the pinned model and the active skills", () => {
       },
       {
         name: "recorded at no-train, project now any",
-        pin: `openrouter:${PARTICLE}`,
+        pin: `openrouter:${GEMMA}`,
         s: { privacy: "no-train" },
         o: {},
-        warn: `The resumed session was recorded at the no-train privacy level, which does not allow its model openrouter:${PARTICLE}, so it was not pinned again automatically; ${auto} at the project's any level (/model openrouter:${PARTICLE} pins it).`,
+        warn: `The resumed session was recorded at the no-train privacy level, which does not allow its model openrouter:${GEMMA}, so it was not pinned again automatically; ${auto} at the project's any level (/model openrouter:${GEMMA} pins it).`,
       },
       {
         name: "recorded at local, project now any",
-        pin: `openrouter:${PARTICLE}`,
+        pin: `openrouter:${GEMMA}`,
         s: { privacy: "local" },
         o: {},
-        warn: `The resumed session was recorded at the local privacy level, which does not allow its model openrouter:${PARTICLE}, so it was not pinned again automatically; ${auto} at the project's any level (/model openrouter:${PARTICLE} pins it).`,
+        warn: `The resumed session was recorded at the local privacy level, which does not allow its model openrouter:${GEMMA}, so it was not pinned again automatically; ${auto} at the project's any level (/model openrouter:${GEMMA} pins it).`,
       },
       { name: "local engine off", pin: "local", o: { start: "never" }, warn: `The resumed session was pinned to the local engine, which is off in this run (engine.start "never"), so it was not pinned (${auto}); /model local loads it.` },
     ]
@@ -197,11 +197,11 @@ describe("/resume restores the pinned model and the active skills", () => {
     const r = rig({ consent: { openrouter: true } })
     r.sessions.save(session(r.root, "s8", { pin: "nvidia:some-model" }))
     await r.c.start()
-    await r.c.command("model", `openrouter:${PARTICLE}`)
+    await r.c.command("model", `openrouter:${GEMMA}`)
     const before = r.warnings().length
     await r.c.resume("s8")
-    expect(r.c.router!.pin).toBe(`openrouter:${PARTICLE}`)
-    expect(r.warnings().slice(before)).toEqual([`The resumed session's model nvidia:some-model is not available in this run (no key, or the provider is off), so it was not pinned (openrouter:${PARTICLE} stays pinned).`])
+    expect(r.c.router!.pin).toBe(`openrouter:${GEMMA}`)
+    expect(r.warnings().slice(before)).toEqual([`The resumed session's model nvidia:some-model is not available in this run (no key, or the provider is off), so it was not pinned (openrouter:${GEMMA} stays pinned).`])
     await r.c.exit()
   })
 
@@ -227,7 +227,7 @@ describe("/resume restores the pinned model and the active skills", () => {
     makeSkill(skills, "p", { frontmatter: "name: p\ndescription: d" })
     // con el motor cargado al arrancar, la sesión activa es la local: el pin de la nube la cambiaría
     const r = rig({ skillsDir: skills, allow: { p: ["bash:git add"] }, start: "eager" })
-    r.sessions.save(session(r.root, "s9", { pin: `openrouter:${PARTICLE}`, activeSkills: ["p"] }))
+    r.sessions.save(session(r.root, "s9", { pin: `openrouter:${GEMMA}`, activeSkills: ["p"] }))
     await r.c.start()
     const agent = r.c.agent!
     const was = agent.session
@@ -256,11 +256,11 @@ describe("/resume restores the pinned model and the active skills", () => {
     writeFileSync(join(r.sessions.dir, "s5.json"), JSON.stringify(v1))
     writeFileSync(join(r.sessions.dir, "s6.json"), JSON.stringify(bare))
     await r.c.start()
-    await r.c.command("model", `openrouter:${PARTICLE}`)
+    await r.c.command("model", `openrouter:${GEMMA}`)
     for (const id of ["s5", "s6"]) {
       const before = r.warnings().length
       await r.c.resume(id)
-      expect([id, r.c.router!.pin]).toEqual([id, `openrouter:${PARTICLE}`])
+      expect([id, r.c.router!.pin]).toEqual([id, `openrouter:${GEMMA}`])
       expect(r.active()).toEqual([])
       expect([id, r.warnings().slice(before)]).toEqual([id, []])
       expect(r.notices().at(-1)!.text).toBe(`Resumed session ${id}.`)

@@ -29,7 +29,7 @@ export function pickerScene(): PickerState {
     it("nvidia:z-ai/glm-5.3-flash", "cooldown 23 s", { context: 200_000, window: 108000 }),
     it("nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b", "ok", { context: 1_000_000, window: 108000, vision: true }),
     it("openrouter:nvidia/nemotron-3-ultra-550b-a55b:free", "exhausted until 18:00", { context: 262144, window: 108000 }),
-    it("openrouter:particle-ai/particle-1:free", "ok", { context: 131072, window: 108000 }),
+    it("openrouter:google/gemma-4-31b-it:free", "ok", { context: 262144, window: 108000, vision: true }),
     it("openrouter:nvidia/nemotron-3.5-lightning:free", "not tried yet", { context: 131072, window: 108000 }),
     it("openrouter:nvidia/nemotron-3.5-super-vl:free", "not tried yet", { context: 131072, window: 108000, vision: true }),
     it("openrouter:qwen/qwen3.8-coder:free", "not tried yet", { context: 262144, window: 108000 }),

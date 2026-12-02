@@ -2,7 +2,7 @@
 // tablas NVIDIA_KNOWN, GROQ_KNOWN y las de Gemini y Cloudflare). Son datos: config.routing.chains las reemplaza por clase y
 // nivel; el catálogo y /models filtran los ids que ya no existan. "@heavy" = la cadena heavy del mismo nivel; "openrouter:*"
 // = los :free de OpenRouter con herramientas, en el orden de /models; "<proveedor>:*vision" = los de ese proveedor que ven;
-// "local" = el motor NASM.
+// "local" = el motor NASM. openrouter:particle-ai/particle-1:free salió de heavy el 2 dic (404: ya no existe).
 import type { PrivacyLevel, TaskClass } from "../providers/types"
 
 export const DEFAULT_CHAINS: Record<TaskClass, Record<PrivacyLevel, string[]>> = {
@@ -13,7 +13,6 @@ export const DEFAULT_CHAINS: Record<TaskClass, Record<PrivacyLevel, string[]>> =
       "openrouter:nvidia/nemotron-3-ultra-550b-a55b:free",
       "nvidia:z-ai/glm-5.3-flash",
       "gemini:gemini-4-hydrogen",
-      "openrouter:particle-ai/particle-1:free",
       "local",
     ],
     "no-train": ["openrouter:*", "cloudflare:@cf/openai/gpt-oss-120b", "groq:qwen/qwen3.8-27b", "local"],
