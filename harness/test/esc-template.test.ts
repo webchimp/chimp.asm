@@ -9,14 +9,20 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { AgentEvent } from "../src/agent/events"
-import { generationPrompt, renderUser } from "../src/agent/template"
+import { generationPrompt, renderConversation, renderUser } from "../src/agent/template"
 import type { ChimpConfig } from "../src/config"
 import { EngineError, type GenResult, type GenToken } from "../src/engine/client"
 import { fakeTokenize, fakeTokenizeMarked } from "../src/engine/fake-tokenizer"
 import type { GenParams } from "../src/engine/protocol"
+import { createEgress } from "../src/net/egress"
 import { SKIPPED_NOTE } from "../src/core/tool-runner"
-import { ESC_TAIL_MAX_TOKENS } from "../src/providers/local"
+import { CloudSession } from "../src/providers/cloud"
+import { ESC_TAIL_MAX_TOKENS, localView } from "../src/providers/local"
+import { OpenAICompatProvider } from "../src/providers/openai-compat"
+import { openrouterProfile } from "../src/providers/profiles/openrouter"
 import { checkKv, makeAgent, mtokenizeAll, reply, type AgentRig } from "./agent-helpers"
+import { chunk, DONE, startFakeOpenAI } from "./fixtures/fake-openai"
+import { pinnedRouter } from "./fixtures/pinned-router"
 import { startFake, tempDir } from "./helpers"
 
 let rigs: AgentRig[] = []
@@ -308,20 +314,95 @@ describe("B5: a larger tail stays pending (the answer is never dropped from the 
     await expectCacheIsTemplate(r)
   })
 
-  test("a repair that costs more than stripThinkingMaxRefeed is not fed, now or later (the same rule as the reasoning strip)", async () => {
+  test("/no_think call too costly to re-read without <think>: the call is closed keeping the empty block, which stays as reasoning to strip", async () => {
     const raw = reply({ calls: [{ name: "read_file", arguments: { path: "README.md" } }] })
     const r = await rig({ responses: [raw, "ok"], config: { stripThinkingMaxRefeed: 20 } })
     r.agent.think = false
     const m = await escThenNext(r, tokensUpTo(raw, '"arguments"'))
-    expect(m.atEscFeeds).toEqual([])
+    // la forma sin bloque costaría 39 tokens (> 20): con el bloque, solo desde antes de ' "arguments"'
+    expect(m.atEscFeeds).toEqual([' "arguments"\n\0</tool_call>\0<|im_end|>\n'])
     expect(r.agent.cacheValid).toBe(true)
+    expect(r.agent.thinkTokens[2]).toBe(fakeTokenizeMarked(generationPrompt(false, true).slice(generationPrompt(true, true).length)).length)
+    // la caché es la plantilla salvo el bloque <think> vacío de ese turno (como un razonamiento caro de quitar)
+    const block = "<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>"
+    const noBlock = "<|im_start|>assistant\n<tool_call>"
+    expect((await r.dump()).replace(block, noBlock)).toBe(r.template())
+    // quitar el bloque re-leería el turno entero (> 20): la siguiente pregunta no re-lee nada
     expect(await m.next()).toEqual([])
-    // la caché conserva ese turno como salió del GEN (como un razonamiento caro de quitar); lo demás es la plantilla
-    const turn = '<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n{"name": "read_file", "arguments"<|im_end|>\n'
-    const asTemplate = '<|im_start|>assistant\n<tool_call>\n{"name": "read_file", "arguments"\n</tool_call><|im_end|>\n'
-    expect(await r.dump()).toContain(turn)
-    expect((await r.dump()).replace(turn, asTemplate)).toBe(r.template())
+    expect((await r.dump()).replace(block, noBlock)).toBe(r.template())
     await checkKv(r.agent)
+  })
+
+  test("/no_think call cut by the limit (no Esc), too costly without <think>: closed keeping the block", async () => {
+    const raw = reply({ calls: [{ name: "read_file", arguments: { path: "README.md" } }] })
+    const r = await rig({ responses: [raw, "ok"], config: { stripThinkingMaxRefeed: 20, maxTokensPerTurn: tokensUpTo(raw, '"arguments"') } })
+    r.agent.think = false
+    let mark = -1
+    onEvent(r, (e) => {
+      if (e.type === "assistant-end" && mark < 0) mark = r.wireFeeds.length
+    })
+    expect(await r.agent.send("go")).toBe("done")
+    expect(r.events.find((e) => e.type === "assistant-end")).toMatchObject({ reason: "limit" })
+    expect(r.wireFeeds[mark]).toBe(' "arguments"\n\0</tool_call>\0<|im_end|>\n')
+    const block = "<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>"
+    expect((await r.dump()).replace(block, "<|im_start|>assistant\n<tool_call>")).toBe(r.template())
+    await checkKv(r.agent)
+  })
+})
+
+describe("B5: a pending tail and other operations", () => {
+  /** Un turno /no_think con una llamada cortada por Esc: la cola (39 tokens) queda pendiente. */
+  async function pendingRig(responses: string[]) {
+    const raw = reply({ calls: [{ name: "read_file", arguments: { path: "README.md" } }] })
+    const r = await rig({ responses: [raw, ...responses] })
+    r.agent.think = false
+    await escThenNext(r, tokensUpTo(raw, '"arguments"'))
+    expect(r.agent.cacheValid).toBe(false)
+    // sin "cache inválida" para la interfaz: no dice "rebuilding the engine cache", solo "reading" al leer la cola
+    expect(r.events.filter((e) => e.type === "cache")).toEqual([])
+    return r
+  }
+
+  test("/clear with a pending tail: a new conversation, the cache is its template", async () => {
+    const r = await pendingRig(["fresh"])
+    await r.agent.clear()
+    expect(r.agent.messages.length).toBe(1)
+    await expectCacheIsTemplate(r)
+    expect(await r.agent.send("again")).toBe("done")
+    await expectCacheIsTemplate(r)
+  })
+
+  test("/compact with a pending tail: the tail is read first, then the summary replaces the conversation", async () => {
+    const r = await pendingRig(["Summary of it.", "ok"])
+    const m2 = r.wireFeeds.length
+    await r.agent.compact()
+    expect(r.wireFeeds[m2]).toBe('\0<tool_call>\n{"name": "read_file", "arguments"\n\0</tool_call>\0<|im_end|>\n')
+    expect(r.events.find((e) => e.type === "compacted")).toMatchObject({ summary: "Summary of it." })
+    expect(await r.agent.send("next")).toBe("done")
+    await expectCacheIsTemplate(r)
+  })
+
+  test("back from the cloud with a pending tail: the local engine feeds the rest and only the new messages", async () => {
+    const r = await pendingRig(["Local again."])
+    const local = r.agent.session
+    const server = startFakeOpenAI([{ kind: "sse", events: [chunk({ content: "Cloud answer." }, "stop"), DONE] }])
+    try {
+      const egress = createEgress({ level: () => "any", consent: async () => true, secretValues: () => [], webInLocal: false })
+      const provider = new OpenAICompatProvider({ profile: openrouterProfile, key: "k".repeat(20), egress, level: () => "any", baseUrl: server.url })
+      r.agent.useSession((h) => new CloudSession(h, { router: pinnedRouter(provider, "openrouter:m:free"), system: () => "C", maxTokens: 8192, outputLimit: () => ({ chars: 40000, lines: 2000 }) }))
+      expect(await r.agent.send("cloud question")).toBe("done")
+      r.agent.setSession(local)
+      const m2 = r.wireFeeds.length
+      expect(await r.agent.send("third")).toBe("done")
+      const fed = r.wireFeeds.slice(m2)
+      expect(fed[0]).toBe('\0<tool_call>\n{"name": "read_file", "arguments"\n\0</tool_call>\0<|im_end|>\n')
+      expect(fed.join("")).not.toContain("q-one")
+      expect(fed.join("")).toContain("Cloud answer.")
+      expect(await r.dump()).toBe(renderConversation(localView(r.agent.messages), r.tools.specs(), { addGenerationPrompt: false, think: r.agent.think }))
+      await checkKv(r.agent)
+    } finally {
+      server.stop()
+    }
   })
 })
 

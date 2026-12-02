@@ -128,13 +128,13 @@ interface Pending {
 
 const RESEND_MS = 25
 
+/** Bytes UTF-8 de una unidad UTF-16 de código `c` (cada mitad de un par sustituto: 2). */
+export const utf8UnitBytes = (c: number): number => (c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c <= 0xdfff ? 2 : 3)
+
 /** Bytes UTF-8 de un texto (un par sustituto: 4). */
 function utf8Len(s: string): number {
   let n = 0
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i)
-    n += c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c <= 0xdfff ? 2 : 3
-  }
+  for (let i = 0; i < s.length; i++) n += utf8UnitBytes(s.charCodeAt(i))
   return n
 }
 
@@ -431,6 +431,7 @@ export class EngineClient {
     // bytes de texto común recibidos y bytes UTF-8 de lo ya decodificado: iguales = el decodificador no guarda nada
     let rawBytes = 0
     let textBytes = 0
+    let badUtf8 = false
     let text = ""
     let userErr: Error | null = null
     const deliver = (t: GenToken) => {
@@ -450,10 +451,12 @@ export class EngineClient {
         if (special === undefined) {
           rawBytes += ev.bytes.length
           textBytes += utf8Len(piece)
+          // UTF-8 inválido (el decodificador puso U+FFFD): las cuentas ya no dicen dónde termina un carácter
+          if (piece.includes("\uFFFD") || textBytes > rawBytes) badUtf8 = true
         }
         text += piece
         pieces.push(piece)
-        ends.push(rawBytes === textBytes)
+        ends.push(!badUtf8 && rawBytes === textBytes)
         deliver({ id: ev.id, text: piece })
         return false
       }

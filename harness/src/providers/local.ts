@@ -75,7 +75,7 @@ import {
 import { transcript, type Msg } from "../core/conversation"
 import { withImageMarkers } from "../images"
 import { ContextFull, EngineNotLoaded, Interrupted, errMsg, isInt } from "../core/errors"
-import { EngineCrashed, EngineError, type EngineClient, type GenResult } from "../engine/client"
+import { EngineCrashed, EngineError, utf8UnitBytes, type EngineClient, type GenResult } from "../engine/client"
 import type { EndReason } from "../engine/protocol"
 import type { AgentHost, CallResult, ProviderSession, StepOutcome } from "./types"
 
@@ -239,10 +239,7 @@ export function splitForFeed(text: string, maxBytes: number): string[] {
   // bytes UTF-8 antes de cada índice (un par sustituto: 2 + 2)
   const off = new Array<number>(text.length + 1)
   off[0] = 0
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i)
-    off[i + 1] = off[i]! + (c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c <= 0xdfff ? 2 : 3)
-  }
+  for (let i = 0; i < text.length; i++) off[i + 1] = off[i]! + utf8UnitBytes(text.charCodeAt(i))
   const out: string[] = []
   let start = 0
   while (start < text.length) {
@@ -551,10 +548,11 @@ export class LocalSession implements ProviderSession {
 
   private announceStale() {
     if (this.staleFrom === null || this.staleAnnounced || this.engine?.alive !== true) return
+    // solo falta la cola de una respuesta cortada: se lee al inicio del siguiente mensaje como una lectura ("reading"),
+    // sin aviso ni "rebuilding the engine cache" (la caché no se reconstruye)
+    if (this.livePending()) return
     this.staleAnnounced = true
     this.safeEmit({ type: "cache", valid: false })
-    // solo falta la cola de una respuesta cortada (unos tokens): se lee al inicio del siguiente mensaje, sin aviso
-    if (this.livePending()) return
     this.safeEmit({
       type: "notice",
       level: "warn",
@@ -772,28 +770,37 @@ export class LocalSession implements ProviderSession {
   }
 
   /**
-   * Lo que falta de la cola pendiente `p`, contra la forma que tendrá el mensaje con la siguiente pregunta (la de
-   * historial, sin razonamiento: como lo dejaría stripPreviousThinking), si esa cola cuesta a lo más
-   * stripThinkingMaxRefeed; si no, el resto de la forma actual (el razonamiento se queda, como un razonamiento caro).
+   * Lo que falta de la cola pendiente `p`. Primero contra la forma que tendrá el mensaje con la siguiente pregunta (la de
+   * historial, sin razonamiento: como lo dejaría stripPreviousThinking); si esa cola cuesta de más, contra la forma actual
+   * y la que conserva el bloque <think> (el razonamiento o el bloque vacío se quedan, como un razonamiento caro de quitar):
+   * la primera que cuesta a lo más stripThinkingMaxRefeed, o si ninguna, la más barata (la caché ya está a medias: algo
+   * hay que alimentar). `withThink`: la forma elegida tiene bloque <think>.
    */
-  private async planPending(p: PendingTail): Promise<{ at: number; cut: Cut; tail: string; tokens: number; history: boolean }> {
-    const next = this.nextChunks(p.index)[0]!
-    const known = p.raw.slice(0, p.chars)
-    const cut = bestCut(p.raw, known, p.cuts, next.text)
-    const tail = next.text.slice(cut[0])
-    const tokens = await this.countTokens(tail)
+  private async planPending(p: PendingTail): Promise<{ at: number; cut: Cut; tail: string; tokens: number; withThink: boolean }> {
     const msg = p.msg as Extract<Msg, { role: "assistant" }>
-    const now = renderAssistant(msg, !msg.toolCalls?.length || splitThink(msg).reasoning.trim() !== "", this.wire)
-    if (tokens <= this.h.config.stripThinkingMaxRefeed || now === next.text) return { at: p.start + cut[1], cut, tail, tokens, history: true }
-    const rest = now.slice(p.chars)
-    return { at: p.at, cut: [p.chars, p.at - p.start], tail: rest, tokens: await this.countTokens(rest), history: false }
+    const known = p.raw.slice(0, p.chars)
+    const forms: [string, boolean][] = [[this.nextChunks(p.index)[0]!.text, false]]
+    const nowThink = !msg.toolCalls?.length || splitThink(msg).reasoning.trim() !== ""
+    for (const w of nowThink ? [true] : [false, true]) {
+      const f = renderAssistant(msg, w, this.wire)
+      if (!forms.some(([t]) => t === f)) forms.push([f, w])
+    }
+    let best: { at: number; cut: Cut; tail: string; tokens: number; withThink: boolean } | null = null
+    for (const [form, w] of forms) {
+      const cut = bestCut(p.raw, known, p.cuts, form)
+      const tail = form.slice(cut[0])
+      const plan = { at: p.start + cut[1], cut, tail, tokens: await this.countTokens(tail), withThink: w }
+      if (plan.tokens <= this.h.config.stripThinkingMaxRefeed) return plan
+      if (!best || plan.tokens < best.tokens) best = plan
+    }
+    return best!
   }
 
   /**
    * Completa la cola pendiente (TRUNC al corte nuevo y su resto, con avance de lectura) y luego lee `chunks` (lo que va
    * después del mensaje). Con un Esc, la caché queda en el corte y la cola sigue pendiente.
    */
-  private async feedPending(p: PendingTail, head: { at: number; cut: Cut; tail: string; history: boolean }, chunks: Chunk[], total: number) {
+  private async feedPending(p: PendingTail, head: { at: number; cut: Cut; tail: string; withThink: boolean }, chunks: Chunk[], total: number) {
     // lo que la caché tendrá mientras falte la cola: el mensaje hasta el corte nuevo (antes o igual al de ahora)
     this.setPending({ ...p, at: head.at, chars: head.cut[0], cuts: p.cuts.filter((c) => c[1] <= head.cut[1]) })
     await this.eng.trunc(head.at)
@@ -807,7 +814,7 @@ export class LocalSession implements ProviderSession {
       if (head.tail) await this.feedSure(head.tail, { seam: true })
       this.pending = null
       this.kvStart[p.index] = p.start
-      if (head.history) this.thinkTokens[p.index] = 0
+      this.setThinkTokens(p.index, head.withThink)
       this.staleFrom = p.index + 1
       this.staleAt = this.pos
       this.emitProgress()
@@ -1346,8 +1353,10 @@ export class LocalSession implements ProviderSession {
    * textos (así la caché tiene los mismos ids que si leyera la plantilla de una vez); se hace TRUNC ahí y se alimenta solo
    * el resto de la plantilla (la cola).
    *
-   * - Una cola de más de stripThinkingMaxRefeed tokens no se alimenta: la caché se queda como salió del GEN (la misma
-   *   cota y el mismo trato que un razonamiento caro de quitar).
+   * - Una cola de más de stripThinkingMaxRefeed tokens no se alimenta (la misma cota que quitar el razonamiento). Si la
+   *   plantilla quita el bloque <think> vacío (llamadas sin razonamiento), antes se prueba la forma que lo conserva (cierra
+   *   lo demás con unos tokens; el bloque queda por quitar, como un razonamiento). Si tampoco, la caché se queda como
+   *   salió del GEN.
    * - Sin Esc la cola entra en el momento (si cabe en el contexto; si no, se queda como salió del GEN). Un Esc mientras
    *   entra la deja pendiente y lanza.
    * - Tras un Esc el turno ya termina: una cola de a lo más ESC_TAIL_MAX_TOKENS entra como el cierre (sin poder
@@ -1382,17 +1391,29 @@ export class LocalSession implements ProviderSession {
     // ponerle ahora el bloque vacío solo obligaría a quitarlo otra vez
     // (con una barrera el texto puede coincidir sin que coincidan los bytes de la caché)
     if (barrier === Infinity && (raw === target || raw === renderAssistant(msg, false, this.wire))) return
-    const cut = bestCut(raw, raw, cuts, target, barrier)
-    const tail = target.slice(cut[0])
-    const cost = await this.countTokens(tail)
-    if (cost > this.h.config.stripThinkingMaxRefeed) return
+    // la forma de la plantilla; si su cola cuesta de más y la plantilla quita el bloque <think> vacío (llamadas sin
+    // razonamiento), la forma que lo conserva: una llamada grande cortada se cierra con unos tokens y el bloque queda como
+    // un razonamiento por quitar (thinkTokens), igual que si quitarlo costara de más
+    let plan: { cut: Cut; tail: string; cost: number; withThink: boolean } | null = null
+    for (const w of withThink ? [true] : [false, true]) {
+      const form = w === withThink ? target : renderAssistant(msg, w, this.wire)
+      const cut = bestCut(raw, raw, cuts, form, barrier)
+      const tail = form.slice(cut[0])
+      const cost = await this.countTokens(tail)
+      if (cost <= this.h.config.stripThinkingMaxRefeed) {
+        plan = { cut, tail, cost, withThink: w }
+        break
+      }
+    }
+    if (!plan) return
+    const { cut, tail, cost } = plan
     const fits = start + cut[1] + cost <= this.ctx
     const pending = { index, msg, start, at: start + cut[1], chars: cut[0], raw, cuts: cuts.filter((c) => c[1] <= cut[1]) }
     if (!g.esc) {
-      if (fits) await this.feedTail(pending, tail, withThink, false)
+      if (fits) await this.feedTail(pending, tail, plan.withThink, false)
       return
     }
-    if (cost <= ESC_TAIL_MAX_TOKENS && fits) await this.feedTail(pending, tail, withThink, true)
+    if (cost <= ESC_TAIL_MAX_TOKENS && fits) await this.feedTail(pending, tail, plan.withThink, true)
     else {
       this.setPending(pending)
       await this.eng.trunc(pending.at)
@@ -1446,11 +1467,17 @@ export class LocalSession implements ProviderSession {
     this.kvStart[p.index] = p.start
     this.staleFrom = null
     this.staleAt = undefined
-    // sin bloque <think> en la plantilla: nada que quitar después; con el bloque vacío que la cola puso (un modelo que no
-    // abrió <think>), lo que quitar es ese bloque
-    if (!withThink) this.thinkTokens[p.index] = 0
-    else if (splitThink(p.msg).reasoning.trim() === "") this.thinkTokens[p.index] = this.noThinkTokens
+    this.setThinkTokens(p.index, withThink)
     this.emitContext()
+  }
+
+  /** Tokens de razonamiento del mensaje `i` tras completar su cola en la forma con o sin bloque <think>: sin bloque, nada
+   * que quitar después; con el bloque vacío (un modelo que no abrió <think>, o llamadas sin razonamiento cuya forma sin
+   * bloque costaba de más), ese bloque; con razonamiento, el que ya se contó. */
+  private setThinkTokens(i: number, withThink: boolean) {
+    const m = this.messages[i]
+    if (!withThink) this.thinkTokens[i] = 0
+    else if (m?.role === "assistant" && splitThink(m).reasoning.trim() === "") this.thinkTokens[i] = this.noThinkTokens
   }
 
   /**
