@@ -6,6 +6,7 @@ import type { Msg } from "./agent/template"
 import { parseCheckpoints, type Checkpoint } from "./control/types"
 import { isHookNote, migrateV1Messages } from "./core/conversation"
 import type { PrivacyLevel } from "./providers/types"
+import { NAME_RE as SKILL_NAME_RE } from "./skills/discover"
 
 export type SessionMode = "build" | "plan"
 
@@ -105,6 +106,21 @@ function cleanMessages(raw: unknown[]): Msg[] {
   return out
 }
 
+/** Tope de skills activas que se leen de un archivo (más es un archivo editado a mano o dañado). */
+const MAX_ACTIVE_SKILLS = 64
+
+/**
+ * Las skills activas de un archivo de sesión (/resume las vuelve a activar si siguen existiendo): solo nombres que una
+ * skill puede tener (NAME_RE del descubrimiento: sin separadores ni controles, así el aviso de las que ya no están no
+ * muestra basura de un archivo editado a mano), sin repetir y con tope.
+ */
+function activeSkillNames(v: unknown): string[] {
+  if (!Array.isArray(v)) return []
+  const out: string[] = []
+  for (const x of v) if (typeof x === "string" && SKILL_NAME_RE.test(x) && !out.includes(x) && out.length < MAX_ACTIVE_SKILLS) out.push(x)
+  return out
+}
+
 /**
  * Valida la forma de un archivo de sesión leído del disco; devuelve la sesión (siempre como v2: un archivo v1 se migra
  * en memoria, el del disco no se toca) o lanza con el motivo. Los campos v2 con tipos inválidos vuelven a su omisión.
@@ -130,7 +146,7 @@ function parseSession(text: string, expectedId: string): Session {
     privacy: typeof s.privacy === "string" && LEVELS.includes(s.privacy) ? (s.privacy as PrivacyLevel) : "local",
     pin: typeof s.pin === "string" && s.pin.length <= 200 ? s.pin : null,
     mode: s.mode === "plan" ? "plan" : "build",
-    activeSkills: Array.isArray(s.activeSkills) ? s.activeSkills.filter((x): x is string => typeof x === "string") : [],
+    activeSkills: activeSkillNames(s.activeSkills),
     checkpoints,
   }
 }

@@ -43,7 +43,7 @@ export interface Skill {
 export const UNSUPPORTED_FIELDS = ["context", "agent", "hooks", "model", "effort", "paths", "shell"]
 
 /** El espacio de nombres de los comandos: minúsculas, dígitos, "-" y ":"; nada de separadores, ".." ni controles. */
-const NAME_RE = /^[a-z0-9][a-z0-9:-]{0,63}$/
+export const NAME_RE = /^[a-z0-9][a-z0-9:-]{0,63}$/
 const MAX_ENTRIES_PER_ROOT = 1000
 
 export function skillRoots(o: { home: string; configDir: string; extraDirs: string[]; project: string }): SkillRoot[] {

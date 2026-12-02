@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { AgentEvent } from "../src/agent/events"
 import { EMPTY_MODE, envNote, joinEnvNote, MODE_CLOSE, MODE_OPEN, planNote, stripEnvNote, stripNotes, withModeNote } from "../src/agent/prompt"
@@ -67,6 +67,33 @@ describe("plan and build modes", () => {
     expect(last.content).not.toContain("<mode>")
     expect(r.wireFeeds[0]).toBe(sys)
     expect(await r.dump()).toBe(r.template())
+    await r.engine.quit()
+  })
+
+  test("/resume: a conversation that ended in plan cites its plan in the next build message; one that ended in build never cites a stale plan", async () => {
+    const r = await makeAgent({ responses: [reply({ text: "planned" }), reply({ text: "built" }), reply({ text: "again" })] })
+    // esta conversación termina en plan (el agente recuerda plan)
+    r.agent.mode = "plan"
+    await r.agent.send("plan here")
+    mkdirSync(join(r.dir, ".chimp", "plans"), { recursive: true })
+    writeFileSync(join(r.dir, ".chimp", "plans", "old.md"), "# old\n")
+    const sys = r.agent.messages[0]!
+    // otra conversación (como la de un archivo de sesión) que terminó en build: no cita nada
+    const built = [sys, { role: "user" as const, content: "build this" }, { role: "assistant" as const, content: "ok", reasoning: "" }]
+    await r.agent.restore(built)
+    r.agent.mode = "build"
+    await r.agent.send("go on")
+    expect(r.agent.messages.filter((m) => m.role === "user").at(-1)!.content).toBe("go on")
+    // el plan viejo es de antes de la sesión retomada: no se cita
+    const hourAgo = new Date(Date.now() - 3600_000)
+    utimesSync(join(r.dir, ".chimp", "plans", "old.md"), hourAgo, hourAgo)
+    // una que terminó en plan (el último mensaje del usuario con la nota de plan): cita el plan escrito desde que empezó
+    const since = Date.now()
+    const planned = [sys, { role: "user" as const, content: "start" }, { role: "assistant" as const, content: "a", reasoning: "" }, { role: "user" as const, content: withModeNote(true, "plan it") }, { role: "assistant" as const, content: "b", reasoning: "" }]
+    await r.agent.restore(planned, { planSince: since })
+    writeFileSync(join(r.dir, ".chimp", "plans", "p.md"), "# P\n")
+    await r.agent.send("now build it")
+    expect(r.agent.messages.filter((m) => m.role === "user").at(-1)!.content.startsWith("The plan is in .chimp/plans/p.md.\n")).toBe(true)
     await r.engine.quit()
   })
 

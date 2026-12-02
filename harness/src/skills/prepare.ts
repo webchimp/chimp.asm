@@ -11,6 +11,12 @@ import type { ToolContext } from "../tools/types"
 import { runBangCommands, translateAllowedTools } from "./commands"
 import type { Skill } from "./discover"
 
+/** Las reglas de skills.allow de una skill activa (al cargarla y al retomar una sesión que la tenía activa). skills.allow
+ * nombra una skill del usuario: una del proyecto con el mismo nombre (un repositorio ajeno) nunca las recibe. */
+export function skillAllowRules(s: Skill, allow: Record<string, string[]>): string[] {
+  return s.scope === "personal" && Object.hasOwn(allow, s.name) ? allow[s.name]!.filter(validRule) : []
+}
+
 export function skillPrepare(o: {
   policy: PermissionPolicy
   localMaxTokens: number
@@ -28,8 +34,7 @@ export function skillPrepare(o: {
     const ran = ctx.exec ? await runBangCommands(body, ctx.exec) : { ok: true as const, body }
     if (!ran.ok) return ran
     if (s.scope === "personal") o.policy.addTurnRules(translateAllowedTools(s.allowedTools, s.dir))
-    // skills.allow nombra una skill del usuario: una del proyecto con el mismo nombre (un repositorio ajeno) nunca las recibe
-    const allow = s.scope === "personal" && Object.hasOwn(o.allow, s.name) ? o.allow[s.name]!.filter(validRule) : []
+    const allow = skillAllowRules(s, o.allow)
     if (allow.length > 0) o.policy.setSkillRules(s.name, allow)
     o.active.add(s.name)
     return ran

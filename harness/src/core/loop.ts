@@ -8,7 +8,7 @@
 // sin respuesta en `messages`; las llamadas que sí corrieron nunca se reportan como "no corrió"; las herramientas solo
 // corren cuando la respuesta terminó completa.
 import type { AgentEvent, AgentStatus, PermissionReply, PermissionRequest, TurnEndReason } from "../agent/events"
-import { joinEnvNote, stripEnvNote, withModeNote } from "../agent/prompt"
+import { joinEnvNote, planNote, stripEnvNote, withModeNote } from "../agent/prompt"
 import { noNul } from "../agent/template"
 import type { ChimpConfig } from "../config"
 import { appendIndex, applyCheckpoint, checkpointShas, SnapshotGuard, type ConfirmOverwrite, type Snapshots, type UndoReport } from "../control/checkpoints"
@@ -1181,12 +1181,14 @@ export class Agent {
    * los mensajes quedan cargados y la caché por reconstruir. Cada mensaje se limpia al cargarlo (sanitizeMsg:
    * sin 0x00, campos mal formados descartados). Las formas marcadas solo se conservan en los mensajes que son
    * los objetos que generó este agente (restore(agent.messages) tras setEngine); las de un archivo de sesión
-   * se descartan (ver la frontera de confianza en sanitizeMsg).
+   * se descartan (ver la frontera de confianza en sanitizeMsg). Con otra conversación, el modo de su último mensaje del
+   * usuario decide si el siguiente en build cita el plan (`planSince`: desde cuándo cuenta un plan escrito).
    */
-  async restore(msgs: Msg[]): Promise<void> {
+  async restore(msgs: Msg[], opts: { planSince?: number } = {}): Promise<void> {
     this.begin()
     // otra conversación (/resume): /redo ya no aplica. La misma vuelta a leer (tras reiniciar el motor) lo conserva
-    if (msgs !== this.conv.messages) {
+    const other = msgs !== this.conv.messages
+    if (other) {
       this.redoStack = []
       // otra conversación: el prompt local de /skills reload vale desde aquí (Decisión 12)
       this.local.adoptNextSystem()
@@ -1208,6 +1210,14 @@ export class Agent {
       // (reinicio tras una caída) el contenido no cambia
       const first = body.findIndex((m) => m.role === "user")
       if (this.env && first >= 0) body[first] = { ...body[first]!, content: joinEnvNote(this.env, stripEnvNote(body[first]!.content)) } as Msg
+      if (other) {
+        // el modo del último mensaje de ESA conversación (no el de la anterior): si terminó en plan, el primer mensaje en
+        // build cita el plan escrito desde `planSince` (el inicio de la sesión retomada; sin él, cualquiera)
+        const last = body.findLastIndex((m) => m.role === "user" && !isHookNote(m))
+        const text = last < 0 ? "" : last === first ? stripEnvNote(body[last]!.content) : body[last]!.content
+        this.lastMode = text.startsWith(planNote()) ? "plan" : "build"
+        this.planSince = opts.planSince ?? 0
+      }
       if (this.active === this.local) await this.needLocal()
       await this.active.restore(body)
     } catch (e) {

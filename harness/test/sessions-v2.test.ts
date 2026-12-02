@@ -67,6 +67,23 @@ describe("sessions v2", () => {
     expect(st.load("b")).toMatchObject({ privacy: "local", pin: null, mode: "build", activeSkills: ["ok"], checkpoints: [] })
   })
 
+  test("pin and active skills: a v2 file without them loads with none; skill names that no skill could have are dropped, repeats once", () => {
+    const st = new SessionStore(join(tempDir(), "sessions"))
+    st.save({ ...(v1File("c") as unknown as Session), version: 2, pin: "openrouter:m:free", activeSkills: ["review", "impeccable"], messages: [] })
+    expect(st.load("c")).toMatchObject({ pin: "openrouter:m:free", activeSkills: ["review", "impeccable"] })
+    const f = JSON.parse(readFileSync(join(st.dir, "c.json"), "utf8"))
+    delete f.pin
+    delete f.activeSkills
+    writeFileSync(join(st.dir, "c.json"), JSON.stringify(f))
+    expect(st.load("c")).toMatchObject({ version: 2, pin: null, activeSkills: [] })
+    Object.assign(f, { activeSkills: ["ok", "ok", "Bad", "../x", "a\u001b[2Jb", "x".repeat(65), "", "cmd:review"] })
+    writeFileSync(join(st.dir, "c.json"), JSON.stringify(f))
+    expect(st.load("c").activeSkills).toEqual(["ok", "cmd:review"])
+    // un v1 (sin esos campos) tampoco trae pin ni skills
+    writeFileSync(join(st.dir, "old.json"), JSON.stringify(v1File("old")))
+    expect(st.load("old")).toMatchObject({ pin: null, activeSkills: [] })
+  })
+
   test("parseCheckpoints keeps only well formed entries", () => {
     const good = { id: "c1", at: "2026-11-30T10:00:00.000Z", question: "fix", msgIndex: 3, files: [{ path: "/p/a", before: "a".repeat(64), after: null }], uncovered: ["npm install"] }
     expect(parseCheckpoints([good, { id: 5 }, null])).toEqual([good])

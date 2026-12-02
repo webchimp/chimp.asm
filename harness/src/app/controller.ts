@@ -76,7 +76,7 @@ export function localDate(d = new Date()): string {
 import { discoverSkills, skillRoots, type Skill } from "../skills/discover"
 import { translateAllowedTools } from "../skills/commands"
 import { CLOUD_LISTING_TOKENS, fitLocalSkills, LOCAL_LISTING_TOKENS, skillsListing } from "../skills/listing"
-import { skillPrepare } from "../skills/prepare"
+import { skillAllowRules, skillPrepare } from "../skills/prepare"
 import { ALL_TOOLS, ToolRegistry } from "../tools/registry"
 import { makeSkillTool } from "../tools/skill"
 import type { Tool, ToolContext } from "../tools/types"
@@ -292,7 +292,7 @@ export class Controller implements AppActions {
   private cloudSkillsText = ""
   /** Huellas de los cuerpos de skills ya entregados en esta conversación (se vacía con /clear, /resume y al compactar). */
   private skillsLoaded = new Set<string>()
-  /** Las skills cargadas en esta conversación (Task 37): sus skills.allow valen mientras estén aquí (/clear y /resume las quitan). */
+  /** Las skills cargadas en esta conversación (Task 37): sus skills.allow valen mientras estén aquí (/clear las quita; /resume pone las de la sesión que sigan existiendo). */
   private skillsActive = new Set<string>()
   /** El cuerpo de cada skill activa tal como se entregó (con sus sustituciones y la salida de sus `!`): lo que se vuelve
    * a adjuntar tras una compactación en la nube (Task 38). */
@@ -2838,16 +2838,23 @@ export class Controller implements AppActions {
     this.store.dispatch({ type: "set-items", items: itemsFromMessages(s.messages) })
     this.info(`Resuming "${s.title}" (reading the conversation again…)`)
     this.sawCompacted = false
-    // otra conversación: las skills de la anterior ya no están en ella
+    // otra conversación: las skills de la anterior ya no están en ella; vuelven las de la sesión que sigan existiendo
+    // (antes de leerla: si se resume para caber, el resumen ya las nombra)
     this.skillsLoaded.clear()
     this.forgetActiveSkills()
+    const skills = this.restoreSkills(s.activeSkills ?? [])
+    // el modelo fijado de la sesión, si todavía se puede usar (antes de leerla: un pin de la nube la lee la nube, sin
+    // releerla entera en el motor local)
+    const pin = this.restorePin(agent, s.pin ?? null)
     try {
       agent.think = s.think
       this.store.dispatch({ type: "set-think", think: s.think })
       // el modo con el que se guardó (la cabecera lo muestra)
       this.mode = agent.mode = s.mode === "plan" ? "plan" : "build"
       this.store.dispatch({ type: "mode", mode: this.mode })
-      await agent.restore(s.messages)
+      // un plan escrito desde que empezó la sesión se cita al pasar a build (si su último mensaje fue en plan)
+      const since = Date.parse(s.createdAt)
+      await agent.restore(s.messages, Number.isFinite(since) ? { planSince: since } : {})
     } catch (e) {
       // la conversación quedó a medias: ningún punto puede rebobinarla
       agent.checkpoints = checkpointsFor(agent.checkpoints, agent.messages, false)
@@ -2858,15 +2865,91 @@ export class Controller implements AppActions {
     // cambió de largo al limpiarla, sus turnos ya no se pueden quitar de ella: /undo solo restaura los archivos
     const intact = !this.sawCompacted && agent.messages.length === s.messages.length
     agent.checkpoints = checkpointsFor(s.checkpoints ?? [], agent.messages, intact)
+    const back = [pin ? `pinned: ${pin}` : "", skills.length ? `active skills: ${skills.join(", ")}` : ""].filter(Boolean).join("; ")
     if (this.sawCompacted) {
       // la conversación se resumió para caber: se sigue en una sesión nueva y el archivo original queda intacto
       this.newSession()
-      this.info(`Resumed session ${s.id} as a summary; it continues as session ${this.sessionId}.`)
+      this.info(`Resumed session ${s.id} as a summary; it continues as session ${this.sessionId}${back ? ` (${back})` : ""}.`)
     } else {
       this.sessionId = s.id
       this.createdAt = s.createdAt
-      this.info(`Resumed session ${s.id}.`)
+      this.info(`Resumed session ${s.id}${back ? ` (${back})` : ""}.`)
     }
+  }
+
+  /**
+   * Las skills activas de una sesión retomada (/resume, --resume): vuelven las que siguen existiendo en esta corrida (el
+   * descubrimiento ya quitó las de skills.disabled), con sus skills.allow como al cargarlas; sus cuerpos, si una
+   * compactación los pide, se leen del disco. Las que ya no están se avisan en una línea. Devuelve las restauradas.
+   */
+  private restoreSkills(names: string[]): string[] {
+    const back: string[] = []
+    const gone: string[] = []
+    for (const n of names) {
+      const s = this.skills.find((x) => x.name === n)
+      if (!s) {
+        gone.push(n)
+        continue
+      }
+      this.skillsActive.add(n)
+      const allow = skillAllowRules(s, this.o.config.skills.allow)
+      if (allow.length > 0) this.policy.setSkillRules(n, allow)
+      back.push(n)
+    }
+    if (gone.length > 0) this.info(`Skills of the resumed session that are no longer available were not restored: ${gone.join(", ")}.`, "warn")
+    return back
+  }
+
+  /**
+   * El pin de una sesión retomada: se vuelve a fijar solo si el modelo sigue disponible en esta corrida, el nivel de
+   * privacidad del proyecto lo deja y su proveedor tiene el consentimiento guardado (al retomar no se pregunta: /model lo
+   * pide); si no, no se fija y se avisa en una línea. Sin pin guardado queda el de ahora (el de routing.pin o el de un
+   * /model de esta corrida). Un pin de la nube activa la sesión de la nube, como /model. Devuelve el pin fijado, o null.
+   */
+  private restorePin(agent: Agent, pin: string | null): string | null {
+    if (pin === null) return null
+    const shown = looksSecret(pin) ? "<hidden>" : pin.replace(/[\x00-\x1f\x7f-\x9f]/g, "?")
+    if (pin === "local") {
+      // sin ruteo cada mensaje va al motor local de todos modos
+      if (!this.router) return null
+      if (!this.localAvailable()) {
+        const why = this.o.config.engine.start === "never" ? ` (engine.start "never")` : " (it could not be loaded)"
+        this.info(`The resumed session was pinned to the local engine, which is off in this run${why}, so it was not pinned; /model local loads it.`, "warn")
+        return null
+      }
+      this.router.pin = "local"
+      if (this.engine?.alive) agent.setSession(agent.local)
+      this.store.dispatch({ type: "route", provider: "local", model: LOCAL_ORIGIN.model, reason: "pinned with /model", class: "heavy" })
+      this.store.dispatch({ type: "privacy", level: this.level, seenBy: "local" })
+      return "local"
+    }
+    const ref = parseModelRef(pin)
+    const p = ref && this.providers ? this.providers.get(ref.provider) : null
+    const cloud = agent.cloudSession()
+    if (!ref || !p || !this.router || !cloud) {
+      this.info(`The resumed session's model ${shown} is not available in this run (no key, or the provider is off), so it was not pinned.`, "warn")
+      return null
+    }
+    const level = this.level
+    if (level === "local" || !levelAllows(level, p.dataPolicy(ref.model))) {
+      this.info(`The resumed session's model ${shown} is not allowed at the ${level} privacy level of this project, so it was not pinned.`, "warn")
+      return null
+    }
+    const consent = this.o.consent?.get(p.id)
+    if (this.o.consent && consent !== true) {
+      this.info(
+        consent === false
+          ? `${p.id} is excluded (consent: no), so the resumed session's model ${shown} was not pinned; /privacy consent ${p.id} on gives it later.`
+          : `No consent for ${p.id} is recorded, so the resumed session's model ${shown} was not pinned; /model ${shown} asks for it.`,
+        "warn",
+      )
+      return null
+    }
+    this.router.pin = `${p.id}:${ref.model}`
+    agent.setSession(cloud)
+    this.store.dispatch({ type: "route", provider: p.id, model: ref.model, reason: "pinned with /model", class: "heavy" })
+    this.store.dispatch({ type: "privacy", level, seenBy: p.id })
+    return this.router.pin
   }
 
   // ---------- navegador (screenshot) ----------
