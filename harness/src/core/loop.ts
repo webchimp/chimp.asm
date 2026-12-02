@@ -1171,8 +1171,11 @@ export class Agent {
 
   async clear(): Promise<void> {
     this.begin()
-    // conversación nueva (aunque falle a medias): /redo ya no aplica
+    // conversación nueva (aunque falle a medias): /redo ya no aplica, y no hay plan de la anterior que citar
     this.redoStack = []
+    this.lastMode = "build"
+    this.planRun = null
+    this.planSaved = null
     // /skills reload: el prompt local nuevo vale desde esta conversación (Decisión 12)
     this.local.adoptNextSystem()
     try {
@@ -1196,8 +1199,8 @@ export class Agent {
    * sin 0x00, campos mal formados descartados). Las formas marcadas solo se conservan en los mensajes que son
    * los objetos que generó este agente (restore(agent.messages) tras setEngine); las de un archivo de sesión
    * se descartan (ver la frontera de confianza en sanitizeMsg). Con otra conversación, el modo de su último mensaje del
-   * usuario decide si el siguiente en build cita el plan (`planSince`/`planUntil`: la ventana en que cuenta un plan
-   * escrito, la de la sesión retomada).
+   * usuario decide si el siguiente en build cita el plan (`planSince`/`planUntil`: la ventana guardada, la vida de la
+   * sesión retomada; la de esta corrida tiene prioridad, ver bodyFor).
    */
   async restore(msgs: Msg[], opts: { planSince?: number; planUntil?: number } = {}): Promise<void> {
     this.begin()
@@ -1226,9 +1229,10 @@ export class Agent {
       const first = body.findIndex((m) => m.role === "user")
       if (this.env && first >= 0) body[first] = { ...body[first]!, content: joinEnvNote(this.env, stripEnvNote(body[first]!.content)) } as Msg
       if (other) {
-        // el modo del último mensaje de ESA conversación (no el de la anterior): si terminó en plan, el primer mensaje en
-        // build cita el plan escrito entre `planSince` y `planUntil` (la vida de la sesión retomada; sin ellos, cualquiera),
-        // salvo que en esta corrida se escriba uno más nuevo en plan (ver bodyFor)
+        // el modo del último mensaje de ESA conversación (no el de la anterior). Si terminó en plan, `planSince`-`planUntil`
+        // (la vida de la sesión retomada; sin ellos, cualquier fecha) es la ventana guardada, y la de esta corrida empieza
+        // vacía: el primer mensaje en build cita el plan más nuevo de la de esta corrida (la abre el primer mensaje en plan)
+        // y, si no hay, el de la guardada (ver bodyFor). Si terminó en build, no hay ninguna
         const last = body.findLastIndex((m) => m.role === "user" && !isHookNote(m))
         const text = last < 0 ? "" : last === first ? stripEnvNote(body[last]!.content) : body[last]!.content
         this.lastMode = text.startsWith(planNote()) ? "plan" : "build"

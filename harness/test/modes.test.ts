@@ -114,6 +114,22 @@ describe("plan and build modes", () => {
     await r.engine.quit()
   })
 
+  test("/clear after resuming a session that ended in plan: the new conversation never cites that plan", async () => {
+    const r = await makeAgent({ responses: [reply({ text: "a" }), reply({ text: "fresh" })] })
+    await r.agent.send("hello")
+    const plans = join(r.dir, ".chimp", "plans")
+    mkdirSync(plans, { recursive: true })
+    writeFileSync(join(plans, "theirs.md"), "# P\n")
+    const since = Date.now() - 1000
+    const sys = r.agent.messages[0]!
+    await r.agent.restore([sys, { role: "user" as const, content: withModeNote(true, "plan it") }, { role: "assistant" as const, content: "b", reasoning: "" }], { planSince: since, planUntil: Date.now() + 1000 })
+    await r.agent.clear()
+    r.agent.mode = "build"
+    await r.agent.send("something new")
+    expect(r.agent.messages.filter((m) => m.role === "user").at(-1)!.content).toBe("something new")
+    await r.engine.quit()
+  })
+
   test("/resume: a plan message in this run that writes no plan does not open the window to a plan another session wrote after the last save", async () => {
     const r = await makeAgent({ responses: [reply({ text: "a" }), reply({ text: "still planning" }), reply({ text: "built" })] })
     await r.agent.send("hello")
