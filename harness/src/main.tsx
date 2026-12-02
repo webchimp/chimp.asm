@@ -12,7 +12,7 @@ import { browserCacheDir, browserDoctor, findBrowser } from "./browser/launch"
 import { Catalog, catalogCacheDir } from "./catalog/models-dev"
 import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, prefixLine, USAGE, type Check, type CliArgs } from "./cli"
 import { appendDebug, cacheDir, configPath, ConfigError, dataDir, loadConfig, saveConfigPatch, type ChimpConfig } from "./config"
-import { privacyLine, providerLines, searchLine } from "./doctor-providers"
+import { privacyLine, probeLines, providerLines, searchLine } from "./doctor-providers"
 import { engineHasher, PrefixCache } from "./engine/prefix-cache"
 import { createEgress } from "./net/egress"
 import { ConsentStore, consentPath, consentProviders, PrivacyState, resolvePrivacy } from "./privacy"
@@ -70,8 +70,9 @@ function fail(msg: string): never {
 /** chimp --doctor: las rutas resueltas y las comprobaciones baratas (el motor se puede ejecutar, el modelo
  * tiene la cabecera de .asmbin v3 y su tamaño); no lanza el motor ni carga el modelo. 0 si todo está bien.
  * Los proveedores: de dónde viene cada llave (nunca la llave), /models y /key (no gastan cuota) y el consentimiento;
- * con el proyecto en local (o en "ask", que sin elegir es local) no se contacta a nadie. */
-async function doctor(cwd: string, config: ChimpConfig, secrets: Secrets): Promise<number> {
+ * con el proyecto en local (o en "ask", que sin elegir es local) no se contacta a nadie. `probe` (--probe): una llamada
+ * mínima por modelo de las cadenas (o solo los nombrados). */
+async function doctor(cwd: string, config: ChimpConfig, secrets: Secrets, probe?: string[]): Promise<number> {
   const cfg = configPath()
   const engine = checkEngine(config.enginePath)
   const model = checkModel(config.modelPath)
@@ -109,7 +110,10 @@ async function doctor(cwd: string, config: ChimpConfig, secrets: Secrets): Promi
   const catalog = new Catalog({ bundledPath: join(HARNESS, "assets", "models.json"), cachePath: join(catalogCacheDir(), "models-dev.json"), egress, level: () => level })
   catalog.load()
   const set = new ProviderSet({ secrets, egress, level: () => level, catalog, config })
-  lines.push(...(await providerLines({ set, secrets, consent, config, level, probe: false })), privacyLine(resolved, project), searchLine({ secrets, config, level }))
+  lines.push(...(await providerLines({ set, secrets, consent, config, level, probe: probe ?? false })))
+  // --probe: después de /models (los comodines de las cadenas salen de esas listas); gasta una petición por modelo
+  if (probe) lines.push(...(await probeLines({ set, config, level, named: probe, secretValues: secrets.values() })))
+  lines.push(privacyLine(resolved, project), searchLine({ secrets, config, level }))
   // el navegador de screenshot (spec §13.2): cuál, su versión y si arranca (lo lanza una vez y lo cierra)
   lines.push(await browserDoctor({ configured: config.browser.path, env: process.env, cacheDir: browserCacheDir(), cwd, allowWindows: config.browser.allowWindows, noSandbox: config.browser.noSandbox }))
   const problems = [
@@ -182,7 +186,7 @@ async function main() {
   // las llaves quedan en memoria; los procesos hijos (motor, git, bash, hooks, scripts) ya no las heredan, ni
   // CLOUDFLARE_API_TOKEN. Antes de esto no se lanza ningún proceso.
   scrubEnv(process.env, childScrubNames(config.providers))
-  if (args.doctor) process.exit(await doctor(cwd, config, loaded.secrets))
+  if (args.doctor) process.exit(await doctor(cwd, config, loaded.secrets, args.probe))
   let command: string[]
   const fake = args.fake !== undefined
   if (fake) {

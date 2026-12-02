@@ -13,6 +13,7 @@ import {
   inheritEnv,
   readSecretInput,
   readSecretsFile,
+  redactProviderKeys,
   redactSecrets,
   removeKey,
   scrubEnv,
@@ -416,5 +417,26 @@ describe("secrets", () => {
     const t0 = performance.now()
     expect(red(big, [key, ...Array.from({ length: 20 }, (_, i) => `value-${i}-` + "z".repeat(30))]).count).toBe(1)
     expect(performance.now() - t0).toBeLessThan(2000)
+  })
+
+  test("redaction: the newer Google key format AQ. + 40 or more characters, with a boundary before it", () => {
+    const key = "AQ." + "Ab3_-x9Z".repeat(6) + "Qw"
+    expect(key.length).toBe(53)
+    // como llave suelta, entre comillas, en una URL y en lo que va al proveedor
+    expect(redactSecrets(key, []).text).toBe("[REDACTED:google]")
+    expect(redactSecrets(`{"gemini": "${key}"}`, []).text).toBe('{"gemini": "[REDACTED:google]"}')
+    expect(redactSecrets(`GET /v1beta/models?key=${key}&alt=sse`, []).text).toContain("[REDACTED:")
+    expect(redactSecrets(`GET /v1beta/models?key=${key}&alt=sse`, []).text).not.toContain(key.slice(3, 20))
+    expect(redactSecrets(`token ${key}. next`, []).text).toBe("token [REDACTED:google]. next")
+    expect(redactProviderKeys(`the key is ${key}`, []).text).toBe("the key is [REDACTED:google]")
+    expect(redactSecrets("AQ." + "C".repeat(40), []).text).toBe("[REDACTED:google]")
+    // texto normal: "FAQ.", un "AQ." corto, con espacio, o pegado a un identificador o a un punto anterior
+    expect(redactSecrets("FAQ." + "x".repeat(60), []).count).toBe(0)
+    expect(redactSecrets("See the FAQ. It answers this.", []).count).toBe(0)
+    expect(redactSecrets("AQ." + "C".repeat(39), []).count).toBe(0)
+    expect(redactSecrets("AQ. " + "C".repeat(60), []).count).toBe(0)
+    expect(redactSecrets("_AQ." + "C".repeat(60), []).count).toBe(0)
+    expect(redactSecrets("x.AQ." + "C".repeat(60), []).count).toBe(0)
+    expect(redactProviderKeys("SAQ." + "z".repeat(50), []).count).toBe(0)
   })
 })

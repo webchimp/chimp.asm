@@ -487,7 +487,7 @@ la conexión comprueba, en este orden:
    sea `local` (salvo `web.inLocal`) y que la URL no apunte a una IP privada (§12).
 2. Para `llm`: `dataPolicy(model)` ≤ nivel del proyecto y hay consentimiento del proveedor.
 3. **Redacción de secretos en el cuerpo** (solo `llm`): patrones de llaves conocidas
-   (`sk-or-…`, `nvapi-…`, `AIza…`, `gsk_…`, `ghp_…`/`github_pat_…`, `AKIA…`, `xox[bp]-…`, bloques
+   (`sk-or-…`, `nvapi-…`, `AIza…`/`AQ.…`, `gsk_…`, `ghp_…`/`github_pat_…`, `AKIA…`, `xox[bp]-…`, bloques
    `-----BEGIN … PRIVATE KEY-----`, más los valores exactos de las llaves cargadas) se cambian por
    `[REDACTED:<tipo>]`. El modelo ve el marcador, no el valor.
 

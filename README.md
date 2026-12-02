@@ -335,7 +335,8 @@ chimp --set-key openrouter                       # opcional: la llave de un prov
 ```
 
 Opciones: `--model RUTA`, `--engine RUTA`, `-t N`, `--ctx N`, `--theme NOMBRE`, `--no-think`,
-`--ready-timeout S`, `--resume [ID]`, `--fake [GUION]`, `--doctor`, `--set-key P [--remove]`,
+`--ready-timeout S`, `--resume [ID]`, `--fake [GUION]`, `--doctor` (con `--probe [P:M…]`: una petición mínima por modelo de las cadenas o
+solo los nombrados; los de menos de 100 peticiones al día, solo nombrados), `--set-key P [--remove]`,
 `--consent all|P [--remove]`, `-h`. Solo las rutas
 relativas de estas opciones se resuelven contra la carpeta desde la que se lanza (las escribió el
 usuario ahí). `chimp --doctor`

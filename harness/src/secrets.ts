@@ -197,6 +197,8 @@ export const SECRET_PATTERNS: { type: string; re: RegExp; keep?: boolean; generi
   { type: "nvidia", re: /\bnvapi-[A-Za-z0-9_-]{20,}/g },
   // sin \b al final: una llave de Google puede terminar en - o _
   { type: "google", re: /\bAIza[0-9A-Za-z_-]{35,}/g },
+  // el formato nuevo de Google ("AQ." + 50); nunca pegado a una letra, cifra, _, - o punto anterior ("FAQ.", "x.AQ.")
+  { type: "google", re: /(?<![0-9A-Za-z_.-])AQ\.[0-9A-Za-z_-]{40,}/g },
   { type: "groq", re: /\bgsk_[A-Za-z0-9]{20,}/g },
   { type: "github", re: /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,})/g },
   { type: "aws", re: /\bAKIA[0-9A-Z]{16}\b/g },
@@ -353,7 +355,7 @@ const PROVIDER_PATTERNS: typeof SECRET_PATTERNS = SECRET_PATTERNS.filter((p) => 
 
 /**
  * Para lo que se manda al proveedor: solo los prefijos de llaves conocidas (sk-or-, sk-ant-, sk-proj-, nvapi-, gsk_,
- * AIza…, ghp_/github_pat_…, AKIA…, xox…), un bloque PEM de llave privada con cuerpo de PEM (base64, encabezados
+ * AIza…/AQ.…, ghp_/github_pat_…, AKIA…, xox…), un bloque PEM de llave privada con cuerpo de PEM (base64, encabezados
  * Proc-Type/DEK-Info y escapes \n; nunca un código que solo menciona BEGIN y END) y los valores cargados de
  * PROVIDER_LOADED_MIN_CHARS o más (completos o su principio/final truncado de 12+). Sin las heurísticas genéricas.
  * Se aplica a una sola cadena ya decodificada (egress la usa sobre cada valor de texto del JSON, nunca sobre el JSON

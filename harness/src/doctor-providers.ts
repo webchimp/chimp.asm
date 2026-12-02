@@ -4,10 +4,101 @@
 import type { ChimpConfig } from "./config"
 import { KNOWN_PROVIDERS } from "./config-sections"
 import type { ConsentStore, PrivacyResolution } from "./privacy"
-import { profilesFor, type ProviderSet } from "./providers/registry"
-import type { PrivacyLevel } from "./providers/types"
+import { parseModelRef, profilesFor, type ProviderSet } from "./providers/registry"
+import type { PrivacyLevel, TaskClass } from "./providers/types"
+import { expandChain } from "./router/select"
 import { searchChain, type SearchEngine } from "./search/common"
 import { redactSecrets, type Secrets } from "./secrets"
+
+/** Por debajo de esto (peticiones diarias del modelo), --probe no lo prueba salvo que se nombre (spec §6.3). */
+export const PROBE_MIN_RPD = 100
+/** Tope de cada llamada de --probe: --doctor no se queda colgado esperando a un modelo. */
+export const PROBE_MS = 30_000
+
+/**
+ * --probe: una llamada mínima por modelo (`max_tokens: 1`, sin herramientas, sin razonar) para confirmar el acceso
+ * gratis; gasta una petición por modelo. Los modelos con menos de PROBE_MIN_RPD peticiones diarias se saltan salvo que
+ * estén en `named`. En orden y de uno en uno (sin ráfagas contra el límite por minuto). Ningún `why` lleva una llave.
+ */
+export async function probeModels(o: { set: Pick<ProviderSet, "get">; refs: string[]; named: string[]; rpdByModel: (ref: string) => number | undefined; secretValues?: string[] }): Promise<{ ref: string; ok: boolean; why?: string }[]> {
+  const out: { ref: string; ok: boolean; why?: string }[] = []
+  for (const ref of o.refs) {
+    const r = parseModelRef(ref)
+    if (!r) {
+      out.push({ ref, ok: false, why: "not a provider:model reference" })
+      continue
+    }
+    const rpd = o.rpdByModel(ref)
+    if (rpd !== undefined && rpd < PROBE_MIN_RPD && !o.named.includes(ref)) {
+      out.push({ ref, ok: false, why: "skipped: fewer than 100 requests per day (name it to probe it)" })
+      continue
+    }
+    const p = o.set.get(r.provider)
+    if (!p) {
+      out.push({ ref, ok: false, why: "no key" })
+      continue
+    }
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(new Error("timeout")), PROBE_MS)
+    try {
+      const res = await p.generate(
+        { conv: { messages: [{ role: "system", content: "" }, { role: "user", content: "Reply with OK." }] }, model: r.model, tools: [], maxTokens: 1, think: false, class: "fast", system: "Reply with OK." },
+        () => {},
+        ac.signal,
+      )
+      out.push(res.finish === "interrupted" ? { ref, ok: false, why: `no response within ${PROBE_MS / 1000} s` } : { ref, ok: true })
+    } catch (e) {
+      // el mensaje puede citar la respuesta del proveedor: se redacta por si trae una llave
+      out.push({ ref, ok: false, why: redactSecrets((e as Error).message, o.secretValues ?? []).text })
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  return out
+}
+
+/**
+ * Los modelos de las cadenas del nivel que --probe sin nombres prueba: todas las clases, en orden y sin repetir; los
+ * comodines "<p>:*" y "<p>:*vision" con la lista /models del proveedor (`models`; sin ella, nada); nunca "local".
+ */
+export function probeRefs(o: { config: ChimpConfig; level: PrivacyLevel; models: (provider: string) => { id: string; vision: boolean }[] | null }): string[] {
+  const out: string[] = []
+  for (const cls of ["heavy", "fast", "aux", "vision"] as TaskClass[])
+    for (const ref of expandChain(cls, o.level, o.config.routing.chains)) {
+      if (ref === "local") continue
+      const w = /^([a-z0-9-]+):\*(vision)?$/.exec(ref)
+      if (w) for (const m of o.models(w[1]!) ?? []) out.push(...(!w[2] || m.vision ? [`${w[1]}:${m.id}`] : []))
+      else out.push(ref)
+    }
+  return [...new Set(out)]
+}
+
+/** Las líneas de --probe: "probe" y una por modelo (ok, el fallo o por qué se saltó). En el nivel local, nada sale. */
+export async function probeLines(o: { set: ProviderSet; config: ChimpConfig; level: PrivacyLevel; named: string[]; secretValues: string[] }): Promise<string[]> {
+  if (o.level === "local") return ["probe        not contacted (this project is local)"]
+  const profiles = profilesFor(o.config)
+  const refs = o.named.length
+    ? o.named
+    : probeRefs({
+        config: o.config,
+        level: o.level,
+        models: (id) => {
+          const p = o.set.get(id)
+          const list = p?.models() ?? []
+          return list.length ? list.filter((m) => m.tools).map((m) => ({ id: m.id, vision: p!.sees(m.id) })) : null
+        },
+      })
+  const rpdByModel = (ref: string) => {
+    const r = parseModelRef(ref)
+    const lim = r && Object.hasOwn(profiles, r.provider) ? profiles[r.provider]!.limits.rpdByModel : undefined
+    return r && lim && Object.hasOwn(lim, r.model) ? lim[r.model] : undefined
+  }
+  const t0 = performance.now()
+  const res = await probeModels({ set: o.set, refs, named: o.named, rpdByModel, secretValues: o.secretValues })
+  const lines = res.map((r) => `  ${r.ref}  ${r.ok ? "ok" : r.why!.startsWith("skipped") ? r.why : `failed (${r.why})`}`)
+  const sent = res.filter((r) => r.ok || !/^(?:skipped|no key|not a provider)/.test(r.why ?? "")).length
+  return [`probe        ${sent} request${sent === 1 ? "" : "s"} (${Math.round(performance.now() - t0)} ms)`, ...lines]
+}
 
 export async function providerLines(o: { set: ProviderSet; secrets: Secrets; consent: ConsentStore; config: ChimpConfig; level: PrivacyLevel; probe: boolean | string[] }): Promise<string[]> {
   const out = ["providers"]

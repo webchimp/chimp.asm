@@ -8,6 +8,8 @@ export interface CliArgs {
   help: boolean
   /** Muestra las rutas resueltas (configuración, datos, motor, modelo) y sale. */
   doctor: boolean
+  /** --doctor --probe [ref…]: una llamada mínima por modelo; vacío = los modelos de las cadenas (spec §6.3). */
+  probe?: string[]
   model?: string
   engine?: string
   threads?: number
@@ -39,6 +41,8 @@ usage: chimp [options]
   --resume [ID]     resume the latest session of this folder (or ID)
   --fake [SCRIPT]   use the fake engine with a JSON script (demo script by default)
   --doctor          show the resolved paths and check the engine and the model
+  --probe [P:M…]    with --doctor: one minimal request (max_tokens 1) per chain model, or only the named ones;
+                    models with fewer than 100 free requests a day only when named
   --set-key P [--remove]  save (or remove) the API key of provider P in ~/.config/chimp/secrets.json, typed without echo
   --consent all|P [--remove]  give (or withdraw) consent to send project data to provider P (or all of them), once
                     for every project (~/.config/chimp/consent.json)
@@ -79,6 +83,16 @@ export function parseArgs(argv: string[]): CliArgs {
       case "--doctor":
         a.doctor = true
         break
+      case "--probe": {
+        // los modelos nombrados: cada argumento siguiente que no parece una opción
+        const named: string[] = []
+        for (let v = optional(i); v !== undefined; v = optional(i)) {
+          named.push(v)
+          i++
+        }
+        a.probe = named
+        break
+      }
       case "--model":
         a.model = need(i++, f)
         break
@@ -141,6 +155,7 @@ export function parseArgs(argv: string[]): CliArgs {
     if (a.consent) a.consent.remove = true
   }
   if (a.setKey && a.consent) throw new CliError("--set-key and --consent go in separate runs")
+  if (a.probe && !a.doctor) throw new CliError("--probe goes with --doctor (chimp --doctor --probe [provider:model…])")
   return a
 }
 
