@@ -98,7 +98,8 @@ export type GuardBefore = { kind: "abort"; output: string } | { kind: "deny"; ou
  */
 export interface ToolGuard {
   readonly name: string
-  /** La guardia también revisa (con `check`, como una llamada de bash) los comandos `!` de skills y comandos (Task 37). */
+  /** La guardia también revisa (con `check`, como una llamada de bash) los comandos `!` de skills y comandos (Task 37), y
+   * envuelve los aprobados con `beforeRun`/`afterRun` (los respaldos de /undo). */
   readonly exec?: boolean
   check?(c: GuardCall, d: Decision): Promise<GuardCheck | void>
   beforeRun?(c: GuardCall): Promise<GuardBefore | void>
@@ -108,6 +109,8 @@ export interface ToolGuard {
   afterBatch?(calls: GuardCall[], results: CallResult[]): Promise<void>
   /** Empieza un turno del usuario (la pregunta y su índice en messages). */
   turnStart?(question: string, msgIndex: number): void
+  /** El mensaje del turno ya empezado (antes de armar su texto: `/skill`, `/comando`) quedó en messages en `msgIndex`. */
+  turnIndex?(msgIndex: number): void
   /** Termina el turno del usuario. */
   turnEnd?(): void
   /** Al terminar la respuesta (sin llamadas, y sin que un hook Stop siga el turno): una nota que solo se muestra al
@@ -142,6 +145,17 @@ export class ToolRunner {
         g.turnStart?.(question, msgIndex)
       } catch {
         // la guardia se queda sin su inicio de turno; el turno sigue
+      }
+    }
+  }
+
+  /** Avisa a las guardias en qué índice de messages quedó el mensaje de un turno que empezó antes de tenerlo. */
+  turnIndex(msgIndex: number): void {
+    for (const g of this.guards) {
+      try {
+        g.turnIndex?.(msgIndex)
+      } catch {
+        // la guardia se queda con el índice que tenía; el turno sigue
       }
     }
   }
@@ -212,8 +226,9 @@ export class ToolRunner {
 
   /**
    * Un bash pedido por una skill o un comando (`!`): misma política, mismo diálogo, mismo entorno (el de lista blanca de un
-   * comando auto-permitido; sin llaves) y las mismas guardias que revisan bash antes del permiso (`exec`: el modo plan). Nunca
-   * corre sin pasar por `policy.decide()`; "esta sesión" en el diálogo guarda la misma regla que en una llamada del modelo.
+   * comando auto-permitido; sin llaves) y las mismas guardias que revisan bash antes del permiso (`exec`: el modo plan, los
+   * archivos sensibles) y lo respaldan para /undo (`exec`: snapshots). Nunca corre sin pasar por `policy.decide()`; "esta
+   * sesión" en el diálogo guarda la misma regla que en una llamada del modelo.
    */
   private async execBash(command: string): Promise<{ kind: "ok" | "error"; output: string } | { kind: "denied"; reason: string }> {
     const tool = this.h.tools.get("bash") ?? bash
@@ -259,13 +274,38 @@ export class ToolRunner {
       if (a !== "once" && a !== "session") return { kind: "denied", reason: a === "deny" ? "the user denied it" : "the dialog was closed without an answer" }
       if (a === "session") this.h.policy.remember(d.rule)
     }
-    const ctx: ToolContext = { cwd: this.h.cwd, signal: this.h.signal, maxOutputChars: Math.min(BANG_OUTPUT_CHARS, this.h.maxOutputChars()), bashTimeoutMs: this.h.config.bashTimeoutMs, childEnvDeny: childScrubNames(this.h.config.providers ?? {}) }
-    try {
-      const r = await tool.run(args, ctx, runOptionsFor(upgraded ?? d))
-      return { kind: r.ok ? "ok" : "error", output: truncateMiddle(noNul(r.output), ctx.maxOutputChars) }
-    } catch (e) {
-      return { kind: "error", output: `Error: ${errMsg(e)}` }
+    // aprobado: las guardias `exec` lo envuelven como a un bash del modelo (el respaldo de /undo antes y después); lo que
+    // contestó el usuario en el diálogo de una guardia vale como en el del permiso
+    for (const g of this.guards) {
+      if (!g.exec || !g.beforeRun) continue
+      const v = await g.beforeRun(gc)
+      if (!v) continue
+      if (v.kind === "deny") return { kind: "denied", reason: "the user chose not to run it" }
+      if (v.kind === "cancelled") return { kind: "denied", reason: "the dialog was closed without an answer" }
+      if (v.kind === "skip") return { kind: "denied", reason: "interrupted by the user" }
+      return { kind: "denied", reason: v.output.replace(/^Error:\s*/, "").replace(/\.$/, "") }
     }
+    if (this.h.interrupted) return { kind: "denied", reason: "interrupted by the user" }
+    const ctx: ToolContext = { cwd: this.h.cwd, signal: this.h.signal, maxOutputChars: Math.min(BANG_OUTPUT_CHARS, this.h.maxOutputChars()), bashTimeoutMs: this.h.config.bashTimeoutMs, childEnvDeny: childScrubNames(this.h.config.providers ?? {}) }
+    let r: ToolOutput
+    try {
+      r = await tool.run(args, ctx, runOptionsFor(upgraded ?? d))
+    } catch (e) {
+      r = { ok: false, output: `Error: ${errMsg(e)}` }
+    }
+    let output = truncateMiddle(noNul(r.output), ctx.maxOutputChars)
+    // corrió (bien o mal): lo que cambió queda en el punto de control del turno; una guardia que lanza solo agrega su nota
+    for (const g of this.guards) {
+      if (!g.exec || !g.afterRun) continue
+      let extra: string | void
+      try {
+        extra = await g.afterRun(gc, { ...r })
+      } catch (e) {
+        extra = guardFailedNote(g, e)
+      }
+      if (typeof extra === "string" && extra) output += "\n\n" + noNul(extra)
+    }
+    return { kind: r.ok ? "ok" : "error", output }
   }
 
   /** Pregunta al usuario; null si llega un Esc antes de la respuesta (la señal se aborta para la UI). */

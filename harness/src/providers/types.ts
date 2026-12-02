@@ -130,6 +130,8 @@ export interface TurnQuestion {
   uid?: string
   msg?: Msg
   added: boolean
+  /** Las guardias ya empezaron el turno antes de tener su mensaje (`/skill`, `/comando`: sus `!` van en ese turno). */
+  started?: boolean
 }
 
 /** Estado de la operación ocupada en curso, compartido entre el núcleo y la sesión activa. */

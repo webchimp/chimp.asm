@@ -1,6 +1,8 @@
 // Puntos de control de /undo (spec SP5 §14.1): uno por turno del usuario. Antes de la primera escritura del turno a una
-// ruta se guarda su estado (o "no existía"); los cambios de bash llegan por el git aparte. Al cerrar el turno se guarda
-// el estado "después" de cada archivo tocado (para /redo).
+// ruta se guarda su estado (o "no existía"); los cambios de bash llegan por el git aparte, también los de los `!`
+// aprobados de skills y comandos (`exec`: ToolRunner.execBash; los de `/skill` y `/comando` corren al empezar su turno,
+// antes de que su mensaje esté en la conversación). Al cerrar el turno se guarda el estado "después" de cada archivo
+// tocado (para /redo).
 //
 // Nunca se declara cubierto algo que no lo está: toda ruta que el turno tocó y no se pudo respaldar (el usuario aceptó
 // seguir sin respaldo, un bash sin git o con los respaldos apagados, un archivo que era un enlace simbólico, demasiado
@@ -154,6 +156,11 @@ export class CheckpointRecorder {
     if (this.cur) this.cur.cp.partial = true
   }
 
+  /** El mensaje del turno abierto quedó en `msgIndex` (empezó antes de tenerlo: los `!` de `/skill` o `/comando`). */
+  setIndex(msgIndex: number): void {
+    if (this.cur) this.cur.cp.msgIndex = msgIndex
+  }
+
   /** Una compactación reescribió la conversación: el turno ya no se puede quitar de ella. */
   invalidateIndex(): void {
     if (this.cur) this.cur.cp.msgIndex = -1
@@ -264,6 +271,8 @@ const OUTSIDE_NOTE = "outside the project, not backed up"
 /** Guarda lo que van a tocar write_file / edit_file / bash (ToolGuard). */
 export class SnapshotGuard implements ToolGuard {
   readonly name = "snapshots"
+  /** Los comandos `!` aprobados de skills y comandos se respaldan como un bash del modelo (y /undo los restaura). */
+  readonly exec = true
   private readOnly = new Set<string>()
   private trees = new Map<string, TreeSnapshot>()
   /** Llamadas de write_file / edit_file que pasaron por el diálogo del permiso (el usuario las aprobó ahí). */
@@ -304,6 +313,11 @@ export class SnapshotGuard implements ToolGuard {
   turnStart(question: string, msgIndex: number): void {
     this.reset()
     this.o.recorder.begin(question, msgIndex)
+  }
+
+  /** El turno empezó antes de su mensaje (`/skill`, `/comando`: sus `!` corren al armarlo): ya está en `msgIndex`. */
+  turnIndex(msgIndex: number): void {
+    this.o.recorder.setIndex(msgIndex)
   }
 
   turnEnd(): void {
@@ -678,7 +692,7 @@ export function summarize(r: UndoReport, dir: "undo" | "redo", base?: string): s
         ? `${conv[0]!.toUpperCase()}${conv.slice(1)}. ${none}`
         : none
   const lines = [head]
-  if (dir === "undo" && !r.rewound) lines.push("The conversation was summarized or reloaded after that turn, so it was not rewound: only the files were restored.")
+  if (dir === "undo" && !r.rewound) lines.push("The conversation was summarized or reloaded after that turn (or its message never reached it), so it was not rewound: only the files were restored.")
   const list = (title: string, items: readonly string[]) => {
     if (items.length) lines.push(title, ...some(items, 20).map((x) => `  ${x}`))
   }

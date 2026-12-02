@@ -8,8 +8,14 @@ import { Controller } from "../src/app/controller"
 import { defaultConfig } from "../src/config"
 import { SessionStore } from "../src/sessions"
 import { initialState, UiStore } from "../src/ui/state"
+import { skillBody } from "../src/app/command-registry"
+import { expandCommand, type CustomCommand } from "../src/commands/custom"
+import { discoverSkills } from "../src/skills/discover"
+import { skillPrepare } from "../src/skills/prepare"
+import type { ToolContext } from "../src/tools/types"
 import { makeAgent, reply, type AgentRig } from "./agent-helpers"
 import { fakeCommand, tempDir } from "./helpers"
+import { makeSkill } from "./skill-helpers"
 
 const hasGit = Bun.spawnSync(["git", "--version"]).exitCode === 0
 const yes = async () => true
@@ -103,6 +109,88 @@ describe("/undo and /redo", () => {
     await r.agent.send("hello")
     expect(r.agent.redoStack.length).toBe(0)
     expect(await r.agent.redo(yes)).toBeNull()
+    await r.engine.quit()
+  })
+})
+
+describe("/undo covers the ! commands of skills and commands", () => {
+  const cmdOf = (body: string): CustomCommand => ({ name: "fix", file: "/c/fix.md", scope: "personal", allowedTools: [], body })
+
+  test.skipIf(!hasGit)("a skill the model loads: the file its approved ! command changed comes back and the turn is removed", async () => {
+    const win = tempDir()
+    makeSkill(win, "fix", { body: "Ctx: !`echo ctx-ok`\nRun: !`printf 'changed\\n' > README.md`\n" })
+    const r = await makeAgent({ responses: [reply({ calls: [{ name: "skill", arguments: { name: "fix" } }] }), reply({ text: "Loaded." })], skills: [{ dir: win, scope: "personal", source: win }], snapshots: true })
+    expect(await r.agent.send("use fix")).toBe("done")
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("changed\n")
+    const rep = (await r.agent.undo(yes))!
+    expect(rep).toMatchObject({ edited: 1, created: 0, deleted: 0, failed: [], uncovered: [], partial: false, rewound: true, turns: 1 })
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("# demo\nhello\n")
+    expect(r.agent.messages.map((m) => m.role)).toEqual(["system"])
+    // /redo vuelve a dejar lo que hizo el comando
+    expect(await r.agent.redo(yes)).toMatchObject({ edited: 1, rewound: true })
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("changed\n")
+    await r.engine.quit()
+  })
+
+  test.skipIf(!hasGit)("/skill typed by the user: its ! commands run before the message and belong to that turn", async () => {
+    const win = tempDir()
+    makeSkill(win, "fix", { body: "Run: !`printf 'changed\\n' > README.md && printf n > made.txt`\n" })
+    const [skill] = discoverSkills([{ dir: win, scope: "personal", source: win }], { disabled: [] }).skills
+    const r = await makeAgent({ responses: [reply({ text: "Ok." })], snapshots: true })
+    const prepare = skillPrepare({ policy: r.policy, localMaxTokens: 1e9, allow: {}, localActive: () => false, requestCloud: () => {}, active: new Set() })
+    const expand = async (ctx: ToolContext) => {
+      const p = await prepare(skill!, skillBody(skill!, "", { projectDir: r.dir, sessionId: "test-session" }), ctx)
+      return p.ok ? { ok: true as const, text: p.body } : p
+    }
+    expect(await r.agent.send("/fix", { expand })).toBe("done")
+    expect(r.asks.map((a) => a.summary)).toEqual(["printf 'changed\\n' > README.md && printf n > made.txt"])
+    expect(existsSync(join(r.dir, "made.txt"))).toBe(true)
+    const rep = (await r.agent.undo(yes))!
+    expect(rep).toMatchObject({ edited: 1, created: 1, failed: [], partial: false, rewound: true, turns: 1 })
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("# demo\nhello\n")
+    expect(existsSync(join(r.dir, "made.txt"))).toBe(false)
+    expect(r.agent.messages.map((m) => m.role)).toEqual(["system"])
+    expect(r.events.filter((e) => e.type === "user-returned").at(-1)).toEqual({ type: "user-returned", text: "/fix" })
+    await r.engine.quit()
+  })
+
+  test.skipIf(!hasGit)("a custom command: the file its approved ! command changed comes back with /undo, and only that turn goes", async () => {
+    const r = await makeAgent({ responses: [reply({ text: "First." }), reply({ text: "Fixed." })], snapshots: true })
+    expect(await r.agent.send("hello")).toBe("done")
+    const cmd = cmdOf("Before: !`printf 'changed\\n' > README.md && echo done`\nNow fix it.")
+    const expand = (ctx: ToolContext) => expandCommand(cmd, "", { cwd: r.dir, exec: ctx.exec!, mentions: (t) => t })
+    expect(await r.agent.send("/fix", { expand })).toBe("done")
+    expect(r.agent.messages.find((m) => m.role === "user" && m.content.includes("Before: done"))).toBeDefined()
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("changed\n")
+    const rep = (await r.agent.undo(yes))!
+    expect(rep).toMatchObject({ edited: 1, failed: [], partial: false, rewound: true, turns: 1 })
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("# demo\nhello\n")
+    expect(r.agent.messages.filter((m) => m.role === "user")).toHaveLength(1)
+    expect(await r.dump()).toBe(r.templateForNext())
+    await r.engine.quit()
+  })
+
+  test.skipIf(!hasGit)("a command whose second ! is denied: the message is not sent, but /undo still restores what the first one changed", async () => {
+    const r = await makeAgent({ responses: [reply({ text: "never" })], snapshots: true, answer: (q) => (q.summary.startsWith("rm") ? "deny" : "once") })
+    const cmd = cmdOf("A: !`printf 'changed\\n' > README.md`\nB: !`rm -rf build`\n")
+    const expand = (ctx: ToolContext) => expandCommand(cmd, "", { cwd: r.dir, exec: ctx.exec!, mentions: (t) => t })
+    expect(await r.agent.send("/fix", { expand })).toBe("error")
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("changed\n")
+    const rep = (await r.agent.undo(yes))!
+    expect(rep).toMatchObject({ edited: 1, failed: [], rewound: false })
+    expect(summarize(rep, "undo")).toContain("its message never reached it")
+    expect(readFileSync(join(r.dir, "README.md"), "utf8")).toBe("# demo\nhello\n")
+    await r.engine.quit()
+  })
+
+  test.skipIf(!hasGit)("a deny rule still stops a ! command before it runs (nothing to undo)", async () => {
+    const r = await makeAgent({ responses: [reply({ text: "never" })], snapshots: true, config: { permissions: { allow: [], deny: ["bash:touch"] } } as never })
+    const cmd = cmdOf("A: !`touch made.txt`\n")
+    const expand = (ctx: ToolContext) => expandCommand(cmd, "", { cwd: r.dir, exec: ctx.exec!, mentions: (t) => t })
+    expect(await r.agent.send("/fix", { expand })).toBe("error")
+    expect(r.asks).toEqual([])
+    expect(existsSync(join(r.dir, "made.txt"))).toBe(false)
+    expect(await r.agent.undo(yes)).toBeNull()
     await r.engine.quit()
   })
 })

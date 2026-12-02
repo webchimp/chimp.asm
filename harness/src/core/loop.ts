@@ -679,6 +679,12 @@ export class Agent {
       let reason: TurnEndReason
       try {
         this.routeTask(text, opts.mentions ?? (/(^|\s)@[\w./~-]/.test(text) || (opts.parts?.length ?? 0) > 0), opts.expand !== undefined, opts.pin)
+        // `/skill` y `/comando`: sus `!` corren al armar el texto y ya son parte del turno (el respaldo de /undo los cubre);
+        // el índice de su mensaje se conoce al agregarlo (runTurn). Si el texto no se manda, /undo solo restaura archivos
+        if (opts.expand) {
+          this.runner.turnStart(text, -1)
+          t.started = true
+        }
         const sent = opts.expand ? await this.expandTurn(opts.expand) : text
         reason = sent === null ? "error" : await this.runTurn(noNul(sent), t, noNul(text), opts.parts)
       } catch (e) {
@@ -786,7 +792,8 @@ export class Agent {
     this.emit({ type: "user", id: t.uid, text: shown })
     await s.appendUser(msg)
     t.added = true
-    this.runner.turnStart(t.text, this.messages.lastIndexOf(msg))
+    if (t.started) this.runner.turnIndex(this.messages.lastIndexOf(msg))
+    else this.runner.turnStart(t.text, this.messages.lastIndexOf(msg))
     let toolSteps = 0
     let cuts = 0
     for (let step = 0; step < this.o.config.maxToolSteps; step++) {
