@@ -181,11 +181,12 @@ export class Agent {
   private turnMode: Mode = "build"
   /** El modo del último mensaje que quedó en la conversación: al pasar de plan a build, el siguiente cita el plan. */
   private lastMode: Mode = "build"
-  /** Cuándo empezó la racha de mensajes en plan (Date.now()): el plan citado es uno escrito desde entonces. */
-  private planSince = 0
-  /** Hasta cuándo cuenta un plan escrito (una sesión retomada: su último guardado; lo posterior es de otra sesión). Un
-   * mensaje en plan de esta corrida lo quita: lo que se escriba desde ahí es de esta conversación. */
-  private planUntil = Infinity
+  /** Cuándo empezó en ESTA corrida la racha de mensajes en plan (Date.now()), o null: un plan escrito desde entonces es de
+   * esta conversación. */
+  private planRun: number | null = null
+  /** La ventana guardada de una sesión retomada que terminó en plan (de su inicio a su último guardado; lo posterior lo
+   * escribió otra sesión), o null: el respaldo si en esta corrida no se escribió ningún plan. */
+  private planSaved: { since: number; until: number } | null = null
   /** El pin que puso el modelo del modo para el turno en curso (se quita al terminarlo), o null. */
   private modePin: string | null = null
   /** El pin que había antes del de este turno (el de un comando propio puede tapar el de /model): vuelve al terminar. */
@@ -717,16 +718,25 @@ export class Agent {
   /**
    * El cuerpo del mensaje según el modo del turno (spec §14.2): en plan, la nota <mode> delante (la sesión le antepone
    * luego la nota de entorno si es el primero); el primer mensaje en build después de mensajes en plan empieza con una
-   * línea que cita el plan más reciente escrito desde que se entró a plan (si hay uno).
+   * línea que cita el plan más reciente escrito desde que se entró a plan (si hay uno). Con una sesión retomada que
+   * terminó en plan hay dos ventanas: la de esta corrida (desde su primer mensaje en plan, abierta) y la guardada (cerrada
+   * en su último guardado); se cita el más nuevo de la de esta corrida y, si no hay, el de la guardada. Así lo que otra
+   * sesión escribió entre el último guardado y ahora nunca se cita.
    */
   private bodyFor(text: string): string {
     if (this.turnMode === "plan") {
-      if (this.lastMode !== "plan") this.planSince = Date.now()
-      this.planUntil = Infinity
+      if (this.lastMode !== "plan") {
+        // una racha nueva: la ventana guardada ya no es de esta racha
+        this.planRun = Date.now()
+        this.planSaved = null
+      } else this.planRun ??= Date.now()
       return withModeNote(true, text)
     }
     if (this.lastMode === "plan") {
-      const plan = latestPlanFrom(this.o.cwd, this.o.project ?? this.o.cwd, this.planSince, this.planUntil)
+      const cwd = this.o.cwd
+      const project = this.o.project ?? cwd
+      const saved = this.planSaved
+      const plan = (this.planRun !== null ? latestPlanFrom(cwd, project, this.planRun) : null) ?? (saved ? latestPlanFrom(cwd, project, saved.since, saved.until) : null)
       // con la cita delante no hay nada que confundir con una nota de modo: el texto va tal cual
       if (plan) return `The plan is in ${plan}.\n${text}`
     }
@@ -1217,12 +1227,13 @@ export class Agent {
       if (this.env && first >= 0) body[first] = { ...body[first]!, content: joinEnvNote(this.env, stripEnvNote(body[first]!.content)) } as Msg
       if (other) {
         // el modo del último mensaje de ESA conversación (no el de la anterior): si terminó en plan, el primer mensaje en
-        // build cita el plan escrito entre `planSince` y `planUntil` (la vida de la sesión retomada; sin ellos, cualquiera)
+        // build cita el plan escrito entre `planSince` y `planUntil` (la vida de la sesión retomada; sin ellos, cualquiera),
+        // salvo que en esta corrida se escriba uno más nuevo en plan (ver bodyFor)
         const last = body.findLastIndex((m) => m.role === "user" && !isHookNote(m))
         const text = last < 0 ? "" : last === first ? stripEnvNote(body[last]!.content) : body[last]!.content
         this.lastMode = text.startsWith(planNote()) ? "plan" : "build"
-        this.planSince = opts.planSince ?? 0
-        this.planUntil = opts.planUntil ?? Infinity
+        this.planRun = null
+        this.planSaved = this.lastMode === "plan" ? { since: opts.planSince ?? 0, until: opts.planUntil ?? Infinity } : null
       }
       if (this.active === this.local) await this.needLocal()
       await this.active.restore(body)

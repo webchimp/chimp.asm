@@ -2847,6 +2847,7 @@ export class Controller implements AppActions {
     // releerla entera en el motor local)
     const prevPin = this.router?.pin ?? null
     const prevSession = agent.session
+    const { route: prevRoute, privacy: prevPrivacy } = this.store.getState()
     const pin = this.restorePin(agent, s.pin ?? null, s.privacy ?? "local")
     try {
       agent.think = s.think
@@ -2867,7 +2868,8 @@ export class Controller implements AppActions {
       if (pin !== null && this.router) {
         this.router.pin = prevPin
         if (!agent.busy) agent.setSession(prevSession)
-        this.store.dispatch({ type: "privacy", level: this.level, seenBy: agent.session === agent.local ? "local" : (this.cloudTarget()?.provider ?? "local") })
+        // la cabecera vuelve al modelo y a la insignia de antes (los que puso restorePin eran del pin deshecho)
+        this.store.dispatch({ type: "set-header", route: prevRoute, privacy: prevPrivacy })
       }
       this.info(`Could not resume: ${errMsg(e)}`, "error")
       return
@@ -2921,11 +2923,12 @@ export class Controller implements AppActions {
 
   /**
    * El pin de una sesión retomada: se vuelve a fijar solo si el modelo sigue disponible en esta corrida, el nivel de
-   * privacidad lo deja (el más estricto entre el del proyecto y `recorded`, el nivel con que se grabó la sesión: sus datos
-   * no van a un modelo que ese nivel no dejaba) y su proveedor tiene el consentimiento guardado (al retomar no se pregunta:
-   * /model lo pide); si no, no se fija y se avisa en una línea que dice qué queda en uso. Sin pin guardado queda el de
-   * ahora (el de routing.pin o el de un /model de esta corrida). Un pin de la nube activa la sesión de la nube, como
-   * /model. Devuelve el pin fijado, o null.
+   * privacidad del proyecto lo deja, el nivel con que se grabó la sesión (`recorded`) también lo dejaba y su proveedor
+   * tiene el consentimiento guardado (al retomar no se pregunta: /model lo pide); si no, no se fija y se avisa en una línea
+   * que dice qué queda en uso. `recorded` NO es un piso de privacidad: el nivel del proyecto es la decisión vigente y manda
+   * en el ruteo; solo evita fijar solo, sin que el usuario lo pida, un modelo de la nube que la sesión no podía usar
+   * (/model lo fija). Sin pin guardado queda el de ahora (el de routing.pin o el de un /model de esta corrida). Un pin de
+   * la nube activa la sesión de la nube, como /model. Devuelve el pin fijado, o null.
    */
   private restorePin(agent: Agent, pin: string | null, recorded: PrivacyLevel): string | null {
     if (pin === null) return null
@@ -2952,10 +2955,17 @@ export class Controller implements AppActions {
       return null
     }
     const level = this.level
-    const strict = harden(level, recorded)
-    if (strict === "local" || !levelAllows(strict, p.dataPolicy(ref.model))) {
-      const whose = strict === level ? "of this project" : "the session was recorded with"
-      this.info(`The resumed session's model ${shown} is not allowed at the ${strict} privacy level ${whose}, so it was not pinned (${this.modelInUse()}).`, "warn")
+    const policy = p.dataPolicy(ref.model)
+    if (level === "local" || !levelAllows(level, policy)) {
+      this.info(`The resumed session's model ${shown} is not allowed at the ${level} privacy level of this project, so it was not pinned (${this.modelInUse()}).`, "warn")
+      return null
+    }
+    const was = harden(level, recorded)
+    if (was === "local" || !levelAllows(was, policy)) {
+      this.info(
+        `The resumed session was recorded at the ${was} privacy level, which does not allow its model ${shown}, so it was not pinned again automatically; ${this.modelInUse()} at the project's ${level} level (/model ${shown} pins it).`,
+        "warn",
+      )
       return null
     }
     const consent = this.o.consent?.get(p.id)

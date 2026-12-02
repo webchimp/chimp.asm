@@ -114,6 +114,31 @@ describe("plan and build modes", () => {
     await r.engine.quit()
   })
 
+  test("/resume: a plan message in this run that writes no plan does not open the window to a plan another session wrote after the last save", async () => {
+    const r = await makeAgent({ responses: [reply({ text: "a" }), reply({ text: "still planning" }), reply({ text: "built" })] })
+    await r.agent.send("hello")
+    const plans = join(r.dir, ".chimp", "plans")
+    mkdirSync(plans, { recursive: true })
+    // la sesión retomada vivió hace un minuto (1 s) y escribió mine.md; otra sesión escribió other.md después
+    const since = Date.now() - 60_000
+    const until = since + 1000
+    const at = (p: string, t: number) => {
+      writeFileSync(join(plans, p), "# x\n")
+      utimesSync(join(plans, p), new Date(t), new Date(t))
+    }
+    at("mine.md", since + 500)
+    at("other.md", Date.now() - 10_000)
+    const sys = r.agent.messages[0]!
+    const planned = [sys, { role: "user" as const, content: withModeNote(true, "plan it") }, { role: "assistant" as const, content: "b", reasoning: "" }]
+    await r.agent.restore(planned, { planSince: since, planUntil: until })
+    r.agent.mode = "plan"
+    await r.agent.send("keep planning")
+    r.agent.mode = "build"
+    await r.agent.send("build it")
+    expect(r.agent.messages.filter((m) => m.role === "user").at(-1)!.content.startsWith("The plan is in .chimp/plans/mine.md.\n")).toBe(true)
+    await r.engine.quit()
+  })
+
   test("read-only bash still runs in plan mode", async () => {
     const r = await makeAgent({ responses: [reply({ calls: [{ name: "bash", arguments: { command: "ls" } }] }), reply({ text: "ok" })] })
     r.agent.mode = "plan"

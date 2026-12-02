@@ -169,14 +169,14 @@ describe("/resume restores the pinned model and the active skills", () => {
         pin: `openrouter:${PARTICLE}`,
         s: { privacy: "no-train" },
         o: {},
-        warn: `The resumed session's model openrouter:${PARTICLE} is not allowed at the no-train privacy level the session was recorded with, so it was not pinned (${auto}).`,
+        warn: `The resumed session was recorded at the no-train privacy level, which does not allow its model openrouter:${PARTICLE}, so it was not pinned again automatically; ${auto} at the project's any level (/model openrouter:${PARTICLE} pins it).`,
       },
       {
         name: "recorded at local, project now any",
         pin: `openrouter:${PARTICLE}`,
         s: { privacy: "local" },
         o: {},
-        warn: `The resumed session's model openrouter:${PARTICLE} is not allowed at the local privacy level the session was recorded with, so it was not pinned (${auto}).`,
+        warn: `The resumed session was recorded at the local privacy level, which does not allow its model openrouter:${PARTICLE}, so it was not pinned again automatically; ${auto} at the project's any level (/model openrouter:${PARTICLE} pins it).`,
       },
       { name: "local engine off", pin: "local", o: { start: "never" }, warn: `The resumed session was pinned to the local engine, which is off in this run (engine.start "never"), so it was not pinned (${auto}); /model local loads it.` },
     ]
@@ -232,6 +232,8 @@ describe("/resume restores the pinned model and the active skills", () => {
     const agent = r.c.agent!
     const was = agent.session
     expect(was).toBe(agent.local)
+    const header = () => ({ route: r.store.getState().route, privacy: r.store.getState().privacy })
+    const before = header()
     agent.restore = async () => {
       throw new Error("disk on fire")
     }
@@ -239,6 +241,8 @@ describe("/resume restores the pinned model and the active skills", () => {
     expect(r.warnings().at(-1)).toBe("Could not resume: disk on fire")
     expect(r.c.router!.pin).toBeNull()
     expect(agent.session).toBe(was)
+    // la cabecera vuelve a decir el modelo y quién ve los datos de antes (no el pin deshecho)
+    expect(header()).toEqual(before)
     expect(r.active()).toEqual([])
     expect(r.policy().activeSkillRules).toEqual({})
     await r.c.exit()

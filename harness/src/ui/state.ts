@@ -185,6 +185,8 @@ export type UiAction =
   | { type: "engine"; loaded: boolean; loading: boolean; startedAt?: number }
   /** Cuántos trabajos en segundo plano siguen vivos. */
   | { type: "jobs"; running: number }
+  /** La cabecera vuelve a un modelo y una insignia anteriores (o a ninguno): un /resume que falló deshace su pin. */
+  | { type: "set-header"; route: UiState["route"]; privacy: UiState["privacy"] }
 
 export function initialState(o: {
   cwd: string
@@ -417,6 +419,8 @@ export function reduce(s: UiState, a: UiAction): UiState {
       return { ...s, route: { provider: a.provider, model: a.model, reason: a.reason, class: a.class } }
     case "privacy":
       return { ...s, privacy: { level: a.level, seenBy: a.seenBy } }
+    case "set-header":
+      return { ...s, route: a.route, privacy: a.privacy }
     case "quota":
       return { ...s, quotas: { ...s.quotas, [a.provider]: a.text } }
     case "provider-wait":
