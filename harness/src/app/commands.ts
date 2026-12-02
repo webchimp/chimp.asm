@@ -26,6 +26,7 @@ export const COMMANDS: CommandDef[] = [
   { name: "plan", help: "Plan mode: read and investigate; only plans in .chimp/plans/ are written (Tab switches)" },
   { name: "build", help: "Build mode: change files and run commands (the default)" },
   { name: "skills", args: "[reload]", help: "List the skills (scope, license, warnings, name collisions); reload looks for new ones" },
+  { name: "jobs", args: "[kill <id>]", help: "List the background jobs (id, status, uptime, ports, command); kill stops one" },
   { name: "hooks", args: "[trust | impeccable on|off]", help: "List the hooks (source, state, built-ins); trust runs the project and Claude Code ones after review; impeccable turns its detector on or off" },
   { name: "exit", help: "Quit chimp" },
 ]

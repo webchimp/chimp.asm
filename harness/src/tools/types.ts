@@ -1,5 +1,6 @@
 import type { ToolSpec } from "../agent/template"
 import type { ContentPart } from "../core/conversation"
+import type { JobManager } from "./jobs"
 
 export interface ToolContext {
   cwd: string
@@ -14,6 +15,8 @@ export interface ToolContext {
   exec?: (command: string) => Promise<{ kind: "ok" | "error"; output: string } | { kind: "denied"; reason: string }>
   /** Una skill pesada con el motor local: cargarla, pasar la tarea a la nube o cancelar (spec §10.7). */
   confirmHeavy?: (skill: string, tokens: number) => Promise<"load" | "cloud" | "cancel">
+  /** Los trabajos en segundo plano de esta corrida (bash con run_in_background, job_output, job_kill). Sin él, no hay. */
+  jobs?: JobManager
 }
 
 /** Lo que se muestra en el diálogo de permisos y en la tarjeta de la herramienta. */

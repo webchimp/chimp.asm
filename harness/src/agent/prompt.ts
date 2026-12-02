@@ -57,7 +57,11 @@ export function systemPrompt(o: PromptOptions = { kind: "local" }, skills = ""):
     "- Read a file before editing it; edit_file needs old_string copied exactly, indentation included.",
     "- Prefer edit_file for changes; use write_file only for new files or full rewrites.",
     "- Find code with grep and glob instead of guessing paths.",
-    "- Use bash for tests, builds and git; avoid interactive or endless commands.",
+    // trabajos en segundo plano, en la misma regla de bash: en el local, la versión corta (el preámbulo cabe en 1,500 tokens
+    // y no tiene job_output); en la nube, la completa (job_output solo si la herramienta está)
+    o.kind === "local"
+      ? "- Use bash for tests, builds and git (run_in_background: true for servers; check before saying one runs); no interactive commands."
+      : `- Use bash for tests, builds and git; avoid interactive commands. To keep a server or watcher running, use bash with run_in_background: true${tools.includes("job_output") ? "; check it with job_output" : ""}; never claim something is running without checking.`,
     "- The user approves writes and commands. If a call is denied, do not repeat it: ask or try another way.",
     "- When a tool fails, read the error and fix the call instead of repeating it.",
     // tarea WS: con web_search, la regla de las URLs inventadas dice cómo encontrar las reales (una sola regla, no dos)

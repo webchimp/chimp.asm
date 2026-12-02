@@ -4,10 +4,11 @@ import { stripNotes } from "../agent/prompt"
 import { imageLabel } from "../images"
 import { isHookNote } from "../core/conversation"
 import type { Msg } from "../agent/template"
+import { JOB_TOOLS } from "../tools/job-tools"
 import { ALL_TOOLS } from "../tools/registry"
 import type { Item, ToolStatus } from "../ui/state"
 
-const byName = new Map(ALL_TOOLS.map((t) => [t.spec.name, t]))
+const byName = new Map([...ALL_TOOLS, ...JOB_TOOLS].map((t) => [t.spec.name, t]))
 
 function describeCall(name: string, args: Record<string, unknown> | string): { icon: string; summary: string } {
   const tool = byName.get(name)

@@ -100,6 +100,11 @@ function EngineLoadingRow({ load, queued, width }: { load: EngineLoad; queued: n
   )
 }
 
+/** "⚙ 1 job" / "⚙ 3 jobs"; "" sin trabajos vivos. */
+export function jobsLabel(n: number): string {
+  return n > 0 ? `⚙ ${n} job${n === 1 ? "" : "s"}` : ""
+}
+
 /** Una espera del ruteo (evento provider-wait): el proveedor, el modelo y hasta cuándo (Date.now()). */
 export interface ProviderWait {
   provider: string
@@ -198,6 +203,7 @@ export const StatusRow = memo(function StatusRow({
   engineLoad = null,
   wait = null,
   quota = "",
+  jobs = 0,
 }: {
   status: AgentStatus
   busySince: number
@@ -211,8 +217,11 @@ export const StatusRow = memo(function StatusRow({
   wait?: ProviderWait | null
   /** Lo que queda de las cuotas conocidas ("nvidia 31/40 rpm · openrouter 37/50 today"); "" si no se sabe nada. */
   quota?: string
+  /** Los trabajos en segundo plano vivos: "⚙ 1 job" (en reposo, solo; ocupado, después del tiempo). */
+  jobs?: number
 }) {
   const { theme: t } = useUi()
+  const jobsText = jobsLabel(jobs)
   const asking = status === "asking"
   const now = useCountdownNow(wait)
   const waiting = wait !== null && wait.untilMs > now
@@ -244,6 +253,13 @@ export const StatusRow = memo(function StatusRow({
     )
   }
   if (status === "idle") {
+    if (jobsText) {
+      return (
+        <WithQuota t={t} quota={quota} width={width} left={jobsText}>
+          <span fg={t.accent}>{jobsText}</span>
+        </WithQuota>
+      )
+    }
     const shown = width > NARROW ? fitQuota(quota, width - 2) : ""
     if (!shown) return null
     // en reposo, solo la línea de cuotas (a la derecha)
@@ -259,10 +275,11 @@ export const StatusRow = memo(function StatusRow({
   const label = statusLabel(status, cacheValid, prefill)
   const time = busySince > 0 ? ` · ${fmtElapsed(Date.now() - busySince)}` : ""
   const hint = status === "compacting" || width <= NARROW ? "" : " · esc to interrupt"
+  const j = jobsText ? ` · ${jobsText}` : ""
   return (
-    <WithQuota t={t} quota={quota} width={width} left={`${spin} ${label}${time}${q}${hint}`}>
+    <WithQuota t={t} quota={quota} width={width} left={`${spin} ${label}${time}${q}${j}${hint}`}>
       <span fg={t.accent}>{`${spin} ${label}`}</span>
-      <span fg={t.muted}>{`${time}${q}`}</span>
+      <span fg={t.muted}>{`${time}${q}${j}`}</span>
       <span fg={t.faint}>{hint}</span>
     </WithQuota>
   )

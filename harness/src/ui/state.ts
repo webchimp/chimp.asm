@@ -157,6 +157,8 @@ export interface UiState {
    * y `loading: true` (con `startedAt`, Date.now()) mientras lo carga después (la fila de estado muestra la precarga).
    */
   engine: { loaded: boolean; loading: boolean; startedAt: number }
+  /** Los trabajos en segundo plano vivos (bash con run_in_background): la fila de estado muestra "⚙ 1 job". */
+  jobs: number
 }
 
 export type UiAction =
@@ -181,6 +183,8 @@ export type UiAction =
   | { type: "set-items"; items: Item[] }
   /** El estado del motor local (motor perezoso): sin cargar, cargándose (desde `startedAt`) o cargado. */
   | { type: "engine"; loaded: boolean; loading: boolean; startedAt?: number }
+  /** Cuántos trabajos en segundo plano siguen vivos. */
+  | { type: "jobs"; running: number }
 
 export function initialState(o: {
   cwd: string
@@ -223,6 +227,7 @@ export function initialState(o: {
     quotas: {},
     wait: null,
     engine: { loaded: true, loading: false, startedAt: 0 },
+    jobs: 0,
   }
 }
 
@@ -474,6 +479,8 @@ export function reduce(s: UiState, a: UiAction): UiState {
       return a.mode === s.mode ? s : { ...s, mode: a.mode }
     case "permission-mode":
       return a.mode === s.permissionMode ? s : { ...s, permissionMode: a.mode }
+    case "jobs":
+      return a.running === s.jobs ? s : { ...s, jobs: a.running }
     case "toggle-expanded":
       return { ...s, expanded: !s.expanded }
     case "exit-armed":

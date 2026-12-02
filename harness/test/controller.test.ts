@@ -1,8 +1,9 @@
 // El controlador sin interfaz: arranque fallido, salir durante la precarga, estado persistente.
 import { describe, expect, test } from "bun:test"
-import { existsSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { Controller, readPersisted } from "../src/app/controller"
+import { bash } from "../src/tools/bash"
 import { defaultConfig } from "../src/config"
 import { SessionStore } from "../src/sessions"
 import { initialState, UiStore } from "../src/ui/state"
@@ -57,6 +58,57 @@ describe("controller", () => {
     expect(r.exits()).toBe(1)
     expect(r.c.engine).toBeNull()
     expect(r.store.getState().phase).toBe("loading") // no "failed": salir no es una falla
+  })
+
+  test("background jobs: the status row count, /jobs, /jobs kill, and exit() kills the rest", async () => {
+    const r = make(fakeCommand({ ctx: 4096 }))
+    await r.c.start()
+    const ctx = { cwd: r.dir, signal: new AbortController().signal, maxOutputChars: 20000, bashTimeoutMs: 120000, jobs: r.c.jobs }
+    await bash.run({ command: "sleep 300", run_in_background: true }, ctx)
+    await bash.run({ command: "sleep 300 & echo $! > child.pid; sleep 300", run_in_background: true }, ctx)
+    expect(r.store.getState().jobs).toBe(2)
+    const last = () => JSON.stringify(r.store.getState().items.at(-1))
+    await r.c.command("jobs", "")
+    expect(last()).toContain("Background jobs (/jobs kill <id> stops one; all stop when chimp exits):")
+    expect(last()).toMatch(/job-1 +running/)
+    expect(last()).toContain("sleep 300 & echo $! > child.pid; sleep 300")
+    await r.c.command("jobs", "kill job-1")
+    expect(last()).toContain("job-1 stopped.")
+    expect(r.store.getState().jobs).toBe(1)
+    await r.c.command("jobs", "kill nope")
+    expect(last()).toContain('No background job \\"nope\\"')
+    const job2 = r.c.jobs.get("job-2")!
+    const child = Number(readFileSync(join(r.dir, "child.pid"), "utf8"))
+    await r.c.exit()
+    const dead = (pid: number) => {
+      try {
+        process.kill(pid, 0)
+        return false
+      } catch {
+        return true
+      }
+    }
+    for (let i = 0; i < 50 && !(dead(child) && dead(job2.pid)); i++) await Bun.sleep(50)
+    expect([dead(child), dead(job2.pid)]).toEqual([true, true])
+  })
+
+  test("background jobs die on fatal() too", async () => {
+    const r = make(fakeCommand({ ctx: 4096 }))
+    await r.c.start()
+    const ctx = { cwd: r.dir, signal: new AbortController().signal, maxOutputChars: 20000, bashTimeoutMs: 120000, jobs: r.c.jobs }
+    await bash.run({ command: "sleep 300", run_in_background: true }, ctx)
+    const pid = r.c.jobs.get("job-1")!.pid
+    r.c.fatal(new Error("boom"))
+    let alive = true
+    for (let i = 0; i < 50 && alive; i++) {
+      try {
+        process.kill(pid, 0)
+        await Bun.sleep(50)
+      } catch {
+        alive = false
+      }
+    }
+    expect(alive).toBe(false)
   })
 
   test("readPersisted ignores a damaged or odd state file", () => {

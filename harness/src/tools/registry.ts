@@ -47,7 +47,11 @@ function shortSpec(t: Tool): ToolSpec {
   const props: ToolSpec["parameters"]["properties"] = {}
   for (const [k, v] of Object.entries(t.spec.parameters.properties)) {
     const d = t.short!.params?.[k]
-    props[k] = d === undefined ? v : { ...v, description: d }
+    // "" = sin descripción (el nombre basta; ahorra lugar en el preámbulo local)
+    if (d === "") {
+      const { description: _drop, ...rest } = v
+      props[k] = rest
+    } else props[k] = d === undefined ? v : { ...v, description: d }
   }
   return { ...t.spec, description: t.short!.description, parameters: { ...t.spec.parameters, properties: props } }
 }

@@ -82,6 +82,8 @@ import { makeSkillTool } from "../tools/skill"
 import type { Tool, ToolContext } from "../tools/types"
 import { isInside } from "../tools/util"
 import { makeScreenshotTool } from "../tools/screenshot"
+import { JOB_TOOLS } from "../tools/job-tools"
+import { fmtUptime, JobManager } from "../tools/jobs"
 import { makeViewImageTool } from "../tools/view-image"
 import { makeWebFetchTool } from "../tools/web-fetch"
 import { makeWebSearchTool, SEARCH_DEFAULTS } from "../tools/web-search"
@@ -388,6 +390,11 @@ export class Controller implements AppActions {
   private browserStarting: Promise<Browser> | null = null
   /** screenshot no cupo en el preámbulo local (web.inLocal): solo la ven las sesiones de la nube (se avisa al arrancar). */
   private screenshotCloudOnly = false
+  /**
+   * Los trabajos en segundo plano (bash con run_in_background): viven mientras viva chimp; exit() y fatal() los matan.
+   * /clear no los toca. La fila de estado muestra cuántos corren.
+   */
+  readonly jobs: JobManager
 
   constructor(private o: ControllerOptions) {
     const egress = o.egress
@@ -413,8 +420,11 @@ export class Controller implements AppActions {
       : []
     // view_image (Task 50): solo para la nube (el motor local no ve: nunca en su prompt ni en sus herramientas)
     const view = makeViewImageTool({ imagesDir: imagesDir(), project: () => this.memoryRoot ?? o.cwd })
-    this.baseTools = [...ALL_TOOLS, ...web, ...shot, view]
-    this.baseCloudOnly = [...(o.config.web?.inLocal === true ? [] : ["web_fetch", "web_search"]), "view_image"]
+    this.jobs = new JobManager({ onChange: (n) => this.store.dispatch({ type: "jobs", running: n }) })
+    this.baseTools = [...ALL_TOOLS, ...web, ...shot, view, ...JOB_TOOLS]
+    // job_output y job_kill no caben en el preámbulo local (1,500 tokens): solo la nube; el local tiene run_in_background y
+    // lee el registro o detiene el grupo con bash (el resultado del trabajo lo dice)
+    this.baseCloudOnly = [...(o.config.web?.inLocal === true ? [] : ["web_fetch", "web_search"]), "view_image", ...JOB_TOOLS.map((t) => t.spec.name)]
     // screenshot en el local solo si el preámbulo sigue cabiendo en 1,500 tokens (con web.inLocal no cabe: solo la nube)
     if (shot.length > 0 && !localPreambleFits(new ToolRegistry(this.baseTools, { variant: "short", cloudOnly: this.baseCloudOnly }).specs())) {
       this.baseCloudOnly = [...this.baseCloudOnly, "screenshot"]
@@ -668,6 +678,7 @@ export class Controller implements AppActions {
       ask: (r, signal) => this.ask(r, signal),
       emit: (e) => this.onAgentEvent(e),
       confirmHeavy: (skill, tokens, signal) => this.confirmHeavy(skill, tokens, signal),
+      jobs: this.jobs,
       // tras compactar con el motor local: los nombres de las skills activas al final del resumen (Task 38)
       skillsNote: () => reattachSkills(this.activeSkillList(), true).note,
       // hooks PostToolUse y Stop (Task 41): solo los que corren (hookSpecs se rehace con /hooks y /hooks trust)
@@ -2452,6 +2463,9 @@ export class Controller implements AppActions {
       case "build":
         this.setMode(name)
         return
+      case "jobs":
+        await this.jobsCommand(arg)
+        return
       case "skills":
         if (arg.toLowerCase() === "reload") this.reloadSkills()
         else if (arg) this.info(`Unknown argument "${looksSecret(arg) ? "<argument hidden>" : arg}". Use /skills to list the skills or /skills reload to look for new ones.`, "warn")
@@ -2700,6 +2714,42 @@ export class Controller implements AppActions {
   }
 
   /** /undo y /redo: el diálogo de cada archivo, el resumen, la transcripción al día y la sesión guardada. */
+  /** /jobs: los trabajos en segundo plano (id, estado, tiempo, puertos, comando); /jobs kill <id> detiene uno. */
+  private async jobsCommand(arg: string): Promise<void> {
+    const [sub, id, ...rest] = arg.split(/\s+/).filter(Boolean)
+    if (sub?.toLowerCase() === "kill") {
+      if (!id || rest.length) {
+        this.info("Usage: /jobs kill <id> (for example /jobs kill job-1).", "warn")
+        return
+      }
+      const r = await this.jobs.kill(id)
+      if (!r) {
+        this.info(`No background job "${looksSecret(id) ? "<argument hidden>" : id}". /jobs lists them.`, "warn")
+        return
+      }
+      if (r.was === "not running") this.info(`${r.job.id} was not running.`)
+      else this.info(this.jobs.alive(r.job) ? `${r.job.id} could not be stopped (pid ${r.job.pid}).` : `${r.job.id} stopped.`, this.jobs.alive(r.job) ? "warn" : "info")
+      return
+    }
+    if (sub) {
+      this.info(`Unknown argument "${looksSecret(arg) ? "<argument hidden>" : arg}". Use /jobs to list the background jobs or /jobs kill <id> to stop one.`, "warn")
+      return
+    }
+    const all = this.jobs.list()
+    if (all.length === 0) {
+      this.info("No background jobs. The model starts one with bash run_in_background (a server or a watcher); they stop when chimp exits.")
+      return
+    }
+    const lines = all.map((j) => {
+      const st = this.jobs.state(j)
+      const up = fmtUptime((j.endedAt || Date.now()) - j.startedAt)
+      const ports = st === "running" ? this.jobs.ports(j).join(", ") || "-" : "-"
+      const cmd = j.command.split("\n")[0]!
+      return `  ${j.id.padEnd(7)} ${st.padEnd(8)} ${up.padStart(7)}  ${ports.padEnd(16)} ${cmd.length > 80 ? cmd.slice(0, 79) + "…" : cmd}`
+    })
+    this.info([`Background jobs (/jobs kill <id> stops one; all stop when chimp exits):`, `  ${"id".padEnd(7)} ${"status".padEnd(8)} ${"uptime".padStart(7)}  ${"ports".padEnd(16)} command`, ...lines].join("\n"))
+  }
+
   private async undoRedo(dir: "undo" | "redo"): Promise<void> {
     const sn = this.snapshots
     if (!sn) {
@@ -2879,10 +2929,17 @@ export class Controller implements AppActions {
           while (agent.busy && Date.now() < until) await Bun.sleep(20)
         }
         this.save()
+        // los trabajos en segundo plano mueren con chimp
+        this.jobs.dispose()
         await Promise.all([this.engine?.quit(), this.closeBrowser().catch(() => {})])
       } catch {
         // salir siempre
       } finally {
+        try {
+          this.jobs.dispose()
+        } catch {
+          // salir siempre
+        }
         if (!this.fatalDone) this.o.onExit(0)
       }
     })()
@@ -2928,6 +2985,11 @@ export class Controller implements AppActions {
     }
     try {
       this.browser?.killNow()
+    } catch {
+      // seguir
+    }
+    try {
+      this.jobs.dispose()
     } catch {
       // seguir
     }

@@ -142,6 +142,7 @@ export function App({
                 engineLoad={engineLoad}
                 wait={s.wait}
                 quota={s.quotas["*"] ?? ""}
+                jobs={s.jobs}
               />
               {s.permission ? (
                 <PermissionDialog key={s.permission.id} req={s.permission} onAnswer={(a) => actions.answerPermission(a)} apiRef={dialogRef} armMs={permissionArmMs} />

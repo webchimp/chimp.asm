@@ -1620,6 +1620,8 @@ export class PermissionPolicy {
   private evaluate(tool: Tool, args: Args): Decision | Pending | Sticky {
     const name = tool.spec.name
     for (const r of this.cfg.deny) if (r === name) return { kind: "deny", reason: `denied by rule "${r}" in config.json` }
+    // job_kill solo detiene un trabajo que chimp lanzó en esta corrida (por id): no pregunta (el modo plan lo niega aparte)
+    if (name === "job_kill") return { kind: "allow", reason: "stops a background job chimp started" }
     const paths = tool.paths(args, this.cwd)
     const inCwd = paths.every((p) => isInside(p, this.cwd))
     // las reglas de skills (allowed-tools de este turno y skills.allow) valen como las de sesión, y solo dentro del directorio
@@ -1762,6 +1764,7 @@ export class PermissionPolicy {
       "always asked: writes inside .git directories, to hard-linked files and to the chimp configuration",
       'web_fetch: asks per domain (rules "web_fetch" or "web_fetch:<host>"); localhost only with its own rule or your explicit approval',
       'web_search: asks (rule "web_search"); only the query leaves the machine',
+      "bash with run_in_background follows the decision of the command itself; job_output (read) and job_kill (only jobs chimp started) do not ask",
       // solo con skills (así no cambia la lista de siempre)
       ...(this.readRoots().length > 0 ? [`skill folders (${this.readRoots().length}): reads inside do not ask; writes inside always ask`] : []),
     ]

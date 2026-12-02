@@ -172,7 +172,8 @@ describe("bash", () => {
     const r = await reg.run("bash", { command: "sleep 30 & echo done" }, ctx)
     expect(Date.now() - t0).toBeLessThan(4000)
     expect(r.ok).toBe(true)
-    expect(r.output).toStartWith("done\n[background processes were stopped")
+    expect(r.output).toStartWith("WARNING: the background process(es) you started were stopped when this command finished")
+    expect(r.output).toEndWith("\n\ndone")
   })
   test("model input is passed as one argument, never re-parsed by a shell", async () => {
     const r = await reg.run("bash", { command: "printf '%s' \"$0\"; echo '$(echo pwned)'" }, ctx)
@@ -515,7 +516,7 @@ describe("fix round 1: bash", () => {
   test("stragglers holding the pipes are reported", async () => {
     const r = await reg.run("bash", { command: "sleep 30 & echo started" }, ctx)
     expect(r.output).toContain("started")
-    expect(r.output).toContain("background processes were stopped when the command finished")
+    expect(r.output).toContain("background process(es) you started were stopped when this command finished")
   })
   test("death by signal is reported as such", async () => {
     const r = await reg.run("bash", { command: "kill -9 $$" }, ctx)

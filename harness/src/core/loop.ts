@@ -30,6 +30,7 @@ import { cutNote, hookNote, isCutNote, isHookNote, LOCAL_ORIGIN, sanitizeMsg, ty
 import { EngineNotLoaded, errMsg, Interrupted, isInterrupt } from "./errors"
 import { SKIPPED_NOTE, ToolRunner, type ToolGuard } from "./tool-runner"
 import { describeImages, type VisionRun } from "./vision"
+import type { JobManager } from "../tools/jobs"
 
 export interface AgentOptions {
   /** null: motor perezoso (spec §8.8), sin cargar todavía; `loadEngine` lo carga cuando la sesión local hace falta. */
@@ -95,6 +96,8 @@ export interface AgentOptions {
    * conversación; en el nivel local, solo la nota. Sin ella, nada se describe.
    */
   vision?: VisionRun
+  /** Los trabajos en segundo plano de la corrida (tools/jobs.ts): bash con run_in_background, job_output y job_kill. */
+  jobs?: JobManager
 }
 
 /** Opciones de un turno (send). */
@@ -214,6 +217,7 @@ export class Agent {
       // local sigue con config.toolOutputMaxChars
       maxOutputChars: () => self.active.toolOutputChars?.() ?? o.config.toolOutputMaxChars,
       ...(o.confirmHeavy ? { confirmHeavy: o.confirmHeavy } : {}),
+      ...(o.jobs ? { jobs: o.jobs } : {}),
     })
     for (const g of o.guards ?? []) this.runner.guards.push(g)
     if (o.snapshots) {

@@ -28,6 +28,7 @@ import { childScrubNames } from "../secrets"
 import type { CallResult, RunCall } from "../providers/types"
 import { bash } from "../tools/bash"
 import type { ToolRegistry } from "../tools/registry"
+import type { JobManager } from "../tools/jobs"
 import type { Args, Preview, Tool, ToolContext, ToolOutput } from "../tools/types"
 import { displayPath, truncateMiddle, validateArgs } from "../tools/util"
 
@@ -63,6 +64,8 @@ export interface ToolRunnerHost {
   maxOutputChars(): number
   /** Una skill pesada con el motor local (spec §10.7): el diálogo de opciones del controlador. Sin él, se cancela. */
   confirmHeavy?: (skill: string, tokens: number, signal: AbortSignal) => Promise<"load" | "cloud" | "cancel">
+  /** Los trabajos en segundo plano de la corrida (bash con run_in_background, job_output, job_kill). */
+  readonly jobs?: JobManager
 }
 
 export interface GuardCall {
@@ -175,6 +178,7 @@ export class ToolRunner {
       bashTimeoutMs: this.h.config.bashTimeoutMs,
       childEnvDeny: childScrubNames(this.h.config.providers ?? {}),
       exec: (cmd) => this.execBash(cmd),
+      ...(this.h.jobs ? { jobs: this.h.jobs } : {}),
       ...(heavy ? { confirmHeavy: (skill: string, tokens: number) => this.confirmHeavy(heavy, skill, tokens) } : {}),
     }
   }

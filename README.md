@@ -425,6 +425,19 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   siguen igual. El modo no se guarda en la sesión: cada arranque empieza en `permissions.mode`
   (`"ask"` por omisión) del `config.json` del usuario; el `.chimp/config.json` de un proyecto no
   puede fijarlo.
+- **Trabajos en segundo plano:** `bash` con `run_in_background: true` deja corriendo un servidor o un
+  watcher como trabajo (`job-1`, `job-2`…) y vuelve en ~1.5 s con su pid, el registro, si sigue vivo
+  y los puertos TCP en los que escucha (p. ej. `job-1 running (pid 1234) · listening on
+  127.0.0.1:3002`). Pide el mismo permiso que el comando (en `auto` aplican los mismos límites; en
+  `plan` se niega) y corre con el mismo entorno, sin llaves. Su salida va a un registro privado
+  (0600, en una carpeta 0700 de la corrida) que guarda a lo más el último MiB. `job_output` (estado,
+  puertos y las últimas líneas) y `job_kill` (el grupo entero, también los nietos) son solo para la
+  nube: el preámbulo local se queda en 1,500 tokens, y el modelo local lee el registro o detiene el
+  grupo con `bash`. A lo más 8 a la vez; mueren cuando chimp sale (también con una señal o un error
+  interno), no con `/clear`. `/jobs` los lista (id, estado, tiempo, puertos, comando), `/jobs kill
+  <id>` detiene uno y la fila de estado muestra `⚙ 1 job`. En un comando normal, lo que quedó
+  corriendo con `&` se detiene al terminar y el resultado empieza con un aviso (`WARNING: … nothing
+  started here is still running`, con los puertos que dejaron de escuchar).
 - **Teclas:** Enter envía, Shift+Enter o Ctrl+J agregan una línea, Esc interrumpe (y devuelve a la
   entrada una pregunta que el modelo aún no empezaba a contestar), Ctrl+O expande el pensamiento y
   los resultados, PgUp/PgDn desplazan, ↑/↓ recorren el historial (que se guarda entre sesiones),
@@ -433,7 +446,7 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   escribe mientras el modelo trabaja queda en cola. `/` abre la paleta de comandos (`/help`,
   `/clear`, `/compact`, `/think`, `/no_think`, `/theme`, `/permissions`, `/sessions`, `/resume`,
   `/undo`, `/redo`, `/memory`, `/init`, `/model`, `/usage`, `/privacy`, `/plan`, `/build`, `/skills`,
-  `/hooks`, `/exit`, más las skills y los comandos propios); un `/algo` que no es comando, `/` solo o
+  `/jobs`, `/hooks`, `/exit`, más las skills y los comandos propios); un `/algo` que no es comando, `/` solo o
   `/ texto` nunca se mandan al modelo (con un espacio antes, sí). `@ruta` adjunta un archivo (con
   autocompletado; `@imagen.png` adjunta la imagen si el modelo ve). Un `SIGTERM`, `SIGHUP`, `SIGINT` (`kill -INT`), `SIGQUIT`, `SIGABRT`, `SIGPIPE`
   o `SIGBUS` cierra igual que `/exit` (guarda la sesión y detiene el motor); un error interno no

@@ -20,7 +20,7 @@ import { targetIdentity } from "../tools/util"
 export type Mode = "build" | "plan"
 export const PLAN_DIR = ".chimp/plans"
 export const PLAN_DENIED = "plan mode: not allowed; describe the change in the plan instead"
-const READ_TOOLS = new Set(["read_file", "list_dir", "glob", "grep", "skill", "view_image", "web_fetch", "web_search"])
+const READ_TOOLS = new Set(["read_file", "list_dir", "glob", "grep", "skill", "view_image", "web_fetch", "web_search", "job_output"])
 /** Los motivos de permissions.ts de un bash auto-permitido (el clasificador de solo lectura de siempre). */
 const READ_ONLY_BASH = new Set(["read-only command", "read-only git command"])
 /** Holgura de las fechas de los archivos: el reloj del sistema de archivos puede ir unos milisegundos detrás de Date.now(). */
@@ -80,7 +80,8 @@ export class PlanModeGuard implements ToolGuard {
 
   async check(c: GuardCall, d: Decision): Promise<GuardCheck | void> {
     if (this.o.mode() !== "plan" || READ_TOOLS.has(c.name)) return
-    if (c.name === "bash" && d.kind === "allow" && READ_ONLY_BASH.has(d.reason)) return
+    // un trabajo en segundo plano no es de solo lectura aunque el comando lo sea: en plan se niega
+    if (c.name === "bash" && d.kind === "allow" && READ_ONLY_BASH.has(d.reason) && c.args.run_in_background !== true) return
     if (c.name === "write_file") {
       let paths: string[] = []
       try {
