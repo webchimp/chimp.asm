@@ -20,7 +20,9 @@
 //   todavía no está en la caché).
 // - Tras cada GEN la caché queda igual a la plantilla del turno (matchTemplate): un Esc o el límite cortan la respuesta
 //   donde sea y la plantilla la escribe a su manera; se re-lee solo la cola que difiere desde un corte seguro (seamOk),
-//   con la misma cota de costo que quitar el razonamiento.
+//   con la misma cota de costo que quitar el razonamiento. Tras un Esc una cola chica entra en el momento; una grande, o
+//   una que no entró, queda pendiente (`pending`: la caché tiene el mensaje hasta el corte, nunca se saca entero) y
+//   rebuild() la completa al inicio de la siguiente operación.
 // - Todo texto que se alimenta empieza con "\0<|im_start|>" o "\0<|im_end|>" (salvo esa cola) y termina en "\n". Si es largo
 //   (más de `feedPieceBytes`) va en varios MFEED partidos solo donde el pre-tokenizador de Qwen2 ya corta
 //   (feedCutOk), así los ids son los mismos que de una vez; se emite `prefill-progress` tras cada pedazo, y
@@ -290,26 +292,52 @@ interface GenOutcome {
 interface FeedOptions {
   /** Entra aunque haya un Esc (cierres cortos del turno). */
   evenIfInterrupted?: boolean
-  /** Con `evenIfInterrupted`: un Esc sí cuenta si esto da true. */
-  stopIf?: () => boolean
   /** El texto es la cola de un turno generado (matchTemplate): no empieza con un especial. */
   seam?: boolean
 }
 
-/** El turno tal como lo dejó un GEN en la caché: dónde empezó lo generado y sus ids y piezas (sin el EOS cambiado por el
- * cierre de la plantilla). */
+/** Tras un Esc, una cola de a lo más estos tokens entra en el momento, como el cierre del turno (no se puede
+ * interrumpir: ~2 s a ~7 tok/s); una más larga queda pendiente para el inicio de la siguiente pregunta. */
+export const ESC_TAIL_MAX_TOKENS = 16
+
+/** El turno tal como lo dejó un GEN en la caché: dónde empezó lo generado, sus ids y piezas (sin el EOS cambiado por el
+ * cierre de la plantilla), `ends` del cliente y el vaciado del decodificador si la última pieza lo lleva. */
 interface GenTurn {
   think: boolean
+  /** El turno terminó por un Esc (END int, o un Esc que llegó al terminar). */
+  esc: boolean
   genAt: number
   ids: readonly number[]
   pieces: readonly string[]
+  ends?: readonly boolean[]
+  flush?: string
+}
+
+/** Un corte en la caché de un turno: [desde el inicio de su texto (caracteres), tokens desde su inicio]. */
+type Cut = readonly [number, number]
+
+/**
+ * La cola de un turno que no entró (tras un Esc, o un Esc o una falla mientras entraba): la caché tiene el mensaje
+ * `index` hasta `at` (su texto es `raw.slice(0, chars)`); falta el resto. rebuild() lo completa al inicio de la siguiente
+ * operación, recalculando el corte contra la forma que tendrá entonces. Vale mientras el mensaje y la caché sigan así.
+ */
+interface PendingTail {
+  index: number
+  msg: Msg
+  start: number
+  at: number
+  chars: number
+  /** El texto del turno tal como lo dejó el GEN (para saber dónde es frontera del pre-tokenizador en la caché). */
+  raw: string
+  /** Los cortes limpios de la caché hasta `chars`. */
+  cuts: Cut[]
 }
 
 /** ¿Empieza en `p` un especial marcado, o termina justo ahí uno? (el texto entre especiales se tokeniza aparte) */
 function atSpecialEdge(text: string, p: number): boolean {
   if (text[p] === MARK) return true
-  const q = text.lastIndexOf(MARK, p - 1)
-  return q >= 0 && SPECIAL_TEXTS.includes(text.slice(q + 1, p))
+  for (const s of SPECIAL_TEXTS) if (p > s.length && text.startsWith(s, p - s.length) && text[p - s.length - 1] === MARK) return true
+  return false
 }
 
 /**
@@ -325,6 +353,22 @@ function seamOk(text: string, p: number, cacheSide = false): boolean {
   const prev = text[p - 1]!
   const c = prev.charCodeAt(0)
   return (text[p] === " " || text[p] === "\t") && !isWs(prev) && prev !== MARK && !(c >= 0xd800 && c <= 0xdbff)
+}
+
+/**
+ * El último corte de `cuts` (en orden) donde la caché y `target` son el mismo texto (`known`: lo que la caché tiene de
+ * verdad, hasta `barrier`) y que es frontera del pre-tokenizador en los dos (`raw`: el texto del turno como salió del
+ * GEN). Siempre hay uno: el inicio del turno.
+ */
+function bestCut(raw: string, known: string, cuts: readonly Cut[], target: string, barrier = Infinity): Cut {
+  let same = 0
+  const most = Math.min(known.length, target.length, barrier)
+  while (same < most && known[same] === target[same]) same++
+  for (let i = cuts.length - 1; i >= 0; i--) {
+    const p = cuts[i]![0]
+    if (p <= same && seamOk(target, p) && seamOk(raw, p, true)) return cuts[i]!
+  }
+  return [0, 0]
 }
 
 export interface LocalOptions {
@@ -375,8 +419,8 @@ export class LocalSession implements ProviderSession {
   /** Los objetos de mensaje tal como los dejó el último gancho de esta sesión (kvStart, thinkTokens y staleFrom hablan
    * de estos). Si `messages` ya no empieza con ellos, otra sesión cambió la conversación (syncFromConversation). */
   private synced: Msg[] = []
-  /** Cuántos Esc recibió esta sesión (interrupt()): un Esc nuevo detiene la cola de matchTemplate tras un Esc. */
-  private escapes = 0
+  /** La cola de un turno que falta en la caché (matchTemplate); rebuild() la completa. */
+  private pending: PendingTail | null = null
 
   constructor(
     private h: AgentHost,
@@ -509,6 +553,8 @@ export class LocalSession implements ProviderSession {
     if (this.staleFrom === null || this.staleAnnounced || this.engine?.alive !== true) return
     this.staleAnnounced = true
     this.safeEmit({ type: "cache", valid: false })
+    // solo falta la cola de una respuesta cortada (unos tokens): se lee al inicio del siguiente mensaje, sin aviso
+    if (this.livePending()) return
     this.safeEmit({
       type: "notice",
       level: "warn",
@@ -521,6 +567,7 @@ export class LocalSession implements ProviderSession {
   /** Reemplaza la conversación (aún no está en la caché). */
   private setConversation(msgs: Msg[]) {
     this.messages = msgs
+    this.pending = null
     this.kvStart = msgs.map(() => undefined)
     this.thinkTokens = msgs.map(() => 0)
     this.warned80 = false
@@ -680,6 +727,10 @@ export class LocalSession implements ProviderSession {
     if (this.messages.length === 0) this.setConversation([this.systemMsg()])
     if (this.staleFrom === null) return false
     this.status("reading")
+    // la cola pendiente de una respuesta cortada: solo lo que falta del mensaje (luego, lo que siga)
+    const p = this.livePending()
+    const head = p ? await this.planPending(p) : null
+    this.checkInterrupt()
     let k: number
     let base: number
     if (this.staleAt !== undefined && this.staleFrom > 0) {
@@ -689,9 +740,13 @@ export class LocalSession implements ProviderSession {
       k = this.chunkStart(this.staleFrom)
       base = k === 0 ? 0 : this.kvStart[k]!
     }
-    const chunks = this.nextChunks(k)
+    let chunks = this.nextChunks(k)
+    if (head) {
+      chunks = chunks.slice(1)
+      base = head.at
+    }
     const limit = Math.min(this.ctx * 0.9, this.h.config.maxRefeedTokens)
-    let total = 0
+    let total = head?.tokens ?? 0
     let tooBig = false
     for (const c of chunks) {
       total += await this.countTokens(c.text)
@@ -707,12 +762,60 @@ export class LocalSession implements ProviderSession {
       await this.doCompact(undefined, { fromTranscript: true })
       this.status("reading")
       summarized = true
-    } else await this.refeedFrom(k, base, chunks, total)
+    } else if (p && head) await this.feedPending(p, head, chunks, total)
+    else await this.refeedFrom(k, base, chunks, total)
     if (this.staleAnnounced && this.staleFrom === null) {
       this.staleAnnounced = false
       this.emit({ type: "cache", valid: true })
     }
     return summarized
+  }
+
+  /**
+   * Lo que falta de la cola pendiente `p`, contra la forma que tendrá el mensaje con la siguiente pregunta (la de
+   * historial, sin razonamiento: como lo dejaría stripPreviousThinking), si esa cola cuesta a lo más
+   * stripThinkingMaxRefeed; si no, el resto de la forma actual (el razonamiento se queda, como un razonamiento caro).
+   */
+  private async planPending(p: PendingTail): Promise<{ at: number; cut: Cut; tail: string; tokens: number; history: boolean }> {
+    const next = this.nextChunks(p.index)[0]!
+    const known = p.raw.slice(0, p.chars)
+    const cut = bestCut(p.raw, known, p.cuts, next.text)
+    const tail = next.text.slice(cut[0])
+    const tokens = await this.countTokens(tail)
+    const msg = p.msg as Extract<Msg, { role: "assistant" }>
+    const now = renderAssistant(msg, !msg.toolCalls?.length || splitThink(msg).reasoning.trim() !== "", this.wire)
+    if (tokens <= this.h.config.stripThinkingMaxRefeed || now === next.text) return { at: p.start + cut[1], cut, tail, tokens, history: true }
+    const rest = now.slice(p.chars)
+    return { at: p.at, cut: [p.chars, p.at - p.start], tail: rest, tokens: await this.countTokens(rest), history: false }
+  }
+
+  /**
+   * Completa la cola pendiente (TRUNC al corte nuevo y su resto, con avance de lectura) y luego lee `chunks` (lo que va
+   * después del mensaje). Con un Esc, la caché queda en el corte y la cola sigue pendiente.
+   */
+  private async feedPending(p: PendingTail, head: { at: number; cut: Cut; tail: string; history: boolean }, chunks: Chunk[], total: number) {
+    // lo que la caché tendrá mientras falte la cola: el mensaje hasta el corte nuevo (antes o igual al de ahora)
+    this.setPending({ ...p, at: head.at, chars: head.cut[0], cuts: p.cuts.filter((c) => c[1] <= head.cut[1]) })
+    await this.eng.trunc(head.at)
+    const own = total > 0 && this.reading === null
+    if (own) {
+      this.reading = { start: this.pos, total }
+      this.emitProgress(0)
+    }
+    try {
+      this.checkInterrupt()
+      if (head.tail) await this.feedSure(head.tail, { seam: true })
+      this.pending = null
+      this.kvStart[p.index] = p.start
+      if (head.history) this.thinkTokens[p.index] = 0
+      this.staleFrom = p.index + 1
+      this.staleAt = this.pos
+      this.emitProgress()
+      await this.refeedFrom(p.index + 1, this.pos, chunks, total)
+      if (own && this.pos - this.reading!.start < total) this.emitProgress(total)
+    } finally {
+      if (own) this.reading = null
+    }
   }
 
   // ---------- motor ----------
@@ -745,7 +848,6 @@ export class LocalSession implements ProviderSession {
    * MFEED de un texto en la forma para el motor. Si es largo va en pedazos (splitForFeed: los mismos ids
    * que de una vez) con un prefill-progress tras cada uno. Todo o nada, como un solo MFEED: si un pedazo
    * falla, o llega un Esc entre pedazos (ERR INT, salvo `evenIfInterrupted`), se deshace lo alimentado.
-   * `stopIf`: con `evenIfInterrupted`, un Esc cuenta igual si esto da true (un Esc nuevo, ver matchTemplate).
    */
   private async feed(text: string, opts: FeedOptions = {}) {
     this.checkBoundary(text, opts.seam)
@@ -762,7 +864,7 @@ export class LocalSession implements ProviderSession {
       }
       for (let i = 0; i < pieces.length; i++) {
         // un Esc entre pedazos no tiene MFEED en curso que lo reciba: se trata como el ERR INT de un solo MFEED
-        if (i > 0 && this.interrupted && (!opts.evenIfInterrupted || opts.stopIf?.())) throw new EngineError("INT", [])
+        if (i > 0 && this.interrupted && !opts.evenIfInterrupted) throw new EngineError("INT", [])
         await this.eng.mfeed(pieces[i]!)
         this.emitProgress()
       }
@@ -787,7 +889,7 @@ export class LocalSession implements ProviderSession {
         return await this.feed(text, opts)
       } catch (e) {
         if (!isInt(e)) throw e
-        if (this.interrupted && (!opts.evenIfInterrupted || opts.stopIf?.())) throw new Interrupted()
+        if (this.interrupted && !opts.evenIfInterrupted) throw new Interrupted()
         if (i >= 5) throw e
       }
     }
@@ -1216,12 +1318,22 @@ export class LocalSession implements ProviderSession {
     this.emitContext()
     // La caché tiene el turno tal como salió del GEN; la plantilla lo escribe a su manera (sobre todo tras un Esc o el
     // límite: contenido sin espacios en los bordes, una llamada sin cerrar cerrada; y con llamadas sin razonamiento, sin el
-    // bloque <think> vacío): se iguala re-leyendo solo la cola que difiere. Con el contexto lleno no (se compacta o se
-    // descarta).
+    // bloque <think> vacío): se iguala re-leyendo solo la cola que difiere (matchTemplate). Con el contexto lleno no (se
+    // compacta o se descarta). Ojo: si la cola lanza (un Esc o una falla mientras entraba, sin Esc antes), generate() lanza
+    // con el mensaje YA agregado y su cola pendiente; el ciclo contesta sus llamadas como omitidas.
     if (!full) {
       const eosId = r.ids.at(-1)
-      const n = eosId !== undefined && this.eos.includes(eosId) ? r.ids.length - 1 : r.ids.length
-      await this.matchTemplate(index, start, { think, genAt: r.pos - r.ids.length, ids: r.ids.slice(0, n), pieces: r.pieces.slice(0, n) })
+      const kept = eosId !== undefined && this.eos.includes(eosId) ? r.ids.length - 1 : r.ids.length
+      await this.matchTemplate(index, start, {
+        think,
+        esc: this.interrupted || r.reason === "int",
+        genAt: r.pos - r.ids.length,
+        ids: r.ids.slice(0, kept),
+        pieces: r.pieces.slice(0, kept),
+        ...(r.ends ? { ends: r.ends.slice(0, kept) } : {}),
+        // el vaciado del decodificador va en la última pieza (si fue el EOS, se fue con él: `ends` ya marca ese corte)
+        ...(r.flush && kept === r.ids.length ? { flush: r.flush } : {}),
+      })
     }
     return { parsed, reason: full ? "ctx" : r.reason, tokens: r.tokens, full, kept: true }
   }
@@ -1229,77 +1341,115 @@ export class LocalSession implements ProviderSession {
   /**
    * Iguala a la plantilla el turno `index` recién generado (empieza en `start`). La caché tiene el prompt de generación, lo
    * generado y el cierre; la plantilla escribe el mensaje como quedará al final de este paso: con su bloque <think> si es
-   * el último (sin llamadas) o si tiene razonamiento. Se busca el último corte que cumple todo esto: hasta ahí la caché y
-   * la plantilla son el mismo texto, es frontera de tokens en la caché (sin partir un carácter UTF-8) y frontera del
-   * pre-tokenizador en los dos textos (seamOk; así la caché tiene los mismos ids que si leyera la plantilla de una vez).
-   * TRUNC ahí y se alimenta solo el resto de la plantilla, si cuesta a lo más stripThinkingMaxRefeed tokens (la misma
-   * cota que quitar el razonamiento; si no, la caché se queda como salió del GEN, igual que un razonamiento caro).
+   * el último (sin llamadas) o si tiene razonamiento. bestCut() da el último corte donde la caché y la plantilla son el
+   * mismo texto, frontera de tokens en la caché sin un carácter UTF-8 partido y frontera del pre-tokenizador en los dos
+   * textos (así la caché tiene los mismos ids que si leyera la plantilla de una vez); se hace TRUNC ahí y se alimenta solo
+   * el resto de la plantilla (la cola).
    *
-   * Tras un Esc (el turno ya termina) la cola entra como el cierre del turno, aunque haya un Esc; un Esc NUEVO la detiene.
-   * Si la cola no entra (ese Esc, un error), el mensaje sale de la caché (TRUNC a `start`) y queda por reconstruir desde
-   * él: se re-lee antes del siguiente mensaje, nunca la conversación entera.
+   * - Una cola de más de stripThinkingMaxRefeed tokens no se alimenta: la caché se queda como salió del GEN (la misma
+   *   cota y el mismo trato que un razonamiento caro de quitar).
+   * - Sin Esc la cola entra en el momento (si cabe en el contexto; si no, se queda como salió del GEN). Un Esc mientras
+   *   entra la deja pendiente y lanza.
+   * - Tras un Esc el turno ya termina: una cola de a lo más ESC_TAIL_MAX_TOKENS entra como el cierre (sin poder
+   *   interrumpirla); una más grande, una que no cabe o una que falla queda pendiente. chimp queda libre de inmediato.
+   * Pendiente: la caché queda con el mensaje hasta el corte (nunca se saca entero) y rebuild() alimenta el resto al
+   * inicio de la siguiente operación, recalculando el corte contra la forma que tendrá entonces (resolvePending).
    */
   private async matchTemplate(index: number, start: number, g: GenTurn): Promise<void> {
     const msg = this.messages[index]
     if (msg?.role !== "assistant" || this.staleFrom !== null || this.kvStart[index] !== start) return
     const withThink = !msg.toolCalls?.length || splitThink(msg).reasoning.trim() !== ""
     const target = renderAssistant(msg, withThink, this.wire)
-    // la caché del turno como texto (forma para el motor) y sus fronteras de tokens: [desde el inicio del texto, tokens]
+    // la caché del turno como texto (forma para el motor) y sus cortes limpios
     const gpTokens = g.genAt - start
-    let cache = generationPrompt(g.think, this.wire)
-    const cuts: [number, number][] = [[0, 0]]
+    let raw = generationPrompt(g.think, this.wire)
+    const cuts: Cut[] = [[0, 0]]
     if (!g.think && this.noThinkTokens > 0) cuts.push([generationPrompt(true, this.wire).length, gpTokens - this.noThinkTokens])
-    cuts.push([cache.length, gpTokens])
-    // un 0x00 generado está en la caché como byte; en el mensaje es U+FFFD: ahí deja de coincidir
-    let nul = Infinity
+    cuts.push([raw.length, gpTokens])
+    // hasta dónde puede coincidir: un 0x00 generado está en la caché como byte (en el mensaje es U+FFFD), y el vaciado del
+    // decodificador (U+FFFD) está en la caché como los bytes de un carácter partido
+    let barrier = Infinity
     g.ids.forEach((id, i) => {
       const p = g.pieces[i] ?? ""
-      if (p.includes(MARK)) nul = Math.min(nul, cache.length + p.indexOf(MARK))
-      cache += this.specialIds.has(id) && p !== "" ? MARK + noNul(p) : noNul(p)
-      cuts.push([cache.length, gpTokens + i + 1])
+      if (p.includes(MARK)) barrier = Math.min(barrier, raw.length + p.indexOf(MARK))
+      if (g.flush && i === g.ids.length - 1 && p.endsWith(g.flush)) barrier = Math.min(barrier, raw.length + p.length - g.flush.length)
+      raw += this.specialIds.has(id) && p !== "" ? MARK + noNul(p) : noNul(p)
+      if (this.cleanAfter(g, i)) cuts.push([raw.length, gpTokens + i + 1])
     })
-    cache += `${special("<|im_end|>", this.wire)}\n`
-    cuts.push([cache.length, this.pos - start])
+    raw += `${special("<|im_end|>", this.wire)}\n`
+    cuts.push([raw.length, this.pos - start])
     // ya es la forma de historial (la de la siguiente pregunta, sin bloque <think>; p. ej. un modelo que no abrió <think>):
     // ponerle ahora el bloque vacío solo obligaría a quitarlo otra vez
-    if (cache === target || cache === renderAssistant(msg, false, this.wire)) return
-    let same = 0
-    const most = Math.min(cache.length, target.length, nul)
-    while (same < most && cache[same] === target[same]) same++
-    let cut: [number, number] = [0, 0]
-    for (const c of cuts) {
-      const [p] = c
-      if (p > same || p < cut[0]) continue
-      // frontera limpia en la caché: lo que sigue no es la cola de un carácter partido entre tokens
-      const next = cache.charCodeAt(p)
-      if (p < cache.length && cache[p] !== MARK && next >= 0x80) continue
-      if (seamOk(target, p) && seamOk(cache, p, true)) cut = c
-    }
+    // (con una barrera el texto puede coincidir sin que coincidan los bytes de la caché)
+    if (barrier === Infinity && (raw === target || raw === renderAssistant(msg, false, this.wire))) return
+    const cut = bestCut(raw, raw, cuts, target, barrier)
     const tail = target.slice(cut[0])
-    const closing = this.interrupted
-    const esc = this.escapes
-    if ((await this.countTokens(tail)) > this.h.config.stripThinkingMaxRefeed) return
-    this.staleFrom = index
-    this.staleAt = undefined
-    this.kvStart[index] = undefined
+    const cost = await this.countTokens(tail)
+    if (cost > this.h.config.stripThinkingMaxRefeed) return
+    const fits = start + cut[1] + cost <= this.ctx
+    const pending = { index, msg, start, at: start + cut[1], chars: cut[0], raw, cuts: cuts.filter((c) => c[1] <= cut[1]) }
+    if (!g.esc) {
+      if (fits) await this.feedTail(pending, tail, withThink, false)
+      return
+    }
+    if (cost <= ESC_TAIL_MAX_TOKENS && fits) await this.feedTail(pending, tail, withThink, true)
+    else {
+      this.setPending(pending)
+      await this.eng.trunc(pending.at)
+    }
+  }
+
+  /** ¿Cortar tras el id `i` deja la caché sin bytes de un carácter partido? Con `ends` del cliente, eso; sin él (un
+   * GenResult armado a mano), si la pieza no está vacía y lo que sigue es ASCII, un especial o el cierre. */
+  private cleanAfter(g: GenTurn, i: number): boolean {
+    if (g.ends) return g.ends[i] === true
+    if ((g.pieces[i] ?? "") === "") return false
+    if (i + 1 >= g.ids.length || this.specialIds.has(g.ids[i + 1]!)) return true
+    const next = g.pieces[i + 1] ?? ""
+    return next !== "" && next.charCodeAt(0) < 0x80
+  }
+
+  /** La caché tiene el mensaje `p.index` hasta `p.at` y le falta el resto (queda por reconstruir desde ese mensaje, que
+   * empieza en `p.start`). */
+  private setPending(p: PendingTail) {
+    this.pending = p
+    this.staleFrom = p.index
+    this.staleAt = p.start
+    for (let i = p.index; i < this.kvStart.length; i++) this.kvStart[i] = undefined
+  }
+
+  /** La cola pendiente, si sigue valiendo (el mismo mensaje, la caché donde quedó); si no, se olvida (lo que falte se
+   * re-lee desde el inicio del mensaje, como cualquier caché por reconstruir). */
+  private livePending(): PendingTail | null {
+    const p = this.pending
+    if (!p) return null
+    if (this.staleFrom === p.index && this.staleAt === p.start && this.messages[p.index] === p.msg && this.pos === p.at && this.engine?.alive === true) return p
+    this.pending = null
+    return null
+  }
+
+  /**
+   * TRUNC al corte y alimenta la cola (forma para el motor, `seam`). Si no entra (un Esc, una falla), feed() ya deshizo lo
+   * suyo: la caché queda en el corte y la cola pendiente. `closing`: tras un Esc, entra aunque lo haya y una falla no
+   * lanza (el turno ya termina); si no, lanza.
+   */
+  private async feedTail(p: PendingTail, tail: string, withThink: boolean, closing: boolean) {
+    this.setPending(p)
     try {
-      await this.eng.trunc(start + cut[1])
-      if (tail) await this.feedSure(tail, { evenIfInterrupted: closing, stopIf: () => this.escapes !== esc, seam: true })
+      await this.eng.trunc(p.at)
+      if (tail) await this.feedSure(tail, { evenIfInterrupted: closing, seam: true })
     } catch (e) {
-      // el mensaje quedó a medias en la caché: fuera, y se re-lee desde su inicio antes del siguiente mensaje
-      if (this.engine?.alive === true) {
-        try {
-          await this.eng.trunc(start)
-          this.staleAt = start
-        } catch {
-          // queda por reconstruir desde un pedazo conocido
-        }
-      }
+      if (closing && !(e instanceof EngineCrashed)) return
       throw e
     }
-    this.kvStart[index] = start
+    this.pending = null
+    this.kvStart[p.index] = p.start
     this.staleFrom = null
-    if (!withThink) this.thinkTokens[index] = 0
+    this.staleAt = undefined
+    // sin bloque <think> en la plantilla: nada que quitar después; con el bloque vacío que la cola puso (un modelo que no
+    // abrió <think>), lo que quitar es ese bloque
+    if (!withThink) this.thinkTokens[p.index] = 0
+    else if (splitThink(p.msg).reasoning.trim() === "") this.thinkTokens[p.index] = this.noThinkTokens
     this.emitContext()
   }
 
@@ -1587,7 +1737,6 @@ export class LocalSession implements ProviderSession {
   }
 
   interrupt(): void {
-    this.escapes++
     this.engine?.interrupt()
   }
 

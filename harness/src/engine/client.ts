@@ -71,6 +71,11 @@ export interface GenResult {
    * decodificador se suma a la última pieza. `pieces.join("") === text`. */
   pieces: string[]
   text: string
+  /** ends[i]: tras el id i el decodificador no guarda bytes de un carácter partido (cortar ahí no parte un carácter UTF-8).
+   * Opcional: quien arma un GenResult sin él (pruebas) deja que el agente lo deduzca de las piezas. */
+  ends?: boolean[]
+  /** Lo que soltó el decodificador al END (un carácter partido, como U+FFFD), ya sumado a la última pieza. */
+  flush?: string
 }
 
 export class EngineError extends Error {
@@ -122,6 +127,16 @@ interface Pending {
 }
 
 const RESEND_MS = 25
+
+/** Bytes UTF-8 de un texto (un par sustituto: 4). */
+function utf8Len(s: string): number {
+  let n = 0
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i)
+    n += c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c <= 0xdfff ? 2 : 3
+  }
+  return n
+}
 
 function asError(e: unknown): Error {
   return e instanceof Error ? e : new Error(String(e))
@@ -412,6 +427,10 @@ export class EngineClient {
     const decoder = new TextDecoder()
     const ids: number[] = []
     const pieces: string[] = []
+    const ends: boolean[] = []
+    // bytes de texto común recibidos y bytes UTF-8 de lo ya decodificado: iguales = el decodificador no guarda nada
+    let rawBytes = 0
+    let textBytes = 0
     let text = ""
     let userErr: Error | null = null
     const deliver = (t: GenToken) => {
@@ -428,8 +447,13 @@ export class EngineClient {
         ids.push(ev.id)
         const special = this.specialText.get(ev.id)
         const piece = special !== undefined ? special : decoder.decode(ev.bytes, { stream: true })
+        if (special === undefined) {
+          rawBytes += ev.bytes.length
+          textBytes += utf8Len(piece)
+        }
         text += piece
         pieces.push(piece)
+        ends.push(rawBytes === textBytes)
         deliver({ id: ev.id, text: piece })
         return false
       }
@@ -442,7 +466,7 @@ export class EngineClient {
         }
         this.pos = ev.pos
         if (userErr) reject(userErr)
-        else resolve({ reason: ev.reason, tokens: ev.tokens, pos: ev.pos, ms: ev.ms, ids, pieces, text })
+        else resolve({ reason: ev.reason, tokens: ev.tokens, pos: ev.pos, ms: ev.ms, ids, pieces, text, ends, ...(rest ? { flush: rest } : {}) })
         return true
       }
       if (ev.type === "err") {

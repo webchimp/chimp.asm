@@ -126,16 +126,41 @@ function scriptGen(c: EngineClient, wire: () => ReadonlySet<string>) {
       const t = await c.mtokenize(part.special ? MARK + part.text : part.text)
       if (part.special && t.length !== 1) throw new Error(`${part.text} is not one special id: ${t}`)
       ids.push(...t)
-      pieces.push(part.text, ...t.slice(1).map(() => ""))
+      pieces.push(...(part.special ? [part.text] : await piecesOf(c, part.text, t)))
     }
     // ningún BPE cruza un especial: por pedazos da lo mismo que el texto entero
     expect(await c.mtokenize(w)).toEqual(ids)
     if (p.max > 0 && ids.length > p.max) throw new Error(`scripted answer of ${ids.length} tokens > GEN max ${p.max}`)
     const fed = await c.mfeed(w)
     ids.forEach((id, i) => onToken?.({ id, text: pieces[i]! }))
-    return { reason: esc ? "int" : "eos", tokens: ids.length, pos: fed.pos, ms: performance.now() - t0, ids, pieces, text: pieces.join("") }
+    return { reason: esc ? "int" : "eos", tokens: ids.length, pos: fed.pos, ms: performance.now() - t0, ids, pieces, text: pieces.join(""), ends: ids.map(() => true) }
   }
   return { queue, stats }
+}
+
+/**
+ * El texto de cada id de `ids` (la tokenización de `text`), como lo daría un GEN: para cada id, el pedazo más corto del
+ * texto que queda cuyo MTOKENIZE es justo ese id. Así un corte a media palabra cae donde el BPE real corta. Los textos
+ * guionizados no parten caracteres UTF-8 entre tokens (si alguno lo hiciera, esto falla).
+ */
+async function piecesOf(c: EngineClient, text: string, ids: number[]): Promise<string[]> {
+  const out: string[] = []
+  let at = 0
+  for (const id of ids) {
+    let len = 0
+    for (let l = 1; l <= Math.min(64, text.length - at); l++) {
+      const t = await c.mtokenize(text.slice(at, at + l))
+      if (t.length === 1 && t[0] === id) {
+        len = l
+        break
+      }
+    }
+    if (len === 0) throw new Error(`no piece of ${JSON.stringify(text.slice(at, at + 20))} is the single id ${id}`)
+    out.push(text.slice(at, at + len))
+    at += len
+  }
+  if (at !== text.length) throw new Error(`pieces cover ${at} of ${text.length} characters`)
+  return out
 }
 
 /** Lo que "genera" el modelo para un turno en modo pensamiento (o el contenido solo, sin `think`), en la forma
@@ -840,15 +865,33 @@ describe.skipIf(!readyQ)("real engine, synthetic model with the Qwen3 specials",
       { think: true, full: scripted(wire, { think: "Read it.", calls: [call] }), upTo: '"arguments": {"path"' },
       // (c) /no_think con una llamada: sin el bloque <think> vacío
       { think: false, full: scripted(wire, { calls: [call] }), upTo: '"arguments"' },
-      // (d) el razonamiento abierto
+      // (d) el razonamiento abierto, cortado a media palabra
       { think: true, full: scripted(wire, { think: "First I check the file, then I answer.", text: "never" }), upTo: "First I check the fi" },
+      // cortes a media palabra con el BPE real: en el contenido, en una llamada y en una llamada grande (cola pendiente)
+      { think: true, full: scripted(wire, { think: "Ok.", text: "Configuration management matters." }), upTo: "Configuration manag" },
+      { think: true, full: scripted(wire, { think: "Read.", calls: [{ name: "read_file", arguments: { path: "documentation/overview.md" } }] }), upTo: '"documentation/over' },
+      { think: false, full: scripted(wire, { calls: [{ name: "bash", arguments: { command: "grep -rn configuration documentation | head -20" } }] }), upTo: "configuration docum" },
+      // justo después de un salto de línea y justo antes de un espacio
+      { think: true, full: scripted(wire, { think: "Line one.\nLine two.", text: "x" }), upTo: "Line one.\n" },
+      { think: true, full: scripted(wire, { think: "Short.", text: "Hello there and more." }), upTo: "Hello there" },
     ]
+    const seen = { now: 0, pending: 0 }
     for (const k of cases) {
       rig.agent.think = k.think
       gen.queue.push(cut(k.full, k.upTo))
       expect(await rig.agent.send("answer this")).toBe("interrupted")
-      await expectCacheIsTemplate(rig.agent, rig.reg, checker)
+      // la cola entró (la caché es la plantilla) o quedó pendiente (la caché es la plantilla hasta el corte)
+      if (rig.agent.cacheValid) {
+        seen.now++
+        await expectCacheIsTemplate(rig.agent, rig.reg, checker)
+      } else {
+        seen.pending++
+        await expectConsistent(rig.agent)
+      }
     }
+    // los dos caminos (con el vocabulario chico del modelo sintético, varias colas pasan de ESC_TAIL_MAX_TOKENS)
+    expect(seen.now).toBeGreaterThan(0)
+    expect(seen.pending).toBeGreaterThan(0)
     rig.agent.think = true
     gen.queue.push(scripted(wire, { think: "Fine.", text: "Done." }))
     expect(await rig.agent.send("next")).toBe("done")
