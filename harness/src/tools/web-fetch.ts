@@ -21,7 +21,7 @@ export const WEB_DEFAULT_CHARS = 20_000
 /** Tope de max_chars que puede pedir el modelo (el de la sesión, ToolContext.maxOutputChars, manda de todos modos). */
 const WEB_MAX_CHARS = 200_000
 
-const USER_AGENT = "chimp/0.1 (+https://github.com/webchimp/chimp.asm)"
+export const USER_AGENT = "chimp/0.1 (+https://github.com/webchimp/chimp.asm)"
 
 export class TooLarge extends Error {}
 

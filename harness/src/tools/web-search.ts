@@ -7,17 +7,29 @@
 // ("mojeek; duckduckgo blocked"). Un proveedor explícito ("duckduckgo" | "mojeek" | "brave" | "searxng") usa solo ese
 // (error si no sirve). Una negación de egress (el nivel) o la interrupción del usuario detienen la cadena. La llave de
 // Brave solo viaja a api.search.brave.com (egress lo exige) y nunca aparece en la salida ni en los errores.
+// Fuentes especializadas (tarea B3, parámetro opcional `source`, "web" por omisión = la cadena): "wikipedia" (API de
+// MediaWiki en/es, `lang` o el idioma de la consulta), "stackoverflow" (API de Stack Exchange) y "github" (búsqueda de
+// repositorios e issues). Son APIs públicas sin llave que salen por egress igual que DuckDuckGo y Mojeek (mismo nivel,
+// https, direcciones privadas, redirecciones revalidadas; nunca una llave: tampoco GITHUB_TOKEN). Una sola fuente, un
+// intento (con el mismo tope de tiempo), sin pasar a la cadena web. Sus límites (backoff y cuota diaria de Stack
+// Exchange, 10 por minuto de GitHub) se llevan en memoria por corrida: lo que no cabe falla sin mandar nada.
+// `source` y `lang` solo los ven las sesiones de la nube (cloudParams): con web.inLocal el preámbulo local queda a ~34
+// caracteres de su cota de 1,500 tokens y no caben; el motor local busca solo en la web.
 // Sin consentimiento por buscador: lo único que sale es la consulta (el nivel ya decide si hay web). Permiso: la regla
-// "web_search" (sin forma por host); sin regla, el diálogo pregunta con "search: <consulta>", como web_fetch, que tampoco
-// se auto-permite. En el modo plan se permite (solo lee). Los nombres de los buscadores viven en la config, no en la
-// descripción de la herramienta (el presupuesto del preámbulo local).
-// La salida empieza con WEB_HEADER (contenido no confiable) y lista los resultados sin repetidos, con URLs http(s).
+// "web_search" (sin forma por host); sin regla, el diálogo pregunta con "search: <consulta>" ("search github: …" con
+// una fuente), como web_fetch, que tampoco se auto-permite. En el modo plan se permite (solo lee). Los nombres de los
+// buscadores viven en la config, no en la descripción de la herramienta (el presupuesto del preámbulo local).
+// La salida empieza con WEB_HEADER (contenido no confiable) y lista los resultados sin repetidos, con URLs http(s); las
+// notas de una fuente (cuota baja, issues saltados) van al final, una por línea.
 import { EgressDenied, type Egress } from "../net/egress"
 import { searchBrave } from "../search/brave"
-import { dedupe, SearchError, searchChain, type SearchEngine, type SearchResult } from "../search/common"
+import { dedupe, SEARCH_SOURCES, SearchError, searchChain, type SearchEngine, type SearchResult, type SearchSource, type SourceAnswer } from "../search/common"
 import { searchDuckDuckGo } from "../search/duckduckgo"
+import { githubGate, searchGithub } from "../search/github"
 import { searchMojeek } from "../search/mojeek"
 import { searchSearxng } from "../search/searxng"
+import { searchStackExchange, stackExchangeState } from "../search/stackexchange"
+import { searchWikipedia, WIKI_LANGS, wikipediaLang, type WikiLang } from "../search/wikipedia"
 import type { SearchProvider } from "../config-sections"
 import { ToolError, type Tool, type ToolContext } from "./types"
 import { int, str } from "./util"
@@ -31,6 +43,7 @@ export const SEARCH_DEFAULTS: SearchSettings = { provider: "auto", maxResults: 8
 export const SEARCH_HINT = 'for reliable search set a Brave key (chimp --set-key brave) or a SearXNG instance ("web.search.searxng")'
 
 const ENGINE_NAMES: Record<SearchEngine, string> = { searxng: "SearXNG", brave: "Brave", duckduckgo: "DuckDuckGo", mojeek: "Mojeek" }
+const SOURCE_NAMES: Record<Exclude<SearchSource, "web">, string> = { wikipedia: "Wikipedia", stackoverflow: "Stack Exchange", github: "GitHub" }
 
 /** La consulta en una línea (sin caracteres de control ni espacios repetidos), de 1 a 400 caracteres. */
 function parseQuery(a: Record<string, unknown>): string {
@@ -39,13 +52,23 @@ function parseQuery(a: Record<string, unknown>): string {
   return q
 }
 
-function format(query: string, label: string, list: SearchResult[]): string {
+/** La fuente (por omisión "web") y el idioma de Wikipedia, si vino. */
+function parseSource(a: Record<string, unknown>): { source: SearchSource; lang: WikiLang | undefined } {
+  const source = str(a, "source", "web") as SearchSource
+  if (!SEARCH_SOURCES.includes(source)) throw new ToolError(`source must be one of ${SEARCH_SOURCES.join(", ")}`)
+  const lang = a.lang === undefined || a.lang === null ? undefined : (str(a, "lang") as WikiLang)
+  if (lang !== undefined && !WIKI_LANGS.includes(lang)) throw new ToolError(`lang must be ${WIKI_LANGS.join(" or ")}`)
+  return { source, lang }
+}
+
+function format(query: string, label: string, list: SearchResult[], notes: string[] = []): string {
   const lines = [WEB_HEADER, `Results for ${JSON.stringify(query)} (${label}):`]
   if (list.length === 0) lines.push("No results.")
   list.forEach((r, i) => {
     lines.push(`${i + 1}. ${r.title || r.url}`, `   ${r.url}`)
     if (r.snippet) lines.push(`   ${r.snippet}`)
   })
+  for (const n of notes) lines.push(`Note: ${n}`)
   return lines.join("\n")
 }
 
@@ -57,14 +80,20 @@ export function makeWebSearchTool(o: {
   braveKey: () => string | undefined
   /** config web.search (la del usuario). */
   settings: () => SearchSettings
-  /** Tope de cada intento (un buscador de la cadena). */
+  /** Tope de cada intento (un buscador de la cadena o una fuente). */
   timeoutMs?: number
+  /** El reloj de los límites de las fuentes (pruebas). */
+  now?: () => number
 }): Tool {
   const timeoutMs = o.timeoutMs ?? WEB_TIMEOUT_MS
   const defaultMax = Math.max(1, Math.min(SEARCH_MAX_RESULTS, o.settings().maxResults))
+  const now = o.now ?? Date.now
+  // los límites de las fuentes, de esta corrida (en memoria)
+  const seState = stackExchangeState(now)
+  const ghGate = githubGate(now)
 
-  /** Un intento con un buscador, con su propio tope de tiempo; un tope vencido, un cuerpo enorme o la red = SearchError. */
-  const attempt = async (engine: SearchEngine, query: string, max: number, key: string | undefined, settings: SearchSettings, user: AbortSignal): Promise<SearchResult[]> => {
+  /** Un intento con su propio tope de tiempo; un tope vencido, un cuerpo enorme o la red = SearchError de `name`. */
+  const attempt = async <T,>(name: string, run: (signal: AbortSignal) => Promise<T>, user: AbortSignal): Promise<T> => {
     const ac = new AbortController()
     let timedOut = false
     const timer = setTimeout(() => {
@@ -75,68 +104,115 @@ export function makeWebSearchTool(o: {
     if (user.aborted) ac.abort()
     else user.addEventListener("abort", onAbort, { once: true })
     try {
-      switch (engine) {
-        case "searxng":
-          return await searchSearxng(o.egress, settings.searxng, query, ac.signal)
-        case "brave":
-          if (!key) throw new SearchError('no Brave key: set one with chimp --set-key brave, or set "web.search.provider" to "auto"', "no key")
-          return await searchBrave(o.egress, key, query, max, ac.signal)
-        case "duckduckgo":
-          return await searchDuckDuckGo(o.egress, query, ac.signal)
-        case "mojeek":
-          return await searchMojeek(o.egress, query, ac.signal)
-      }
+      return await run(ac.signal)
     } catch (e) {
       if (e instanceof EgressDenied || user.aborted) throw e
       if (timedOut) throw new SearchError(`no response within ${seconds(timeoutMs)}`, "timed out")
       if (e instanceof SearchError) throw e
       if (e instanceof TooLarge) throw new SearchError("the search response is too large", "too large")
-      throw new SearchError(`${ENGINE_NAMES[engine]} is unavailable (${e instanceof Error ? e.message : String(e)})`, "unavailable")
+      throw new SearchError(`${name} is unavailable (${e instanceof Error ? e.message : String(e)})`, "unavailable")
     } finally {
       clearTimeout(timer)
       user.removeEventListener("abort", onAbort)
     }
   }
 
+  /** Un buscador de la cadena web. */
+  const runEngine = (engine: SearchEngine, query: string, max: number, key: string | undefined, settings: SearchSettings, signal: AbortSignal): Promise<SearchResult[]> => {
+    switch (engine) {
+      case "searxng":
+        return searchSearxng(o.egress, settings.searxng, query, signal)
+      case "brave":
+        if (!key) throw new SearchError('no Brave key: set one with chimp --set-key brave, or set "web.search.provider" to "auto"', "no key")
+        return searchBrave(o.egress, key, query, max, signal)
+      case "duckduckgo":
+        return searchDuckDuckGo(o.egress, query, signal)
+      case "mojeek":
+        return searchMojeek(o.egress, query, signal)
+    }
+  }
+
+  /** Una fuente especializada (sin cadena: un intento). */
+  const special = (source: Exclude<SearchSource, "web">, query: string, max: number, lang: WikiLang, signal: AbortSignal): Promise<SourceAnswer> => {
+    switch (source) {
+      case "wikipedia":
+        return searchWikipedia(o.egress, query, lang, max, signal)
+      case "stackoverflow":
+        return searchStackExchange(o.egress, query, max, signal, seState, now)
+      case "github":
+        return searchGithub(o.egress, query, max, signal, ghGate, now)
+    }
+  }
+
+  const failure = (e: unknown, signal: AbortSignal) => {
+    const msg =
+      e instanceof EgressDenied ? e.message : signal.aborted ? "interrupted by the user" : `the search failed (${e instanceof Error ? e.message : String(e)})`
+    return { ok: false, output: `Error: ${msg}` }
+  }
+
   return {
     spec: {
       name: "web_search",
-      description: "Search the web. Returns titles, URLs and snippets; open a result with web_fetch to read it.",
+      description:
+        "Search the web. Returns titles, URLs and snippets; open a result with web_fetch to read it.\n" +
+        "source: web (default) for anything; wikipedia for facts and definitions; stackoverflow for programming errors and how-tos; github for repositories, issues and PRs.",
       parameters: {
         type: "object",
         properties: {
           query: { type: "string", description: `Search terms (1-${SEARCH_QUERY_MAX} characters).` },
           max_results: { type: "integer", description: `Number of results, 1-${SEARCH_MAX_RESULTS} (default ${defaultMax}).` },
+          source: { type: "string", enum: [...SEARCH_SOURCES], description: "Where to search (default web)." },
+          lang: { type: "string", enum: [...WIKI_LANGS], description: "Wikipedia language (default: guessed from the query)." },
         },
         required: ["query"],
       },
     },
     // la versión corta no repite "no confiable": la regla del prompt y WEB_HEADER ya lo dicen
-    short: { description: "Search the web: titles, URLs, snippets.", params: { query: "Search terms.", max_results: "Max results (1-20)." } },
+    short: {
+      description: "Search the web: titles, URLs, snippets.",
+      params: { query: "Search terms.", max_results: "Max results (1-20).", source: "web|wikipedia|stackoverflow|github.", lang: "Wikipedia: en|es." },
+    },
+    // no caben en el preámbulo local (web.inLocal): solo la nube los ve
+    cloudParams: ["source", "lang"],
     kind: "exec",
     icon: "⌕",
-    summary: (a) => str(a, "query"),
+    summary: (a) => {
+      const s = str(a, "source", "web")
+      return s === "web" ? str(a, "query") : `${s}: ${str(a, "query")}`
+    },
     paths: () => [],
     async preview(a, ctx: ToolContext) {
-      return { kind: "command", command: `search: ${parseQuery(a)}`, cwd: ctx.cwd }
+      const { source } = parseSource(a)
+      return { kind: "command", command: `search${source === "web" ? "" : ` ${source}`}: ${parseQuery(a)}`, cwd: ctx.cwd }
     },
     async run(a, ctx) {
       const query = parseQuery(a)
-      const settings = o.settings()
+      const { source, lang } = parseSource(a)
       const max = Math.max(1, Math.min(SEARCH_MAX_RESULTS, int(a, "max_results", defaultMax)))
+      if (source !== "web") {
+        const wikiLang = lang ?? wikipediaLang(query)
+        try {
+          const r = await attempt(SOURCE_NAMES[source], (signal) => special(source, query, max, wikiLang, signal), ctx.signal)
+          return { ok: true, output: format(query, source === "wikipedia" ? `wikipedia ${wikiLang}` : source, dedupe(r.results, max), r.notes) }
+        } catch (e) {
+          if (e instanceof SearchError && !ctx.signal.aborted) return { ok: false, output: `Error: ${e.message}` }
+          return failure(e, ctx.signal)
+        }
+      }
+      const settings = o.settings()
       const key = o.braveKey()
       const chain = searchChain(settings, key !== undefined && key !== "")
       const failed: { engine: SearchEngine; error: SearchError }[] = []
       try {
-        for (const engine of chain) {
+        for (const e of chain) {
           try {
-            const results = await attempt(engine, query, max, key, settings, ctx.signal)
+            const results = await attempt(ENGINE_NAMES[e], (signal) => runEngine(e, query, max, key, settings, signal), ctx.signal)
             // quién contestó y, si hubo, a quién se saltó y por qué ("mojeek; duckduckgo blocked")
-            const label = failed.length === 0 ? engine : `${engine}; ${failed.map((f) => `${f.engine} ${f.error.short}`).join(", ")}`
+            const label = failed.length === 0 ? e : `${e}; ${failed.map((f) => `${f.engine} ${f.error.short}`).join(", ")}`
             return { ok: true, output: format(query, label, dedupe(results, max)) }
-          } catch (e) {
-            if (!(e instanceof SearchError) || ctx.signal.aborted) throw e
-            failed.push({ engine, error: e })
+          } catch (err) {
+            if (!(err instanceof SearchError) || ctx.signal.aborted) throw err
+            failed.push({ engine: e, error: err })
           }
         }
         const blocked = failed.some((f) => f.error.short === "blocked" || f.error.short === "rate limited")
@@ -144,13 +220,7 @@ export function makeWebSearchTool(o: {
         const msg = failed.length === 1 ? failed[0]!.error.message : `all search engines failed: ${failed.map((f) => `${f.engine}: ${f.error.message}`).join(" · ")}`
         return { ok: false, output: `Error: ${msg}${hint}` }
       } catch (e) {
-        const msg =
-          e instanceof EgressDenied
-            ? e.message
-            : ctx.signal.aborted
-              ? "interrupted by the user"
-              : `the search failed (${e instanceof Error ? e.message : String(e)})`
-        return { ok: false, output: `Error: ${msg}` }
+        return failure(e, ctx.signal)
       }
     },
   }

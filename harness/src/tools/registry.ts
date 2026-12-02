@@ -22,10 +22,15 @@ export class ToolRegistry {
   }
   /**
    * Las definiciones en la variante del registro (o la pedida): la corta cambia descripciones, nunca nombres ni tipos.
-   * Sin `cloud` (la sesión local y su prompt) no van las de `cloudOnly`.
+   * Sin `cloud` (la sesión local y su prompt) no van las de `cloudOnly` ni los parámetros `cloudParams` (tarea B3).
    */
   specs(variant: "full" | "short" = this.variant, o: { cloud?: boolean } = {}): ToolSpec[] {
-    return [...this.byName.values()].filter((t) => o.cloud === true || !this.cloudOnly.has(t.spec.name)).map((t) => (variant === "short" && t.short ? shortSpec(t) : t.spec))
+    return [...this.byName.values()]
+      .filter((t) => o.cloud === true || !this.cloudOnly.has(t.spec.name))
+      .map((t) => {
+        const s = variant === "short" && t.short ? shortSpec(t) : t.spec
+        return o.cloud === true || !t.cloudParams?.length ? s : withoutParams(s, t.cloudParams)
+      })
   }
   /** Ejecuta con validación; cualquier error se vuelve una salida con ok=false para el modelo. */
   async run(name: string, args: Args, ctx: ToolContext, opts?: RunOptions): Promise<ToolOutput> {
@@ -41,6 +46,13 @@ export class ToolRegistry {
       return { ok: false, output: `Error: ${msg}` }
     }
   }
+}
+
+/** La definición sin esos parámetros (opcionales: si alguno fuera obligatorio, también sale de required). */
+function withoutParams(s: ToolSpec, drop: string[]): ToolSpec {
+  const props = Object.fromEntries(Object.entries(s.parameters.properties).filter(([k]) => !drop.includes(k)))
+  const required = s.parameters.required?.filter((k) => !drop.includes(k))
+  return { ...s, parameters: { ...s.parameters, properties: props, ...(required ? { required } : {}) } }
 }
 
 function shortSpec(t: Tool): ToolSpec {

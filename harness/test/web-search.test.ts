@@ -745,7 +745,8 @@ describe("web_search: the tool around it", () => {
     expect(calls).toHaveLength(0)
     expect(await t.preview!({ query: "dachshund\nphoto" }, ctx())).toEqual({ kind: "command", command: "search: dachshund photo", cwd: "/tmp" })
     expect(t.summary({ query: "dachshund" })).toBe("dachshund")
-    expect(t.spec.description).toBe("Search the web. Returns titles, URLs and snippets; open a result with web_fetch to read it.")
+    // la segunda línea (cuándo usar cada source, tarea B3) la revisa web-search-sources.test.ts
+    expect(t.spec.description).toStartWith("Search the web. Returns titles, URLs and snippets; open a result with web_fetch to read it.\n")
     // un fetch que no contesta hasta que lo abortan
     const hang = makeWebSearchTool({
       egress: createEgress({

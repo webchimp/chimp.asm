@@ -547,6 +547,12 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   `web_search` (regla `web_search`) manda solo la consulta: con `web.search.provider` `"auto"` prueba
   un SearXNG propio (`web.search.searxng`, `""`), Brave si hay llave (`chimp --set-key brave`),
   DuckDuckGo (sin llave) y Mojeek, y dice quién contestó; `web.search.maxResults` es 8 (1 a 20).
+  Con `source` (solo los modelos de la nube; el motor local busca en la web) usa una API pública sin
+  llave en vez de la cadena: `wikipedia` (en o es, según `lang` o el idioma de la consulta),
+  `stackoverflow` (Stack Exchange: votos y respuesta aceptada; 300 peticiones al día por IP, respeta
+  su `backoff`) o `github` (repositorios con estrellas y lenguaje, e issues; sin token, 10 por
+  minuto: chimp las cuenta y nunca lee `GITHUB_TOKEN`). Mismas reglas de red que la web: en `local`
+  se niegan salvo `web.inLocal`.
 - **Capturas y visión:** `screenshot` abre una URL de localhost (o pública fuera de `local`) o un
   HTML de la carpeta en un navegador sin ventana, en escritorio 1440×900 y móvil 390×844
   (`full_page` hasta 4,000 px), y regresa las imágenes más un reporte de texto (imágenes rotas,

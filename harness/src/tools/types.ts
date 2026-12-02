@@ -42,6 +42,8 @@ export interface Tool {
   spec: ToolSpec
   /** Versión corta para el motor local y la clase fast (spec SP5 §15.1): descripción y una línea por parámetro. */
   short?: { description: string; params?: Record<string, string> }
+  /** Parámetros opcionales que solo ven las sesiones de la nube (fuera del preámbulo local; web_search: source y lang). */
+  cloudParams?: string[]
   kind: "read" | "write" | "exec"
   /** Un carácter de ancho 1 para la tarjeta. */
   icon: string
