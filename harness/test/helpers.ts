@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, writeFileSync } from "node:fs"
+import { appendFileSync, chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { EngineClient } from "../src/engine/client"
@@ -27,11 +27,14 @@ export interface FakeOpts {
 /**
  * Limpieza de los temporales de la corrida. bun test no emite "exit" ni "beforeExit", y un `afterAll` en este
  * módulo solo correría con el primer archivo que lo importa (el módulo se evalúa una vez por corrida). Por eso
- * cada tempDir() se anota en una lista y un proceso aparte (test/reap-temp.sh, en su propia sesión) espera a
- * que termine este proceso y borra esas carpetas. CHIMP_KEEP_TEMP=1 las conserva (para revisar una falla).
+ * cada tempDir() se anota y el `afterAll` global de test/setup.ts (precargado por bunfig.toml) llama a
+ * cleanupTempDirs() cuando terminan todos los archivos. Si la corrida se corta antes (Ctrl+C, un tiempo límite), la
+ * misma lista en disco la borra un proceso aparte (test/reap-temp.sh, en su propia sesión) que espera a que termine
+ * este proceso. CHIMP_KEEP_TEMP=1 las conserva (para revisar una falla).
  */
 const TEMP_LIST = join(tmpdir(), `.chimp-test-dirs-${process.pid}`)
 const KEEP_TEMP = process.env.CHIMP_KEEP_TEMP === "1"
+const made = new Set<string>()
 if (!KEEP_TEMP) {
   try {
     Bun.spawn(["setsid", "/bin/bash", join(import.meta.dir, "reap-temp.sh"), String(process.pid), TEMP_LIST, tmpdir()], {
@@ -47,8 +50,42 @@ if (!KEEP_TEMP) {
 /** Un directorio temporal nuevo en /tmp; se borra cuando termina la corrida (ver arriba). */
 export function tempDir(prefix = "chimp-test-"): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
-  if (!KEEP_TEMP) appendFileSync(TEMP_LIST, dir + "\n")
+  if (!KEEP_TEMP) {
+    made.add(dir)
+    appendFileSync(TEMP_LIST, dir + "\n")
+  }
   return dir
+}
+
+/** Devuelve el permiso de escritura a las carpetas de un árbol (sin seguir enlaces) para poder borrarlo. */
+function unlockTree(dir: string): void {
+  try {
+    if (!lstatSync(dir).isDirectory()) return
+    chmodSync(dir, 0o700)
+    for (const name of readdirSync(dir)) unlockTree(join(dir, name))
+  } catch {
+    // ya no existe o no es nuestro
+  }
+}
+
+/** Borra todos los tempDir() de la corrida y su lista (test/setup.ts, al final). Con CHIMP_KEEP_TEMP=1 no hay nada. */
+export function cleanupTempDirs(): void {
+  for (const dir of made) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // una prueba dejó carpetas sin permiso de escritura: se devuelve y se reintenta
+      unlockTree(dir)
+      try {
+        rmSync(dir, { recursive: true, force: true })
+      } catch {
+        // se queda; el proceso aparte lo vuelve a intentar
+        continue
+      }
+    }
+    made.delete(dir)
+  }
+  if (made.size === 0) rmSync(TEMP_LIST, { force: true })
 }
 
 /** Comando para lanzar el motor falso con un guion. */

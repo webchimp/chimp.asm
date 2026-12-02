@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { helpText, matchCommands } from "../src/app/commands"
 import { ConfigError, loadConfig } from "../src/config"
 import { PLAN_DENIED } from "../src/control/modes"
@@ -202,7 +202,9 @@ describe("permission modes: decisions", () => {
       ["find . -name '*.o' -exec sudo rm {} +", "sudo runs the command as another user"],
       ["cat /etc/passwd", "/etc/passwd is outside the project"],
       ["echo x > /etc/hosts", "/etc/hosts is outside the project"],
-      ["cd .. && ls", "is outside the project"],
+      // la carpeta madre del proyecto es /tmp misma (que no cuenta como dentro de /tmp); con un TMPDIR propio está
+      // dentro de /tmp, así que se sube hasta /usr
+      [dirname(cwd) === "/tmp" ? "cd .. && ls" : `cd ${"../".repeat(cwd.split("/").length - 1)}usr && ls`, "is outside the project"],
       ["find / -name x", "/ is outside the project"],
       ["cp a.txt --target-directory=/usr/local/bin", "/usr/local/bin is outside the project"],
     ]

@@ -35,7 +35,8 @@ describe("custom commands", () => {
   test("the five folders, namespacing by subfolder, project wins over personal", () => {
     const home = tempDir()
     const project = tempDir()
-    const win = tempDir()
+    // `<win>/..` hace de la carpeta personal de Windows: dentro de un temporal propio, no en /tmp
+    const win = join(tempDir(), "win")
     put(join(home, ".claude", "commands"), "review.md", "---\ndescription: personal review\n---\nReview $ARGUMENTS")
     put(join(project, ".claude", "commands"), "review.md", "---\ndescription: project review\n---\nProject review $ARGUMENTS")
     put(join(project, ".opencode", "commands"), "git/sync.md", "Sync $1 with $2")

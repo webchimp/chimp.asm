@@ -1,6 +1,7 @@
 #!/bin/bash
 # Borra los temporales de una corrida de pruebas cuando termina el proceso que los creó (bun test no emite
-# "exit" ni "beforeExit", así que lo hace este proceso aparte, lanzado por test/helpers.ts).
+# "exit" ni "beforeExit", así que lo hace este proceso aparte, lanzado por test/helpers.ts). Normalmente ya los borró
+# el afterAll global de test/setup.ts y la lista no existe; esto queda para una corrida cortada (Ctrl+C, tiempo límite).
 # Uso: reap-temp.sh PID LISTA RAIZ. LISTA tiene una carpeta por línea; solo se borran RAIZ/chimp-*.
 pid=$1
 list=$2
