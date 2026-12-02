@@ -229,7 +229,11 @@ describe("background jobs: bash run_in_background", () => {
   test("at most `max` live jobs at a time", async () => {
     const dir = tempDir()
     const m = mgr({ max: 2 })
-    for (let i = 0; i < 2; i++) expect((await reg.run("bash", { command: "sleep 30", run_in_background: true }, ctxFor(dir, m))).ok).toBe(true)
+    // los dos lugares se llenan con el administrador: cada bash con run_in_background espera BACKGROUND_WAIT_MS (1,5 s)
+    // con un trabajo vivo, y tres seguidos (4,5 s de espera fija) se pasaban del tope de 5 s en una máquina cargada
+    for (let i = 0; i < 2; i++) m.start({ argv: ["/usr/bin/setsid", "/bin/sleep", "30"], command: "sleep 30", cwd: dir, env: { PATH: "/usr/bin:/bin" } })
+    expect(m.running()).toBe(2)
+    // el tercero lo rechaza bash al momento, sin esperar
     const r = await reg.run("bash", { command: "sleep 30", run_in_background: true }, ctxFor(dir, m))
     expect(r).toEqual({ ok: false, output: "Error: too many background jobs (2 running, at most 2); stop one with job_kill first" })
     await m.kill("job-1")

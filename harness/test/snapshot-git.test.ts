@@ -402,6 +402,9 @@ describe.skipIf(!hasGit)("bash snapshots: failures turn them off, gaps are repor
     expect(await s.available()).toEqual({ ok: true })
     expect((await s.snapshot()).ok).toBe(true)
     sh(`mkfifo '${join(p, "d", ".gitattributes")}'`)
+    // git solo lee d/.gitattributes si tiene que leer un archivo de d: uno nuevo siempre (d/x solo si su entrada del índice
+    // es "racy", escrita en el mismo segundo que el archivo; si el segundo cambiaba entre los dos, add no se colgaba)
+    writeFileSync(join(p, "d", "y"), "y")
     const off = { ok: false as const, reason: "git add took more than 700 ms" }
     expect(await s.snapshot()).toEqual(off)
     expect(adds()).toBe(2) // sin reintento tras un tope de tiempo
