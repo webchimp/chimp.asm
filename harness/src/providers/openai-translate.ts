@@ -2,6 +2,8 @@
 // - el sistema va primero con el texto de la sesión (messages[0] se ignora: Decisión 2);
 // - ids faltantes por posición (assignCallIds), y remapeados si el perfil exige un formato (la conversación guarda los suyos);
 // - el razonamiento propio (local o de otro modelo) nunca se manda; los `extras` solo al mismo "<proveedor>:<modelo>";
+// - con `fillerSignature` (perfil de Gemini) las llamadas ajenas del turno en curso llevan esa firma de relleno en lugar
+//   de aplanar; las de turnos anteriores van como siempre;
 // - una llamada inválida va como texto del asistente junto con su resultado (no hay id que emparejar);
 // - la nota <environment> y la memoria del proyecto viajan dentro del primer mensaje de usuario (no se quitan);
 // - el historial siempre sale válido: llamadas sin resultado reciben uno sintético, resultados huérfanos y notas de sistema pasan a texto de usuario,
@@ -38,6 +40,9 @@ export interface TranslateOptions {
   idFormat?: (n: number) => string
   /** El modelo ve imágenes (ModelInfo.vision): las de los dos últimos pasos con imágenes van en línea. */
   vision?: boolean
+  /** Firma de relleno del perfil (ProviderProfile.fillerSignature, solo Gemini): las llamadas del turno en curso de un
+   * mensaje sin extras de este modelo la llevan en extra_content.google.thought_signature en lugar de aplanar. */
+  fillerSignature?: string
 }
 
 /** Cuántos pasos con imágenes (los más recientes) llevan sus imágenes en línea. */
@@ -170,6 +175,10 @@ export function toOpenAIMessages(msgs0: Msg[], system: string, o: TranslateOptio
     deferred.length = 0
   }
   const degraded = (text: string) => (block ? deferred.push(text) : out.push({ role: "user", content: text }))
+  // firma de relleno (§4.4): solo para las llamadas después de la última pregunta (el turno en curso); con el turno
+  // aplanado ya no hay llamadas ahí
+  const fillerFrom = o.fillerSignature ? lastQueryIndex(msgs) : msgs.length
+  const filler = o.fillerSignature ? { extra_content: { google: { thought_signature: o.fillerSignature } } } : {}
   msgs.forEach((m, i) => {
     if (m.role === "system") {
       if (i === 0) return
@@ -194,7 +203,10 @@ export function toOpenAIMessages(msgs0: Msg[], system: string, o: TranslateOptio
           texts.push(`[invalid tool call] ${c.invalidRaw}`)
           continue
         }
-        const extra = ex && Object.hasOwn(ex.calls, c.id!) ? ex.calls[c.id!]! : {}
+        // los extras de este modelo (su firma real); un mensaje sin ellos (de otro modelo) en el turno en curso, la firma
+        // de relleno si el perfil la tiene. Las llamadas en paralelo del mismo modelo sin entrada en extras siguen sin
+        // nada (Gemini solo firma la primera de cada paso)
+        const extra = ex && Object.hasOwn(ex.calls, c.id!) ? ex.calls[c.id!]! : !ex && i > fillerFrom ? filler : {}
         const sent = mapId(c.id!)
         open.calls.push({ id: c.id!, sent, done: false })
         calls.push({ ...extra, id: sent, type: "function", function: { name: c.name, arguments: argsText(c.arguments) } })

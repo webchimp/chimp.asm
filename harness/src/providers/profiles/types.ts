@@ -25,6 +25,9 @@ export interface ProviderProfile {
   catalog(get: (path: string) => Promise<unknown>): Promise<ModelInfo[]>
   /** Campos extra del cuerpo según la petición y el nivel (p. ej. data_collection: "deny" en no-train). */
   requestExtras?(req: GenRequest, level: PrivacyLevel): Record<string, unknown>
+  /** Firma de relleno para las llamadas de otro modelo en el turno en curso (TranslateOptions.fillerSignature); sin
+   * ella, ante el 400 de historial ajeno se aplana (spec §4.4). Solo Gemini. */
+  fillerSignature?: string
   /** Formato de ids de llamada que exige el proveedor (la conversación guarda los suyos). */
   idFormat?: (n: number) => string
   /** parallel_tool_calls para este modelo; undefined = no mandar el parámetro. */

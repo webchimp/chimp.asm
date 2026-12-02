@@ -236,6 +236,7 @@ export class OpenAICompatProvider implements ModelProvider {
       key: `${this.id}:${req.model}`,
       ...(req.flatten ? { flatten: true } : {}),
       ...(this.o.profile.idFormat ? { idFormat: this.o.profile.idFormat } : {}),
+      ...(this.o.profile.fillerSignature ? { fillerSignature: this.o.profile.fillerSignature } : {}),
       vision: req.class === "vision" || this.sees(req.model),
     })
     const aux = req.class === "aux" || req.class === "vision"

@@ -1,8 +1,17 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "bun:test"
 import { unlinkSync } from "node:fs"
 import type { ContentPart, ImageRef, Msg } from "../src/core/conversation"
 import { storeImage } from "../src/images"
-import { flattenCurrentTurn, inlineImageIndices, messageExtrasFor, toOpenAIMessages, toOpenAITools } from "../src/providers/openai-translate"
+import { createEgress } from "../src/net/egress"
+import { OpenAICompatProvider } from "../src/providers/openai-compat"
+import { flattenCurrentTurn, inlineImageIndices, messageExtrasFor, toOpenAIMessages, toOpenAITools, type OpenAIMessage } from "../src/providers/openai-translate"
+import { cloudflareProfile } from "../src/providers/profiles/cloudflare"
+import { customProfile } from "../src/providers/profiles/custom"
+import { geminiProfile } from "../src/providers/profiles/gemini"
+import { groqProfile } from "../src/providers/profiles/groq"
+import { nvidiaProfile } from "../src/providers/profiles/nvidia"
+import { openrouterProfile } from "../src/providers/profiles/openrouter"
+import { chunk, DONE, startFakeOpenAI, type FakeServer } from "./fixtures/fake-openai"
 import { tempDir } from "./helpers"
 
 const local: Msg[] = [
@@ -287,5 +296,78 @@ describe("history validity", () => {
         }
       }
     }
+  })
+})
+
+const servers: FakeServer[] = []
+afterEach(() => {
+  for (const s of servers.splice(0)) s.stop()
+})
+
+describe("Gemini filler signature for foreign calls of the current turn (spec §4.4, Task 34)", () => {
+  const FILLER = "skip_thought_signature_validator"
+  const LITE = "gemini:gemini-3.5-flash-lite"
+  const sig = (s: string) => ({ google: { thought_signature: s } })
+  // un turno anterior con una llamada ajena (Groq) y el turno en curso con llamadas de Groq (dos en paralelo), de otro
+  // modelo de Gemini (sus extras no son de este modelo) y del mismo flash-lite (su firma real)
+  const msgs: Msg[] = [
+    { role: "user", content: "first question" },
+    { role: "assistant", content: "", toolCalls: [{ id: "a1", name: "read_file", arguments: { path: "a" } }], origin: { provider: "groq", model: "qwen/qwen3.8-27b" } },
+    { role: "tool", content: "A", toolCallId: "a1" },
+    { role: "assistant", content: "It says A." },
+    { role: "user", content: "second question" },
+    { role: "assistant", content: "", toolCalls: [{ id: "c1", name: "read_file", arguments: { path: "b" } }, { id: "c2", name: "read_file", arguments: { path: "c" } }], origin: { provider: "groq", model: "qwen/qwen3.8-27b" } },
+    { role: "tool", content: "B", toolCallId: "c1" },
+    { role: "tool", content: "C", toolCallId: "c2" },
+    { role: "assistant", content: "", toolCalls: [{ id: "h1", name: "glob", arguments: { pattern: "*" } }], origin: { provider: "gemini", model: "gemini-4-hydrogen" }, extras: { key: "gemini:gemini-4-hydrogen", data: { calls: { h1: { extra_content: sig("HYDROGEN") } } } } },
+    { role: "tool", content: "x", toolCallId: "h1" },
+    { role: "assistant", content: "", toolCalls: [{ id: "g1", name: "glob", arguments: { pattern: "**" } }], origin: { provider: "gemini", model: "gemini-3.5-flash-lite" }, extras: { key: LITE, data: { calls: { g1: { extra_content: sig("REAL") } } } } },
+    { role: "tool", content: "y", toolCallId: "g1" },
+  ]
+  const callsOf = (m: OpenAIMessage[]) => m.flatMap((x) => (x.tool_calls ?? []).map((c) => ({ id: c.id, extra: c.extra_content })))
+
+  test("with fillerSignature: calls of the current turn without extras of this model carry the filler instead of flattening; their own keep the real one; earlier turns as before", () => {
+    const m = toOpenAIMessages(msgs, "S", { key: LITE, fillerSignature: FILLER }).messages
+    // sin aplanar: los mismos mensajes que sin la firma
+    expect(m.map((x) => x.role)).toEqual(toOpenAIMessages(msgs, "S", { key: LITE }).messages.map((x) => x.role))
+    expect(callsOf(m)).toEqual([
+      { id: "a1", extra: undefined },
+      { id: "c1", extra: sig(FILLER) },
+      { id: "c2", extra: sig(FILLER) },
+      { id: "h1", extra: sig(FILLER) },
+      { id: "g1", extra: sig("REAL") },
+    ])
+  })
+
+  test("flatten still applies: the flattened turn has no calls to sign", () => {
+    const m = toOpenAIMessages(msgs, "S", { key: LITE, fillerSignature: FILLER, flatten: true }).messages
+    expect(callsOf(m)).toEqual([{ id: "a1", extra: undefined }])
+  })
+
+  test("without fillerSignature (every other provider) no foreign call gets extra_content", () => {
+    for (const key of [LITE, "nvidia:x", "openrouter:x:free", "groq:qwen/qwen3.8-27b"]) {
+      const calls = callsOf(toOpenAIMessages(msgs, "S", { key }).messages)
+      expect(calls.filter((c) => c.id !== "g1" || key !== LITE).every((c) => c.extra === undefined)).toBe(true)
+    }
+  })
+
+  test("only the Gemini profile has a filler signature, and only its requests carry it", async () => {
+    expect(geminiProfile.fillerSignature).toBe(FILLER)
+    const custom = customProfile("mi-gateway", { kind: "openai-compatible", baseUrl: "http://127.0.0.1:1/v1", keyEnv: "K", models: ["m"] })
+    const others = [openrouterProfile, nvidiaProfile, groqProfile, cloudflareProfile("acct"), custom]
+    for (const p of others) expect(p.fillerSignature).toBeUndefined()
+    const egress = createEgress({ level: () => "any", consent: async () => true, secretValues: () => [], webInLocal: false })
+    const sent = async (profile: typeof geminiProfile, model: string) => {
+      const server = startFakeOpenAI([{ kind: "sse", events: [chunk({ content: "ok" }, "stop"), DONE] }])
+      servers.push(server)
+      const p = new OpenAICompatProvider({ profile, key: "x".repeat(20), egress, level: () => "any", baseUrl: server.url })
+      await p.generate({ conv: { messages: [{ role: "system", content: "" }, ...msgs] }, model, tools: [], maxTokens: 64, think: false, class: "fast", system: "S" }, () => {}, new AbortController().signal)
+      return JSON.stringify(server.requests[0]!.body.messages)
+    }
+    // las tres llamadas ajenas del turno en curso (c1, c2, h1); g1 lleva la suya
+    const gem = await sent(geminiProfile, "gemini-3.5-flash-lite")
+    expect(gem.split(FILLER).length - 1).toBe(3)
+    expect(gem).toContain('"thought_signature":"REAL"')
+    for (const p of others) expect(await sent(p, "m")).not.toContain("extra_content")
   })
 })
