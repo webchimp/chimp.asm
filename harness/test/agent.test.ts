@@ -1230,7 +1230,8 @@ describe("Fix round 2: ran calls, stale cache, reserve, returned questions", () 
   test("(B11) Esc during the /no_think call-turn refeed: the call never runs and is answered as skipped", async () => {
     const r = await rig({ responses: [reply({ calls: [{ name: "write_file", arguments: { path: "m1.txt", content: "x" } }] }), "ok"] })
     r.agent.think = false
-    escOnFeed(r, (t) => t.startsWith("<|im_start|>assistant\n<tool_call>"))
+    // la re-lectura sin el bloque <think> vacío empieza en la llamada (lo anterior ya coincide con la plantilla)
+    escOnFeed(r, (t) => t.startsWith("<tool_call>"))
     expect(await r.agent.send("go")).toBe("interrupted")
     expect(existsSync(join(r.dir, "m1.txt"))).toBe(false)
     expect(r.asks).toEqual([])

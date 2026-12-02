@@ -103,21 +103,23 @@ function wireParts(w: string, wire: ReadonlySet<string>): { text: string; specia
 /**
  * Cambia el GEN del cliente: mientras haya respuestas en `queue`, cada GEN manda por MFEED la respuesta + EOS
  * marcado (como si el modelo la hubiera generado) y devuelve sus ids, una pieza de texto por id y razón "eos".
- * Con la cola vacía es el GEN real. `queue` lleva la forma para el motor (ver `scripted()`), sin el EOS.
+ * Con la cola vacía es el GEN real. `queue` lleva la forma para el motor (ver `scripted()`), sin el EOS. Una entrada
+ * `{ text, esc: true }` es una respuesta cortada por un Esc: solo ese texto, sin EOS, y razón "int".
  */
 function scriptGen(c: EngineClient, wire: () => ReadonlySet<string>) {
-  const queue: string[] = []
+  const queue: (string | { text: string; esc: true })[] = []
   const orig = c.gen.bind(c)
   const stats = { real: 0, scripted: 0 }
   c.gen = async (p: GenParams, onToken?: (t: GenToken) => void): Promise<GenResult> => {
-    const next = queue.shift()
-    if (next === undefined) {
+    const item = queue.shift()
+    if (item === undefined) {
       stats.real++
       return orig(p, onToken)
     }
     stats.scripted++
     const t0 = performance.now()
-    const w = next + MARK + "<|im_end|>"
+    const esc = typeof item !== "string"
+    const w = esc ? item.text : item + MARK + "<|im_end|>"
     const ids: number[] = []
     const pieces: string[] = []
     for (const part of wireParts(w, wire())) {
@@ -131,7 +133,7 @@ function scriptGen(c: EngineClient, wire: () => ReadonlySet<string>) {
     if (p.max > 0 && ids.length > p.max) throw new Error(`scripted answer of ${ids.length} tokens > GEN max ${p.max}`)
     const fed = await c.mfeed(w)
     ids.forEach((id, i) => onToken?.({ id, text: pieces[i]! }))
-    return { reason: "eos", tokens: ids.length, pos: fed.pos, ms: performance.now() - t0, ids, pieces, text: pieces.join("") }
+    return { reason: esc ? "int" : "eos", tokens: ids.length, pos: fed.pos, ms: performance.now() - t0, ids, pieces, text: pieces.join("") }
   }
   return { queue, stats }
 }
@@ -823,6 +825,33 @@ describe.skipIf(!readyQ)("real engine, synthetic model with the Qwen3 specials",
     await expectCacheIsTemplate(rig.agent, rig.reg, checker)
     gen.queue.push(scripted(wire, { think: "Try a smaller read.", text: "The output was lost; ask me again." }))
     expect(await rig.agent.send("ok, what happened?")).toBe("done")
+    await expectCacheIsTemplate(rig.agent, rig.reg, checker)
+    expect(gen.queue.length).toBe(0)
+  })
+
+  test("Esc mid-answer (scripted cuts): the cache is the template right after the Esc, with the real BPE (B5)", async () => {
+    const rig = await newAgent(c, { tools: TOOLS, config: { stripThinkingMaxRefeed: 100_000 } })
+    const cut = (full: string, upTo: string) => ({ text: full.slice(0, full.indexOf(upTo) + upTo.length), esc: true as const })
+    const call = { name: "read_file", arguments: { path: "README.md", offset: 1 } }
+    const cases = [
+      // (a) espacios al final del contenido cortado
+      { think: true, full: scripted(wire, { think: "Plan the reply.", text: "Hello there    and more." }), upTo: "Hello there  " },
+      // (b) una llamada sin cerrar
+      { think: true, full: scripted(wire, { think: "Read it.", calls: [call] }), upTo: '"arguments": {"path"' },
+      // (c) /no_think con una llamada: sin el bloque <think> vacío
+      { think: false, full: scripted(wire, { calls: [call] }), upTo: '"arguments"' },
+      // (d) el razonamiento abierto
+      { think: true, full: scripted(wire, { think: "First I check the file, then I answer.", text: "never" }), upTo: "First I check the fi" },
+    ]
+    for (const k of cases) {
+      rig.agent.think = k.think
+      gen.queue.push(cut(k.full, k.upTo))
+      expect(await rig.agent.send("answer this")).toBe("interrupted")
+      await expectCacheIsTemplate(rig.agent, rig.reg, checker)
+    }
+    rig.agent.think = true
+    gen.queue.push(scripted(wire, { think: "Fine.", text: "Done." }))
+    expect(await rig.agent.send("next")).toBe("done")
     await expectCacheIsTemplate(rig.agent, rig.reg, checker)
     expect(gen.queue.length).toBe(0)
   })

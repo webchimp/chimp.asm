@@ -28,7 +28,8 @@ export interface ChimpConfig extends Sections {
   maxToolSteps: number
   toolOutputMaxChars: number
   bashTimeoutMs: number
-  /** Al llegar una pregunta nueva se quita el razonamiento del ciclo anterior si re-leer cuesta a lo más esto (tokens). */
+  /** Al llegar una pregunta nueva se quita el razonamiento del ciclo anterior si re-leer cuesta a lo más esto (tokens). La
+   * misma cota vale para igualar a la plantilla la cola de una respuesta cortada (Esc, límite) en el motor local. */
   stripThinkingMaxRefeed: number
   /** /resume y el reinicio del motor vuelven a leer la conversación; si pasa de esto (tokens) se resume. */
   maxRefeedTokens: number

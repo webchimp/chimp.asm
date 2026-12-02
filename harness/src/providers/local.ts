@@ -18,7 +18,10 @@
 // - Un mensaje entra a `messages` solo después de que su FEED entró; `kvStart[i]` es la posición de la
 //   caché donde empieza (undefined: va dentro del pedazo de otro, p. ej. el 2.º resultado de un grupo, o
 //   todavía no está en la caché).
-// - Todo texto que se alimenta empieza con "\0<|im_start|>" o "\0<|im_end|>" y termina en "\n". Si es largo
+// - Tras cada GEN la caché queda igual a la plantilla del turno (matchTemplate): un Esc o el límite cortan la respuesta
+//   donde sea y la plantilla la escribe a su manera; se re-lee solo la cola que difiere desde un corte seguro (seamOk),
+//   con la misma cota de costo que quitar el razonamiento.
+// - Todo texto que se alimenta empieza con "\0<|im_start|>" o "\0<|im_end|>" (salvo esa cola) y termina en "\n". Si es largo
 //   (más de `feedPieceBytes`) va en varios MFEED partidos solo donde el pre-tokenizador de Qwen2 ya corta
 //   (feedCutOk), así los ids son los mismos que de una vez; se emite `prefill-progress` tras cada pedazo, y
 //   si uno falla (Esc, error) se deshace lo alimentado desde el primero (TRUNC): igual que un solo MFEED.
@@ -63,6 +66,7 @@ import {
   renderToolGroup,
   renderUser,
   special,
+  splitThink,
   type Chunk,
   type ToolCallRecord,
 } from "../agent/template"
@@ -282,6 +286,47 @@ interface GenOutcome {
   kept: boolean
 }
 
+/** Opciones de feed()/feedSure(). */
+interface FeedOptions {
+  /** Entra aunque haya un Esc (cierres cortos del turno). */
+  evenIfInterrupted?: boolean
+  /** Con `evenIfInterrupted`: un Esc sí cuenta si esto da true. */
+  stopIf?: () => boolean
+  /** El texto es la cola de un turno generado (matchTemplate): no empieza con un especial. */
+  seam?: boolean
+}
+
+/** El turno tal como lo dejó un GEN en la caché: dónde empezó lo generado y sus ids y piezas (sin el EOS cambiado por el
+ * cierre de la plantilla). */
+interface GenTurn {
+  think: boolean
+  genAt: number
+  ids: readonly number[]
+  pieces: readonly string[]
+}
+
+/** ¿Empieza en `p` un especial marcado, o termina justo ahí uno? (el texto entre especiales se tokeniza aparte) */
+function atSpecialEdge(text: string, p: number): boolean {
+  if (text[p] === MARK) return true
+  const q = text.lastIndexOf(MARK, p - 1)
+  return q >= 0 && SPECIAL_TEXTS.includes(text.slice(q + 1, p))
+}
+
+/**
+ * ¿Partir `text` en `p` deja los mismos tokens que el texto entero? (el pre-tokenizador tiene una frontera ahí y cada
+ * lado se tokeniza igual): en el borde de un especial marcado, en un corte de feedCutOk, o antes de un espacio o
+ * tabulador que sigue a algo que no es espacio (ninguna alternativa del pre-tokenizador que empieza antes lo toma).
+ * `cacheSide`: solo importa que lo de antes de `p` sea un pedazo completo (para la caché); el lado que se alimenta
+ * necesita además que lo de después se lea igual solo (feedCutOk).
+ */
+function seamOk(text: string, p: number, cacheSide = false): boolean {
+  if (p === 0 || p === text.length || atSpecialEdge(text, p) || feedCutOk(text, p)) return true
+  if (!cacheSide) return false
+  const prev = text[p - 1]!
+  const c = prev.charCodeAt(0)
+  return (text[p] === " " || text[p] === "\t") && !isWs(prev) && prev !== MARK && !(c >= 0xd800 && c <= 0xdbff)
+}
+
 export interface LocalOptions {
   /** null: motor perezoso (spec §8.8), todavía sin cargar; setEngine() lo pone. Usar la sesión sin él lanza EngineNotLoaded. */
   engine: EngineClient | null
@@ -330,6 +375,8 @@ export class LocalSession implements ProviderSession {
   /** Los objetos de mensaje tal como los dejó el último gancho de esta sesión (kvStart, thinkTokens y staleFrom hablan
    * de estos). Si `messages` ya no empieza con ellos, otra sesión cambió la conversación (syncFromConversation). */
   private synced: Msg[] = []
+  /** Cuántos Esc recibió esta sesión (interrupt()): un Esc nuevo detiene la cola de matchTemplate tras un Esc. */
+  private escapes = 0
 
   constructor(
     private h: AgentHost,
@@ -670,8 +717,11 @@ export class LocalSession implements ProviderSession {
 
   // ---------- motor ----------
 
-  private checkBoundary(text: string) {
-    if (!(text.startsWith(special("<|im_start|>", this.wire)) || text.startsWith(special("<|im_end|>", this.wire))) || !text.endsWith("\n"))
+  /** `seam`: la cola de un turno generado que lo iguala a la plantilla (matchTemplate) empieza donde la caché y la
+   * plantilla dejan de coincidir, en un corte seguro (seamOk), no en un especial. */
+  private checkBoundary(text: string, seam = false) {
+    const head = seam || text.startsWith(special("<|im_start|>", this.wire)) || text.startsWith(special("<|im_end|>", this.wire))
+    if (!head || !text.endsWith("\n"))
       throw new Error(`internal error: a FEED must start with a marked special token and end with a newline (${JSON.stringify(text.slice(0, 40))})`)
   }
 
@@ -695,9 +745,10 @@ export class LocalSession implements ProviderSession {
    * MFEED de un texto en la forma para el motor. Si es largo va en pedazos (splitForFeed: los mismos ids
    * que de una vez) con un prefill-progress tras cada uno. Todo o nada, como un solo MFEED: si un pedazo
    * falla, o llega un Esc entre pedazos (ERR INT, salvo `evenIfInterrupted`), se deshace lo alimentado.
+   * `stopIf`: con `evenIfInterrupted`, un Esc cuenta igual si esto da true (un Esc nuevo, ver matchTemplate).
    */
-  private async feed(text: string, opts: { evenIfInterrupted?: boolean } = {}) {
-    this.checkBoundary(text)
+  private async feed(text: string, opts: FeedOptions = {}) {
+    this.checkBoundary(text, opts.seam)
     const pieces = splitForFeed(text, this.pieceBytes)
     // los cierres cortos que deben entrar aunque haya un Esc no muestran avance (contar podría dar Interrupted)
     const own = pieces.length > 1 && this.reading === null && !opts.evenIfInterrupted
@@ -711,7 +762,7 @@ export class LocalSession implements ProviderSession {
       }
       for (let i = 0; i < pieces.length; i++) {
         // un Esc entre pedazos no tiene MFEED en curso que lo reciba: se trata como el ERR INT de un solo MFEED
-        if (i > 0 && this.interrupted && !opts.evenIfInterrupted) throw new EngineError("INT", [])
+        if (i > 0 && this.interrupted && (!opts.evenIfInterrupted || opts.stopIf?.())) throw new EngineError("INT", [])
         await this.eng.mfeed(pieces[i]!)
         this.emitProgress()
       }
@@ -730,13 +781,13 @@ export class LocalSession implements ProviderSession {
    * FEED que reintenta un ERR INT perdido (un SIGINT tardío; la caché no cambió). Si el usuario sí pidió
    * interrumpir, lanza Interrupted en vez de reintentar, salvo `evenIfInterrupted` (cierres cortos de turno).
    */
-  private async feedSure(text: string, opts: { evenIfInterrupted?: boolean } = {}) {
+  private async feedSure(text: string, opts: FeedOptions = {}) {
     for (let i = 0; ; i++) {
       try {
         return await this.feed(text, opts)
       } catch (e) {
         if (!isInt(e)) throw e
-        if (this.interrupted && !opts.evenIfInterrupted) throw new Interrupted()
+        if (this.interrupted && (!opts.evenIfInterrupted || opts.stopIf?.())) throw new Interrupted()
         if (i >= 5) throw e
       }
     }
@@ -1163,12 +1214,93 @@ export class LocalSession implements ProviderSession {
     this.thinkTokens.push(thinkTokens)
     this.emit({ type: "assistant-end", id, parsed, reason: full ? "ctx" : r.reason, tokens: r.tokens, ms: r.ms })
     this.emitContext()
-    // Con llamadas y sin razonamiento, la plantilla escribe este turno sin el bloque <think> vacío en cuanto
-    // deja de ser el último mensaje (o sea, ya): se re-lee sin él si es barato (como al quitar el razonamiento).
-    if (parsed.calls.length > 0 && parsed.reasoning.trim() === "" && thinkTokens > 0 && !this.interrupted && r.reason !== "int") {
-      if ((await this.countTokens(renderAssistant(msg, false, this.wire))) <= this.h.config.stripThinkingMaxRefeed) await this.refeedFrom(index, start)
+    // La caché tiene el turno tal como salió del GEN; la plantilla lo escribe a su manera (sobre todo tras un Esc o el
+    // límite: contenido sin espacios en los bordes, una llamada sin cerrar cerrada; y con llamadas sin razonamiento, sin el
+    // bloque <think> vacío): se iguala re-leyendo solo la cola que difiere. Con el contexto lleno no (se compacta o se
+    // descarta).
+    if (!full) {
+      const eosId = r.ids.at(-1)
+      const n = eosId !== undefined && this.eos.includes(eosId) ? r.ids.length - 1 : r.ids.length
+      await this.matchTemplate(index, start, { think, genAt: r.pos - r.ids.length, ids: r.ids.slice(0, n), pieces: r.pieces.slice(0, n) })
     }
     return { parsed, reason: full ? "ctx" : r.reason, tokens: r.tokens, full, kept: true }
+  }
+
+  /**
+   * Iguala a la plantilla el turno `index` recién generado (empieza en `start`). La caché tiene el prompt de generación, lo
+   * generado y el cierre; la plantilla escribe el mensaje como quedará al final de este paso: con su bloque <think> si es
+   * el último (sin llamadas) o si tiene razonamiento. Se busca el último corte que cumple todo esto: hasta ahí la caché y
+   * la plantilla son el mismo texto, es frontera de tokens en la caché (sin partir un carácter UTF-8) y frontera del
+   * pre-tokenizador en los dos textos (seamOk; así la caché tiene los mismos ids que si leyera la plantilla de una vez).
+   * TRUNC ahí y se alimenta solo el resto de la plantilla, si cuesta a lo más stripThinkingMaxRefeed tokens (la misma
+   * cota que quitar el razonamiento; si no, la caché se queda como salió del GEN, igual que un razonamiento caro).
+   *
+   * Tras un Esc (el turno ya termina) la cola entra como el cierre del turno, aunque haya un Esc; un Esc NUEVO la detiene.
+   * Si la cola no entra (ese Esc, un error), el mensaje sale de la caché (TRUNC a `start`) y queda por reconstruir desde
+   * él: se re-lee antes del siguiente mensaje, nunca la conversación entera.
+   */
+  private async matchTemplate(index: number, start: number, g: GenTurn): Promise<void> {
+    const msg = this.messages[index]
+    if (msg?.role !== "assistant" || this.staleFrom !== null || this.kvStart[index] !== start) return
+    const withThink = !msg.toolCalls?.length || splitThink(msg).reasoning.trim() !== ""
+    const target = renderAssistant(msg, withThink, this.wire)
+    // la caché del turno como texto (forma para el motor) y sus fronteras de tokens: [desde el inicio del texto, tokens]
+    const gpTokens = g.genAt - start
+    let cache = generationPrompt(g.think, this.wire)
+    const cuts: [number, number][] = [[0, 0]]
+    if (!g.think && this.noThinkTokens > 0) cuts.push([generationPrompt(true, this.wire).length, gpTokens - this.noThinkTokens])
+    cuts.push([cache.length, gpTokens])
+    // un 0x00 generado está en la caché como byte; en el mensaje es U+FFFD: ahí deja de coincidir
+    let nul = Infinity
+    g.ids.forEach((id, i) => {
+      const p = g.pieces[i] ?? ""
+      if (p.includes(MARK)) nul = Math.min(nul, cache.length + p.indexOf(MARK))
+      cache += this.specialIds.has(id) && p !== "" ? MARK + noNul(p) : noNul(p)
+      cuts.push([cache.length, gpTokens + i + 1])
+    })
+    cache += `${special("<|im_end|>", this.wire)}\n`
+    cuts.push([cache.length, this.pos - start])
+    // ya es la forma de historial (la de la siguiente pregunta, sin bloque <think>; p. ej. un modelo que no abrió <think>):
+    // ponerle ahora el bloque vacío solo obligaría a quitarlo otra vez
+    if (cache === target || cache === renderAssistant(msg, false, this.wire)) return
+    let same = 0
+    const most = Math.min(cache.length, target.length, nul)
+    while (same < most && cache[same] === target[same]) same++
+    let cut: [number, number] = [0, 0]
+    for (const c of cuts) {
+      const [p] = c
+      if (p > same || p < cut[0]) continue
+      // frontera limpia en la caché: lo que sigue no es la cola de un carácter partido entre tokens
+      const next = cache.charCodeAt(p)
+      if (p < cache.length && cache[p] !== MARK && next >= 0x80) continue
+      if (seamOk(target, p) && seamOk(cache, p, true)) cut = c
+    }
+    const tail = target.slice(cut[0])
+    const closing = this.interrupted
+    const esc = this.escapes
+    if ((await this.countTokens(tail)) > this.h.config.stripThinkingMaxRefeed) return
+    this.staleFrom = index
+    this.staleAt = undefined
+    this.kvStart[index] = undefined
+    try {
+      await this.eng.trunc(start + cut[1])
+      if (tail) await this.feedSure(tail, { evenIfInterrupted: closing, stopIf: () => this.escapes !== esc, seam: true })
+    } catch (e) {
+      // el mensaje quedó a medias en la caché: fuera, y se re-lee desde su inicio antes del siguiente mensaje
+      if (this.engine?.alive === true) {
+        try {
+          await this.eng.trunc(start)
+          this.staleAt = start
+        } catch {
+          // queda por reconstruir desde un pedazo conocido
+        }
+      }
+      throw e
+    }
+    this.kvStart[index] = start
+    this.staleFrom = null
+    if (!withThink) this.thinkTokens[index] = 0
+    this.emitContext()
   }
 
   /**
@@ -1455,6 +1587,7 @@ export class LocalSession implements ProviderSession {
   }
 
   interrupt(): void {
+    this.escapes++
     this.engine?.interrupt()
   }
 
