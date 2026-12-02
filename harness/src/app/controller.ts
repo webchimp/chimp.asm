@@ -2845,19 +2845,30 @@ export class Controller implements AppActions {
     const skills = this.restoreSkills(s.activeSkills ?? [])
     // el modelo fijado de la sesión, si todavía se puede usar (antes de leerla: un pin de la nube la lee la nube, sin
     // releerla entera en el motor local)
-    const pin = this.restorePin(agent, s.pin ?? null)
+    const prevPin = this.router?.pin ?? null
+    const prevSession = agent.session
+    const pin = this.restorePin(agent, s.pin ?? null, s.privacy ?? "local")
     try {
       agent.think = s.think
       this.store.dispatch({ type: "set-think", think: s.think })
       // el modo con el que se guardó (la cabecera lo muestra)
       this.mode = agent.mode = s.mode === "plan" ? "plan" : "build"
       this.store.dispatch({ type: "mode", mode: this.mode })
-      // un plan escrito desde que empezó la sesión se cita al pasar a build (si su último mensaje fue en plan)
+      // un plan escrito mientras vivió la sesión (de su inicio a su último guardado; lo posterior es de otra) se cita al
+      // pasar a build, si su último mensaje fue en plan
       const since = Date.parse(s.createdAt)
-      await agent.restore(s.messages, Number.isFinite(since) ? { planSince: since } : {})
+      const until = Date.parse(s.updatedAt)
+      await agent.restore(s.messages, { ...(Number.isFinite(since) ? { planSince: since } : {}), ...(Number.isFinite(until) ? { planUntil: until } : {}) })
     } catch (e) {
       // la conversación quedó a medias: ningún punto puede rebobinarla
       agent.checkpoints = checkpointsFor(agent.checkpoints, agent.messages, false)
+      // y nada de la sesión que no se pudo retomar queda puesto: ni sus skills (con sus skills.allow) ni su pin
+      this.forgetActiveSkills()
+      if (pin !== null && this.router) {
+        this.router.pin = prevPin
+        if (!agent.busy) agent.setSession(prevSession)
+        this.store.dispatch({ type: "privacy", level: this.level, seenBy: agent.session === agent.local ? "local" : (this.cloudTarget()?.provider ?? "local") })
+      }
       this.info(`Could not resume: ${errMsg(e)}`, "error")
       return
     }
@@ -2900,13 +2911,23 @@ export class Controller implements AppActions {
     return back
   }
 
+  /** Lo que queda en uso cuando no se restaura un pin (para el aviso): el pin de ahora, el ruteo o el motor local. */
+  private modelInUse(): string {
+    const pin = this.router?.pin ?? null
+    if (pin === "local") return "the local engine stays pinned"
+    if (pin !== null) return `${looksSecret(pin) ? "<hidden>" : pin} stays pinned`
+    return this.router && this.level !== "local" && this.router.hasCloud() ? "automatic routing chooses the model" : "the local engine answers"
+  }
+
   /**
    * El pin de una sesión retomada: se vuelve a fijar solo si el modelo sigue disponible en esta corrida, el nivel de
-   * privacidad del proyecto lo deja y su proveedor tiene el consentimiento guardado (al retomar no se pregunta: /model lo
-   * pide); si no, no se fija y se avisa en una línea. Sin pin guardado queda el de ahora (el de routing.pin o el de un
-   * /model de esta corrida). Un pin de la nube activa la sesión de la nube, como /model. Devuelve el pin fijado, o null.
+   * privacidad lo deja (el más estricto entre el del proyecto y `recorded`, el nivel con que se grabó la sesión: sus datos
+   * no van a un modelo que ese nivel no dejaba) y su proveedor tiene el consentimiento guardado (al retomar no se pregunta:
+   * /model lo pide); si no, no se fija y se avisa en una línea que dice qué queda en uso. Sin pin guardado queda el de
+   * ahora (el de routing.pin o el de un /model de esta corrida). Un pin de la nube activa la sesión de la nube, como
+   * /model. Devuelve el pin fijado, o null.
    */
-  private restorePin(agent: Agent, pin: string | null): string | null {
+  private restorePin(agent: Agent, pin: string | null, recorded: PrivacyLevel): string | null {
     if (pin === null) return null
     const shown = looksSecret(pin) ? "<hidden>" : pin.replace(/[\x00-\x1f\x7f-\x9f]/g, "?")
     if (pin === "local") {
@@ -2914,7 +2935,7 @@ export class Controller implements AppActions {
       if (!this.router) return null
       if (!this.localAvailable()) {
         const why = this.o.config.engine.start === "never" ? ` (engine.start "never")` : " (it could not be loaded)"
-        this.info(`The resumed session was pinned to the local engine, which is off in this run${why}, so it was not pinned; /model local loads it.`, "warn")
+        this.info(`The resumed session was pinned to the local engine, which is off in this run${why}, so it was not pinned (${this.modelInUse()}); /model local loads it.`, "warn")
         return null
       }
       this.router.pin = "local"
@@ -2927,20 +2948,23 @@ export class Controller implements AppActions {
     const p = ref && this.providers ? this.providers.get(ref.provider) : null
     const cloud = agent.cloudSession()
     if (!ref || !p || !this.router || !cloud) {
-      this.info(`The resumed session's model ${shown} is not available in this run (no key, or the provider is off), so it was not pinned.`, "warn")
+      this.info(`The resumed session's model ${shown} is not available in this run (no key, or the provider is off), so it was not pinned (${this.modelInUse()}).`, "warn")
       return null
     }
     const level = this.level
-    if (level === "local" || !levelAllows(level, p.dataPolicy(ref.model))) {
-      this.info(`The resumed session's model ${shown} is not allowed at the ${level} privacy level of this project, so it was not pinned.`, "warn")
+    const strict = harden(level, recorded)
+    if (strict === "local" || !levelAllows(strict, p.dataPolicy(ref.model))) {
+      const whose = strict === level ? "of this project" : "the session was recorded with"
+      this.info(`The resumed session's model ${shown} is not allowed at the ${strict} privacy level ${whose}, so it was not pinned (${this.modelInUse()}).`, "warn")
       return null
     }
     const consent = this.o.consent?.get(p.id)
     if (this.o.consent && consent !== true) {
+      const inUse = this.modelInUse()
       this.info(
         consent === false
-          ? `${p.id} is excluded (consent: no), so the resumed session's model ${shown} was not pinned; /privacy consent ${p.id} on gives it later.`
-          : `No consent for ${p.id} is recorded, so the resumed session's model ${shown} was not pinned; /model ${shown} asks for it.`,
+          ? `${p.id} is excluded (consent: no), so the resumed session's model ${shown} was not pinned (${inUse}); /privacy consent ${p.id} on gives it later.`
+          : `No consent for ${p.id} is recorded, so the resumed session's model ${shown} was not pinned (${inUse}); /model ${shown} asks for it.`,
         "warn",
       )
       return null

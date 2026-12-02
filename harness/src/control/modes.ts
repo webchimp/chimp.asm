@@ -95,8 +95,8 @@ export class PlanModeGuard implements ToolGuard {
   }
 }
 
-/** El plan .md más nuevo de `<base>/.chimp/plans` escrito desde `since` (ms, con holgura), con su fecha; o null. */
-function newestPlan(base: string, since: number): { name: string; t: number } | null {
+/** El plan .md más nuevo de `<base>/.chimp/plans` escrito entre `since` y `until` (ms, con holgura), con su fecha; o null. */
+function newestPlan(base: string, since: number, until = Infinity): { name: string; t: number } | null {
   const dir = planDirOf(base)
   if (dir === null) return null
   let best: { name: string; t: number } | null = null
@@ -111,7 +111,8 @@ function newestPlan(base: string, since: number): { name: string; t: number } | 
     if (!f.endsWith(".md") || /[\u0000-\u001f\u007f]/.test(f)) continue
     try {
       const st = lstatSync(join(dir, f))
-      if (st.isFile() && st.mtimeMs >= since - PLAN_MTIME_SLACK_MS && (!best || st.mtimeMs > best.t)) best = { name: f, t: st.mtimeMs }
+      const inWindow = st.mtimeMs >= since - PLAN_MTIME_SLACK_MS && st.mtimeMs <= until + PLAN_MTIME_SLACK_MS
+      if (st.isFile() && inWindow && (!best || st.mtimeMs > best.t)) best = { name: f, t: st.mtimeMs }
     } catch {
       // desapareció mientras se leía
     }
@@ -125,11 +126,12 @@ export function latestPlan(project: string, since: number): string | null {
   return b ? `${PLAN_DIR}/${b.name}` : null
 }
 
-/** El plan más reciente de la carpeta de trabajo o del proyecto, como ruta relativa a la carpeta de trabajo. */
-export function latestPlanFrom(cwd: string, project: string, since: number): string | null {
+/** El plan más reciente de la carpeta de trabajo o del proyecto, como ruta relativa a la carpeta de trabajo. `until`: el
+ * límite superior de la ventana (una sesión retomada: lo escrito después lo escribió otra sesión). */
+export function latestPlanFrom(cwd: string, project: string, since: number, until = Infinity): string | null {
   let best: { path: string; t: number } | null = null
   for (const base of new Set([cwd, project])) {
-    const b = newestPlan(base, since)
+    const b = newestPlan(base, since, until)
     if (!b || (best && b.t <= best.t)) continue
     const rel = relative(cwd, join(base, PLAN_DIR, b.name)).split(sep).join("/")
     best = { path: rel, t: b.t }

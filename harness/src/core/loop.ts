@@ -183,6 +183,9 @@ export class Agent {
   private lastMode: Mode = "build"
   /** Cuándo empezó la racha de mensajes en plan (Date.now()): el plan citado es uno escrito desde entonces. */
   private planSince = 0
+  /** Hasta cuándo cuenta un plan escrito (una sesión retomada: su último guardado; lo posterior es de otra sesión). Un
+   * mensaje en plan de esta corrida lo quita: lo que se escriba desde ahí es de esta conversación. */
+  private planUntil = Infinity
   /** El pin que puso el modelo del modo para el turno en curso (se quita al terminarlo), o null. */
   private modePin: string | null = null
   /** El pin que había antes del de este turno (el de un comando propio puede tapar el de /model): vuelve al terminar. */
@@ -719,10 +722,11 @@ export class Agent {
   private bodyFor(text: string): string {
     if (this.turnMode === "plan") {
       if (this.lastMode !== "plan") this.planSince = Date.now()
+      this.planUntil = Infinity
       return withModeNote(true, text)
     }
     if (this.lastMode === "plan") {
-      const plan = latestPlanFrom(this.o.cwd, this.o.project ?? this.o.cwd, this.planSince)
+      const plan = latestPlanFrom(this.o.cwd, this.o.project ?? this.o.cwd, this.planSince, this.planUntil)
       // con la cita delante no hay nada que confundir con una nota de modo: el texto va tal cual
       if (plan) return `The plan is in ${plan}.\n${text}`
     }
@@ -1182,9 +1186,10 @@ export class Agent {
    * sin 0x00, campos mal formados descartados). Las formas marcadas solo se conservan en los mensajes que son
    * los objetos que generó este agente (restore(agent.messages) tras setEngine); las de un archivo de sesión
    * se descartan (ver la frontera de confianza en sanitizeMsg). Con otra conversación, el modo de su último mensaje del
-   * usuario decide si el siguiente en build cita el plan (`planSince`: desde cuándo cuenta un plan escrito).
+   * usuario decide si el siguiente en build cita el plan (`planSince`/`planUntil`: la ventana en que cuenta un plan
+   * escrito, la de la sesión retomada).
    */
-  async restore(msgs: Msg[], opts: { planSince?: number } = {}): Promise<void> {
+  async restore(msgs: Msg[], opts: { planSince?: number; planUntil?: number } = {}): Promise<void> {
     this.begin()
     // otra conversación (/resume): /redo ya no aplica. La misma vuelta a leer (tras reiniciar el motor) lo conserva
     const other = msgs !== this.conv.messages
@@ -1212,11 +1217,12 @@ export class Agent {
       if (this.env && first >= 0) body[first] = { ...body[first]!, content: joinEnvNote(this.env, stripEnvNote(body[first]!.content)) } as Msg
       if (other) {
         // el modo del último mensaje de ESA conversación (no el de la anterior): si terminó en plan, el primer mensaje en
-        // build cita el plan escrito desde `planSince` (el inicio de la sesión retomada; sin él, cualquiera)
+        // build cita el plan escrito entre `planSince` y `planUntil` (la vida de la sesión retomada; sin ellos, cualquiera)
         const last = body.findLastIndex((m) => m.role === "user" && !isHookNote(m))
         const text = last < 0 ? "" : last === first ? stripEnvNote(body[last]!.content) : body[last]!.content
         this.lastMode = text.startsWith(planNote()) ? "plan" : "build"
         this.planSince = opts.planSince ?? 0
+        this.planUntil = opts.planUntil ?? Infinity
       }
       if (this.active === this.local) await this.needLocal()
       await this.active.restore(body)

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { AgentEvent } from "../src/agent/events"
 import { EMPTY_MODE, envNote, joinEnvNote, MODE_CLOSE, MODE_OPEN, planNote, stripEnvNote, stripNotes, withModeNote } from "../src/agent/prompt"
@@ -71,7 +71,7 @@ describe("plan and build modes", () => {
   })
 
   test("/resume: a conversation that ended in plan cites its plan in the next build message; one that ended in build never cites a stale plan", async () => {
-    const r = await makeAgent({ responses: [reply({ text: "planned" }), reply({ text: "built" }), reply({ text: "again" })] })
+    const r = await makeAgent({ responses: [reply({ text: "planned" }), reply({ text: "built" }), reply({ text: "again" }), reply({ text: "refined" }), reply({ text: "done" })] })
     // esta conversación termina en plan (el agente recuerda plan)
     r.agent.mode = "plan"
     await r.agent.send("plan here")
@@ -90,10 +90,27 @@ describe("plan and build modes", () => {
     // una que terminó en plan (el último mensaje del usuario con la nota de plan): cita el plan escrito desde que empezó
     const since = Date.now()
     const planned = [sys, { role: "user" as const, content: "start" }, { role: "assistant" as const, content: "a", reasoning: "" }, { role: "user" as const, content: withModeNote(true, "plan it") }, { role: "assistant" as const, content: "b", reasoning: "" }]
-    await r.agent.restore(planned, { planSince: since })
+    await r.agent.restore(planned, { planSince: since, planUntil: since + 1000 })
     writeFileSync(join(r.dir, ".chimp", "plans", "p.md"), "# P\n")
+    // uno escrito después de la última vez que se guardó la sesión es de otra sesión: no se cita aunque sea el más nuevo
+    const later = new Date(Date.now() + 3600_000)
+    writeFileSync(join(r.dir, ".chimp", "plans", "later.md"), "# other session\n")
+    utimesSync(join(r.dir, ".chimp", "plans", "later.md"), later, later)
     await r.agent.send("now build it")
     expect(r.agent.messages.filter((m) => m.role === "user").at(-1)!.content.startsWith("The plan is in .chimp/plans/p.md.\n")).toBe(true)
+    // retomada en plan y con más mensajes en plan en esta corrida: el plan que se escribe ahora (después del último
+    // guardado) sí es de esta sesión
+    rmSync(join(r.dir, ".chimp", "plans", "later.md"))
+    await r.agent.restore(planned.map((m) => ({ ...m })), { planSince: since, planUntil: since + 1000 })
+    r.agent.mode = "plan"
+    await r.agent.send("refine it")
+    // (fuera de la ventana guardada, con su holgura: como si se hubiera escrito un rato después)
+    const now = new Date(since + 10_000)
+    writeFileSync(join(r.dir, ".chimp", "plans", "refined.md"), "# R\n")
+    utimesSync(join(r.dir, ".chimp", "plans", "refined.md"), now, now)
+    r.agent.mode = "build"
+    await r.agent.send("build the refined one")
+    expect(r.agent.messages.filter((m) => m.role === "user").at(-1)!.content.startsWith("The plan is in .chimp/plans/refined.md.\n")).toBe(true)
     await r.engine.quit()
   })
 
