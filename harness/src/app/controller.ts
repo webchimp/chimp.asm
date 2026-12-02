@@ -473,7 +473,8 @@ export class Controller implements AppActions {
   // ---------- motor ----------
 
   private async spawnEngine(): Promise<EngineClient> {
-    const t0 = Date.now()
+    // duración con el reloj monótono: el del sistema puede atrasarse de golpe (WSL, NTP) y daba precargas negativas
+    const t0 = performance.now()
     const timeoutMs =
       this.o.readyTimeoutMs ??
       readyTimeoutFor({ minMs: this.o.config.readyTimeoutMs, modelBytes: this.o.modelBytes, lastLoadMs: readPersisted(this.o.statePath).lastLoadMs })
@@ -501,7 +502,7 @@ export class Controller implements AppActions {
     }
     if (this.o.recordLoadMs !== false) {
       try {
-        writePersisted(this.o.statePath, { ...readPersisted(this.o.statePath), lastLoadMs: Date.now() - t0 })
+        writePersisted(this.o.statePath, { ...readPersisted(this.o.statePath), lastLoadMs: Math.round(performance.now() - t0) })
       } catch {
         // sin estado persistente solo se pierde la estimación de la barra
       }
@@ -556,8 +557,8 @@ export class Controller implements AppActions {
       const bytes = this.o.modelBytes ?? ui.loading.modelBytes
       const size = bytes > 0 ? `, ${(bytes / 1e9).toFixed(1)} GB` : ""
       this.info(`Loading the local engine (${ui.model || this.modelName()}${size}); the progress is in the status row.`)
-      const t0 = Date.now()
-      this.store.dispatch({ type: "engine", loaded: false, loading: true, startedAt: t0 })
+      const t0 = performance.now()
+      this.store.dispatch({ type: "engine", loaded: false, loading: true, startedAt: Date.now() })
       let engine: EngineClient
       try {
         engine = await this.spawnEngine()
@@ -574,7 +575,7 @@ export class Controller implements AppActions {
       this.lazyFailed = false
       this.agent?.attachEngine(engine)
       this.store.dispatch({ type: "engine", loaded: true, loading: false })
-      this.info(`Local engine loaded in ${((Date.now() - t0) / 1000).toFixed(1)} s.`)
+      this.info(`Local engine loaded in ${((performance.now() - t0) / 1000).toFixed(1)} s.`)
       return engine
     })()
     this.engineLoading = p
@@ -593,7 +594,7 @@ export class Controller implements AppActions {
    * queda lista en seguida con la sesión de la nube y la cabecera dice "local engine: not loaded".
    */
   async start(): Promise<void> {
-    const t0 = Date.now()
+    const t0 = performance.now()
     // secrets.json rechazado (permisos, dueño, enlace, tamaño o JSON): se sigue sin esas llaves y se dice por qué
     for (const p of this.o.secretProblems ?? []) this.info(`API keys: ${p}`, "warn")
     // un modo de permiso que no es "ask" desde la configuración del usuario: se dice al arrancar
@@ -640,7 +641,7 @@ export class Controller implements AppActions {
         await this.engine.quit()
         return
       }
-      this.store.dispatch({ type: "loaded", ms: Date.now() - t0 })
+      this.store.dispatch({ type: "loaded", ms: Math.round(performance.now() - t0) })
     } else this.store.dispatch({ type: "engine", loaded: false, loading: false })
     // antes de crear el agente: el nivel ya está elegido
     await privacyReady

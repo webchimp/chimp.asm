@@ -1,5 +1,5 @@
 // El controlador sin interfaz: arranque fallido, salir durante la precarga, estado persistente.
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { Controller, readPersisted } from "../src/app/controller"
@@ -44,6 +44,30 @@ describe("controller", () => {
     expect([r.store.getState().phase, r.store.getState().loading.error]).toEqual(["ready", ""])
     expect(r.store.getState().loading.lines.at(-1)).toBe("precarga 100%")
     expect(readPersisted(r.statePath).lastLoadMs).toBeGreaterThanOrEqual(150)
+    await r.c.exit()
+  })
+
+  test("the preload duration does not use the wall clock: a clock set back during the preload still saves it", async () => {
+    // WSL (y NTP) atrasan el reloj del sistema de golpe: con Date.now() la duración salía negativa (-394 ms) y no se
+    // guardaba (la prueba e2e "the preload duration is saved" fallaba de vez en cuando)
+    const r = make(fakeCommand({ loadMs: 200, ctx: 32768 }))
+    const realNow = Date.now.bind(Date)
+    let back = 0
+    const off = r.store.subscribe(() => {
+      // la primera línea de la precarga: el reloj del sistema se atrasa 10 s
+      if (r.store.getState().loading.lines.length > 0) back = 10_000
+    })
+    const spy = spyOn(Date, "now").mockImplementation(() => realNow() - back)
+    try {
+      await r.c.start()
+    } finally {
+      spy.mockRestore()
+      off()
+    }
+    expect(back).toBe(10_000)
+    expect([r.store.getState().phase, r.store.getState().loading.error]).toEqual(["ready", ""])
+    expect(readPersisted(r.statePath).lastLoadMs).toBeGreaterThanOrEqual(150)
+    expect(r.store.getState().loading.loadedMs).toBeGreaterThanOrEqual(150)
     await r.c.exit()
   })
 

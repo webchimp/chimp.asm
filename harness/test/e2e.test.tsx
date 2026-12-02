@@ -447,21 +447,32 @@ describe("full app with the fake engine", () => {
   })
 
   test("the model size raises a small configured READY timeout (a slow disk never prevents startup)", async () => {
-    // mínimo configurado 100 ms, pero 40 MB a 40 MB/s = 1 s; el motor falso tarda 500 ms en dar READY
-    const r = await ui({ responses: ["Hi."], loadMs: 500, modelBytes: 40_000_000, config: { readyTimeoutMs: 100 } })
-    expect(r.store.getState().phase).toBe("ready")
-    // sin modelo (0 bytes) el mismo mínimo sí corta, con el mensaje que dice cómo subirlo
+    // mínimo configurado 100 ms, pero 400 MB a 40 MB/s = 10 s; el motor falso tarda 500 ms (más su arranque) en dar
+    // READY: con solo el mínimo se cortaría siempre. (Con 40 MB = 1 s, el arranque de bun en una máquina cargada se comía
+    // los 500 ms de margen y la prueba fallaba sin que nada estuviera mal.)
+    const r = await ui({ responses: ["Hi."], loadMs: 500, modelBytes: 400_000_000, config: { readyTimeoutMs: 100 } })
+    expect({ phase: r.store.getState().phase, error: r.store.getState().loading.error }).toEqual({ phase: "ready", error: "" })
+  })
+
+  // Cada arranque de la app en su prueba (como el resto): dos seguidos en una sola pasaban del tope de 5 s con la
+  // máquina cargada.
+  test("without the model size the same small READY timeout does stop the engine, with a message on how to raise it", async () => {
     const slow = await ui({ responses: [], loadMs: 60_000, config: { readyTimeoutMs: 300 } })
     await slow.until(() => slow.store.getState().phase === "failed", "failed phase")
     expect(slow.store.getState().loading.error).toStartWith("The engine did not report READY within 0.3 s")
     expect(slow.store.getState().loading.error).toContain("chimp --ready-timeout SECONDS (0 = no limit)")
   })
 
-  test("the preload duration is saved for the progress bar, except when recordLoadMs is false (chimp --fake)", async () => {
+  test("the preload duration is saved for the progress bar", async () => {
     const a = await ui({ responses: [] })
+    // si el arranque falló, la prueba dice por qué (antes solo "values must be numbers": no había lastLoadMs)
+    expect({ phase: a.store.getState().phase, error: a.store.getState().loading.error }).toEqual({ phase: "ready", error: "" })
     expect(readPersisted(join(a.dir, STATE_FILE)).lastLoadMs).toBeGreaterThan(0)
+  })
+
+  test("the preload duration is not saved when recordLoadMs is false (chimp --fake)", async () => {
     const b = await ui({ responses: [], recordLoadMs: false })
-    expect(b.store.getState().phase).toBe("ready")
+    expect({ phase: b.store.getState().phase, error: b.store.getState().loading.error }).toEqual({ phase: "ready", error: "" })
     expect(existsSync(join(b.dir, STATE_FILE))).toBe(false)
   })
 
