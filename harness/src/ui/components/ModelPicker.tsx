@@ -15,14 +15,7 @@ import { useUi } from "../context"
 import type { PickerState } from "../state"
 import { cellWidth, showControls } from "../text"
 import { privacyColor, type Theme } from "../theme"
-import type { ArmClock } from "./ChoiceDialog"
-import { ARM_MS, dialogCols } from "./PermissionDialog"
-
-const REAL_CLOCK: ArmClock = {
-  now: () => Date.now(),
-  setTimeout: (f, ms) => setTimeout(f, ms),
-  clearTimeout: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
-}
+import { ARM_MS, dialogCols, REAL_CLOCK, type ArmClock } from "./PermissionDialog"
 
 /** El punto y el color de un estado. */
 export function statusMark(status: string, t: Theme): { mark: string; fg: string } {

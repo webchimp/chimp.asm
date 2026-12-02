@@ -13,7 +13,7 @@ import { useUi } from "../context"
 import type { ChoiceRequest } from "../state"
 import { cellWidth, showControls } from "../text"
 import { privacyColor, type Theme } from "../theme"
-import { ARM_MS, dialogCols } from "./PermissionDialog"
+import { ARM_MS, dialogCols, REAL_CLOCK, type ArmClock } from "./PermissionDialog"
 
 /** Un tramo del cuerpo con su estilo. */
 export interface Run {
@@ -95,18 +95,6 @@ export function wrapRuns(runs: Run[], cols: number, indent = 0): Run[][] {
   }
   rows.push(row)
   return rows
-}
-
-/** El reloj del armado (las pruebas pasan uno falso para medir la demora sin depender del tiempo real). */
-export interface ArmClock {
-  now(): number
-  setTimeout(f: () => void, ms: number): unknown
-  clearTimeout(id: unknown): void
-}
-const REAL_CLOCK: ArmClock = {
-  now: () => Date.now(),
-  setTimeout: (f, ms) => setTimeout(f, ms),
-  clearTimeout: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
 }
 
 /** Filas que ocupa el diálogo a `termWidth` columnas (bordes, cuerpo partido, opciones y pie): el arranque lo usa para

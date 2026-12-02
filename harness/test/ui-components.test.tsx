@@ -24,7 +24,8 @@ import { ARM_MS, dialogCols, previewLines } from "../src/ui/components/Permissio
 import { showControls, wrapSegments } from "../src/ui/text"
 import { join } from "node:path"
 import { tempDir as sharedTempDir } from "./helpers"
-import { ChoiceDialog, type ArmClock } from "../src/ui/components/ChoiceDialog"
+import { ChoiceDialog } from "../src/ui/components/ChoiceDialog"
+import type { ArmClock } from "../src/ui/components/PermissionDialog"
 import { UiContext } from "../src/ui/context"
 import type { ChoiceRequest } from "../src/ui/state"
 

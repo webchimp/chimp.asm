@@ -16,7 +16,6 @@ import type { Preview } from "../../tools/types"
 import { useUi } from "../context"
 import { cellWidth, showControls, wrapSegments, type Seg } from "../text"
 import { THEMES, type Theme } from "../theme"
-import type { ArmClock } from "./ChoiceDialog"
 
 export const CHOICES: { key: string; answer: PermissionAnswer; label: (rule: string, escSkips?: boolean) => string }[] = [
   { key: "y", answer: "once", label: () => "Allow once" },
@@ -37,8 +36,17 @@ export const CHOICES: { key: string; answer: PermissionAnswer; label: (rule: str
 /** Milisegundos desde que aparece el diálogo durante los que y/a/n/Enter no contestan. */
 export const ARM_MS = 400
 
-const REAL_CLOCK: ArmClock = {
-  now: () => Date.now(),
+/** El reloj del armado de los diálogos (las pruebas pasan uno falso para medir la demora sin depender del tiempo real). */
+export interface ArmClock {
+  now(): number
+  setTimeout(f: () => void, ms: number): unknown
+  clearTimeout(id: unknown): void
+}
+
+/** El reloj real del armado (PermissionDialog, ChoiceDialog y ModelPicker): monótono, para que un reloj del sistema que
+ * se atrasa de golpe (WSL, NTP) no deje un diálogo sin armar ni lo arme antes de tiempo. */
+export const REAL_CLOCK: ArmClock = {
+  now: () => performance.now(),
   setTimeout: (f, ms) => setTimeout(f, ms),
   clearTimeout: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
 }

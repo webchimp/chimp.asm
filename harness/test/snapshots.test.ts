@@ -685,12 +685,31 @@ describe("snapshot store: several instances (I2)", () => {
     }
     expect(raced).toBe(1)
     expect(s.get(sha256Hex(bytes))).toEqual(bytes)
-    // lo que ya existía con ese nombre se sigue revisando: un archivo en lugar de la carpeta no se acepta
-    const other = store()
-    const otherPrefix = dirname(objPath(other, sha256Hex(bytes)))
-    mkdirSync(dirname(otherPrefix), { recursive: true })
-    writeFileSync(otherPrefix, "not a folder")
-    expect(() => other.put(bytes)).toThrow("is not a folder")
+    // lo que otro dejó con ese nombre en la carrera se sigue revisando tras el EEXIST: un enlace o un archivo no se aceptan
+    const outside = real("chimp-outside-")
+    const cases: [string, (p: string) => void, string][] = [
+      ["symlink", (p) => symlinkSync(outside, p), "is a symbolic link"],
+      ["file", (p) => writeFileSync(p, "not a folder"), "is not a folder"],
+    ]
+    for (const [, plant, msg] of cases) {
+      const other = store()
+      const otherPrefix = dirname(objPath(other, sha256Hex(bytes)))
+      let planted = 0
+      const spy2 = spyOn(fs, "mkdirSync").mockImplementation(((path: fs.PathLike, o?: fs.MakeDirectoryOptions) => {
+        if (path !== otherPrefix) return (realMkdir as (...a: unknown[]) => string | undefined)(path, o)
+        planted++
+        plant(otherPrefix)
+        throw Object.assign(new Error(`EEXIST: file already exists, mkdir '${path}'`), { code: "EEXIST" })
+      }) as typeof fs.mkdirSync)
+      try {
+        expect(() => other.put(bytes)).toThrow(msg)
+      } finally {
+        spy2.mockRestore()
+      }
+      expect(planted).toBe(1)
+    }
+    // nada se escribió a través del enlace
+    expect(readdirSync(outside)).toEqual([])
   })
 
   test("6 instances putting and 1 forgetting at the same time: no failures and no leftover temporary files", async () => {
