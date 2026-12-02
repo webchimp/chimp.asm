@@ -6,7 +6,7 @@ import type { DialogAnswer } from "../agent/events"
 import { Footer } from "./components/Footer"
 import { Header } from "./components/Header"
 import { InputBar, type InputActions } from "./components/InputBar"
-import { ChoiceDialog, choiceDialogRows } from "./components/ChoiceDialog"
+import { ChoiceDialog, choiceDialogRows, type ArmClock } from "./components/ChoiceDialog"
 import { ModelPicker } from "./components/ModelPicker"
 import { ARM_MS, PermissionDialog, type PermissionDialogApi } from "./components/PermissionDialog"
 import { Splash } from "./components/Splash"
@@ -33,6 +33,7 @@ export function App({
   actions,
   animate = true,
   permissionArmMs = ARM_MS,
+  armClock,
   windowItems = WINDOW_ITEMS,
 }: {
   store: UiStore
@@ -40,6 +41,8 @@ export function App({
   animate?: boolean
   /** Cuánto tarda el diálogo de permiso en aceptar y/a/n/Enter (las pruebas lo bajan a 0). */
   permissionArmMs?: number
+  /** El reloj de ese armado en los diálogos (las pruebas pasan uno falso; por omisión, el real). */
+  armClock?: ArmClock
   /** Items de la transcripción que se dibujan de entrada. */
   windowItems?: number
 }) {
@@ -123,7 +126,7 @@ export function App({
             {/* el nivel de privacidad se pregunta mientras el motor carga el modelo */}
             {s.choice ? (
               <box flexShrink={0} flexDirection="column" paddingLeft={1} paddingRight={1}>
-                <ChoiceDialog key={s.choice.id} req={s.choice} onAnswer={(k) => actions.answerChoice(s.choice!.id, k)} armMs={permissionArmMs} />
+                <ChoiceDialog key={s.choice.id} req={s.choice} onAnswer={(k) => actions.answerChoice(s.choice!.id, k)} armMs={permissionArmMs} clock={armClock} />
               </box>
             ) : null}
           </>
@@ -145,11 +148,11 @@ export function App({
                 jobs={s.jobs}
               />
               {s.permission ? (
-                <PermissionDialog key={s.permission.id} req={s.permission} onAnswer={(a) => actions.answerPermission(a)} apiRef={dialogRef} armMs={permissionArmMs} />
+                <PermissionDialog key={s.permission.id} req={s.permission} onAnswer={(a) => actions.answerPermission(a)} apiRef={dialogRef} armMs={permissionArmMs} clock={armClock} />
               ) : s.choice ? (
-                <ChoiceDialog key={s.choice.id} req={s.choice} onAnswer={(k) => actions.answerChoice(s.choice!.id, k)} armMs={permissionArmMs} />
+                <ChoiceDialog key={s.choice.id} req={s.choice} onAnswer={(k) => actions.answerChoice(s.choice!.id, k)} armMs={permissionArmMs} clock={armClock} />
               ) : s.picker ? (
-                <ModelPicker picker={s.picker} onPick={(ref) => actions.pickModel(ref)} armMs={permissionArmMs} />
+                <ModelPicker picker={s.picker} onPick={(ref) => actions.pickModel(ref)} armMs={permissionArmMs} clock={armClock} />
               ) : null}
               {/* oculta (no desmontada) mientras hay un diálogo: conserva lo escrito y el historial */}
               <box visible={s.permission === null && s.choice === null && s.picker === null} flexShrink={0} flexDirection="column">

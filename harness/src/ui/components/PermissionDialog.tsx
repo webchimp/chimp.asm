@@ -16,6 +16,7 @@ import type { Preview } from "../../tools/types"
 import { useUi } from "../context"
 import { cellWidth, showControls, wrapSegments, type Seg } from "../text"
 import { THEMES, type Theme } from "../theme"
+import type { ArmClock } from "./ChoiceDialog"
 
 export const CHOICES: { key: string; answer: PermissionAnswer; label: (rule: string, escSkips?: boolean) => string }[] = [
   { key: "y", answer: "once", label: () => "Allow once" },
@@ -35,6 +36,12 @@ export const CHOICES: { key: string; answer: PermissionAnswer; label: (rule: str
 
 /** Milisegundos desde que aparece el diálogo durante los que y/a/n/Enter no contestan. */
 export const ARM_MS = 400
+
+const REAL_CLOCK: ArmClock = {
+  now: () => Date.now(),
+  setTimeout: (f, ms) => setTimeout(f, ms),
+  clearTimeout: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
+}
 
 /** Una fila de la vista previa: tramos de color y el fondo de toda la fila (líneas agregadas/quitadas del diff). */
 export interface PreviewRow {
@@ -150,32 +157,35 @@ export function PermissionDialog({
   onAnswer,
   apiRef,
   armMs = ARM_MS,
+  clock = REAL_CLOCK,
 }: {
   req: PermissionRequest
   /** "esc": Esc (el controlador decide si es un "no" o, con escSkips, solo saltar esta vez). */
   onAnswer: (a: DialogAnswer) => void
   apiRef?: Ref<PermissionDialogApi>
   armMs?: number
+  /** El reloj del armado (las pruebas pasan uno falso: la demora no depende de lo cargada que esté la máquina). */
+  clock?: ArmClock
 }) {
   const { theme: t, width, height: termHeight } = useUi()
   const [sel, setSel] = useState(0)
   const [top, setTop] = useState(0)
-  const mountedAt = useRef(Date.now())
+  const mountedAt = useRef(clock.now())
   const [armed, setArmed] = useState(armMs <= 0)
-  // armado = escucha: el temporizador puede llegar 1 ms antes de lo que mide Date.now(); una tecla justo después de
+  // armado = escucha: el temporizador puede llegar 1 ms antes de lo que mide el reloj; una tecla justo después de
   // verse las opciones armadas cuenta igual (antes se ignoraba a veces: la prueba "keys typed as it appears" fallaba)
   const armedRef = useRef(armMs <= 0)
   useEffect(() => {
     if (armed) return
-    const id = setTimeout(
+    const id = clock.setTimeout(
       () => {
         armedRef.current = true
         setArmed(true)
       },
-      Math.max(0, armMs - (Date.now() - mountedAt.current)),
+      Math.max(0, armMs - (clock.now() - mountedAt.current)),
     )
-    return () => clearTimeout(id)
-  }, [armed, armMs])
+    return () => clock.clearTimeout(id)
+  }, [armed, armMs, clock])
 
   const cols = dialogCols(width)
   const rows = previewLines(req, cols, t)
@@ -198,7 +208,7 @@ export function PermissionDialog({
     const byKey = CHOICES.find((c) => c.key === k.name)
     if (!byKey && k.name !== "return") return
     // teclas que venían de antes (en cola o escritas al aparecer el diálogo): no contestan
-    if (!armedRef.current && Date.now() - mountedAt.current < armMs) return
+    if (!armedRef.current && clock.now() - mountedAt.current < armMs) return
     onAnswer(byKey ? byKey.answer : CHOICES[sel]!.answer)
   })
 

@@ -63,6 +63,8 @@ interface MountOpts {
   readyFirst?: boolean
   /** Armado del diálogo de permiso (0 por omisión en las pruebas; ARM_MS para probarlo). */
   armMs?: number
+  /** El reloj de ese armado (fakeClock: la demora no depende de lo cargada que esté la máquina). */
+  clock?: ArmClock
   animate?: boolean
   history?: InputHistory
   windowItems?: number
@@ -74,7 +76,7 @@ async function mount(width = 100, height = 36, o: MountOpts = {}) {
   if (o.readyFirst !== false) store.dispatch({ type: "ready", ctx: 32768 })
   const { actions, log } = fakeActions(o)
   const t = await testRender(
-    <App store={store} actions={actions} animate={o.animate ?? false} permissionArmMs={o.armMs ?? 0} {...(o.windowItems ? { windowItems: o.windowItems } : {})} />,
+    <App store={store} actions={actions} animate={o.animate ?? false} permissionArmMs={o.armMs ?? 0} armClock={o.clock} {...(o.windowItems ? { windowItems: o.windowItems } : {})} />,
     { width, height, exitOnCtrlC: false },
   )
   open.push(t)
@@ -117,6 +119,34 @@ async function mount(width = 100, height = 36, o: MountOpts = {}) {
     return t.captureSpans().lines.flatMap((l) => l.spans)
   }
   return { store, t, log, send, frame, keys, until, frameWith, spans, actions }
+}
+
+/**
+ * Un reloj de armado que solo avanza con `advance` (dentro de act; la prueba dibuja después): el armado de 400 ms se
+ * prueba sin depender del reloj real (en una máquina cargada, montar y teclear ya puede pasar de 400 ms).
+ */
+function fakeClock(start = 1_000): ArmClock & { advance(ms: number): void } {
+  let now = start
+  const timers: { at: number; f: () => void; id: number }[] = []
+  let nextId = 0
+  return {
+    now: () => now,
+    setTimeout: (f, ms) => {
+      timers.push({ at: now + ms, f, id: ++nextId })
+      return nextId
+    },
+    clearTimeout: (id) => {
+      const i = timers.findIndex((x) => x.id === id)
+      if (i >= 0) timers.splice(i, 1)
+    },
+    advance: (ms) => {
+      now += ms
+      for (const x of timers.filter((x) => x.at <= now)) {
+        timers.splice(timers.indexOf(x), 1)
+        x.f()
+      }
+    },
+  }
 }
 
 const hex = (c: { toInts(): number[] }) => "#" + c.toInts().slice(0, 3).map((v) => v.toString(16).padStart(2, "0")).join("")
@@ -858,7 +888,10 @@ describe("fix round 1", () => {
   })
 
   test("permission dialog: keys typed as it appears do not answer it; dim options until armed", async () => {
-    const m = await mount(100, 36, { armMs: ARM_MS })
+    // reloj falso: con el real, montar y teclear en una máquina cargada pasaba de los 400 ms y las teclas contestaban
+    const clock = fakeClock()
+    const advance = (ms: number) => act(async () => void clock.advance(ms))
+    const m = await mount(100, 36, { armMs: ARM_MS, clock })
     await m.send({ type: "status", status: "asking" }, { type: "permission", request: bashReq })
     await m.keys((k) => k.pressKey("y"))
     await m.keys((k) => k.pressEnter())
@@ -867,7 +900,12 @@ describe("fix round 1", () => {
     const th = THEMES["tokyo-night"]
     const yFg = async () => hex((await m.spans()).find((s) => s.text.includes("[y]"))!.fg)
     expect(await yFg()).toBe(th.faint)
-    await m.until(async () => (await yFg()) !== th.faint, 100)
+    // 1 ms antes del armado todavía no escucha
+    await advance(ARM_MS - 1)
+    await m.keys((k) => k.pressKey("y"))
+    expect(m.log.answers).toEqual([])
+    expect(await yFg()).toBe(th.faint)
+    await advance(1)
     expect(await yFg()).toBe(th.warn)
     // la opción elegida lleva el fondo de selección a todo lo ancho
     const row = m.t.captureSpans().lines.find((l) => l.spans.some((s) => s.text.includes("Allow once")))!
@@ -1176,7 +1214,8 @@ describe("fix round 2", () => {
   for (const [w, h] of [[80, 24], [120, 40]] as const) {
     for (const c of cases) {
       test(`permission dialog ${w}x${h}, ${c.name}: everything approved is reachable, the hint is right from the first frame`, async () => {
-        const m = await mount(w, h, { armMs: ARM_MS })
+        // el reloj del armado quieto: el primer cuadro es sin armar aunque la máquina vaya lenta
+        const m = await mount(w, h, { armMs: ARM_MS, clock: fakeClock() })
         await m.send({ type: "status", status: "asking" }, { type: "permission", request: c.req })
         const total = previewLines(c.req, dialogCols(w), THEMES["tokyo-night"]).length
         const shown = Math.min(16, h - 14, total)
