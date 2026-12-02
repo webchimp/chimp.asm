@@ -216,6 +216,10 @@ export class Agent {
       // el tope de la sesión activa (nube: el de la ventana libre del modelo de la siguiente petición, spec §9); el
       // local sigue con config.toolOutputMaxChars
       maxOutputChars: () => self.active.toolOutputChars?.() ?? o.config.toolOutputMaxChars,
+      // la sesión activa cambia con /model: se lee en cada llamada (los parámetros de la nube solo valen ahí, tarea B3)
+      get cloud() {
+        return self.active.id === "cloud"
+      },
       ...(o.confirmHeavy ? { confirmHeavy: o.confirmHeavy } : {}),
       ...(o.jobs ? { jobs: o.jobs } : {}),
     })

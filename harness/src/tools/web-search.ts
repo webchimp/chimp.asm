@@ -14,7 +14,9 @@
 // intento (con el mismo tope de tiempo), sin pasar a la cadena web. Sus límites (backoff y cuota diaria de Stack
 // Exchange, 10 por minuto de GitHub) se llevan en memoria por corrida: lo que no cabe falla sin mandar nada.
 // `source` y `lang` solo los ven las sesiones de la nube (cloudParams): con web.inLocal el preámbulo local queda a ~34
-// caracteres de su cota de 1,500 tokens y no caben; el motor local busca solo en la web.
+// caracteres de su cota de 1,500 tokens y no caben; el motor local busca solo en la web, y si aun así manda uno, es un
+// argumento desconocido (registry.ts, sessionSpec) y la llamada no corre. `lang` con otra fuente se ignora. Los errores
+// de las fuentes son mensajes fijos (el texto del servidor no llega al modelo).
 // Sin consentimiento por buscador: lo único que sale es la consulta (el nivel ya decide si hay web). Permiso: la regla
 // "web_search" (sin forma por host); sin regla, el diálogo pregunta con "search: <consulta>" ("search github: …" con
 // una fuente), como web_fetch, que tampoco se auto-permite. En el modo plan se permite (solo lee). Los nombres de los
@@ -162,7 +164,7 @@ export function makeWebSearchTool(o: {
           query: { type: "string", description: `Search terms (1-${SEARCH_QUERY_MAX} characters).` },
           max_results: { type: "integer", description: `Number of results, 1-${SEARCH_MAX_RESULTS} (default ${defaultMax}).` },
           source: { type: "string", enum: [...SEARCH_SOURCES], description: "Where to search (default web)." },
-          lang: { type: "string", enum: [...WIKI_LANGS], description: "Wikipedia language (default: guessed from the query)." },
+          lang: { type: "string", enum: [...WIKI_LANGS], description: "Wikipedia language (default: guessed from the query); other sources ignore it." },
         },
         required: ["query"],
       },
@@ -170,7 +172,7 @@ export function makeWebSearchTool(o: {
     // la versión corta no repite "no confiable": la regla del prompt y WEB_HEADER ya lo dicen
     short: {
       description: "Search the web: titles, URLs, snippets.",
-      params: { query: "Search terms.", max_results: "Max results (1-20).", source: "web|wikipedia|stackoverflow|github.", lang: "Wikipedia: en|es." },
+      params: { query: "Search terms.", max_results: "Max results (1-20).", source: "web|wikipedia|stackoverflow|github.", lang: "Wikipedia only: en|es." },
     },
     // no caben en el preámbulo local (web.inLocal): solo la nube los ve
     cloudParams: ["source", "lang"],

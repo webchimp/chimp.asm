@@ -7,7 +7,9 @@
 // Cuota sin llave: 300 peticiones al día por IP. Se respeta aquí: `backoff` (segundos que la API pide esperar antes de la
 // siguiente) y una cuota agotada (quota_remaining 0, hasta las 00:00 UTC) hacen que la siguiente búsqueda falle sin
 // mandar nada; con poca cuota (≤ 20) la salida termina con una nota. El error throttle_violation (error_id 502) es un
-// mensaje claro; los demás errores de la API dicen su nombre y mensaje.
+// mensaje claro y también bloquea la siguiente (los segundos de su mensaje, o hasta la medianoche UTC si es la cuota);
+// los demás errores de la API dicen solo su nombre (mensajes fijos: el texto del servidor no llega al modelo). Los
+// límites viven en memoria: son por proceso de chimp.
 import type { Egress } from "../net/egress"
 import { API_HEADERS, cleanText, cleanTitle, httpFailure, RateGate, readJson, SearchError, waitText, type SearchResult, type SourceAnswer } from "./common"
 
@@ -54,8 +56,14 @@ export function parseStackExchange(data: unknown): { results: SearchResult[]; qu
 export interface StackExchangeState {
   backoff: RateGate
   quota: RateGate
+  /** Tras un throttle_violation: hasta lo que diga su mensaje ("available in N seconds"). */
+  throttle: RateGate
 }
-export const stackExchangeState = (now: () => number = Date.now): StackExchangeState => ({ backoff: new RateGate(Infinity, 0, now), quota: new RateGate(Infinity, 0, now) })
+export const stackExchangeState = (now: () => number = Date.now): StackExchangeState => ({
+  backoff: new RateGate(Infinity, 0, now),
+  quota: new RateGate(Infinity, 0, now),
+  throttle: new RateGate(Infinity, 0, now),
+})
 
 /** La siguiente medianoche UTC (cuando se renueva la cuota diaria). */
 const nextUtcMidnight = (t: number) => {
@@ -63,9 +71,24 @@ const nextUtcMidnight = (t: number) => {
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1)
 }
 
+const throttled = (ms: number) => new SearchError(`Stack Exchange rate limit or daily quota reached (without a key: ${SE_DAILY_QUOTA} requests a day per IP): try again in ${waitText(ms)}`, "rate limited")
+
+/**
+ * Hasta cuándo esperar tras un throttle_violation: los segundos de su mensaje ("more requests available in N seconds");
+ * si no los dice y habla de la cuota, hasta la medianoche UTC; si no, un minuto. El mensaje del servidor solo se lee
+ * aquí: nunca llega a la salida (los errores de las fuentes son mensajes fijos).
+ */
+export function throttleUntil(message: string, t: number): number {
+  const s = /available in (\d{1,7}) seconds?/i.exec(message)
+  if (s) return t + Number(s[1]) * 1000
+  return /quota/i.test(message) ? nextUtcMidnight(t) : t + 60_000
+}
+
 export async function searchStackExchange(egress: Egress, query: string, max: number, signal: AbortSignal, state: StackExchangeState, now: () => number = Date.now): Promise<SourceAnswer> {
   const quotaWait = state.quota.wait()
   if (quotaWait > 0) throw new SearchError(`Stack Exchange daily quota without a key is used up (${SE_DAILY_QUOTA} requests a day per IP): try again in ${waitText(quotaWait)}`, "rate limited")
+  const throttleWait = state.throttle.wait()
+  if (throttleWait > 0) throw throttled(throttleWait)
   const backoffWait = state.backoff.wait()
   if (backoffWait > 0) throw new SearchError(`Stack Exchange asked to wait between searches (backoff): try again in ${waitText(backoffWait)}`, "rate limited")
   const res = await egress({ url: stackExchangeUrl(query, max), init: { method: "GET", headers: { ...API_HEADERS }, signal } }, "web_search")
@@ -74,16 +97,22 @@ export async function searchStackExchange(egress: Egress, query: string, max: nu
     throw httpFailure("Stack Exchange", res.status)
   }
   const data = await readJson(res, "Stack Exchange")
-  // los errores de la API vienen como JSON (HTTP 400): error_id 502 = throttle_violation (límite o cuota)
+  // backoff también puede venir en una respuesta de error
+  const backoff = isObj(data) && typeof data.backoff === "number" && data.backoff > 0 ? data.backoff : 0
+  if (backoff > 0) state.backoff.blockUntil(now() + backoff * 1000)
+  // los errores de la API vienen como JSON (HTTP 400): error_id 502 = throttle_violation (límite o cuota); el texto
+  // del servidor no se repite (mensajes fijos; solo un nombre de error con forma de identificador)
   if (isObj(data) && data.error_id !== undefined) {
-    const msg = cleanText(typeof data.error_message === "string" ? data.error_message : "", 200)
-    if (data.error_id === 502 || data.error_name === "throttle_violation")
-      throw new SearchError(`Stack Exchange rate limit or daily quota reached (without a key: ${SE_DAILY_QUOTA} requests a day per IP)${msg ? `: ${msg}` : ""}`, "rate limited")
-    throw new SearchError(`Stack Exchange: ${cleanText(String(data.error_name ?? data.error_id), 60)}${msg ? `: ${msg}` : ""}`, "error")
+    if (data.error_id === 502 || data.error_name === "throttle_violation") {
+      const until = throttleUntil(typeof data.error_message === "string" ? data.error_message : "", now())
+      state.throttle.blockUntil(until)
+      throw throttled(until - now())
+    }
+    const name = typeof data.error_name === "string" && /^[a-z_]{1,40}$/.test(data.error_name) ? data.error_name : Number.isInteger(data.error_id) ? `error ${String(data.error_id)}` : "error"
+    throw new SearchError(`Stack Exchange rejected the search (${name})`, "error")
   }
   if (!res.ok) throw httpFailure("Stack Exchange", res.status)
   const p = parseStackExchange(data)
-  if (p.backoff !== undefined && p.backoff > 0) state.backoff.blockUntil(now() + p.backoff * 1000)
   const notes: string[] = []
   if (p.quotaRemaining !== undefined && p.quotaRemaining <= SE_LOW_QUOTA) {
     notes.push(`Stack Exchange quota without a key: ${p.quotaRemaining} of ${p.quotaMax ?? SE_DAILY_QUOTA} requests left today.`)

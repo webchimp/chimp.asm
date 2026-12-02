@@ -3,7 +3,9 @@
 // direcciones privadas, redirecciones revalidadas, ninguna llave). Nunca se lee GITHUB_TOKEN ni otra llave del entorno:
 // sin token, la búsqueda de GitHub permite 10 peticiones por minuto por IP. Se respeta aquí con una ventana deslizante
 // (RateGate) y con lo que diga GitHub (x-ratelimit-remaining 0 hasta x-ratelimit-reset, retry-after): la búsqueda que no
-// cabe falla sin mandar nada y dice cuánto esperar; un 403/429 de límite es un mensaje claro con la espera.
+// cabe falla sin mandar nada y dice cuánto esperar; un 403/429 de límite es un mensaje claro con la espera. Una
+// petición que egress negó no cuenta. El límite vive en memoria: es por proceso de chimp. Los errores son mensajes fijos
+// (el texto del servidor no llega al modelo).
 // Qué se busca: con un calificador de issues en la consulta (is:issue, is:pr, type:…, label:, author:…) solo issues; si
 // no, repositorios y luego issues (la mitad de los resultados cada uno; si una lista es corta, la otra completa). Si
 // la segunda no cabe en el límite o falla, se devuelven los repositorios con una nota.
@@ -72,8 +74,16 @@ async function searchKind(egress: Egress, kind: GithubKind, query: string, max: 
   const u = new URL(`${GITHUB_API}/search/${kind}`)
   u.searchParams.set("q", query)
   u.searchParams.set("per_page", String(max))
+  let res: Response
+  try {
+    res = await egress({ url: u.toString(), init: { method: "GET", headers: { ...API_HEADERS, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" }, signal } }, "web_search")
+  } catch (e) {
+    // una negación de egress (nivel, dirección privada, una llave en la consulta) no salió a GitHub: no cuenta en el
+    // límite; una falla de la red o un tope vencido sí pudo llegar
+    if (!(e instanceof EgressDenied)) gate.take()
+    throw e
+  }
   gate.take()
-  const res = await egress({ url: u.toString(), init: { method: "GET", headers: { ...API_HEADERS, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" }, signal } }, "web_search")
   // lo que GitHub dice del límite: cupo en 0 = esperar hasta el reset; retry-after = esos segundos
   const reset = Number(res.headers.get("x-ratelimit-reset"))
   const retryAfter = Number(res.headers.get("retry-after"))
@@ -81,10 +91,11 @@ async function searchKind(egress: Egress, kind: GithubKind, query: string, max: 
   const serverUntil = retryAfter > 0 ? now() + retryAfter * 1000 : exhausted && reset > 0 ? reset * 1000 : 0
   if (serverUntil > 0) gate.blockUntil(serverUntil)
   if (res.ok) return kind === "repositories" ? parseGithubRepos(await readJson(res, "GitHub")) : parseGithubIssues(await readJson(res, "GitHub"))
+  // el mensaje del servidor solo se lee para saber si es el límite: nunca llega a la salida (mensajes fijos)
   let message = ""
-  if (res.status < 500) {
+  if (res.status === 403 || res.status === 429) {
     const data = await readJson(res, "GitHub").catch(() => null)
-    message = isObj(data) && typeof data.message === "string" ? cleanText(data.message, 200) : ""
+    message = isObj(data) && typeof data.message === "string" ? data.message : ""
   } else await res.body?.cancel().catch(() => {})
   if (res.status === 403 || res.status === 429) {
     if (res.status === 429 || serverUntil > 0 || /rate limit/i.test(message)) {
@@ -92,9 +103,9 @@ async function searchKind(egress: Egress, kind: GithubKind, query: string, max: 
       gate.blockUntil(until)
       throw new SearchError(`GitHub rate limit reached (HTTP ${res.status}; without a token search allows ${GITHUB_PER_MINUTE} requests a minute): try again in ${waitText(until - now())}`, "rate limited")
     }
-    throw new SearchError(`GitHub refused the search (HTTP 403${message ? `: ${message}` : ""})`, "refused")
+    throw new SearchError("GitHub refused the search (HTTP 403)", "refused")
   }
-  if (res.status === 422) throw new SearchError(`GitHub could not run this query (HTTP 422${message ? `: ${message}` : ""})`, "bad query")
+  if (res.status === 422) throw new SearchError("GitHub could not run this query (HTTP 422: check the search terms and qualifiers)", "bad query")
   throw httpFailure("GitHub", res.status)
 }
 

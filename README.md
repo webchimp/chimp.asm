@@ -551,8 +551,10 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   llave en vez de la cadena: `wikipedia` (en o es, según `lang` o el idioma de la consulta),
   `stackoverflow` (Stack Exchange: votos y respuesta aceptada; 300 peticiones al día por IP, respeta
   su `backoff`) o `github` (repositorios con estrellas y lenguaje, e issues; sin token, 10 por
-  minuto: chimp las cuenta y nunca lee `GITHUB_TOKEN`). Mismas reglas de red que la web: en `local`
-  se niegan salvo `web.inLocal`.
+  minuto: chimp las cuenta y nunca lee `GITHUB_TOKEN`). Esos límites se llevan en memoria, por
+  proceso de chimp: dos chimp abiertos (o uno reiniciado) no comparten la cuenta, y entonces manda lo
+  que conteste el servidor (429, 403 o throttle), que también se respeta. Mismas reglas de red que la
+  web: en `local` se niegan salvo `web.inLocal`.
 - **Capturas y visión:** `screenshot` abre una URL de localhost (o pública fuera de `local`) o un
   HTML de la carpeta en un navegador sin ventana, en escritorio 1440×900 y móvil 390×844
   (`full_page` hasta 4,000 px), y regresa las imágenes más un reporte de texto (imágenes rotas,

@@ -38,7 +38,7 @@ export class ToolRegistry {
     if (!t) return { ok: false, output: `Error: unknown tool "${name}". Available: ${[...this.byName.keys()].join(", ")}` }
     try {
       if (typeof args !== "object" || args === null || Array.isArray(args)) throw new ToolError("arguments must be a JSON object")
-      validateArgs(t.spec, args)
+      validateArgs(sessionSpec(t, ctx.cloud === true), args)
       const r = await t.run(args, ctx, opts)
       return { ...r, output: truncateMiddle(r.output, ctx.maxOutputChars) }
     } catch (e) {
@@ -46,6 +46,16 @@ export class ToolRegistry {
       return { ok: false, output: `Error: ${msg}` }
     }
   }
+}
+
+/**
+ * La definición contra la que se validan los argumentos (tarea B3): la completa en la nube; con el motor local, la que
+ * vio (sin `cloudParams`). Un `source` o `lang` de un modelo local es entonces un argumento desconocido, el mismo error
+ * claro que cualquier argumento fuera de su definición, y la llamada no corre. (Una herramienta cloudOnly entera no se
+ * filtra aquí: si el local la nombra, corre con sus propios límites, p. ej. egress niega la web en el nivel local.)
+ */
+export function sessionSpec(t: Tool, cloud: boolean): ToolSpec {
+  return cloud || !t.cloudParams?.length ? t.spec : withoutParams(t.spec, t.cloudParams)
 }
 
 /** La definición sin esos parámetros (opcionales: si alguno fuera obligatorio, también sale de required). */

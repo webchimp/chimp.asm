@@ -27,7 +27,7 @@ import { runOptionsFor, type Decision, type PermissionPolicy } from "../permissi
 import { childScrubNames } from "../secrets"
 import type { CallResult, RunCall } from "../providers/types"
 import { bash } from "../tools/bash"
-import type { ToolRegistry } from "../tools/registry"
+import { sessionSpec, type ToolRegistry } from "../tools/registry"
 import type { JobManager } from "../tools/jobs"
 import type { Args, Preview, Tool, ToolContext, ToolOutput } from "../tools/types"
 import { displayPath, truncateMiddle, validateArgs } from "../tools/util"
@@ -62,6 +62,8 @@ export interface ToolRunnerHost {
   readonly signal: AbortSignal
   /** Tope de la salida de cada herramienta para la siguiente petición (local: config.toolOutputMaxChars). */
   maxOutputChars(): number
+  /** La sesión activa es la nube (se lee en cada llamada): solo entonces valen los parámetros `cloudParams` (tarea B3). */
+  readonly cloud?: boolean
   /** Una skill pesada con el motor local (spec §10.7): el diálogo de opciones del controlador. Sin él, se cancela. */
   confirmHeavy?: (skill: string, tokens: number, signal: AbortSignal) => Promise<"load" | "cloud" | "cancel">
   /** Los trabajos en segundo plano de la corrida (bash con run_in_background, job_output, job_kill). */
@@ -176,6 +178,7 @@ export class ToolRunner {
       signal: this.h.signal,
       maxOutputChars: this.h.maxOutputChars(),
       bashTimeoutMs: this.h.config.bashTimeoutMs,
+      cloud: this.h.cloud === true,
       childEnvDeny: childScrubNames(this.h.config.providers ?? {}),
       exec: (cmd) => this.execBash(cmd),
       ...(this.h.jobs ? { jobs: this.h.jobs } : {}),
@@ -440,7 +443,8 @@ export class ToolRunner {
     // decide() es asíncrona (verifica el repositorio para un git de solo lectura).
     let d: Decision
     try {
-      validateArgs(tool.spec, args)
+      // con el motor local, contra la definición que vio (sin los parámetros de la nube: tarea B3)
+      validateArgs(sessionSpec(tool, this.h.cloud === true), args)
       d = await this.h.policy.decide(tool, args)
     } catch (e) {
       finish(false, `Error: ${errMsg(e)}`)
