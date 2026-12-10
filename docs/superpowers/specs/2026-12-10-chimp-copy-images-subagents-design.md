@@ -87,7 +87,7 @@ por el usuario en Markdown, subagentes que lanzan subagentes, imágenes en `/ski
 
 - Parámetros: `description` (3–6 palabras, para la tarjeta), `prompt` (la tarea completa y autosuficiente),
   `type`: `explore` | `general`.
-  - `explore`: solo lectura — `read_file`, `list_dir`/`glob`/`grep` (las que existan), `web_search`,
+  - `explore`: solo lectura — `read_file`, `list_dir`, `glob`, `grep`, `web_search`,
     `web_fetch`, `view_image`. Sin bash ni escrituras.
   - `general`: las herramientas base del agente menos `task` (sin recursión).
 - Solo nube (`cloudOnly`). Error de herramienta (sin correr nada) si el nivel es `local`, el pin es `local` o no
