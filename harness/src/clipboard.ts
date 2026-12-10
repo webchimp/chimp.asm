@@ -2,6 +2,7 @@
 // clip.exe; leer texto o una imagen del portapapeles de Windows con powershell.exe (Windows Terminal no contesta las
 // lecturas de OSC 52). Nunca lanza: un fallo es false/null y la interfaz lo dice.
 import { existsSync } from "node:fs"
+import { IMAGE_MAX_BYTES } from "./images"
 
 export interface ClipboardRunner {
   (argv: string[], o: { stdin: Uint8Array | null; timeoutMs: number; env: Record<string, string> }): Promise<{ code: number; stdout: Uint8Array } | null>
@@ -47,26 +48,38 @@ export function utf16leWithBom(text: string): Uint8Array {
   return out
 }
 
-const spawnRunner: ClipboardRunner = async (argv, o) => {
+/** Corre `argv` con un límite garantizado: al vencer, SIGKILL y null sin esperar la tubería (un nieto puede dejarla abierta). */
+export const runWithTimeout: ClipboardRunner = async (argv, o) => {
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const p = Bun.spawn(argv, { env: o.env, stdin: o.stdin ?? "ignore", stdout: "pipe", stderr: "ignore" })
-    const timer = setTimeout(() => p.kill(), o.timeoutMs)
-    const [stdout, code] = await Promise.all([new Response(p.stdout).arrayBuffer(), p.exited])
-    clearTimeout(timer)
-    return p.signalCode ? null : { code, stdout: new Uint8Array(stdout) }
+    const run = Promise.all([new Response(p.stdout).arrayBuffer(), p.exited]).then(([stdout, code]) => ({ code, stdout: new Uint8Array(stdout) }))
+    run.catch(() => {}) // si el límite gana, que un rechazo posterior no quede sin atender
+    const limit = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        try {
+          p.kill(9)
+        } catch {}
+        resolve(null)
+      }, o.timeoutMs)
+    })
+    const r = await Promise.race([run, limit])
+    return r && !p.signalCode ? r : null
   } catch {
     return null
+  } finally {
+    if (timer) clearTimeout(timer)
   }
 }
 
 export function defaultClipboardDeps(): ClipboardDeps {
   const env: Record<string, string> = { PATH: "/usr/bin:/bin" }
   // la interoperabilidad de WSL encuentra su socket por WSL_INTEROP; sin ella no arranca un .exe
-  for (const k of ["WSL_INTEROP", "WSL_DISTRO_NAME", "WSLENV"]) if (process.env[k]) env[k] = process.env[k]!
+  for (const k of ["WSL_INTEROP", "WSL_DISTRO_NAME"]) if (process.env[k]) env[k] = process.env[k]!
   return {
     wsl: isWsl(),
     exe: (name) => (existsSync(WIN_PATHS[name]) ? WIN_PATHS[name] : Bun.which(`${name}.exe`)),
-    run: spawnRunner,
+    run: runWithTimeout,
     env,
   }
 }
@@ -82,10 +95,14 @@ export async function copyText(text: string, o: { osc52?: (t: string) => boolean
   }
   const d = o.deps ?? defaultClipboardDeps()
   if (!d.wsl) return ok
-  const clip = d.exe("clip")
-  if (!clip) return ok
-  const r = await d.run([clip], { stdin: utf16leWithBom(text), timeoutMs: COPY_TIMEOUT_MS, env: d.env })
-  return ok || (r !== null && r.code === 0)
+  try {
+    const clip = d.exe("clip")
+    if (!clip) return ok
+    const r = await d.run([clip], { stdin: utf16leWithBom(text), timeoutMs: COPY_TIMEOUT_MS, env: d.env })
+    return ok || (r !== null && r.code === 0)
+  } catch {
+    return ok // un runner inyectado que lanza no pierde el resultado de OSC 52
+  }
 }
 
 const psArgs = (sta: boolean, script: string) => ["-NoProfile", "-NonInteractive", ...(sta ? ["-STA"] : []), "-Command", script]
@@ -98,7 +115,7 @@ export async function readClipboardText(deps: ClipboardDeps = defaultClipboardDe
   const script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $t = Get-Clipboard -Raw; if ($t) { [Console]::Out.Write($t) }"
   const r = await deps.run([ps, ...psArgs(false, script)], { stdin: null, timeoutMs: READ_TIMEOUT_MS, env: deps.env })
   if (!r || r.code !== 0 || r.stdout.length === 0) return null
-  return new TextDecoder().decode(r.stdout).replace(/\r\n?/g, "\n")
+  return new TextDecoder().decode(r.stdout).replace(/\r\n/g, "\n") // solo CRLF; un \r suelto se conserva
 }
 
 /** La imagen del portapapeles de Windows como PNG (solo WSL); null si no hay imagen o falla. */
@@ -114,8 +131,12 @@ export async function readClipboardImage(deps: ClipboardDeps = defaultClipboardD
   const r = await deps.run([ps, ...psArgs(true, script)], { stdin: null, timeoutMs: READ_TIMEOUT_MS, env: deps.env })
   if (!r || r.code !== 0) return null
   const b64 = new TextDecoder().decode(r.stdout).trim()
-  if (!b64 || !/^[A-Za-z0-9+/]+=*$/.test(b64)) return null
-  return new Uint8Array(Buffer.from(b64, "base64"))
+  if (!b64 || b64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+=*$/.test(b64)) return null
+  const bytes = new Uint8Array(Buffer.from(b64, "base64"))
+  if (bytes.length > IMAGE_MAX_BYTES) return null
+  // firma PNG: 89 50 4E 47
+  if (bytes.length < 4 || bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4e || bytes[3] !== 0x47) return null
+  return bytes
 }
 
 /** El portapapeles real (OSC 52 por el renderer que se pase). */

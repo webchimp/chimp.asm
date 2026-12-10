@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { copyText, defaultClipboardDeps, isWsl, readClipboardImage, readClipboardText, utf16leWithBom, type ClipboardDeps } from "../src/clipboard"
+import { copyText, defaultClipboardDeps, isWsl, readClipboardImage, readClipboardText, runWithTimeout, utf16leWithBom, type ClipboardDeps } from "../src/clipboard"
 
 type Call = { argv: string[]; stdin: Uint8Array | null; timeoutMs: number; env: Record<string, string> }
 function fakeDeps(o: { wsl?: boolean; result?: { code: number; stdout: Uint8Array } | null; exe?: (n: string) => string | null } = {}) {
@@ -61,12 +61,87 @@ describe("clipboard", () => {
     expect(await readClipboardText(fakeDeps({ exe: () => null }).deps)).toBeNull()
   })
   test("readClipboardImage: base64 PNG from powershell -STA; exit 3 (no image) -> null", async () => {
-    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])
     const ok = fakeDeps({ result: { code: 0, stdout: new TextEncoder().encode(Buffer.from(png).toString("base64") + "\r\n") } })
     expect([...(await readClipboardImage(ok.deps))!]).toEqual([...png])
     expect(ok.calls[0]!.argv).toContain("-STA")
     expect(await readClipboardImage(fakeDeps({ result: { code: 3, stdout: new Uint8Array() } }).deps)).toBeNull()
     expect(await readClipboardImage(fakeDeps({ result: { code: 0, stdout: new TextEncoder().encode("not base64!") } }).deps)).toBeNull()
+  })
+  test("readClipboardImage: base64 length not a multiple of 4, wrong signature or over 20 MB -> null", async () => {
+    const b64 = (u: Uint8Array) => Buffer.from(u).toString("base64")
+    const say = (s: string) => fakeDeps({ result: { code: 0, stdout: new TextEncoder().encode(s) } }).deps
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])
+    expect(await readClipboardImage(say(b64(png).slice(0, -1)))).toBeNull()
+    expect(await readClipboardImage(say(b64(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]))))).toBeNull()
+    const big = new Uint8Array(20 * 1024 * 1024 + 1)
+    big.set([0x89, 0x50, 0x4e, 0x47])
+    expect(await readClipboardImage(say(b64(big)))).toBeNull()
+  })
+  test("readClipboardText: only CRLF becomes LF, a lone CR stays", async () => {
+    const r = fakeDeps({ result: { code: 0, stdout: new TextEncoder().encode("a\r\nb\rc") } })
+    expect(await readClipboardText(r.deps)).toBe("a\nb\rc")
+  })
+  test("copyText: a runner that throws still returns the OSC 52 result", async () => {
+    const { deps } = fakeDeps()
+    deps.run = async () => {
+      throw new Error("boom")
+    }
+    expect(await copyText("x", { osc52: () => true, deps })).toBe(true)
+    expect(await copyText("x", { osc52: () => false, deps })).toBe(false)
+    const t = fakeDeps()
+    t.deps.exe = () => {
+      throw new Error("boom")
+    }
+    expect(await copyText("x", { osc52: () => true, deps: t.deps })).toBe(true)
+  })
+  test("utf16leWithBom: a non-BMP character is a surrogate pair", () => {
+    expect([...utf16leWithBom("😀")]).toEqual([0xff, 0xfe, 0x3d, 0xd8, 0x00, 0xde])
+  })
+  test("defaultClipboardDeps().env: only PATH plus WSL_INTEROP/WSL_DISTRO_NAME, never keys or WSLENV", () => {
+    const keep = { i: process.env.WSL_INTEROP, k: process.env.GROQ_API_KEY, w: process.env.WSLENV }
+    try {
+      process.env.WSL_INTEROP = "/run/WSL/1_interop"
+      process.env.GROQ_API_KEY = "gsk_fake"
+      process.env.WSLENV = "FOO/p"
+      const env = defaultClipboardDeps().env
+      expect(env.PATH).toBe("/usr/bin:/bin")
+      expect(env.WSL_INTEROP).toBe("/run/WSL/1_interop")
+      expect(env.GROQ_API_KEY).toBeUndefined()
+      expect(env.WSLENV).toBeUndefined()
+      for (const k of Object.keys(env)) expect(["PATH", "WSL_INTEROP", "WSL_DISTRO_NAME"]).toContain(k)
+    } finally {
+      for (const [n, v] of [["WSL_INTEROP", keep.i], ["GROQ_API_KEY", keep.k], ["WSLENV", keep.w]] as const) {
+        if (v === undefined) delete process.env[n]
+        else process.env[n] = v
+      }
+    }
+  })
+})
+
+describe.skipIf(process.platform === "win32")("runWithTimeout (real processes)", () => {
+  const env = { PATH: "/usr/bin:/bin" }
+  test("a hung child is killed at the limit and resolves null quickly", async () => {
+    const t0 = Date.now()
+    expect(await runWithTimeout(["/bin/sh", "-c", "sleep 5"], { stdin: null, timeoutMs: 200, env })).toBeNull()
+    expect(Date.now() - t0).toBeLessThan(1500)
+  })
+  test("a child that holds the pipe open after the shell dies still times out", async () => {
+    const t0 = Date.now()
+    expect(await runWithTimeout(["/bin/sh", "-c", "sleep 5 & wait"], { stdin: null, timeoutMs: 200, env })).toBeNull()
+    expect(Date.now() - t0).toBeLessThan(1500)
+  })
+  test("stdout and exit code come back", async () => {
+    const r = await runWithTimeout(["/bin/sh", "-c", "printf hi"], { stdin: null, timeoutMs: 5000, env })
+    expect(r?.code).toBe(0)
+    expect(new TextDecoder().decode(r!.stdout)).toBe("hi")
+  })
+  test("a nonexistent binary -> null", async () => {
+    expect(await runWithTimeout(["/nonexistent/chimp-nope"], { stdin: null, timeoutMs: 1000, env })).toBeNull()
+  })
+  test("stdin bytes reach the child", async () => {
+    const r = await runWithTimeout(["/bin/cat"], { stdin: new TextEncoder().encode("ping"), timeoutMs: 5000, env })
+    expect(new TextDecoder().decode(r!.stdout)).toBe("ping")
   })
 })
 
