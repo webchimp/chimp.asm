@@ -42,6 +42,7 @@ describe("cloudflare and custom profiles", () => {
   test("custom: declared policy and models; profilesFor builds them from the config", () => {
     const c = customProfile("mi-gateway", { kind: "openai-compatible", baseUrl: "https://gw.example/v1", keyEnv: "MI_GATEWAY_KEY", dataPolicy: "no-train", models: ["m1"] })
     expect(c.dataPolicy("m1", "any")).toBe("no-train")
+    expect(c.reasoning.extrasFields).toEqual(["reasoning_content", "reasoning_details"])
     const cfg = { ...defaultConfig({ HOME: "/h" }) }
     cfg.providers = { ...cfg.providers, cloudflare: { enabled: true, accountId: "a1" }, "mi-gateway": { kind: "openai-compatible", baseUrl: "https://gw.example/v1", keyEnv: "K", dataPolicy: "trains", models: ["m"] } }
     expect(Object.keys(profilesFor(cfg)).sort()).toEqual(["cloudflare", "gemini", "groq", "mi-gateway", "nvidia", "openrouter"])

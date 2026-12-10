@@ -12,7 +12,9 @@ export function customProfile(id: string, e: ProviderEntry): ProviderProfile {
     baseUrl: (e.baseUrl ?? "").replace(/\/+$/, ""),
     dataPolicy: () => policy,
     dropParams: [],
-    reasoning: { extrasFields: ["reasoning_content"] },
+    // reasoning_details: gateways al estilo OpenRouter (p. ej. freeai.com) mandan el razonamiento cifrado ahí y lo esperan
+    // de regreso intacto; solo vuelve el que el proveedor mandó
+    reasoning: { extrasFields: ["reasoning_content", "reasoning_details"] },
     limits: {},
     parseError: genericParseError,
     async catalog() {
