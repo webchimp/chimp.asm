@@ -311,6 +311,7 @@ async function main() {
     memoryHome: process.env.HOME || homedir(),
     memoryConfigDir: dirname(configPath()),
     resume: args.resume,
+    skipPermissions: args.skipPermissions,
     saveConfigPatch: (p) => saveConfigPatch(p),
     // "history": false en config.json: historial solo en memoria (no se lee ni se escribe el archivo)
     history: new HistoryFile(undefined, undefined, { enabled: config.history }),

@@ -275,8 +275,8 @@ export const InputBar = memo(function InputBar({
   const labelWidth = Math.min(sugg.kind === "command" ? LABEL_MAX : Infinity, Math.max(0, ...items.map((s) => cellWidth(s.label))))
   // la columna de etiquetas ("✦ skill", "⌘ command") solo si alguna fila la lleva: la paleta de siempre no cambia
   const tagWidth = Math.max(0, ...items.map((s) => (s.tag ? cellWidth(tagParts(s.tag).text) : 0)))
-  // plan manda (en plan nada se escribe); luego el modo de permiso: auto en rojo, edits en el acento aunque esté ocupado
-  const accent = plan ? t.warn : permissions === "auto" ? t.err : permissions === "edits" ? t.accent : busy ? t.hl : t.accent
+  // plan manda (en plan nada se escribe); luego el modo de permiso: auto y bypass en rojo, edits en el acento aunque esté ocupado
+  const accent = plan ? t.warn : permissions === "auto" || permissions === "bypass" ? t.err : permissions === "edits" ? t.accent : busy ? t.hl : t.accent
   const more = all.length > items.length ? ` · ${cur0 + 1}/${all.length}` : ""
   return (
     <box flexDirection="column" flexShrink={0}>

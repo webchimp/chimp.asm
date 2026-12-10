@@ -16,6 +16,8 @@ export interface CliArgs {
   ctx?: number
   theme?: ThemeName
   noThink: boolean
+  /** --dangerously-skip-permissions: la corrida empieza en el modo bypass (ningún diálogo de permiso). */
+  skipPermissions: boolean
   /** --ready-timeout: espera mínima del READY en segundos (0 = sin límite). */
   readyTimeout?: number
   resume?: string
@@ -36,6 +38,8 @@ usage: chimp [options]
   --ctx N           context size (default 32768)
   --theme NAME      ${THEME_NAMES.join(" | ")}
   --no-think        start with thinking off
+  --dangerously-skip-permissions  this run never asks for permission: every tool call runs, outside the
+                    project too (deny rules and plan mode still deny; /permissions to go back)
   --ready-timeout S wait at least S seconds for the engine to load the model (0 = no limit;
                     by default the larger of 120 s, the model read at 40 MB/s and 3 x the last load)
   --resume [ID]     resume the latest session of this folder (or ID)
@@ -56,7 +60,7 @@ export class CliError extends Error {}
 export const MAX_READY_TIMEOUT_S = 86_400
 
 export function parseArgs(argv: string[]): CliArgs {
-  const a: CliArgs = { help: false, doctor: false, noThink: false }
+  const a: CliArgs = { help: false, doctor: false, noThink: false, skipPermissions: false }
   let remove = false
   const need = (i: number, flag: string) => {
     const v = argv[i + 1]
@@ -114,6 +118,9 @@ export function parseArgs(argv: string[]): CliArgs {
       }
       case "--no-think":
         a.noThink = true
+        break
+      case "--dangerously-skip-permissions":
+        a.skipPermissions = true
         break
       case "--ready-timeout": {
         const v = need(i++, f)

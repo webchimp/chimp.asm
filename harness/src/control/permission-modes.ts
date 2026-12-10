@@ -12,6 +12,11 @@
 //   enlaces duros); un comando que podría esquivar una regla deny. Encima siguen, sin cambios, las guardias del
 //   ToolRunner: el modo plan niega, los archivos sensibles preguntan con la nube activa, egress y el consentimiento.
 //
+// - bypass: solo con `chimp --dangerously-skip-permissions` (nunca desde config.json ni con /permissions en una corrida sin
+//   la bandera): el controlador contesta "esta vez" a todo diálogo de permiso, como si el usuario apretara y (mismo
+//   entorno, mismos respaldos de /undo). Las reglas deny y el modo plan siguen negando; el aviso de llamadas repetidas
+//   sigue preguntando (no es un permiso).
+//
 // bashRail es de mejor esfuerzo, como las reglas deny: lee las palabras del comando (también tras ; | && y dentro de
 // $(…), `…`, <(…), `sh -c '…'`, eval y find -exec), no lo que hace un intérprete (python -c, node -e) ni un script. Ante
 // la duda (un rm -r sobre una ruta con $VAR) pregunta.
@@ -19,11 +24,12 @@ import { homedir } from "node:os"
 import { basename, resolve } from "node:path"
 import { isInside } from "../tools/util"
 
-export type PermissionMode = "ask" | "edits" | "auto"
+export type PermissionMode = "ask" | "edits" | "auto" | "bypass"
+/** Los modos que se fijan en config.json o con /permissions (bypass solo con la bandera de la línea de comandos). */
 export const PERMISSION_MODES: readonly PermissionMode[] = ["ask", "edits", "auto"]
 
 /** El motivo de una decisión "allow" que dio el modo (ni una regla ni el clasificador de solo lectura). */
-export const MODE_ALLOW_REASON: Record<Exclude<PermissionMode, "ask">, string> = {
+export const MODE_ALLOW_REASON: Record<"edits" | "auto", string> = {
   edits: "permission mode: edits",
   auto: "permission mode: auto",
 }
@@ -37,13 +43,17 @@ export function isPermissionMode(x: unknown): x is PermissionMode {
   return typeof x === "string" && (PERMISSION_MODES as readonly string[]).includes(x)
 }
 
-/** Shift+Tab: ask → edits → auto → ask. */
-export function nextPermissionMode(m: PermissionMode): PermissionMode {
-  return PERMISSION_MODES[(PERMISSION_MODES.indexOf(m) + 1) % PERMISSION_MODES.length]!
+/** Shift+Tab: ask → edits → auto → ask; con `bypassAllowed` (la corrida usó --dangerously-skip-permissions), auto →
+ * bypass → ask. */
+export function nextPermissionMode(m: PermissionMode, bypassAllowed = false): PermissionMode {
+  const cycle: readonly PermissionMode[] = bypassAllowed ? [...PERMISSION_MODES, "bypass"] : PERMISSION_MODES
+  return cycle[(cycle.indexOf(m) + 1) % cycle.length]!
 }
 
 /** La línea de la transcripción al cambiar de modo. */
 export function permissionModeNotice(m: PermissionMode): string {
+  if (m === "bypass")
+    return "Permissions: bypass (--dangerously-skip-permissions) — chimp never asks: every tool call runs without a dialog, outside the project too; deny rules and plan mode still deny."
   if (m === "auto") return "Permissions: auto — chimp runs commands and edits files without asking; destructive or outside-the-project actions still ask."
   if (m === "edits") return "Permissions: edits — chimp edits files inside the project without asking; commands and everything else still ask."
   return "Permissions: ask — chimp asks before it edits files or runs commands."
@@ -65,6 +75,12 @@ export const AUTO_STILL_ASKS = [
 /** Lo que permite cada modo (/permissions). */
 export function permissionModeLines(m: PermissionMode): string[] {
   const head = `mode: ${m} (shift+tab or /permissions ask|edits|auto; each launch starts at the config default)`
+  if (m === "bypass")
+    return [
+      `mode: bypass (chimp --dangerously-skip-permissions; shift+tab or /permissions ask|edits|auto|bypass in this run only)`,
+      "  every permission dialog is answered yes (once) without showing it: writes, edits and bash anywhere, protected files, sensitive files sent to a cloud model, verifiers and formatters",
+      "  unchanged: deny rules deny, plan mode denies writes, /undo snapshots, the minimal environment of approved commands, privacy consent; the repeated-call warning still asks",
+    ]
   if (m === "ask") return [head, "  asks before writes, edits and commands that are not read-only"]
   if (m === "edits") return [head, "  write_file and edit_file inside the project do not ask", "  commands and everything else ask as in ask mode"]
   return [

@@ -14,6 +14,9 @@
 import type { GuardCall, GuardCheck, ToolGuard } from "../core/tool-runner"
 import type { CallResult } from "../providers/types"
 
+/** La regla del diálogo de llamadas repetidas (no es un permiso: el modo bypass también la pregunta). */
+export const REPEATED_CALL_RULE = "repeated-call"
+
 export function canonicalJson(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(canonicalJson).join(",")}]`
   if (v && typeof v === "object") {

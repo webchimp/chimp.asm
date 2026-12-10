@@ -52,6 +52,7 @@ import { findMemoryFiles, fitMemory, initPrompt, loadMemory, memoryBlock, memory
 import type { Egress } from "../net/egress"
 import { PermissionPolicy, trustedProgram } from "../permissions"
 import { modelForMode, type Mode } from "../control/modes"
+import { REPEATED_CALL_RULE } from "../control/loop-detect"
 import { isPermissionMode, nextPermissionMode, PERMISSION_MODES, permissionModeLines, permissionModeNotice, type PermissionMode } from "../control/permission-modes"
 import { isSensitivePath, SensitiveReadGuard } from "../control/sensitive"
 import { commandDirs, commandsReport, discoverCommandsReport, expandCommand, type CustomCommand } from "../commands/custom"
@@ -108,6 +109,8 @@ export interface ControllerOptions {
   /** Archivo con datos persistentes pequeños (duración de la última precarga). */
   statePath: string
   resume?: string
+  /** chimp --dangerously-skip-permissions: la corrida empieza en el modo bypass y Shift+Tab / /permissions lo ofrecen. */
+  skipPermissions?: boolean
   /** Guarda claves en config.json (/theme). Puede lanzar ConfigError: se muestra como aviso. */
   saveConfigPatch?: (p: Partial<ChimpConfig>) => void
   /** Historial de la entrada entre sesiones (HistoryFile). */
@@ -437,6 +440,7 @@ export class Controller implements AppActions {
       readRoots: () => this.skillReadRoots,
       projectRoot: () => this.memoryRoot,
     })
+    if (o.skipPermissions) this.policy.mode = "bypass"
     if (this.policy.mode !== "ask") o.store.dispatch({ type: "permission-mode", mode: this.policy.mode })
     this.files = new FileIndex(o.cwd)
     if (o.history) this.history = o.history
@@ -598,7 +602,8 @@ export class Controller implements AppActions {
     // secrets.json rechazado (permisos, dueño, enlace, tamaño o JSON): se sigue sin esas llaves y se dice por qué
     for (const p of this.o.secretProblems ?? []) this.info(`API keys: ${p}`, "warn")
     // un modo de permiso que no es "ask" desde la configuración del usuario: se dice al arrancar
-    if (this.policy.mode !== "ask") this.info(`${permissionModeNotice(this.policy.mode)} (permissions.mode in config.json)`, this.policy.mode === "auto" ? "warn" : "info")
+    if (this.policy.mode === "bypass") this.info(permissionModeNotice("bypass"), "warn")
+    else if (this.policy.mode !== "ask") this.info(`${permissionModeNotice(this.policy.mode)} (permissions.mode in config.json)`, this.policy.mode === "auto" ? "warn" : "info")
     if (this.screenshotCloudOnly) this.info("screenshot does not fit in the local engine's prompt together with web.inLocal: only cloud models get it.")
     // el nivel de privacidad se resuelve (y, si es "ask", se pregunta mientras el motor carga el modelo: hasta la respuesta
     // el nivel es local)
@@ -1948,6 +1953,12 @@ export class Controller implements AppActions {
         resolve("cancelled")
         return
       }
+      // bypass (--dangerously-skip-permissions): "esta vez" sin diálogo, como si el usuario apretara y; el aviso de
+      // llamadas repetidas no es un permiso y sigue preguntando
+      if (this.policy.mode === "bypass" && r.rule !== REPEATED_CALL_RULE) {
+        resolve("once")
+        return
+      }
       const entry = {
         id: r.id,
         /** Esc: un "no", o con escSkips (verificador, formateador) solo saltar esta vez (m4). */
@@ -2370,11 +2381,16 @@ export class Controller implements AppActions {
       case "permissions": {
         const want = arg.toLowerCase()
         if (want) {
-          if (!isPermissionMode(want)) {
-            this.info(`Unknown permission mode "${looksSecret(arg) ? "<argument hidden>" : arg}". Modes: ${PERMISSION_MODES.join(", ")}.`, "warn")
+          const bypassOk = this.o.skipPermissions === true
+          if (want === "bypass" && !bypassOk) {
+            this.info("bypass is only available in a run started with chimp --dangerously-skip-permissions.", "warn")
             return
           }
-          this.setPermissionMode(want)
+          if (!isPermissionMode(want) && !(want === "bypass" && bypassOk)) {
+            this.info(`Unknown permission mode "${looksSecret(arg) ? "<argument hidden>" : arg}". Modes: ${[...PERMISSION_MODES, ...(bypassOk ? ["bypass"] : [])].join(", ")}.`, "warn")
+            return
+          }
+          this.setPermissionMode(want as PermissionMode)
           return
         }
         this.info(["Permissions", ...permissionModeLines(this.policy.mode).map((l) => "  " + l), ...this.policy.describe().map((l) => "  " + l)].join("\n"))
@@ -2490,9 +2506,10 @@ export class Controller implements AppActions {
     return this.policy.mode
   }
 
-  /** Shift+Tab sin lista abierta en la entrada: ask → edits → auto → ask. */
+  /** Shift+Tab sin lista abierta en la entrada: ask → edits → auto → ask (→ bypass antes de ask con
+   * --dangerously-skip-permissions). */
   cyclePermissions(): void {
-    this.setPermissionMode(nextPermissionMode(this.policy.mode))
+    this.setPermissionMode(nextPermissionMode(this.policy.mode, this.o.skipPermissions === true))
   }
 
   /**
@@ -2502,7 +2519,7 @@ export class Controller implements AppActions {
   setPermissionMode(mode: PermissionMode): void {
     this.policy.mode = mode
     this.store.dispatch({ type: "permission-mode", mode })
-    this.info(permissionModeNotice(mode), mode === "auto" ? "warn" : "info")
+    this.info(permissionModeNotice(mode), mode === "auto" || mode === "bypass" ? "warn" : "info")
   }
 
   // ---------- modos build / plan (spec §14.2) ----------

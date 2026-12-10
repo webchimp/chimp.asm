@@ -94,7 +94,7 @@ export function fitPath(p: string, w: number): string {
   return midCut(last, w)
 }
 
-/** La insignia del modo de permiso: "[edits]", "[auto]" o nada (ask). */
+/** La insignia del modo de permiso: "[edits]", "[auto]", "[bypass]" o nada (ask). */
 export function permissionBadge(m: PermissionMode): string {
   return m === "ask" ? "" : `[${m}]`
 }
@@ -141,11 +141,11 @@ export function Header({ s }: { s: UiState }) {
   const meter = !noLocal || (cloud !== null && s.ctx > 0)
   // el modo plan (spec §14.2): una insignia como la del nivel, en el ámbar del borde de la entrada; build no lleva nada
   const modeBadge = s.mode === "plan" ? "[plan]" : ""
-  // el modo de permiso: "[edits]" en el acento y "[auto]" en rojo; "ask" (lo de siempre) no lleva nada
+  // el modo de permiso: "[edits]" en el acento y "[auto]" o "[bypass]" en rojo; "ask" (lo de siempre) no lleva nada
   const perm = permissionBadge(s.permissionMode)
   // auto: el rojo del borde de fondo y el rojo legible (errText) en el texto
-  const permTint = s.permissionMode === "auto" ? t.err : t.accent
-  const permFg = s.permissionMode === "auto" ? t.errText : t.accent
+  const permTint = s.permissionMode === "auto" || s.permissionMode === "bypass" ? t.err : t.accent
+  const permFg = s.permissionMode === "auto" || s.permissionMode === "bypass" ? t.errText : t.accent
   const badgesW = cellWidth(badge) + cellWidth(modeBadge) + cellWidth(perm)
   /** La parte derecha (contexto, tok/s, modo) en el diseño angosto (`n`) o el de siempre; se mide para el modelo de la nube. */
   const right = (n: boolean) => {

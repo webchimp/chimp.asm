@@ -61,6 +61,8 @@ export async function startUi(o: {
   /** Carpeta de datos de chimp (respaldos de /undo); por omisión un temporal aparte (nunca la del usuario). */
   dataDir?: string
   resume?: string
+  /** ControllerOptions.skipPermissions (chimp --dangerously-skip-permissions). */
+  skipPermissions?: boolean
   saveConfigPatch?: (p: Partial<ChimpConfig>) => void
   /** Registro de comandos del motor falso (--log). */
   log?: string
@@ -112,6 +114,7 @@ export async function startUi(o: {
     ...(o.providers ? { providers: o.providers } : {}),
     protectedDirs: [join(dir, ".config", "chimp")],
     ...(o.resume !== undefined ? { resume: o.resume } : {}),
+    ...(o.skipPermissions ? { skipPermissions: true } : {}),
     saveConfigPatch: o.saveConfigPatch ?? ((p) => saveConfigPatch(p, cfgPath)),
     consent,
     // la confianza de los hooks (Task 41), también en la carpeta temporal (nunca ~/.config/chimp/trust.json)

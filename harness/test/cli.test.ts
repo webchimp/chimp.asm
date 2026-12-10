@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, type Check } from "../src/cli"
+import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, USAGE, type Check } from "../src/cli"
 import { appendDebug, ConfigError, defaultConfig, loadConfig } from "../src/config"
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
@@ -15,8 +15,12 @@ describe("cli", () => {
       ctx: 8192,
       theme: "dracula",
       noThink: true,
+      skipPermissions: false,
       resume: "latest",
     })
+    expect(parseArgs([]).skipPermissions).toBe(false)
+    expect(parseArgs(["--dangerously-skip-permissions", "--resume"])).toMatchObject({ skipPermissions: true, resume: "latest" })
+    expect(USAGE).toContain("--dangerously-skip-permissions")
     expect(parseArgs(["--resume", "abc"]).resume).toBe("abc")
     expect(parseArgs(["--resume", "--no-think"])).toMatchObject({ resume: "latest", noThink: true })
     expect(parseArgs(["-h"]).help).toBe(true)

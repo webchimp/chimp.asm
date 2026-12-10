@@ -12,7 +12,7 @@ import { joinEnvNote, planNote, stripEnvNote, withModeNote } from "../agent/prom
 import { noNul } from "../agent/template"
 import type { ChimpConfig } from "../config"
 import { appendIndex, applyCheckpoint, checkpointShas, SnapshotGuard, type ConfirmOverwrite, type Snapshots, type UndoReport } from "../control/checkpoints"
-import { LoopDetector } from "../control/loop-detect"
+import { LoopDetector, REPEATED_CALL_RULE } from "../control/loop-detect"
 import { latestPlanFrom, PlanModeGuard, type Mode } from "../control/modes"
 import { CHECKPOINT_LIMITS, newestCheckpoints, type Checkpoint, type FileChange } from "../control/types"
 import { EngineCrashed, type EngineClient } from "../engine/client"
@@ -281,7 +281,7 @@ export class Agent {
             summary: `repeated ${n} times`,
             preview: { kind: "command", command: `${c.name} ${JSON.stringify(c.args)}`, cwd: o.cwd },
             note: `The model called ${c.name} with the same arguments ${n} times in a row. Continue (y) or stop the turn (n)?`,
-            rule: "repeated-call",
+            rule: REPEATED_CALL_RULE,
           })
           if (a === "session") repeatsAllowed = true
           return a === "once" || a === "session" ? "continue" : "stop"

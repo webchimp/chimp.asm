@@ -63,6 +63,12 @@ describe("permission modes: transitions and texts", () => {
     expect(nextPermissionMode("ask")).toBe("edits")
     expect(nextPermissionMode("edits")).toBe("auto")
     expect(nextPermissionMode("auto")).toBe("ask")
+    // con --dangerously-skip-permissions: auto → bypass → ask
+    expect(nextPermissionMode("auto", true)).toBe("bypass")
+    expect(nextPermissionMode("bypass", true)).toBe("ask")
+    expect(nextPermissionMode("ask", true)).toBe("edits")
+    expect(permissionModeNotice("bypass")).toContain("never asks")
+    expect(permissionModeLines("bypass").join("\n")).toContain("deny rules deny")
     expect(permissionModeNotice("auto")).toBe(
       "Permissions: auto — chimp runs commands and edits files without asking; destructive or outside-the-project actions still ask.",
     )
@@ -481,6 +487,73 @@ describe("permission modes: the TUI", () => {
     } finally {
       await v.close()
     }
+  })
+
+  test("--dangerously-skip-permissions: starts in bypass (red badge, warning); no dialog even for a protected write; deny rules still deny; Shift+Tab goes through bypass", async () => {
+    const dir = realpathSync(tempDir())
+    writeFileSync(join(dir, "README.md"), "# demo\n")
+    mkdirSync(join(dir, ".git"))
+    const u = await startUi({
+      dir,
+      skipPermissions: true,
+      config: { permissions: { allow: [], deny: ["bash:touch"] } },
+      responses: [
+        reply({ calls: [{ name: "write_file", arguments: { path: ".git/info-note", content: "x" } }, { name: "bash", arguments: { command: "echo hi > ok.txt" } }, { name: "bash", arguments: { command: "touch no.txt" } }] }),
+        reply({ text: "Done." }),
+      ],
+    })
+    let dialogs = 0
+    const off = u.store.subscribe(() => {
+      if (u.store.getState().permission !== null) dialogs++
+    })
+    try {
+      await u.ready()
+      const th = THEMES[u.store.getState().theme]
+      const border = () => hex(u.t.captureSpans().lines.flatMap((l) => l.spans).filter((s) => s.text.startsWith("╭")).at(-1)!.fg)
+      let f = await u.until((x) => x.split("\n")[0]!.includes("[bypass]") && x.includes("Ask chimp anything"), "bypass badge")
+      expect(f).toContain("Permissions: bypass")
+      expect(u.controller.permissionMode).toBe("bypass")
+      expect(border()).toBe(th.err)
+      await u.type("go")
+      await u.key("return")
+      await u.until((x) => x.includes("Done.") && x.includes("Ask chimp anything"), "answer")
+      expect(dialogs).toBe(0)
+      expect(readFileSync(join(dir, ".git", "info-note"), "utf8")).toBe("x")
+      expect(existsSync(join(dir, "ok.txt"))).toBe(true)
+      expect(existsSync(join(dir, "no.txt"))).toBe(false)
+      // Shift+Tab: bypass → ask → edits → auto → bypass; /permissions bypass vale en esta corrida
+      await u.key((m) => m.pressTab({ shift: true }))
+      await u.until((x) => x.includes("Permissions: ask"), "ask")
+      for (const want of ["edits", "auto", "bypass"]) {
+        await u.key((m) => m.pressTab({ shift: true }))
+        await u.until((x) => x.split("\n")[0]!.includes(`[${want}]`), want)
+      }
+      u.controller.submit("/permissions ask")
+      await u.until((x) => !x.split("\n")[0]!.includes("[bypass]"), "ask again")
+      u.controller.submit("/permissions bypass")
+      f = await u.until((x) => x.split("\n")[0]!.includes("[bypass]"), "bypass by command")
+    } finally {
+      off()
+      await u.close()
+    }
+    // sin la bandera: ni Shift+Tab ni /permissions llegan a bypass, ni config.json lo acepta
+    const v = await startUi({ responses: [] })
+    try {
+      await v.ready()
+      await v.until((x) => x.includes("Ask chimp anything"), "input")
+      v.controller.submit("/permissions bypass")
+      await v.until((x) => x.includes("bypass is only available in a run started with chimp --dangerously-skip-permissions."), "refused")
+      expect(v.controller.permissionMode).toBe("ask")
+      v.controller.submit("/permissions auto")
+      await v.until((x) => x.split("\n")[0]!.includes("[auto]"), "auto")
+      v.controller.cyclePermissions()
+      expect(v.controller.permissionMode).toBe("ask")
+    } finally {
+      await v.close()
+    }
+    const cfgDir = tempDir()
+    writeFileSync(join(cfgDir, "config.json"), JSON.stringify({ permissions: { allow: [], deny: [], mode: "bypass" } }))
+    expect(() => loadConfig(join(cfgDir, "config.json"), { HOME: cfgDir })).toThrow('"permissions.mode" must be "ask", "edits", "auto"')
   })
 
   test("header badges fit at every width next to the privacy and plan badges (the meter and think stay)", async () => {
