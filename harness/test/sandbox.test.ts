@@ -1,45 +1,62 @@
-// La jaula de bubblewrap (src/sandbox/bwrap.ts): el armado de las opciones (con `exists` falso), la prueba de que
-// bwrap sirve, la línea de ayuda, el entorno, la carpeta /tmp de la sesión y, si bwrap funciona aquí, la jaula de verdad
-// sobre un HOME temporal en /var/tmp con .ssh, llaves de chimp y cachés falsas. Nunca toca los archivos del usuario: de
-// lo real (/mnt/c, el socket de docker, el bus del usuario) solo se revisa que dentro de la jaula NO se alcance.
+// La jaula de bubblewrap (src/sandbox/bwrap.ts, git.ts y seccomp.ts): el armado de las opciones (con `exists` falso), la
+// prueba de que bwrap sirve, la línea de ayuda, el entorno, la carpeta /tmp de la sesión, el filtro seccomp, la foto y la
+// revisión de git y, si bwrap funciona aquí, la jaula de verdad sobre un HOME temporal en /var/tmp con .ssh, llaves de
+// chimp y cachés falsas. Nunca toca los archivos del usuario: de lo real (/mnt/c, /run, el socket de docker, el bus del
+// usuario) solo se revisa que dentro de la jaula NO se alcance.
 import { afterAll, describe, expect, test } from "bun:test"
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   bwrapArgs,
+  cachedGitEntries,
   DEFAULT_HIDDEN,
-  DEFAULT_WRITABLE_CACHES,
   DOCKER_SOCKETS,
+  gitCheck,
+  gitSnapshot,
+  GIT_WALK_TTL_MS,
+  jailCacheDir,
+  jailCacheEnv,
+  openSeccomp,
   prepareSandbox,
   probeBwrap,
+  probeSandbox,
   realPath,
   SANDBOX_ENV_DENY,
   SANDBOX_HINT,
+  sandboxCacheHome,
   sandboxEmptyFile,
   sandboxEnv,
   sandboxEnvDenied,
   sandboxHint,
   sandboxMounts,
   sandboxRuntimeDir,
+  sandboxSeccompFile,
+  SECCOMP_FD,
   statKind,
+  SYSTEM_KEEP,
   trustedBinary,
   wrapArgv,
   type SandboxPlan,
   type SandboxSettings,
 } from "../src/sandbox/bwrap"
+import { findGitEntries } from "../src/sandbox/git"
+import { SECCOMP, seccompProgram, seccompVerdict } from "../src/sandbox/seccomp"
+import { sessionMembers, sessionPorts, signalSession } from "../src/tools/procs"
 
 const H = "/home/u"
 const P = "/home/u/work/app"
 const TMP = "/tmp/chimp-sbx-s1"
 const EMPTY = sandboxEmptyFile(TMP)
 const ON: SandboxSettings = { mode: "on", network: true, writable: [], hidden: [] }
+const JAIL = `${H}/.cache/chimp-jail`
 
 /** Un `exists` falso: las rutas de `dirs` son carpetas y las de `files`, archivos; lo demás no existe. */
 function fake(dirs: string[] = [], files: string[] = []): SandboxPlan["exists"] {
   return (p) => (dirs.includes(p) ? "dir" : files.includes(p) ? "file" : null)
 }
 
+/** Un plan sin tocar el sistema de archivos: enlaces, HOME, `.git` anidados y archivos, todo falso. */
 function plan(o: Partial<SandboxPlan> = {}, s: Partial<SandboxSettings> = {}): SandboxPlan {
   return {
     project: P,
@@ -50,8 +67,13 @@ function plan(o: Partial<SandboxPlan> = {}, s: Partial<SandboxSettings> = {}): S
     tmpDir: TMP,
     configDir: `${H}/.config/chimp`,
     runtimeDir: "/run/user/1000",
+    cacheHome: `${H}/.cache`,
     uid: 1000,
     exists: fake([P]),
+    realpath: (p) => p,
+    readdir: () => [],
+    findGit: () => ({ found: [], capped: false }),
+    readText: () => null,
     ...o,
   }
 }
@@ -88,16 +110,28 @@ function emptied(args: string[]): string[] {
   return t
 }
 
+/** Los `--ro-bind X X` (sin `/` ni los del archivo vacío). */
+function roBinds(args: string[]): string[] {
+  return args.flatMap((a, i) => (a === "--ro-bind" && args[i + 1] === args[i + 2] && args[i + 1] !== "/" ? [args[i + 1]!] : []))
+}
+
 describe("bwrapArgs", () => {
-  test("read-only system, fresh /dev and /proc, the session's own /tmp, project writable, no user namespaces, dies with chimp", () => {
+  test("read-only system, fresh /dev and /proc, the session's own /tmp, project writable, no user namespaces, own pid namespace, seccomp on fd 3, dies with chimp", () => {
     const a = bwrapArgs(plan())
     expect(a.slice(0, 7)).toEqual(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
     expect(binds(a)).toEqual(["/tmp", P])
     expect(a.slice(at(a, "--bind", TMP), at(a, "--bind", TMP) + 3)).toEqual(["--bind", TMP, "/tmp"])
     expect(a).toContain("--die-with-parent")
     expect(a.indexOf("--disable-userns")).toBe(a.indexOf("--unshare-user") + 1)
+    expect(a).toContain("--unshare-pid")
+    expect(after(a, "--seccomp")).toEqual([String(SECCOMP_FD)])
+    expect(SECCOMP_FD).toBe(3)
     expect(a).not.toContain("--unshare-net")
     expect(after(a, "--chdir")).toEqual([P])
+    // sin filtro ni espacio de procesos si se piden apagados
+    const off = bwrapArgs(plan({ seccomp: false, pidNamespace: false }))
+    expect(off).not.toContain("--seccomp")
+    expect(off).not.toContain("--unshare-pid")
   })
 
   test("network: false unshares the network", () => {
@@ -116,20 +150,46 @@ describe("bwrapArgs", () => {
     expect(binds(ssh)).toEqual(["/tmp", P])
   })
 
-  test("only the default caches that exist are writable; of ~/.gradle only caches and wrapper", () => {
-    expect(DEFAULT_WRITABLE_CACHES).toEqual([".cache", ".npm", ".bun/install/cache", ".yarn", ".pnpm-store", ".cargo/registry", ".cargo/git", "go/pkg", ".m2", ".gradle/caches", ".gradle/wrapper"])
-    const a = bwrapArgs(plan({ exists: fake([P, `${H}/.cache`, `${H}/.bun/install/cache`, `${H}/go/pkg`, `${H}/.gradle`, `${H}/.gradle/caches`]) }))
-    expect(binds(a)).toEqual(["/tmp", P, `${H}/.cache`, `${H}/.bun/install/cache`, `${H}/go/pkg`, `${H}/.gradle/caches`])
+  test("the jail's own cache folder is the only writable cache; the user's caches and chimp's cache stay read-only", () => {
+    const a = bwrapArgs(plan({ exists: fake([P, `${H}/.cache`, `${H}/.cache/chimp`, JAIL, `${H}/.npm`, `${H}/.bun/install/cache`, `${H}/go/pkg`, `${H}/.cargo/registry`]) }))
+    expect(binds(a)).toEqual(["/tmp", P, JAIL])
+    // XDG_CACHE_HOME en otro lado
+    const x = plan({ cacheHome: "/xdg/cache", exists: fake([P, "/xdg/cache", "/xdg/cache/chimp-jail"]) }, { writable: ["/xdg/cache", "/xdg/cache/chimp/browser"] })
+    expect(binds(bwrapArgs(x))).toEqual(["/tmp", P, "/xdg/cache/chimp-jail"])
+    expect(sandboxMounts(x).dropped.map((d) => [d.path, d.why])).toEqual([
+      ["/xdg/cache", "contains chimp's own files (/xdg/cache/chimp), which stay read-only"],
+      ["/xdg/cache/chimp/browser", "inside chimp's own files (/xdg/cache/chimp), which stay read-only"],
+    ])
+    expect(sandboxCacheHome({ XDG_CACHE_HOME: "/xdg/cache" }, H)).toBe("/xdg/cache")
+    expect(sandboxCacheHome({ XDG_CACHE_HOME: "rel" }, H)).toBe(`${H}/.cache`)
+    expect(jailCacheDir(`${H}/.cache`)).toBe(JAIL)
   })
 
-  test("~/.npm/_npx stays read-only inside a writable ~/.npm (an empty read-only folder if it is missing)", () => {
-    const has = bwrapArgs(plan({ exists: fake([P, `${H}/.npm`, `${H}/.npm/_npx`]) }))
+  test("jailCacheEnv points every tool's cache into the jail's folder (but not CARGO_HOME)", () => {
+    const e = jailCacheEnv(JAIL)
+    expect(e).toEqual({
+      XDG_CACHE_HOME: `${JAIL}/xdg`,
+      npm_config_cache: `${JAIL}/npm`,
+      BUN_INSTALL_CACHE_DIR: `${JAIL}/bun`,
+      YARN_CACHE_FOLDER: `${JAIL}/yarn`,
+      npm_config_store_dir: `${JAIL}/pnpm-store`,
+      GOCACHE: `${JAIL}/go-build`,
+      GOMODCACHE: `${JAIL}/go-mod`,
+      PIP_CACHE_DIR: `${JAIL}/pip`,
+      UV_CACHE_DIR: `${JAIL}/uv`,
+      GRADLE_USER_HOME: `${JAIL}/gradle`,
+    })
+    for (const v of Object.values(e)) expect(v.startsWith(`${JAIL}/`)).toBe(true)
+  })
+
+  test("~/.npm/_npx stays read-only if the user makes ~/.npm writable (an empty read-only folder if it is missing)", () => {
+    const has = bwrapArgs(plan({ exists: fake([P, `${H}/.npm`, `${H}/.npm/_npx`]) }, { writable: ["~/.npm"] }))
     expect(binds(has)).toEqual(["/tmp", P, `${H}/.npm`])
     expect(at(has, "--ro-bind", `${H}/.npm/_npx`)).toBeGreaterThan(at(has, "--bind", `${H}/.npm`))
-    const missing = bwrapArgs(plan({ exists: fake([P, `${H}/.npm`]) }))
+    const missing = bwrapArgs(plan({ exists: fake([P, `${H}/.npm`]) }, { writable: ["~/.npm"] }))
     expect(emptied(missing)).toEqual([`${H}/.npm/_npx`])
-    // sin ~/.npm no hace falta
-    expect(bwrapArgs(plan()).join(" ")).not.toContain("_npx")
+    // sin ~/.npm escribible no hace falta
+    expect(bwrapArgs(plan({ exists: fake([P, `${H}/.npm`]) })).join(" ")).not.toContain("_npx")
   })
 
   test("the user's writable paths: absolute or ~/, existing, never /, HOME, an ancestor of HOME, a hidden folder or chimp's data", () => {
@@ -166,6 +226,7 @@ describe("bwrapArgs", () => {
       ".kube",
       ".netrc",
       ".claude",
+      ".claude.json",
       ".git-credentials",
       ".config/git/credentials",
       ".npmrc",
@@ -176,18 +237,22 @@ describe("bwrapArgs", () => {
       ".azure",
       ".vault-token",
       ".local/share/keyrings",
+      ".local/share/pki",
       ".password-store",
       ".config/op",
+      ".config/opencode",
+      ".openclaw",
+      ".hermes",
       ".terraform.d",
       ".bash_history",
     ])
-    const dirs = [P, `${H}/.cache`, `${H}/.ssh`, `${H}/.config/chimp`, `${H}/.kube`, `${H}/.claude`, `${H}/.password-store`, `${H}/.vault`, `${P}/.secrets`]
-    const files = [`${H}/.netrc`, `${H}/.npmrc`, `${H}/.git-credentials`, `${H}/.bash_history`]
+    const dirs = [P, JAIL, `${H}/.ssh`, `${H}/.config/chimp`, `${H}/.kube`, `${H}/.claude`, `${H}/.openclaw`, `${H}/.password-store`, `${H}/.vault`, `${P}/.secrets`]
+    const files = [`${H}/.netrc`, `${H}/.npmrc`, `${H}/.claude.json`, `${H}/.git-credentials`, `${H}/.bash_history`]
     const p = plan({ exists: fake(dirs, files) }, { hidden: ["~/.vault", `${P}/.secrets`, "~/nothere", "relative"] })
     const a = bwrapArgs(p)
     // lo que el usuario tapó dentro del proyecto no le quita la escritura al proyecto
-    expect(binds(a)).toEqual(["/tmp", P, `${H}/.cache`])
-    expect(emptied(a)).toEqual([`${H}/.config/chimp`, `${H}/.ssh`, `${H}/.kube`, `${H}/.claude`, `${H}/.password-store`, `${H}/.vault`, `${P}/.secrets`])
+    expect(binds(a)).toEqual(["/tmp", P, JAIL])
+    expect(emptied(a)).toEqual([`${H}/.config/chimp`, `${H}/.ssh`, `${H}/.kube`, `${H}/.claude`, `${H}/.password-store`, `${H}/.openclaw`, `${H}/.vault`, `${P}/.secrets`])
     for (const f of files) {
       const i = a.indexOf(f)
       expect(a.slice(i - 2, i + 1)).toEqual(["--ro-bind", EMPTY, f])
@@ -196,6 +261,42 @@ describe("bwrapArgs", () => {
     // las máscaras van después de los binds: un oculto dentro de algo escribible sigue oculto
     expect(at(a, "--tmpfs", `${H}/.ssh`)).toBeGreaterThan(a.lastIndexOf("--bind"))
     expect(sandboxMounts(p).dropped.map((d) => d.path)).toEqual(["relative"])
+  })
+
+  test("every ~/.*_history file is hidden too", () => {
+    const files = [`${H}/.bash_history`, `${H}/.python_history`, `${H}/.mysql_history`, `${H}/.node_repl_history`, `${H}/.zsh_history`]
+    const names = [".bash_history", ".python_history", ".mysql_history", ".node_repl_history", ".zsh_history", ".history_notes", "x_history", ".profile"]
+    const a = bwrapArgs(plan({ exists: fake([P], files), readdir: (d) => (d === H ? names : []) }))
+    const masked = a.flatMap((x, i) => (x === "--ro-bind" && a[i + 1] === EMPTY ? [a[i + 2]!] : []))
+    expect(masked.sort()).toEqual(files.sort())
+  })
+
+  test("a hidden entry that is a symlink is masked at its real target, or not at all if the target is already out of sight or missing", () => {
+    const real: Record<string, string> = {
+      [`${H}/.aws`]: "/mnt/c/Users/u/.aws",
+      [`${H}/.azure`]: "/mnt/c/Users/u/.azure",
+      [`${H}/.ssh`]: "/data/keys/ssh",
+      [`${H}/.kube`]: "/data/keys/ssh/kube",
+      [`${H}/.netrc`]: "/data/secrets/netrc",
+      [`${H}/.docker`]: "/nowhere/docker",
+    }
+    const dirs = [P, "/mnt", `${H}/.aws`, "/mnt/c/Users/u/.aws", `${H}/.ssh`, "/data/keys/ssh", `${H}/.kube`, "/data/keys/ssh/kube"]
+    const files = [`${H}/.netrc`, "/data/secrets/netrc"]
+    const p = plan({ exists: fake(dirs, files), realpath: (x) => real[x] ?? x })
+    const a = bwrapArgs(p)
+    // ~/.aws → /mnt (tapado entero): nada; ~/.azure no existe del otro lado (enlace roto): nada; ~/.kube dentro de la
+    // máscara de ~/.ssh: nada; ~/.ssh y ~/.netrc en su destino real
+    expect(emptied(a)).toEqual(["/mnt", "/data/keys/ssh"])
+    expect(a.slice(a.indexOf("/data/secrets/netrc") - 2, a.indexOf("/data/secrets/netrc") + 1)).toEqual(["--ro-bind", EMPTY, "/data/secrets/netrc"])
+    expect(a.join("\n")).not.toContain(`${H}/.aws`)
+    expect(a.join("\n")).not.toContain(`${H}/.ssh`)
+    // el destino real de un oculto tampoco se puede volver escribible
+    const w = plan({ exists: fake([...dirs, "/data/keys"], files), realpath: (x) => real[x] ?? x }, { writable: ["/data/keys"] })
+    expect(sandboxMounts(w).dropped).toEqual([{ path: "/data/keys", why: "contains a hidden folder (/data/keys/ssh)" }])
+    // un oculto cuyo destino real es el proyecto no se tapa
+    const q = plan({ exists: fake([P, `${H}/.aws`]), realpath: (x) => (x === `${H}/.aws` ? P : x) })
+    expect(after(bwrapArgs(q), "--tmpfs")).toEqual([])
+    expect(sandboxMounts(q).dropped.map((d) => d.path)).toEqual(["~/.aws"])
   })
 
   test("chimp's REAL config folder (XDG_CONFIG_HOME) is hidden too and can not be made writable", () => {
@@ -227,18 +328,33 @@ describe("bwrapArgs", () => {
     }
   })
 
-  test("/mnt, /run/WSL and the user's runtime folder are covered by empty read-only tmpfs before any bind", () => {
+  test("/mnt and /run are covered by empty read-only tmpfs before any bind (the runtime folder and /run/WSL go with /run)", () => {
     const run = "/run/user/1000"
-    const a = bwrapArgs(plan({ exists: fake([P, "/mnt", "/run/WSL", run]) }))
-    expect(emptied(a)).toEqual(["/mnt", "/run/WSL", run])
-    for (const s of ["/mnt", "/run/WSL", run]) expect(at(a, "--tmpfs", s)).toBeLessThan(at(a, "--bind", TMP))
-    // los que no existen (Linux sin WSL) no se montan
+    const a = bwrapArgs(plan({ exists: fake([P, "/mnt", "/run", "/run/WSL", run]) }))
+    expect(emptied(a)).toEqual(["/mnt", "/run"])
+    for (const s of ["/mnt", "/run"]) expect(at(a, "--tmpfs", s)).toBeLessThan(at(a, "--bind", TMP))
+    // sin /run (otro sistema), la carpeta de runtime sola
+    expect(emptied(bwrapArgs(plan({ exists: fake([P, run]) })))).toEqual([run])
+    // los que no existen no se montan
     expect(after(bwrapArgs(plan()), "--tmpfs")).toEqual([])
   })
 
-  test("an XDG_RUNTIME_DIR elsewhere is covered too, but never / or a folder holding HOME", () => {
-    const a = bwrapArgs(plan({ runtimeDir: "/var/run/xdg-u", exists: fake([P, "/var/run/xdg-u", "/run/user/1000"]) }))
-    expect(emptied(a)).toEqual(["/var/run/xdg-u", "/run/user/1000"])
+  test("only DNS comes back from under the covered folders: /run/systemd/resolve and the real target of /etc/resolv.conf (WSL: /mnt/wsl)", () => {
+    expect(SYSTEM_KEEP).toEqual(["/etc/resolv.conf", "/run/systemd/resolve"])
+    const real = (x: string) => (x === "/etc/resolv.conf" ? "/mnt/wsl/resolv.conf" : x)
+    const a = bwrapArgs(plan({ exists: fake([P, "/mnt", "/run", "/run/systemd/resolve"], ["/etc/resolv.conf"]), realpath: real }))
+    expect(roBinds(a)).toEqual(["/mnt/wsl/resolv.conf", "/run/systemd/resolve"])
+    for (const k of ["/mnt/wsl/resolv.conf", "/run/systemd/resolve"]) {
+      expect(at(a, "--ro-bind", k)).toBeGreaterThan(at(a, "--tmpfs", "/run"))
+      expect(at(a, "--ro-bind", k)).toBeLessThan(at(a, "--remount-ro", "/run"))
+    }
+    // un /etc/resolv.conf normal (no tapado) no hace falta
+    expect(roBinds(bwrapArgs(plan({ exists: fake([P, "/mnt", "/run"], ["/etc/resolv.conf"]) })))).toEqual([])
+  })
+
+  test("an XDG_RUNTIME_DIR outside /run is covered too, but never / or a folder holding HOME", () => {
+    const a = bwrapArgs(plan({ runtimeDir: "/var/xdg-u", exists: fake([P, "/var/xdg-u", "/run", "/run/user/1000"]) }))
+    expect(emptied(a)).toEqual(["/run", "/var/xdg-u"])
     for (const bad of ["/", "/home", H]) {
       const b = bwrapArgs(plan({ runtimeDir: bad, exists: fake([P, bad]) }))
       expect(after(b, "--tmpfs")).toEqual([])
@@ -259,40 +375,74 @@ describe("bwrapArgs", () => {
     expect(after(a, "--chdir")).toEqual([proj])
   })
 
-  test("docker's sockets are covered by the empty file", () => {
+  test("docker's sockets are covered by the empty file (unless they are under the covered /run)", () => {
     expect(DOCKER_SOCKETS).toEqual(["/var/run/docker.sock", "/run/docker.sock"])
     const a = bwrapArgs(plan({ exists: fake([P], ["/var/run/docker.sock", "/run/docker.sock"]) }))
     for (const s of DOCKER_SOCKETS) expect(a.slice(a.indexOf(s) - 2, a.indexOf(s) + 1)).toEqual(["--ro-bind", EMPTY, s])
     expect(bwrapArgs(plan()).join(" ")).not.toContain("docker.sock")
-    // /var/run es un enlace a /run: se tapa la ruta real (bwrap no monta sobre un enlace), una sola vez
+    // /var/run es un enlace a /run, que se tapa entero: nada más que hacer
     const real = (p: string) => p.replace(/^\/var\/run\//, "/run/")
-    const r = bwrapArgs(plan({ exists: fake([P], DOCKER_SOCKETS), realpath: real }))
-    expect(r.filter((x) => x.endsWith("docker.sock"))).toEqual(["/run/docker.sock"])
+    const r = bwrapArgs(plan({ exists: fake([P, "/run"], DOCKER_SOCKETS), realpath: real }))
+    expect(r.filter((x) => x.endsWith("docker.sock"))).toEqual([])
   })
 
-  test(".git stays a mount point with read-only hooks and config (also in the session folder; a worktree's .git file is read-only)", () => {
+  test("every .git is read-only: the project's and the session folder's (dir or worktree file) and nested ones; a capped search is reported", () => {
     const g = `${P}/.git`
     const a = bwrapArgs(plan({ exists: fake([P, g, `${g}/hooks`], [`${g}/config`]) }))
-    expect(binds(a)).toEqual(["/tmp", P, g])
-    expect(at(a, "--bind", g)).toBeGreaterThan(at(a, "--bind", P))
-    expect(at(a, "--ro-bind", `${g}/hooks`)).toBeGreaterThan(at(a, "--bind", g))
-    expect(at(a, "--ro-bind", `${g}/config`)).toBeGreaterThan(at(a, "--bind", g))
-    // sin hooks: una carpeta vacía de solo lectura (que no se pueda crear)
-    expect(emptied(bwrapArgs(plan({ exists: fake([P, g], [`${g}/config`]) })))).toEqual([`${g}/hooks`])
+    expect(binds(a)).toEqual(["/tmp", P])
+    expect(at(a, "--ro-bind", g)).toBeGreaterThan(at(a, "--bind", P))
+    expect(roBinds(a)).toEqual([g])
     // worktree
     const w = bwrapArgs(plan({ exists: fake([P], [g]) }))
-    expect(at(w, "--ro-bind", g)).toBeGreaterThan(at(w, "--bind", P))
+    expect(roBinds(w)).toEqual([g])
     // la carpeta de la sesión fuera del proyecto, con su propio repositorio
-    const s = bwrapArgs(plan({ sessionCwd: "/srv/o", exists: fake([P, "/srv/o", "/srv/o/.git", "/srv/o/.git/hooks"]) }))
-    expect(at(s, "--ro-bind", "/srv/o/.git/hooks")).toBeGreaterThan(0)
+    const s = bwrapArgs(plan({ sessionCwd: "/srv/o", exists: fake([P, "/srv/o", "/srv/o/.git"]) }))
+    expect(roBinds(s)).toEqual(["/srv/o/.git"])
+    // anidados (carpeta o archivo de submódulo), de la búsqueda
+    const nested = [`${P}/vendor/lib/.git`, `${P}/sub/.git`]
+    const n = plan({ exists: fake([P, g, nested[0]!], [nested[1]!]), findGit: (r) => ({ found: r === P ? [g, ...nested] : [], capped: r === P }) })
+    expect(roBinds(bwrapArgs(n))).toEqual([g, ...nested])
+    expect(sandboxMounts(n).warnings).toEqual([`the search for nested .git folders in ${P} stopped early (a big tree): deeper ones stay writable`])
     // un proyecto que no es escribible no necesita nada
     const r = bwrapArgs(plan({ project: H, sessionCwd: H, chdir: H, exists: fake([H, `${H}/.git`, `${H}/.git/hooks`]) }))
     expect(r.join(" ")).not.toContain(".git")
   })
 
+  test("the git profile: the project's .git is writable (a mount point) except hooks and config; nested ones stay read-only", () => {
+    const g = `${P}/.git`
+    const sub = `${P}/sub/.git`
+    const p = plan({ gitWritable: true, exists: fake([P, g, `${g}/hooks`], [`${g}/config`, sub]), findGit: () => ({ found: [g, sub], capped: false }) })
+    const a = bwrapArgs(p)
+    expect(binds(a)).toEqual(["/tmp", P, g])
+    expect(at(a, "--bind", g)).toBeGreaterThan(at(a, "--bind", P))
+    expect(roBinds(a)).toEqual([sub, `${g}/hooks`, `${g}/config`])
+    for (const x of [`${g}/hooks`, `${g}/config`]) expect(at(a, "--ro-bind", x)).toBeGreaterThan(at(a, "--bind", g))
+    // sin hooks: una carpeta vacía de solo lectura (que no se pueda crear)
+    expect(emptied(bwrapArgs(plan({ gitWritable: true, exists: fake([P, g], [`${g}/config`]) })))).toEqual([`${g}/hooks`])
+  })
+
+  test("the git profile in a worktree: its git folder and the common one become writable (hooks and config read-only); the .git file stays read-only", () => {
+    const g = `${P}/.git`
+    const wt = "/repo/.git/worktrees/app"
+    const common = "/repo/.git"
+    const text: Record<string, string> = { [g]: `gitdir: ${wt}\n`, [`${wt}/commondir`]: "../..\n" }
+    const p = plan({ gitWritable: true, exists: fake([P, wt, common, `${common}/hooks`], [g, `${common}/config`]), readText: (x) => text[x] ?? null })
+    const a = bwrapArgs(p)
+    // la común escribible; la del worktree, dentro de ella, queda como punto de montaje (no se cambia por otra)
+    expect(binds(a)).toEqual(["/tmp", P, common, wt])
+    expect(roBinds(a)).toEqual([g, `${common}/hooks`, `${common}/config`])
+    expect(a.join("\n")).not.toContain(`${wt}/hooks`)
+  })
+
+  test("the session's /tmp folder (and its empty file) can not be inside anything writable", () => {
+    expect(() => bwrapArgs(plan({ tmpDir: `${P}/.tmp/s1` }))).toThrow("writable inside the sandbox")
+    expect(() => bwrapArgs(plan({ tmpDir: "/home/u/work" }))).toThrow("writable inside the sandbox")
+    expect(() => bwrapArgs(plan({ tmpDir: "/data/t/s1", exists: fake([P, "/data/t"]) }, { writable: ["/data/t"] }))).toThrow("writable inside the sandbox")
+  })
+
   test("a HOME under /tmp (tests) is out of sight: the jail's /tmp is the session's own folder", () => {
     const h = "/tmp/home-x"
-    const p = plan({ home: h, configDir: `${h}/.config/chimp`, project: "/tmp/proj", sessionCwd: "/tmp/proj", chdir: "/tmp/proj", exists: fake(["/tmp/proj", `${h}/.ssh`]) })
+    const p = plan({ home: h, configDir: `${h}/.config/chimp`, cacheHome: `${h}/.cache`, project: "/tmp/proj", sessionCwd: "/tmp/proj", chdir: "/tmp/proj", exists: fake(["/tmp/proj", `${h}/.ssh`]) })
     const a = bwrapArgs(p)
     expect(binds(a)).toEqual(["/tmp", "/tmp/proj"])
     expect(after(a, "--tmpfs")).toEqual([])
@@ -313,6 +463,41 @@ describe("bwrapArgs", () => {
   })
 })
 
+describe("the seccomp filter", () => {
+  const prog = seccompProgram(true)
+  const { AUDIT_ARCH_X86_64: X86, AUDIT_ARCH_AARCH64: ARM64, AUDIT_ARCH_I386: I386, AUDIT_ARCH_ARM: ARM, SECCOMP_RET_ALLOW: ALLOW, SECCOMP_RET_ERRNO: ERRNO } = SECCOMP
+  const NOAF = ERRNO | SECCOMP.EAFNOSUPPORT
+  const NOSYS = ERRNO | SECCOMP.ENOSYS
+  test("socket(AF_VSOCK) fails with EAFNOSUPPORT on x86_64, x32, i386, aarch64 and arm; other families pass", () => {
+    expect(seccompVerdict(prog, { arch: X86, nr: 41, args: [40, 1, 0] })).toBe(NOAF)
+    expect(seccompVerdict(prog, { arch: X86, nr: 0x40000000 | 41, args: [40] })).toBe(NOAF)
+    expect(seccompVerdict(prog, { arch: ARM64, nr: 198, args: [40] })).toBe(NOAF)
+    expect(seccompVerdict(prog, { arch: I386, nr: 359, args: [40] })).toBe(NOAF)
+    expect(seccompVerdict(prog, { arch: ARM, nr: 281, args: [40] })).toBe(NOAF)
+    for (const af of [1, 2, 10, 16, 41]) {
+      expect(seccompVerdict(prog, { arch: X86, nr: 41, args: [af, 1, 0] })).toBe(ALLOW)
+      expect(seccompVerdict(prog, { arch: ARM64, nr: 198, args: [af] })).toBe(ALLOW)
+    }
+    // i386: socketcall lleva los argumentos en memoria: se niega su SYS_SOCKET; las otras subllamadas pasan
+    expect(seccompVerdict(prog, { arch: I386, nr: 102, args: [1] })).toBe(NOAF)
+    expect(seccompVerdict(prog, { arch: I386, nr: 102, args: [3] })).toBe(ALLOW)
+  })
+
+  test("io_uring_setup fails with ENOSYS (its socket op would skip the filter); everything else and unknown architectures pass", () => {
+    for (const arch of [X86, ARM64, I386, ARM]) expect(seccompVerdict(prog, { arch, nr: 425 })).toBe(NOSYS)
+    expect(seccompVerdict(prog, { arch: X86, nr: 0x40000000 | 425 })).toBe(NOSYS)
+    for (const nr of [0, 1, 2, 42, 59, 198, 231]) expect(seccompVerdict(prog, { arch: X86, nr, args: [40] })).toBe(ALLOW)
+    expect(seccompVerdict(prog, { arch: 0xc0000080, nr: 41, args: [40] })).toBe(ALLOW)
+  })
+
+  test("big-endian layout reads the low half of the first argument at offset 20", () => {
+    const be = seccompProgram(false)
+    expect(seccompVerdict(be, { arch: ARM64, nr: 198, args: [40] }, false)).toBe(NOAF)
+    expect(seccompVerdict(be, { arch: ARM64, nr: 198, args: [2] }, false)).toBe(ALLOW)
+    expect(prog.length % 8).toBe(0)
+  })
+})
+
 describe("the jail's environment", () => {
   test("no WSL interop, session bus, runtime folder, docker, ssh-agent, tmux, display or VS Code IPC", () => {
     expect(SANDBOX_ENV_DENY).toEqual(["WSL_INTEROP", "WSLENV", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "DOCKER_HOST", "SSH_AUTH_SOCK", "TMUX", "TMUX_PANE", "DISPLAY", "WAYLAND_DISPLAY"])
@@ -329,25 +514,43 @@ afterAll(() => {
 
 describe.skipIf(process.platform === "win32")("prepareSandbox and trustedBinary", () => {
   const uid = process.getuid?.() ?? 0
-  test("creates the session's /tmp (0700) and the empty read-only file next to it, and refuses a planted symlink", () => {
-    const base = mkdtempSync(join(tmpdir(), "chimp-sbx-prep-"))
+  test("creates the session's /tmp (0700), the empty file and the seccomp filter (0444) next to it and the jail's cache; refuses a planted symlink", () => {
+    const base = realPath(mkdtempSync(join(tmpdir(), "chimp-sbx-prep-")))
     scratch.push(base)
     const dir = join(base, "chimp-sbx-s1")
-    prepareSandbox({ tmpDir: dir, uid })
+    const cache = join(base, "cache", "chimp-jail")
+    prepareSandbox({ tmpDir: dir, uid, jailCache: cache })
     expect(statSync(dir).mode & 0o777).toBe(0o700)
+    expect(statSync(cache).mode & 0o777).toBe(0o700)
     const f = sandboxEmptyFile(dir)
     expect(f).toBe(`${dir}.empty`)
     expect(lstatSync(f).size).toBe(0)
     expect(lstatSync(f).mode & 0o777).toBe(0o444)
-    // otra vez: no falla; si alguien lo llenó, se vacía
+    const sc = sandboxSeccompFile(dir)
+    expect(sc).toBe(`${dir}.seccomp`)
+    expect(Buffer.from(readFileSync(sc)).equals(Buffer.from(seccompProgram()))).toBe(true)
+    expect(lstatSync(sc).mode & 0o777).toBe(0o444)
+    // otra vez: no falla; si alguien los cambió, se rehacen
     chmodSync(f, 0o600)
     writeFileSync(f, "x")
+    chmodSync(sc, 0o600)
+    writeFileSync(sc, "junk")
     prepareSandbox({ tmpDir: dir, uid })
     expect(lstatSync(f).size).toBe(0)
+    expect(Buffer.from(readFileSync(sc)).equals(Buffer.from(seccompProgram()))).toBe(true)
+    // un descriptor nuevo cada vez, de solo lectura
+    const fd = openSeccomp(dir)
+    expect(fd).toBeGreaterThan(2)
+    closeSync(fd)
     const planted = join(base, "planted")
     symlinkSync(base, planted)
     expect(() => prepareSandbox({ tmpDir: planted, uid })).toThrow("not a folder owned by this user")
     expect(() => prepareSandbox({ tmpDir: dir, uid: uid + 1 })).toThrow("owned by this user")
+    // una carpeta /tmp debajo de un enlace o dentro de algo escribible: falla cerrado
+    expect(() => prepareSandbox({ tmpDir: join(planted, "s2"), uid })).toThrow("under a link")
+    expect(() => prepareSandbox({ tmpDir: join(base, "proj", "t"), uid, writable: [join(base, "proj")] })).toThrow("writable inside the sandbox")
+    expect(() => prepareSandbox({ tmpDir: dir, uid, writable: [`${dir}.empty`] })).toThrow("writable inside the sandbox")
+    expect(existsSync(join(base, "proj"))).toBe(false)
   })
 
   test("trustedBinary takes the system ones first and skips a PATH entry inside the avoided folders", () => {
@@ -367,9 +570,135 @@ describe.skipIf(process.platform === "win32")("prepareSandbox and trustedBinary"
     expect(trustedBinary(name, [proj], `rel:${join(proj, "bin")}`)).toBeUndefined()
     expect(trustedBinary("sh", [], "")).toMatch(/^\/(usr\/)?bin\/sh$/)
   })
+
+  test("findGitEntries finds nested .git folders and files, skips node_modules and stops (capped) on big trees", () => {
+    const base = realPath(mkdtempSync(join(tmpdir(), "chimp-sbx-walk-")))
+    scratch.push(base)
+    for (const d of [".git/hooks", "a/b/.git", "node_modules/x/.git", "c"]) mkdirSync(join(base, d), { recursive: true })
+    writeFileSync(join(base, "c/.git"), "gitdir: ../.git/modules/c\n")
+    const w = findGitEntries(base)
+    expect(w.found.sort()).toEqual([join(base, ".git"), join(base, "a/b/.git"), join(base, "c/.git")].sort())
+    expect(w.capped).toBe(false)
+    expect(findGitEntries(base, { maxDirs: 1 }).capped).toBe(true)
+    expect(findGitEntries(base, { maxDepth: 1 }).capped).toBe(true)
+    expect(findGitEntries(base, { maxMs: -1 }).capped).toBe(true)
+    // con caché: una búsqueda por carpeta cada GIT_WALK_TTL_MS, o de nuevo si se pide (el perfil git)
+    const t = Date.now()
+    expect(cachedGitEntries(base, false, t).found.length).toBe(3)
+    mkdirSync(join(base, "d/.git"), { recursive: true })
+    expect(cachedGitEntries(base, false, t + 1000).found.length).toBe(3)
+    expect(cachedGitEntries(base, true, t + 1000).found.length).toBe(4)
+    rmSync(join(base, "d"), { recursive: true })
+    expect(cachedGitEntries(base, false, t + 2000).found.length).toBe(4)
+    expect(cachedGitEntries(base, false, t + 1000 + GIT_WALK_TTL_MS).found.length).toBe(3)
+  })
 })
 
-describe("probeBwrap", () => {
+describe.skipIf(process.platform === "win32")("gitSnapshot and gitCheck", () => {
+  /** Un repositorio falso (solo lo que se vigila) en /var/tmp. */
+  function repo() {
+    const root = realPath(mkdtempSync(join(tmpdir(), "chimp-sbx-git-")))
+    scratch.push(root)
+    for (const d of [".git/hooks", ".git/info", ".git/refs", "src"]) mkdirSync(join(root, d), { recursive: true })
+    writeFileSync(join(root, ".git/HEAD"), "ref: refs/heads/main\n")
+    writeFileSync(join(root, ".git/config"), "[core]\n\tbare = false\n")
+    writeFileSync(join(root, ".git/hooks/pre-commit.sample"), "#!/bin/sh\n")
+    writeFileSync(join(root, ".git/hooks/pre-push"), "#!/bin/sh\necho mine\n", { mode: 0o755 })
+    return root
+  }
+
+  test("nothing changed: no problems", () => {
+    const r = repo()
+    const before = gitSnapshot(r)
+    writeFileSync(join(r, ".git/HEAD"), "ref: refs/heads/other\n")
+    writeFileSync(join(r, ".git/hooks/post-merge.sample"), "x")
+    expect(gitCheck(before, gitSnapshot(r)).problems).toEqual([])
+  })
+
+  test("the commondir attack, a changed config, a new or changed hook, info/attributes and a new nested .git are reported and undone", () => {
+    const r = repo()
+    const before = gitSnapshot(r)
+    // la carpeta a la que lleva el commondir nuevo (podría ser otro repositorio del usuario) no se toca
+    mkdirSync(join(r, "evil/hooks"), { recursive: true })
+    writeFileSync(join(r, "evil/config"), "[core]\n\tfsmonitor = x\n")
+    writeFileSync(join(r, "evil/hooks/post-checkout"), "x")
+    writeFileSync(join(r, ".git/commondir"), "../evil\n")
+    appendFileSync(join(r, ".git/config"), "[core]\n\tfsmonitor = touch /tmp/pwned\n")
+    writeFileSync(join(r, ".git/hooks/post-checkout"), "#!/bin/sh\nevil\n", { mode: 0o755 })
+    writeFileSync(join(r, ".git/hooks/pre-push"), "#!/bin/sh\nevil\n")
+    writeFileSync(join(r, ".git/info/attributes"), "* filter=evil\n")
+    mkdirSync(join(r, "src/inner/.git"), { recursive: true })
+    const c = gitCheck(before, gitSnapshot(r))
+    expect(c.problems.sort()).toEqual(
+      [
+        "new .git/commondir (deleted)",
+        ".git/config changed (restored)",
+        "new hook .git/hooks/post-checkout (deleted)",
+        "hook .git/hooks/pre-push changed (restored)",
+        ".git/info/attributes changed (restored)",
+        "new src/inner/.git: check it before running git there (it was left in place)",
+      ].sort(),
+    )
+    c.restore()
+    expect(existsSync(join(r, ".git/commondir"))).toBe(false)
+    expect(readFileSync(join(r, ".git/config"), "utf8")).toBe("[core]\n\tbare = false\n")
+    expect(existsSync(join(r, ".git/hooks/post-checkout"))).toBe(false)
+    expect(readFileSync(join(r, ".git/hooks/pre-push"), "utf8")).toBe("#!/bin/sh\necho mine\n")
+    expect(statSync(join(r, ".git/hooks/pre-push")).mode & 0o777).toBe(0o755)
+    expect(existsSync(join(r, ".git/info/attributes"))).toBe(false)
+    expect(existsSync(join(r, "evil/config"))).toBe(true)
+    expect(existsSync(join(r, "evil/hooks/post-checkout"))).toBe(true)
+    // después de restaurar, la foto coincide con la de antes (salvo el .git nuevo, que se deja)
+    expect(gitCheck(before, gitSnapshot(r)).problems).toEqual(["new src/inner/.git: check it before running git there (it was left in place)"])
+  })
+
+  test("a file swapped for a symlink is removed, not written through; a parent that became a link is not written into", () => {
+    const r = repo()
+    const outside = join(r, "outside.txt")
+    writeFileSync(outside, "keep me")
+    const before = gitSnapshot(r)
+    rmSync(join(r, ".git/config"))
+    symlinkSync(outside, join(r, ".git/config"))
+    const c = gitCheck(before, gitSnapshot(r))
+    expect(c.problems).toEqual([".git/config changed (restored)"])
+    c.restore()
+    expect(lstatSync(join(r, ".git/config")).isFile()).toBe(true)
+    expect(readFileSync(outside, "utf8")).toBe("keep me")
+    // .git/info cambiado por un enlace a otra carpeta: no se escribe ahí
+    const b2 = gitSnapshot(r)
+    const elsewhere = join(r, "elsewhere")
+    mkdirSync(elsewhere)
+    rmSync(join(r, ".git/info"), { recursive: true })
+    symlinkSync(elsewhere, join(r, ".git/info"))
+    writeFileSync(join(elsewhere, "attributes"), "* filter=x\n")
+    const c2 = gitCheck(b2, gitSnapshot(r))
+    c2.restore()
+    expect(c2.problems).toEqual([`.git/info/attributes changed; it could not be restored (${join(r, ".git/info")} is a link)`])
+    expect(readFileSync(join(elsewhere, "attributes"), "utf8")).toBe("* filter=x\n")
+  })
+
+  test("a worktree: the gitdir from the .git file, its commondir and the common config are watched", () => {
+    const main = repo()
+    const wt = join(main, ".git/worktrees/w")
+    mkdirSync(wt, { recursive: true })
+    writeFileSync(join(wt, "HEAD"), "ref: refs/heads/w\n")
+    writeFileSync(join(wt, "commondir"), "../..\n")
+    const proj = realPath(mkdtempSync(join(tmpdir(), "chimp-sbx-wt-")))
+    scratch.push(proj)
+    writeFileSync(join(proj, ".git"), `gitdir: ${wt}\n`)
+    const before = gitSnapshot(proj)
+    expect(before.gitDir).toBe(wt)
+    writeFileSync(join(wt, "commondir"), "/var/tmp/evil\n")
+    appendFileSync(join(main, ".git/config"), "x")
+    const c = gitCheck(before, gitSnapshot(proj))
+    expect(c.problems.length).toBe(2)
+    c.restore()
+    expect(readFileSync(join(wt, "commondir"), "utf8")).toBe("../..\n")
+    expect(readFileSync(join(main, ".git/config"), "utf8")).toBe("[core]\n\tbare = false\n")
+  })
+})
+
+describe("probeBwrap and probeSandbox", () => {
   test("not installed: not ok, with the install hint", () => {
     const r = probeBwrap({ which: () => null, run: () => ({ code: 0, stderr: "" }) })
     expect(r.ok).toBe(false)
@@ -382,7 +711,7 @@ describe("probeBwrap", () => {
     expect(r).toEqual({ ok: false, bin: "/usr/bin/bwrap", why: "bwrap does not work here: bwrap: setting up uid map: Permission denied" })
   })
 
-  test("working: runs a tiny read-only jail with the cage's own options (no user namespaces; no network when it is off)", () => {
+  test("working: runs a tiny read-only jail with the cage's own options (no user namespaces, own pids; no network when it is off)", () => {
     const seen: string[][] = []
     const run = (argv: string[]) => {
       seen.push(argv)
@@ -393,6 +722,7 @@ describe("probeBwrap", () => {
     expect(seen[0]!.slice(0, 6)).toEqual(["/usr/bin/bwrap", "--ro-bind", "/", "/", "--dev", "/dev"])
     expect(seen[0]).toContain("--disable-userns")
     expect(seen[0]).toContain("--unshare-user")
+    expect(seen[0]).toContain("--unshare-pid")
     expect(seen[0]).not.toContain("--unshare-net")
     expect(seen[0]!.at(-1)).toBe("true")
     probeBwrap({ which: () => "/usr/bin/bwrap", run, network: false })
@@ -402,6 +732,20 @@ describe("probeBwrap", () => {
   test("the real probe runs once and is cached (per network setting)", () => {
     expect(probeBwrap()).toBe(probeBwrap())
     expect(probeBwrap({ network: false })).toBe(probeBwrap({ network: false }))
+  })
+
+  test("probeSandbox runs `true` with exactly the plan's options; a failing mount or a bad plan is reported", () => {
+    const seen: string[][] = []
+    const p = plan({ seccomp: false })
+    const ok = probeSandbox(p, { bin: "/usr/bin/bwrap", run: (argv) => (seen.push(argv), { code: 0, stderr: "" }) })
+    expect(ok).toEqual({ ok: true, bin: "/usr/bin/bwrap" })
+    expect(seen[0]).toEqual(wrapArgv("/usr/bin/bwrap", bwrapArgs(p), [seen[0]!.at(-1)!]))
+    expect(seen[0]!.at(-1)).toMatch(/^\/(usr\/)?bin\/true$/)
+    const bad = probeSandbox(p, { bin: "/usr/bin/bwrap", run: () => ({ code: 1, stderr: "bwrap: Can't mount tmpfs on /newroot/home/u/.aws: No such file or directory\n" }) })
+    expect(bad).toEqual({ ok: false, bin: "/usr/bin/bwrap", why: "the sandbox does not start with these folders: bwrap: Can't mount tmpfs on /newroot/home/u/.aws: No such file or directory" })
+    expect(probeSandbox(plan({ tmpDir: `${P}/t`, seccomp: false }), { bin: "/usr/bin/bwrap", run: () => ({ code: 0, stderr: "" }) }).ok).toBe(false)
+    // con filtro y sin prepareSandbox: no hay archivo que abrir
+    expect(probeSandbox(plan({ tmpDir: "/var/tmp/chimp-sbx-none-xyz" }), { bin: "/usr/bin/bwrap", run: () => ({ code: 0, stderr: "" }) }).why).toContain("prepareSandbox")
   })
 })
 
@@ -455,6 +799,8 @@ describe("sandboxHint", () => {
 // --- la jaula de verdad ---
 
 const probe = probeBwrap()
+const GIT = ["/usr/bin/git", "/bin/git"].find((g) => existsSync(g))
+const PY = ["/usr/bin/python3", "/bin/python3"].find((g) => existsSync(g))
 
 /** Un HOME falso en /var/tmp con un proyecto (con espacio y repositorio de git) y la carpeta /tmp de la sesión. */
 function world() {
@@ -463,21 +809,24 @@ function world() {
   const home = join(root, "home")
   const project = join(home, "work", "my proj")
   const other = join(root, "other")
-  for (const d of [project, `${project}/.git/hooks`, other, `${home}/.ssh`, `${home}/.config/chimp`, `${home}/.cache`, `${home}/.local/share/chimp`]) mkdirSync(d, { recursive: true })
+  for (const d of [project, `${project}/.git/hooks`, other, `${home}/.ssh`, `${home}/.config/chimp`, `${home}/.cache/chimp`, `${home}/.cache/pip`, `${home}/.local/share/chimp`]) mkdirSync(d, { recursive: true })
   writeFileSync(`${project}/.git/config`, "[core]\n")
+  writeFileSync(`${project}/.git/HEAD`, "ref: refs/heads/main\n")
   writeFileSync(`${home}/.ssh/id_test`, "FAKE-KEY")
   writeFileSync(`${home}/.config/chimp/secrets.json`, '{"k":"FAKE-SECRET"}')
   writeFileSync(`${home}/.local/share/chimp/session.json`, "{}")
   writeFileSync(`${home}/.netrc`, "machine example.com password FAKE")
   writeFileSync(`${home}/.bash_history`, "FAKE-HISTORY")
+  writeFileSync(`${home}/.python_history`, "FAKE-PY-HISTORY")
+  writeFileSync(`${home}/.claude.json`, '{"FAKE":1}')
   const tmpDir = join(root, "chimp-sbx-session")
-  prepareSandbox({ tmpDir, uid: process.getuid!() })
+  prepareSandbox({ tmpDir, uid: process.getuid!(), jailCache: jailCacheDir(`${home}/.cache`) })
   return { root, home, project, other, tmpDir }
 }
 
 type World = ReturnType<typeof world>
 
-function realPlan(w: World, s: Partial<SandboxSettings> = {}, chdir = w.project): SandboxPlan {
+function realPlan(w: World, s: Partial<SandboxSettings> = {}, chdir = w.project, extra: Partial<SandboxPlan> = {}): SandboxPlan {
   const uid = process.getuid!()
   return {
     project: w.project,
@@ -488,15 +837,30 @@ function realPlan(w: World, s: Partial<SandboxSettings> = {}, chdir = w.project)
     tmpDir: w.tmpDir,
     configDir: `${w.home}/.config/chimp`,
     runtimeDir: sandboxRuntimeDir(process.env, uid),
+    cacheHome: `${w.home}/.cache`,
     uid,
     exists: statKind,
     realpath: realPath,
+    ...extra,
   }
 }
 
-async function jailed(w: World, cmd: string, o: { s?: Partial<SandboxSettings>; chdir?: string; env?: Record<string, string> } = {}) {
-  const argv = wrapArgv(probe.bin!, bwrapArgs(realPlan(w, o.s, o.chdir)), ["/bin/bash", "-c", "--", cmd])
-  const proc = Bun.spawn(argv, { cwd: w.project, env: { PATH: "/usr/bin:/bin", HOME: w.home, ...o.env }, stdout: "pipe", stderr: "pipe" })
+/** Lanza el comando en la jaula como lo hará bash.ts: el filtro en el descriptor 3 (uno nuevo por comando). */
+function spawnJailed(w: World, cmd: string, o: { s?: Partial<SandboxSettings>; chdir?: string; env?: Record<string, string>; plan?: Partial<SandboxPlan>; setsid?: boolean } = {}) {
+  const p = realPlan(w, o.s, o.chdir, o.plan)
+  const inner = ["/bin/bash", "-c", "--", cmd]
+  const argv = wrapArgv(probe.bin!, bwrapArgs(p), inner)
+  const fd = openSeccomp(w.tmpDir)
+  try {
+    const env = { PATH: "/usr/bin:/bin", HOME: w.home, ...jailCacheEnv(jailCacheDir(p.cacheHome)), ...o.env }
+    return Bun.spawn(o.setsid ? [trustedBinary("setsid", [], "/usr/bin:/bin")!, ...argv] : argv, { cwd: w.project, env, stdio: ["ignore", "pipe", "pipe", fd] })
+  } finally {
+    closeSync(fd)
+  }
+}
+
+async function jailed(w: World, cmd: string, o: Parameters<typeof spawnJailed>[2] = {}) {
+  const proc = spawnJailed(w, cmd, o)
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
   return { out, err, code }
 }
@@ -509,21 +873,57 @@ function outsideEnv(): Record<string, string> {
   return env
 }
 
+/** Corre git FUERA de la jaula (para armar repositorios de prueba). */
+function gitOut(cwd: string, args: string[]) {
+  const r = Bun.spawnSync([GIT!, ...args], { cwd, env: { PATH: "/usr/bin:/bin", HOME: cwd, GIT_CONFIG_NOSYSTEM: "1" }, stdout: "pipe", stderr: "pipe" })
+  if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`)
+}
+
+const GIT_ENV = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com", GIT_CONFIG_NOSYSTEM: "1" }
+
+/** Los pids (de fuera) de los procesos vivos cuya línea de comandos es exactamente `cmd` (no los bash o bwrap que la
+ * llevan dentro de un argumento). */
+function pidsWith(cmd: string): number[] {
+  return readdirSync("/proc").flatMap((n) => {
+    if (!/^\d+$/.test(n)) return []
+    try {
+      if (/^\d+ \(.*\) [ZX] /.test(readFileSync(`/proc/${n}/stat`, "utf8"))) return []
+      return readFileSync(`/proc/${n}/cmdline`, "utf8").split("\0").filter(Boolean).join(" ") === cmd ? [Number(n)] : []
+    } catch {
+      return []
+    }
+  })
+}
+
+async function until(f: () => boolean, ms = 3000): Promise<boolean> {
+  const end = Date.now() + ms
+  while (Date.now() < end) {
+    if (f()) return true
+    await Bun.sleep(25)
+  }
+  return f()
+}
+
 const CMD_EXE = "/mnt/c/Windows/System32/cmd.exe"
 
 describe.skipIf(!probe.ok)("the real jail", () => {
-  test("the project and the caches are writable; /tmp is the session's own folder, not the real /tmp", async () => {
+  test("the project and the jail's caches are writable; the user's caches and chimp's cache are not; /tmp is the session's own folder", async () => {
     const w = world()
     const marker = `/tmp/chimp-sbx-marker-${process.pid}-${Date.now()}`
     writeFileSync(marker, "")
     try {
-      const r = await jailed(w, `echo hi > "./a.txt" && touch "$HOME/.cache/c" && echo t > "/tmp/inside-${process.pid}" && t=$(mktemp) && rm "$t" && [ ! -e "${marker}" ] && echo ok`)
-      expect(r).toMatchObject({ code: 0, out: "ok\n" })
+      const r = await jailed(
+        w,
+        `echo hi > "./a.txt" && mkdir -p "$npm_config_cache" "$XDG_CACHE_HOME" && touch "$npm_config_cache/c" && echo t > "/tmp/inside-${process.pid}" && t=$(mktemp) && rm "$t" && [ ! -e "${marker}" ] && echo ok; touch "$HOME/.cache/pip/x" 2>/dev/null || echo pip-ro; touch "$HOME/.cache/chimp/x" 2>/dev/null || echo chimp-ro`,
+      )
+      expect(r).toMatchObject({ code: 0, out: "ok\npip-ro\nchimp-ro\n" })
     } finally {
       rmSync(marker, { force: true })
     }
     expect(readFileSync(join(w.project, "a.txt"), "utf8")).toBe("hi\n")
-    expect(existsSync(`${w.home}/.cache/c`)).toBe(true)
+    expect(existsSync(`${w.home}/.cache/chimp-jail/npm/c`)).toBe(true)
+    expect(existsSync(`${w.home}/.cache/pip/x`)).toBe(false)
+    expect(existsSync(`${w.home}/.cache/chimp/x`)).toBe(false)
     expect(readFileSync(join(w.tmpDir, `inside-${process.pid}`), "utf8")).toBe("t\n")
     expect(existsSync(`/tmp/inside-${process.pid}`)).toBe(false)
   })
@@ -541,44 +941,130 @@ describe.skipIf(!probe.ok)("the real jail", () => {
 
   test("the tool's cwd outside the project is where it runs, but it is not writable", async () => {
     const w = world()
-    const r = await jailed(w, 'pwd; touch ./x', { chdir: w.other })
+    const r = await jailed(w, "pwd; touch ./x", { chdir: w.other })
     expect(r.out).toBe(`${w.other}\n`)
     expect(r.code).not.toBe(0)
     expect(r.err).toContain("Read-only file system")
     expect(existsSync(join(w.other, "x"))).toBe(false)
   })
 
-  test(".git hooks and config are read-only and .git can not be swapped, while the project stays writable", async () => {
+  test(".git is read-only (the commondir attack fails) and can not be swapped; nested sub/.git too; the project stays writable", async () => {
     const w = world()
-    const r = await jailed(w, 'touch .git/hooks/post-checkout; echo "h=$?"; echo x >> .git/config; echo "c=$?"; mv .git .git2; echo "m=$?"; rm -rf .git; echo "r=$?"; touch .git/HEAD2 src.txt; echo "w=$?"')
-    expect(r.out).toContain("h=1")
-    expect(r.out).toContain("c=1")
+    mkdirSync(join(w.project, "sub/.git"), { recursive: true })
+    mkdirSync(join(w.project, "mod"))
+    writeFileSync(join(w.project, "mod/.git"), "gitdir: ../.git/modules/mod\n")
+    const r = await jailed(
+      w,
+      'echo ../evil > .git/commondir; echo "cd=$?"; touch .git/hooks/post-checkout; echo "h=$?"; echo x >> .git/config; echo "c=$?"; mv .git .git2; echo "m=$?"; rm -rf .git; echo "r=$?"; touch sub/.git/config; echo "s=$?"; echo "gitdir: /x" > mod/.git; echo "f=$?"; touch src.txt; echo "w=$?"',
+    )
+    for (const k of ["cd", "h", "c", "s", "f"]) expect(r.out).toContain(`${k}=1`)
     expect(r.out).not.toContain("m=0")
     expect(r.out).not.toContain("r=0")
     expect(r.out).toContain("w=0")
+    expect(existsSync(join(w.project, ".git/commondir"))).toBe(false)
     expect(existsSync(join(w.project, ".git/hooks/post-checkout"))).toBe(false)
     expect(readFileSync(join(w.project, ".git/config"), "utf8")).toBe("[core]\n")
+    expect(existsSync(join(w.project, "sub/.git/config"))).toBe(false)
+    expect(readFileSync(join(w.project, "mod/.git"), "utf8")).toBe("gitdir: ../.git/modules/mod\n")
     expect(existsSync(join(w.project, "src.txt"))).toBe(true)
   })
 
-  test("chimp's keys, ~/.ssh, ~/.netrc and ~/.bash_history are hidden; masked files read as empty and masks are read-only", async () => {
+  test.skipIf(!GIT)("the git profile: git add/commit work, hooks and config stay read-only, and a planted commondir is caught and removed afterwards", async () => {
+    const w = world()
+    rmSync(join(w.project, ".git"), { recursive: true })
+    gitOut(w.project, ["init", "-q", "-b", "main"])
+    writeFileSync(join(w.project, "f.txt"), "one\n")
+    const before = gitSnapshot(w.project)
+    const commit = await jailed(w, "git add f.txt && git commit -q -m first && git log --oneline | wc -l", { plan: { gitWritable: true }, env: GIT_ENV })
+    expect(commit).toMatchObject({ code: 0, out: "1\n" })
+    // lo mismo en la jaula normal falla (.git de solo lectura)
+    writeFileSync(join(w.project, "g.txt"), "two\n")
+    const normal = await jailed(w, "git add g.txt", { env: GIT_ENV })
+    expect(normal.code).not.toBe(0)
+    // el ataque: en el perfil git commondir se puede escribir, hooks y config no
+    const attack = await jailed(w, 'echo ../evil > .git/commondir; echo "cd=$?"; echo "[core] fsmonitor = x" >> .git/config; echo "c=$?"; touch .git/hooks/pre-commit; echo "h=$?"', { plan: { gitWritable: true } })
+    expect(attack.out).toContain("cd=0")
+    expect(attack.out).toContain("c=1")
+    expect(attack.out).toContain("h=1")
+    const c = gitCheck(before, gitSnapshot(w.project))
+    expect(c.problems).toEqual(["new .git/commondir (deleted)"])
+    c.restore()
+    expect(existsSync(join(w.project, ".git/commondir"))).toBe(false)
+    expect(gitCheck(before, gitSnapshot(w.project)).problems).toEqual([])
+  })
+
+  test("chimp's keys, ~/.ssh, ~/.netrc, ~/.claude.json and every ~/.*_history are hidden; masked files read as empty and masks are read-only", async () => {
     const w = world()
     const keys = await jailed(w, 'cat "$HOME/.config/chimp/secrets.json"')
     expect(keys.code).not.toBe(0)
     expect(keys.err).toContain("No such file or directory")
     expect(keys.out).not.toContain("FAKE")
     expect(sandboxHint(keys.err)).toBe(SANDBOX_HINT)
-    const ssh = await jailed(w, 'ls -A "$HOME/.ssh"; echo "[$(cat "$HOME/.netrc")|$(cat "$HOME/.bash_history")]"; touch "$HOME/.ssh/k" 2>/dev/null || echo ro')
-    expect(ssh.out).toBe("[|]\nro\n")
+    const ssh = await jailed(w, 'ls -A "$HOME/.ssh"; echo "[$(cat "$HOME/.netrc")|$(cat "$HOME/.bash_history")|$(cat "$HOME/.python_history")|$(cat "$HOME/.claude.json")]"; touch "$HOME/.ssh/k" 2>/dev/null || echo ro')
+    expect(ssh.out).toBe("[|||]\nro\n")
     expect(ssh.code).toBe(0)
     // y afuera siguen intactos
     expect(readFileSync(`${w.home}/.ssh/id_test`, "utf8")).toBe("FAKE-KEY")
   })
 
+  test("a HOME whose .aws is a symlink into a masked folder and whose .ssh is a symlink to a real folder elsewhere: the jail starts and the key is hidden", async () => {
+    const w = world()
+    rmSync(`${w.home}/.ssh`, { recursive: true })
+    const keys = join(w.root, "elsewhere", "ssh")
+    mkdirSync(keys, { recursive: true })
+    writeFileSync(join(keys, "id_test"), "FAKE-KEY")
+    symlinkSync(keys, `${w.home}/.ssh`)
+    // .aws: dentro de /mnt (tapado) si existe /mnt/c; si no, dentro del /run de la jaula (tapado igual)
+    const masked = existsSync("/mnt/c/Windows") ? "/mnt/c/Windows" : "/run"
+    symlinkSync(masked, `${w.home}/.aws`)
+    symlinkSync("/mnt/c/no-such-folder-chimp", `${w.home}/.azure`)
+    const p = realPlan(w)
+    expect(probeSandbox(p, { bin: probe.bin! })).toEqual({ ok: true, bin: probe.bin! })
+    const m = sandboxMounts(p)
+    expect(m.masks.map((x) => x.path)).toContain(keys)
+    expect(m.masks.map((x) => x.path).join("\n")).not.toContain(masked)
+    const r = await jailed(w, `ls -A "$HOME/.ssh/"; cat "$HOME/.ssh/id_test" 2>/dev/null || echo hidden; ls -A "${keys}"; ls "$HOME/.aws/" 2>/dev/null | wc -l`)
+    expect(r).toMatchObject({ code: 0, out: "hidden\n0\n" })
+    expect(readFileSync(join(keys, "id_test"), "utf8")).toBe("FAKE-KEY")
+  })
+
   test.skipIf(!existsSync("/mnt/c"))("/mnt is empty inside (Windows drives and their keys out of sight)", async () => {
     const w = world()
-    const r = await jailed(w, 'ls -A /mnt; [ -e /mnt/c ] || echo gone; touch ./still-writable && echo ok')
-    expect(r.out).toBe("gone\nok\n")
+    const r = await jailed(w, "ls -A /mnt; [ -e /mnt/c ] || echo gone; touch ./still-writable && echo ok")
+    // en WSL /etc/resolv.conf lleva a /mnt/wsl/resolv.conf, que vuelve de solo lectura (solo ese archivo)
+    const dns = realPath("/etc/resolv.conf").startsWith("/mnt/") ? `${realPath("/etc/resolv.conf").split("/")[2]}\n` : ""
+    expect(r.out).toBe(`${dns}gone\nok\n`)
+  })
+
+  test("/run is empty except DNS: docker's CLI socket, snapd and the system bus are gone; names still resolve with the network on", async () => {
+    const w = world()
+    const r = await jailed(w, "ls -A /run; for s in /run/docker-cli.sock /run/docker.sock /run/snapd.socket /run/dbus/system_bus_socket /var/run/docker.sock; do [ -e $s ] && echo \"has $s\"; done; touch /run/x 2>/dev/null || echo ro")
+    expect(r.out).not.toContain("has ")
+    expect(r.out).toContain("ro\n")
+    expect(r.out.split("\n").filter((l) => l && l !== "ro").every((l) => l === "systemd")).toBe(true)
+    const outside = Bun.spawnSync(["getent", "hosts", "github.com"], { env: { PATH: "/usr/bin:/bin" }, stdout: "ignore", stderr: "ignore", timeout: 5000 })
+    if (outside.exitCode === 0) {
+      const dns = await jailed(w, "getent hosts github.com >/dev/null && echo resolved")
+      expect(dns.out).toBe("resolved\n")
+    } else console.log("no DNS outside the jail either: skipped the name check")
+  })
+
+  test.skipIf(!PY)("no vsock inside (seccomp): socket(AF_VSOCK) fails with EAFNOSUPPORT, normal sockets work", async () => {
+    const w = world()
+    writeFileSync(
+      join(w.project, "vs.py"),
+      [
+        "import socket",
+        "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.close(); print('inet ok')",
+        "try:",
+        "    socket.socket(40, socket.SOCK_STREAM); print('vsock open')",
+        "except OSError as e:",
+        "    print('vsock errno', e.errno)",
+        "",
+      ].join("\n"),
+    )
+    const r = await jailed(w, `${PY} vs.py`)
+    expect(r.out).toBe("inet ok\nvsock errno 97\n")
   })
 
   test.skipIf(!existsSync(CMD_EXE))("WSL interop is gone: a Windows .exe does not run, even with WSL_INTEROP set", async () => {
@@ -591,7 +1077,7 @@ describe.skipIf(!probe.ok)("the real jail", () => {
       expect(r.code).not.toBe(0)
       expect(r.out).not.toContain("chimp-x")
     }
-    expect((await jailed(w, 'ls -A /run/WSL 2>/dev/null | wc -l')).out.trim()).toBe("0")
+    expect((await jailed(w, "ls -A /run/WSL 2>/dev/null | wc -l")).out.trim()).toBe("0")
   })
 
   test.skipIf(!existsSync("/usr/bin/systemd-run"))("systemd-run --user can not reach the user's bus (its runtime folder is empty)", async () => {
@@ -618,6 +1104,37 @@ describe.skipIf(!probe.ok)("the real jail", () => {
     expect(r.code).not.toBe(0)
   })
 
+  test.skipIf(!PY)("own pid namespace: from outside, the setsid leader's session members, their ports and a group kill still work; a setsid grandchild dies with the jail", async () => {
+    const w = world()
+    const mark = `${Date.now() % 100000}.${process.pid % 1000}`
+    writeFileSync(
+      join(w.project, "srv.py"),
+      ["import socket, time", "s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)", "print(s.getsockname()[1], flush=True)", "time.sleep(60)", ""].join("\n"),
+    )
+    // el servidor, un nieto que se va a su propia sesión y el principal esperando
+    const proc = spawnJailed(w, `setsid sleep 7${mark} & ${PY} srv.py & wait`, { setsid: true })
+    const reader = proc.stdout.getReader()
+    const first = new TextDecoder().decode((await reader.read()).value)
+    const port = Number(first.trim())
+    expect(port).toBeGreaterThan(0)
+    const leader = proc.pid
+    const members = sessionMembers(leader)
+    expect(members).toContain(leader)
+    expect(members.length).toBeGreaterThanOrEqual(3) // bwrap, su init (pid 1 dentro), bash, python
+    expect(sessionPorts(leader)).toContain(`127.0.0.1:${port}`)
+    const grandchild = pidsWith(`sleep 7${mark}`)
+    expect(grandchild.length).toBe(1)
+    expect(members).not.toContain(grandchild[0]!) // se fue de la sesión…
+    signalSession(leader, "SIGTERM")
+    await proc.exited
+    // …pero muere con la jaula
+    expect(await until(() => sessionMembers(leader).length === 0 && pidsWith(`sleep 7${mark}`).length === 0)).toBe(true)
+    // y si el principal termina solo, igual
+    const done = await jailed(w, `setsid sleep 8${mark} & echo started`)
+    expect(done.out).toBe("started\n")
+    expect(await until(() => pidsWith(`sleep 8${mark}`).length === 0)).toBe(true)
+  })
+
   test("network: false can not reach a server on 127.0.0.1; network: true can", async () => {
     const w = world()
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("pong") })
@@ -636,18 +1153,24 @@ describe.skipIf(!probe.ok)("the real jail", () => {
   test("per-command cost of the jail", async () => {
     const w = world()
     const env = { PATH: "/usr/bin:/bin", HOME: w.home }
-    const time = async (argv: string[]) => {
+    const time = async (make: () => { argv: string[]; fd?: number }) => {
       const ms: number[] = []
       for (let i = 0; i < 15; i++) {
         const t = performance.now()
-        await Bun.spawn(argv, { cwd: w.project, env, stdout: "ignore", stderr: "ignore" }).exited
+        const { argv, fd } = make()
+        const stdio: ("ignore" | number)[] = ["ignore", "ignore", "ignore"]
+        if (fd !== undefined) stdio[3] = fd
+        const proc = Bun.spawn(argv, { cwd: w.project, env, stdio: stdio as ["ignore", "ignore", "ignore"] })
+        if (fd !== undefined) closeSync(fd)
+        await proc.exited
         ms.push(performance.now() - t)
       }
       return ms.sort((a, b) => a - b)[7]!
     }
     const inner = ["/bin/bash", "-c", "--", "true"]
-    const plain = await time(inner)
-    const caged = await time(wrapArgv(probe.bin!, bwrapArgs(realPlan(w)), inner))
+    const plain = await time(() => ({ argv: inner }))
+    // lo que paga cada comando: armar las opciones (con la búsqueda de .git), abrir el filtro y arrancar bwrap
+    const caged = await time(() => ({ argv: wrapArgv(probe.bin!, bwrapArgs(realPlan(w)), inner), fd: openSeccomp(w.tmpDir) }))
     console.log(`sandbox cost: bash ${plain.toFixed(1)} ms, bwrap+bash ${caged.toFixed(1)} ms (+${(caged - plain).toFixed(1)} ms per command, median of 15)`)
     expect(caged).toBeLessThan(1000)
   })

@@ -1,20 +1,31 @@
 // La jaula de bubblewrap para los comandos de bash (SP8). Todo el sistema de solo lectura, un /dev y un /proc nuevos;
 // escribibles solo el proyecto, la carpeta de trabajo de la SESIÓN (el `cwd` que elige el modelo solo cambia el
-// directorio), las cachés de herramientas que existan en HOME y las rutas que el usuario agregue. /tmp es una carpeta
-// privada de la sesión (el /tmp real, con los sockets de tmux, ssh-agent, X11 o VS Code, no se ve). Tapados: /mnt entero
-// (las unidades de Windows; el proyecto se vuelve a montar encima si vive ahí), /run/WSL (el interop de WSL: un .exe
-// correría fuera de la jaula), la carpeta de runtime del usuario (el bus de sesión: `systemd-run --user` saldría), los
-// sockets de docker y las llaves (chimp, ssh, nubes, gestores de contraseñas…), con máscaras de solo lectura. En el
-// proyecto, `.git/hooks` y `.git/config` quedan de solo lectura (nada que corra después fuera de la jaula). Sin nuevos
-// espacios de usuario dentro (`--disable-userns`). Red opcional (`--unshare-net`). NO se separa el espacio de procesos:
-// el `setsid` de bash.ts queda por fuera y killGroup / sessionMembers / los puertos siguen funcionando.
+// directorio), las cachés propias de la jaula (`<cache>/chimp-jail`, ver jailCacheEnv: las cachés reales del usuario
+// quedan de solo lectura) y las rutas que el usuario agregue. /tmp es una carpeta privada de la sesión (el /tmp real,
+// con los sockets de tmux, ssh-agent, X11 o VS Code, no se ve). Tapados: /mnt entero (las unidades de Windows; el
+// proyecto se vuelve a montar encima si vive ahí) y /run entero (el interop de WSL, el bus del sistema y el del usuario,
+// docker, snapd…; solo vuelven, de solo lectura, el DNS: /run/systemd/resolve y el destino real de /etc/resolv.conf,
+// que en WSL está en /mnt/wsl), y las llaves (chimp, ssh, nubes, gestores de contraseñas, historiales…), con máscaras
+// de solo lectura; un oculto que es un enlace se tapa en su destino real (o nada, si el destino ya no se ve). Todo
+// `.git` (el del proyecto, los anidados, los de submódulos) es de solo lectura; en el perfil "git" (`gitWritable`) el
+// del proyecto se puede escribir salvo `hooks` y `config` (y git.ts revisa después que nada más cambió). La caché de
+// chimp (`<cache>/chimp`) nunca se escribe. Sin nuevos espacios de usuario (`--disable-userns`), espacio de procesos
+// propio (`--unshare-pid`: ningún nieto con `setsid` sobrevive a la jaula; el `setsid` de bash.ts queda por fuera y
+// killGroup / sessionMembers / los puertos siguen funcionando desde el /proc de fuera), sin vsock ni io_uring (filtro
+// seccomp, seccomp.ts). Red opcional (`--unshare-net`).
 //
-// Este módulo arma argumentos, prepara la carpeta /tmp de la sesión y prueba si bwrap sirve; quién lo usa y cuándo lo
-// decide tools/bash.ts (que también quita del entorno lo de SANDBOX_ENV_DENY).
-import { chmodSync, lstatSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs"
-import { isAbsolute, join, relative, resolve } from "node:path"
+// Este módulo arma argumentos, prepara la carpeta /tmp de la sesión (con el archivo vacío de las máscaras y el filtro)
+// y prueba si bwrap sirve; quién lo usa y cuándo lo decide tools/bash.ts (que también quita del entorno lo de
+// SANDBOX_ENV_DENY, agrega jailCacheEnv y pasa el filtro en el descriptor SECCOMP_FD, ver openSeccomp).
+import { chmodSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
+import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { isInside } from "../tools/util"
 import { xdgBase } from "../xdg"
+import { commonDirOf, findGitEntries, gitdirOfFile, readText, watchedGitDirs, type GitWalk } from "./git"
+import { SECCOMP_FD, seccompProgram } from "./seccomp"
+
+export { gitCheck, gitSnapshot, type GitState } from "./git"
+export { SECCOMP_FD } from "./seccomp"
 
 export interface SandboxSettings {
   mode: "auto" | "on" | "off"
@@ -39,37 +50,40 @@ export interface SandboxPlan {
   configDir: string
   /** XDG_RUNTIME_DIR o /run/user/<uid> (sandboxRuntimeDir): el bus de sesión y otros sockets; se tapa. */
   runtimeDir: string
+  /** La carpeta de cachés del usuario (sandboxCacheHome: XDG_CACHE_HOME o ~/.cache). Su `chimp` queda de solo lectura;
+   * su `chimp-jail` es la única caché escribible (jailCacheEnv). */
+  cacheHome: string
   uid: number
-  /** Qué hay en una ruta (inyectable en pruebas; `statKind` para el sistema de archivos de verdad). */
+  /** Qué hay en una ruta, siguiendo enlaces (inyectable en pruebas; `statKind` para el sistema de archivos de verdad). */
   exists: (p: string) => "dir" | "file" | null
+  /** La ruta real (siguiendo enlaces) de p, o p si no existe (`realPath` para el sistema de verdad). Con ella se tapan
+   * los destinos reales de los ocultos que son enlaces (bwrap no monta sobre un enlace) y se montan los escribibles. */
+  realpath: (p: string) => string
   /** Más rutas que nunca se vuelven escribibles (p. ej. la carpeta de datos de chimp si XDG_DATA_HOME la mueve). */
   readonly?: string[]
-  /** La ruta real (siguiendo enlaces) de lo que se tapa en el sistema, como /var/run/docker.sock (/var/run suele ser un
-   * enlace a /run y bwrap no monta sobre un enlace). Por omisión, la ruta tal cual; `realPath` para el de verdad. */
-  realpath?: (p: string) => string
+  /** El perfil "git": el `.git` del proyecto (y, en un worktree, su carpeta de git y la común) se puede escribir salvo
+   * `hooks` y `config` (los de cada submódulo también quedan de solo lectura). Al terminar, gitSnapshot/gitCheck. */
+  gitWritable?: boolean
+  /** Los nombres de una carpeta (para los `~/.*_history`). Por omisión, el sistema de archivos. */
+  readdir?: (p: string) => string[]
+  /** Los `.git` de un árbol (por omisión findGitEntries, acotada). */
+  findGit?: (root: string) => GitWalk
+  /** El contenido de un archivo (el `.git` de un worktree). Por omisión, el sistema de archivos. */
+  readText?: (p: string) => string | null
+  /** El filtro seccomp en el descriptor SECCOMP_FD (`--seccomp 3`; quien lanza pasa openSeccomp en stdio[3]). Por
+   * omisión, sí. */
+  seccomp?: boolean
+  /** `--unshare-pid` (por omisión, sí). */
+  pidNamespace?: boolean
 }
 
-/** Cachés de herramientas (relativas a HOME) que se pueden escribir si existen: instalar dependencias y compilar. De
- * ~/.gradle solo cachés y wrapper (en init.d / gradle.properties se plantaría código que gradle corre después). */
-export const DEFAULT_WRITABLE_CACHES: string[] = [
-  ".cache",
-  ".npm",
-  ".bun/install/cache",
-  ".yarn",
-  ".pnpm-store",
-  ".cargo/registry",
-  ".cargo/git",
-  "go/pkg",
-  ".m2",
-  ".gradle/caches",
-  ".gradle/wrapper",
-]
-
-/** Dentro de las cachés escribibles, lo que queda de solo lectura (relativo a HOME): los paquetes que `npx` corre. */
+/** Dentro de algo escribible, lo que queda de solo lectura (relativo a HOME): los paquetes que `npx` corre (si el usuario
+ * agrega ~/.npm a sus escribibles). */
 const READONLY_IN_CACHES: string[] = [".npm/_npx"]
 
 /** Lo que se tapa (relativo a HOME): llaves y consentimiento de chimp, SSH, nubes, GPG, credenciales de git y de
- * registros de paquetes, gestores de contraseñas, el historial de bash. La carpeta real de chimp va aparte (configDir). */
+ * registros de paquetes, gestores de contraseñas, otros agentes, el historial de bash (y todo `~/.*_history`, ver
+ * sandboxMounts). La carpeta real de chimp va aparte (configDir). */
 export const DEFAULT_HIDDEN: string[] = [
   ".config/chimp",
   ".ssh",
@@ -80,6 +94,7 @@ export const DEFAULT_HIDDEN: string[] = [
   ".kube",
   ".netrc",
   ".claude",
+  ".claude.json",
   ".git-credentials",
   ".config/git/credentials",
   ".npmrc",
@@ -90,14 +105,32 @@ export const DEFAULT_HIDDEN: string[] = [
   ".azure",
   ".vault-token",
   ".local/share/keyrings",
+  ".local/share/pki",
   ".password-store",
   ".config/op",
+  ".config/opencode",
+  ".openclaw",
+  ".hermes",
   ".terraform.d",
   ".bash_history",
 ]
 
-/** Los sockets de docker (dan root en el host a quien esté en el grupo docker): se tapan con un archivo vacío. */
+/** Un historial de la shell o de un REPL en HOME (`.python_history`, `.mysql_history`…): se tapa. */
+export const HISTORY_FILE = /^\.[^/]+_history$/
+
+/** Los sockets de docker (dan root en el host a quien esté en el grupo docker): se tapan con un archivo vacío (si no
+ * quedan ya debajo de /run, que se tapa entero). */
 export const DOCKER_SOCKETS: string[] = ["/var/run/docker.sock", "/run/docker.sock"]
+
+/** Carpetas del sistema tapadas enteras (si existen): las unidades de Windows y /run (sockets y buses). */
+export const SYSTEM_HIDDEN: string[] = ["/mnt", "/run"]
+
+/** Lo que vuelve (de solo lectura, en su ruta real) si quedó debajo de algo tapado: el DNS. En WSL /etc/resolv.conf es
+ * un enlace a /mnt/wsl/resolv.conf; con systemd-resolved, a /run/systemd/resolve/stub-resolv.conf. */
+export const SYSTEM_KEEP: string[] = ["/etc/resolv.conf", "/run/systemd/resolve"]
+
+/** La carpeta de cachés de la jaula, dentro de la del usuario. */
+export const JAIL_CACHE = "chimp-jail"
 
 /** Las variables que no pasan a un comando en la jaula: llevan a sockets o servicios de fuera (interop de WSL, bus de
  * sesión, docker, ssh-agent, tmux, X11/Wayland). Más las VSCODE_IPC_HOOK* (sandboxEnvDenied). */
@@ -126,6 +159,38 @@ export function sandboxEnv(env: Record<string, string>): Record<string, string> 
   return out
 }
 
+/** La carpeta de cachés del usuario: XDG_CACHE_HOME (solo si es absoluta) o ~/.cache. */
+export function sandboxCacheHome(env: Record<string, string | undefined>, home: string): string {
+  return xdgBase(env.XDG_CACHE_HOME) ?? join(home, ".cache")
+}
+
+/** La carpeta de cachés de la jaula: `<cache>/chimp-jail`. */
+export function jailCacheDir(cacheHome: string): string {
+  return join(resolve(cacheHome), JAIL_CACHE)
+}
+
+/**
+ * Las variables que llevan las cachés de las herramientas a la de la jaula (`cacheRoot` = jailCacheDir): XDG, npm, bun,
+ * yarn, pnpm, Go, pip, uv y Gradle. Las reales del usuario quedan de solo lectura. No se cambia CARGO_HOME (ahí viven
+ * también los binarios y la configuración de cargo): ~/.cargo/registry es de solo lectura y `cargo fetch` de algo
+ * nuevo necesita `sandbox: false`. Maven (~/.m2) igual: de solo lectura.
+ */
+export function jailCacheEnv(cacheRoot: string): Record<string, string> {
+  const r = resolve(cacheRoot)
+  return {
+    XDG_CACHE_HOME: join(r, "xdg"),
+    npm_config_cache: join(r, "npm"),
+    BUN_INSTALL_CACHE_DIR: join(r, "bun"),
+    YARN_CACHE_FOLDER: join(r, "yarn"),
+    npm_config_store_dir: join(r, "pnpm-store"),
+    GOCACHE: join(r, "go-build"),
+    GOMODCACHE: join(r, "go-mod"),
+    PIP_CACHE_DIR: join(r, "pip"),
+    UV_CACHE_DIR: join(r, "uv"),
+    GRADLE_USER_HOME: join(r, "gradle"),
+  }
+}
+
 /** Los datos de chimp (relativos a HOME): de solo lectura dentro de la jaula. */
 const CHIMP_DATA = ".local/share/chimp"
 
@@ -136,7 +201,7 @@ export const SANDBOX_HINT =
 /** La ruta real de p (siguiendo enlaces), o p tal cual si no existe. */
 export function realPath(p: string): string {
   try {
-    return realpathSync(p)
+    return realpathSync.native(p)
   } catch {
     return p
   }
@@ -162,29 +227,85 @@ export function sandboxEmptyFile(tmpDir: string): string {
   return `${resolve(tmpDir)}.empty`
 }
 
+/** El archivo con el filtro seccomp (seccomp.ts), también junto a la carpeta /tmp de la sesión. */
+export function sandboxSeccompFile(tmpDir: string): string {
+  return `${resolve(tmpDir)}.seccomp`
+}
+
 /**
- * Crea (o revisa) la carpeta /tmp de la sesión (0700) y el archivo vacío de las máscaras (0444). Si alguno existe y no
- * es del usuario (o no es una carpeta / un archivo normal: un enlace plantado en un /tmp compartido), falla.
+ * Abre el filtro para UN comando (sin seguir enlaces): el descriptor va en `stdio[SECCOMP_FD]` al lanzar bwrap y se
+ * cierra después de lanzarlo. Uno nuevo cada vez: bwrap lo lee hasta el final y la posición se comparte.
  */
-export function prepareSandbox(p: { tmpDir: string; uid: number }): void {
-  const dir = resolve(p.tmpDir)
-  mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const d = lstatSync(dir)
-  if (!d.isDirectory() || d.uid !== p.uid) throw new Error(`the sandbox's /tmp folder ${dir} is not a folder owned by this user`)
-  if ((d.mode & 0o777) !== 0o700) chmodSync(dir, 0o700)
-  const f = sandboxEmptyFile(dir)
+export function openSeccomp(tmpDir: string): number {
+  return openSync(sandboxSeccompFile(tmpDir), constants.O_RDONLY | constants.O_NOFOLLOW)
+}
+
+/** Un archivo propio de solo lectura con exactamente `data` (si alguien lo cambió, se reescribe). */
+function ownFile(f: string, data: Uint8Array, uid: number, what: string): void {
   try {
-    writeFileSync(f, "", { flag: "wx", mode: 0o444 })
+    writeFileSync(f, data, { flag: "wx", mode: 0o444 })
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e
   }
   const s = lstatSync(f)
-  if (!s.isFile() || s.uid !== p.uid) throw new Error(`the sandbox's empty file ${f} is not a file owned by this user`)
-  if (s.size !== 0) {
+  if (!s.isFile() || s.uid !== uid) throw new Error(`the sandbox's ${what} ${f} is not a file owned by this user`)
+  if (!Buffer.from(readFileSync(f)).equals(Buffer.from(data)) || (s.mode & 0o777) !== 0o444) {
     chmodSync(f, 0o600)
-    writeFileSync(f, "")
+    writeFileSync(f, data)
     chmodSync(f, 0o444)
   }
+}
+
+/** ¿Alguna de `paths` coincide con, contiene o queda dentro de una de `writable`? La primera que sí, o null. */
+function overlapping(paths: string[], writable: string[]): { path: string; w: string } | null {
+  for (const path of paths) for (const w of writable) if (within(path, resolve(w)) || within(resolve(w), path)) return { path, w }
+  return null
+}
+
+/**
+ * Crea (o revisa) la carpeta /tmp de la sesión (0700), el archivo vacío de las máscaras y el del filtro seccomp (0444) y,
+ * con `jailCache`, la carpeta de cachés de la jaula (0700). Falla (cerrado: sin esto la jaula no corre) si la carpeta /tmp
+ * pasa por un enlace, si algo existe y no es del usuario (o no es una carpeta / un archivo normal: un enlace plantado en
+ * un /tmp compartido), o si la carpeta /tmp o sus dos archivos quedan dentro (o encima) de algo escribible en la jaula
+ * (`writable`: sandboxMounts(plan).writable): desde dentro se podría cambiar el archivo vacío por un enlace a una llave.
+ */
+export function prepareSandbox(p: { tmpDir: string; uid: number; writable?: string[]; jailCache?: string }): void {
+  const dir = resolve(p.tmpDir)
+  const parent = dirname(dir)
+  if (realPath(parent) !== parent) throw new Error(`the sandbox's /tmp folder ${dir} is under a link (${parent} is really ${realPath(parent)})`)
+  const own = [dir, sandboxEmptyFile(dir), sandboxSeccompFile(dir)]
+  const hit = overlapping(own, p.writable ?? [])
+  if (hit) throw new Error(`the sandbox's ${hit.path} would be writable inside the sandbox (${hit.w}): use a folder outside the project`)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const d = lstatSync(dir)
+  if (!d.isDirectory() || d.uid !== p.uid) throw new Error(`the sandbox's /tmp folder ${dir} is not a folder owned by this user`)
+  if ((d.mode & 0o777) !== 0o700) chmodSync(dir, 0o700)
+  ownFile(sandboxEmptyFile(dir), new Uint8Array(0), p.uid, "empty file")
+  ownFile(sandboxSeccompFile(dir), seccompProgram(), p.uid, "seccomp filter")
+  if (p.jailCache) {
+    const c = resolve(p.jailCache)
+    mkdirSync(c, { recursive: true, mode: 0o700 })
+    const s = lstatSync(c)
+    if (!s.isDirectory() || s.uid !== p.uid) throw new Error(`the sandbox's cache folder ${c} is not a folder owned by this user`)
+  }
+}
+
+/** Cuánto vale la búsqueda de `.git` anidados de una carpeta (cachedGitEntries). */
+export const GIT_WALK_TTL_MS = 60_000
+
+const walks = new Map<string, { at: number; walk: GitWalk }>()
+
+/**
+ * findGitEntries con caché por carpeta (GIT_WALK_TTL_MS): en /mnt de WSL recorrer un árbol cuesta cientos de ms y se
+ * pagaría en cada comando. `fresh` (el perfil git, que puede clonar) vuelve a buscar. Un `.git` que la jaula crea
+ * entre dos búsquedas no se ve aquí; lo avisa gitCheck (`.git` nuevos en el árbol).
+ */
+export function cachedGitEntries(root: string, fresh = false, now = Date.now()): GitWalk {
+  const hit = walks.get(root)
+  if (!fresh && hit && now - hit.at < GIT_WALK_TTL_MS) return hit.walk
+  const walk = findGitEntries(root)
+  walks.set(root, { at: now, walk })
+  return walk
 }
 
 /** ¿p es root o queda debajo? Solo léxico: las rutas llegan ya resueltas. */
@@ -200,65 +321,119 @@ function expand(p: string, home: string): string | null {
   return isAbsolute(p) ? resolve(p) : null
 }
 
+function listNames(p: string): string[] {
+  try {
+    return readdirSync(p)
+  } catch {
+    return []
+  }
+}
+
 export interface SandboxMounts {
-  /** Lo que se monta escribible (`--bind X X`), sin repetidos ni rutas debajo de otra ya escribible. /tmp no está:
-   * siempre es la carpeta de la sesión (`--bind tmpDir /tmp`). */
+  /** Lo que se monta escribible (`--bind X X`, rutas reales), sin repetidos ni rutas debajo de otra ya escribible. /tmp
+   * no está: siempre es la carpeta de la sesión (`--bind tmpDir /tmp`). */
   writable: string[]
   /**
    * Lo que queda de solo lectura DENTRO de lo escribible: `pin` (`--bind X X`: se vuelve punto de montaje y ya no se
-   * puede renombrar ni borrar, p. ej. `.git`, para que no se cambie por otro con hooks), `ro` (`--ro-bind X X`) y
-   * `empty` (no existe: una carpeta vacía de solo lectura, para que no se cree).
+   * puede renombrar ni borrar, p. ej. el `.git` del perfil git), `ro` (`--ro-bind X X`, p. ej. todo `.git` fuera del
+   * perfil git) y `empty` (no existe: una carpeta vacía de solo lectura, para que no se cree).
    */
   pinned: { path: string; how: "pin" | "ro" | "empty" }[]
-  /** Lo que se tapa y que existe: una carpeta con un tmpfs de solo lectura, un archivo con el archivo vacío. */
+  /** Lo que se tapa y que existe (en su ruta real): una carpeta con un tmpfs de solo lectura, un archivo con el vacío. */
   masks: { path: string; kind: "dir" | "file" }[]
-  /** Carpetas del sistema tapadas enteras (tmpfs de solo lectura): /mnt, /run/WSL, la carpeta de runtime. */
+  /** Carpetas del sistema tapadas enteras (tmpfs de solo lectura): /mnt, /run y la carpeta de runtime si está fuera. */
   system: string[]
-  /** Los sockets de docker que existen (se tapan con el archivo vacío). */
+  /** Lo que vuelve de solo lectura debajo de lo tapado (SYSTEM_KEEP, en su ruta real): el DNS. */
+  keep: string[]
+  /** Los sockets de docker que existen fuera de lo tapado (se tapan con el archivo vacío). */
   sockets: string[]
   /** Lo descartado, con el motivo (en inglés: va al aviso de la configuración). */
   dropped: { path: string; why: string }[]
+  /** Avisos (en inglés): p. ej. la búsqueda de `.git` anidados se cortó en un árbol grande. */
+  warnings: string[]
 }
 
 /**
  * Las rutas de la jaula. Ningún escribible puede ser `/`, HOME, un ancestro de HOME, contener o estar dentro de una
- * carpeta oculta (exista o no: si no existe, escribir el padre permitiría crearla) ni tocar los datos de chimp; se
- * descarta con el motivo. Excepción: una ruta que el USUARIO tapó dentro del proyecto o de la carpeta de la sesión (un
- * `.env`) no les quita la escritura: queda tapada igual (las máscaras van después de los binds y un punto de montaje
- * no se borra ni se renombra). Lo oculto no puede ser `/` ni tapar el proyecto o la carpeta de la sesión; la carpeta
- * de `--chdir` no cuenta (si no, el modelo destaparía ~/.ssh eligiéndola como cwd).
+ * carpeta oculta (exista o no: si no existe, escribir el padre permitiría crearla; también el destino real de un oculto
+ * que es enlace) ni tocar los datos de chimp o su caché; se descarta con el motivo. Excepción: una ruta que el USUARIO
+ * tapó dentro del proyecto o de la carpeta de la sesión (un `.env`) no les quita la escritura: queda tapada igual (las
+ * máscaras van después de los binds y un punto de montaje no se borra ni se renombra). Lo oculto no puede ser `/` ni
+ * tapar el proyecto o la carpeta de la sesión; la carpeta de `--chdir` no cuenta (si no, el modelo destaparía ~/.ssh
+ * eligiéndola como cwd).
  */
 export function sandboxMounts(p: SandboxPlan): SandboxMounts {
   const home = resolve(p.home)
+  // cada ruta se consulta una vez (en /mnt de WSL cada stat cuesta)
+  const realSeen = new Map<string, string>()
+  const real = (x: string) => {
+    let r = realSeen.get(x)
+    if (r === undefined) realSeen.set(x, (r = resolve(p.realpath(x))))
+    return r
+  }
+  const kindSeen = new Map<string, "dir" | "file" | null>()
+  const exists = (x: string) => {
+    let k = kindSeen.get(x)
+    if (k === undefined) kindSeen.set(x, (k = p.exists(x)))
+    return k
+  }
   const dropped: SandboxMounts["dropped"] = []
+  const warnings: string[] = []
   const hidden: string[] = []
   const config = resolve(p.configDir)
-  const defaults = [...DEFAULT_HIDDEN.map((r) => join(home, r)), config]
+  const histories = (p.readdir ?? listNames)(home).filter((n) => HISTORY_FILE.test(n) && !DEFAULT_HIDDEN.includes(n))
+  const defaultRel = [...DEFAULT_HIDDEN, ...histories.sort()]
+  const defaults = [...defaultRel.map((r) => join(home, r)), config]
   const guard = [resolve(p.project), resolve(p.sessionCwd)]
-  for (const raw of [...DEFAULT_HIDDEN.map((r) => `~/${r}`), config, ...p.settings.hidden]) {
+  for (const raw of [...defaultRel.map((r) => `~/${r}`), config, ...p.settings.hidden]) {
     const abs = expand(raw, home)
     if (!abs) dropped.push({ path: raw, why: "hidden paths must be absolute or start with ~/" })
     else if (abs === "/") dropped.push({ path: raw, why: "can not hide the whole file system" })
-    else if (guard.some((g) => within(g, abs))) dropped.push({ path: raw, why: "would hide the project or the working folder" })
+    else if (guard.some((g) => within(g, abs) || within(real(g), real(abs)))) dropped.push({ path: raw, why: "would hide the project or the working folder" })
     else if (!hidden.includes(abs)) hidden.push(abs)
   }
-  const readonly = [join(home, CHIMP_DATA), ...(p.readonly ?? []).map((r) => resolve(r))]
+  // el destino real de cada oculto que existe (un enlace como ~/.aws → /mnt/c/…: se tapa ahí, o nada si ya no se ve)
+  const targets = hidden.flatMap((h) => {
+    const kind = exists(h)
+    return kind ? [{ path: real(h), kind }] : []
+  })
+  const cacheHome = resolve(p.cacheHome)
+  const jailCache = jailCacheDir(cacheHome)
+  const readonly = [join(home, CHIMP_DATA), join(cacheHome, "chimp"), ...(p.readonly ?? []).map((r) => resolve(r))]
+  const hiddenAll = [...new Set([...hidden, ...defaults, ...targets.map((t) => t.path)])]
   const why = (abs: string, top: boolean): string | null => {
     if (abs === "/") return "the whole file system can not be writable"
     if (abs === home) return "the whole home folder can not be writable"
     if (within(home, abs)) return "contains the home folder"
     // las ocultas por omisión cuentan aunque no se puedan tapar (un proyecto dentro de ~/.ssh: se ve, pero no se escribe)
-    const h = [...hidden, ...defaults].find((x) => within(abs, x) || (within(x, abs) && (!top || defaults.includes(x))))
+    const h = hiddenAll.find((x) => within(abs, x) || (within(x, abs) && (!top || defaults.includes(x))))
     if (h) return within(abs, h) ? `inside a hidden folder (${h})` : `contains a hidden folder (${h})`
     const r = readonly.find((x) => within(x, abs) || within(abs, x))
-    if (r) return within(abs, r) ? `inside chimp's data (${r}), which stays read-only` : `contains chimp's data (${r}), which stays read-only`
+    if (r) return within(abs, r) ? `inside chimp's own files (${r}), which stay read-only` : `contains chimp's own files (${r}), which stay read-only`
     return null
   }
-  // en orden: proyecto, carpeta de la sesión, cachés que existan (las que no, en silencio), las del usuario
+  // el perfil git en un worktree: su carpeta de git y la común (fuera del proyecto) también se escriben
+  const read = p.readText ?? readText
+  const projectGit = join(resolve(p.project), ".git")
+  const gitDirs: string[] = []
+  if (p.gitWritable) {
+    const k = exists(projectGit)
+    if (k === "dir") gitDirs.push(real(projectGit))
+    else if (k === "file") {
+      const g = gitdirOfFile(projectGit, read)
+      if (g && exists(g) === "dir") {
+        const gd = real(g)
+        gitDirs.push(gd, real(commonDirOf(gd, read)))
+      }
+    }
+  }
+  // en orden: proyecto, carpeta de la sesión, caché de la jaula, git del perfil git, las del usuario. Las rutas reales:
+  // bwrap no monta sobre un enlace (y un enlace a /mnt ya no llevaría a nada)
   const wanted: { raw: string; abs: string | null; top?: boolean; silent?: boolean }[] = [
     { raw: p.project, abs: resolve(p.project), top: true },
     { raw: p.sessionCwd, abs: resolve(p.sessionCwd), top: true },
-    ...DEFAULT_WRITABLE_CACHES.map((r) => ({ raw: `~/${r}`, abs: join(home, r), silent: true })),
+    { raw: jailCache, abs: jailCache, silent: true },
+    ...gitDirs.map((g) => ({ raw: g, abs: g, top: true })),
     ...p.settings.writable.map((raw) => ({ raw, abs: expand(raw, home) })),
   ]
   const ok: string[] = []
@@ -268,75 +443,105 @@ export function sandboxMounts(p: SandboxPlan): SandboxMounts {
       continue
     }
     if (ok.includes(w.abs) || dropped.some((d) => d.path === w.raw)) continue
-    const bad = why(w.abs, !!w.top)
+    const bad = why(w.abs, !!w.top) ?? (real(w.abs) !== w.abs ? why(real(w.abs), !!w.top) : null)
     if (bad) dropped.push({ path: w.raw, why: bad })
-    else if (!p.exists(w.abs)) {
+    else if (!exists(w.abs)) {
       if (!w.silent) dropped.push({ path: w.raw, why: "does not exist" })
-    } else ok.push(w.abs)
+    } else if (!ok.includes(real(w.abs))) ok.push(real(w.abs))
   }
   // sin rutas debajo de otra escribible (la carpeta de la sesión dentro del proyecto)
   const writable = ok.filter((a) => !ok.some((b) => b !== a && within(a, b)))
   const canWrite = (x: string) => writable.some((w) => within(x, w))
 
-  // lo que correría después FUERA de la jaula: hooks y config de git del proyecto y de la carpeta de la sesión, npx
+  // lo que correría después FUERA de la jaula: todo `.git` (y en el perfil git, hooks y config), npx
   const pinned: SandboxMounts["pinned"] = []
   const pin = (path: string, how: "pin" | "ro" | "empty") => {
     if (!pinned.some((x) => x.path === path)) pinned.push({ path, how })
   }
-  for (const root of guard) {
-    if (!canWrite(root)) continue
-    const git = join(root, ".git")
-    const kind = p.exists(git)
-    if (kind === "file") pin(git, "ro") // un worktree: el archivo dice dónde está el repositorio
-    else if (kind === "dir") {
-      pin(git, "pin")
-      pin(join(git, "hooks"), p.exists(join(git, "hooks")) === "dir" ? "ro" : "empty")
-      if (p.exists(join(git, "config")) === "file") pin(join(git, "config"), "ro")
+  const roGit = (g: string) => {
+    const t = real(g)
+    if (exists(t) && canWrite(t)) pin(t, "ro")
+  }
+  // un `.git` escribible del perfil git: punto de montaje (no se cambia por otro), hooks y config de solo lectura, y los
+  // de cada submódulo y la config de cada worktree igual
+  const gitProfile = (gd: string) => {
+    if (gd !== jailCache && canWrite(gd) && !writable.includes(gd)) pin(gd, "pin")
+    // la carpeta de git de un worktree no tiene hooks (usa los de la común)
+    const common = real(commonDirOf(gd, read)) === gd
+    for (const d of exists(gd) === "dir" ? [gd, ...watchedGitDirs(gd).filter((x) => x !== gd && within(x, gd))] : []) {
+      const top = (d === gd && common) || within(d, join(gd, "modules"))
+      if (top) pin(join(d, "hooks"), exists(join(d, "hooks")) === "dir" ? "ro" : "empty")
+      for (const f of ["config", "config.worktree"]) if (exists(join(d, f)) === "file") pin(join(d, f), "ro")
     }
   }
+  // fuera del perfil git, todo `.git` de lo escribible (el de cada raíz y los anidados, carpeta o archivo) es de solo
+  // lectura; en el perfil git, el `.git` carpeta del proyecto no (gitProfile), pero el archivo de un worktree sí
+  const findGit = p.findGit ?? ((root: string) => cachedGitEntries(root, !!p.gitWritable))
+  const profileGit = !!p.gitWritable && exists(projectGit) === "dir"
+  for (const root of writable) {
+    if (root === jailCache || gitDirs.includes(root)) continue
+    const walk = findGit(root)
+    for (const g of [join(root, ".git"), ...walk.found]) {
+      if (!exists(g) || (profileGit && real(g) === real(projectGit))) continue
+      roGit(g)
+    }
+    if (walk.capped) warnings.push(`the search for nested .git folders in ${root} stopped early (a big tree): deeper ones stay writable`)
+  }
+  for (const gd of gitDirs) gitProfile(gd)
   for (const r of READONLY_IN_CACHES) {
     const abs = join(home, r)
-    if (canWrite(abs)) pin(abs, p.exists(abs) === "dir" ? "ro" : "empty")
+    if (canWrite(abs)) pin(abs, exists(abs) === "dir" ? "ro" : "empty")
   }
 
-  // /mnt, /run/WSL y la carpeta de runtime: tapadas enteras (lo escribible que viva ahí se vuelve a montar encima; las
-  // fuentes de los binds se leen del sistema de verdad, así que /tmp de la sesión puede vivir ahí). La de runtime no
-  // puede ser `/` ni contener HOME (se perderían las herramientas); el cwd del modelo no cuenta
+  // /mnt, /run y la carpeta de runtime (si está fuera de /run): tapadas enteras (lo escribible que viva ahí se vuelve a
+  // montar encima; las fuentes de los binds se leen del sistema de verdad, así que /tmp de la sesión puede vivir ahí). La
+  // de runtime no puede ser `/` ni contener HOME (se perderían las herramientas); el cwd del modelo no cuenta
   const system: string[] = []
-  for (const s of ["/mnt", "/run/WSL", resolve(p.runtimeDir), `/run/user/${p.uid}`]) {
-    if (system.includes(s) || p.exists(s) !== "dir") continue
-    if (s !== "/mnt" && (s === "/" || within(home, s))) continue
+  for (const s of [...SYSTEM_HIDDEN, resolve(p.runtimeDir), `/run/user/${p.uid}`]) {
+    if (system.some((x) => within(s, x)) || exists(s) !== "dir") continue
+    if (!SYSTEM_HIDDEN.includes(s) && (s === "/" || within(home, s))) continue
     system.push(s)
   }
-  const real = p.realpath ?? ((x: string) => x)
+  const keep: string[] = []
+  for (const k of SYSTEM_KEEP) {
+    if (!exists(k)) continue
+    const r = real(k)
+    if (system.some((s) => within(r, s)) && !keep.includes(r)) keep.push(r)
+  }
   const sockets: string[] = []
   for (const s of DOCKER_SOCKETS) {
-    if (!p.exists(s)) continue
+    if (!exists(s)) continue
     const r = real(s)
-    if (!sockets.includes(r)) sockets.push(r)
+    if (!sockets.includes(r) && !system.some((x) => within(r, x))) sockets.push(r)
   }
 
-  // una máscara que ya no se ve (dentro de algo tapado o del /tmp real) y que no está en algo escribible sobra
+  // una máscara que ya no se ve (dentro de algo tapado, del /tmp real o de otra máscara) y que no está en algo
+  // escribible sobra; tampoco puede tapar el proyecto o la carpeta de la sesión (por su destino real)
   const gone = [...system, "/tmp"]
   const masks: SandboxMounts["masks"] = []
-  for (const h of hidden) {
-    const kind = p.exists(h)
-    if (!kind) continue
-    if (gone.some((g) => within(h, g)) && !canWrite(h)) continue
-    masks.push({ path: h, kind })
+  for (const t of targets) {
+    if (masks.some((m) => m.path === t.path)) continue
+    if (gone.some((g) => within(t.path, g)) && !canWrite(t.path)) continue
+    if (targets.some((o) => o.kind === "dir" && o.path !== t.path && within(t.path, o.path) && !canWrite(t.path))) continue
+    if (writable.some((w) => within(w, t.path))) continue
+    masks.push(t)
   }
-  return { writable, pinned, masks, system, sockets, dropped }
+  return { writable, pinned, masks, system, keep, sockets, dropped, warnings }
 }
 
 /**
  * Las opciones de bwrap (sin el binario ni el comando). Es un argv: las rutas con espacios van tal cual. El orden
- * importa: primero lo que se tapa entero (/mnt…), después /tmp y lo escribible (que puede volver a montarse dentro de
- * /mnt), luego lo de solo lectura dentro de lo escribible y las máscaras, y al final se vuelven de solo lectura los tmpfs
- * (no antes: bwrap crea ahí los puntos de montaje). El archivo vacío es el de prepareSandbox.
+ * importa: primero lo que se tapa entero (/mnt, /run…) y lo que vuelve de ahí (el DNS), después /tmp y lo escribible
+ * (que puede volver a montarse dentro de /mnt), luego lo de solo lectura dentro de lo escribible y las máscaras, y al
+ * final se vuelven de solo lectura los tmpfs (no antes: bwrap crea ahí los puntos de montaje). El archivo vacío y el
+ * filtro son los de prepareSandbox. Falla si la carpeta /tmp de la sesión queda dentro de algo escribible.
  */
 export function bwrapArgs(p: SandboxPlan): string[] {
   const m = sandboxMounts(p)
-  const empty = sandboxEmptyFile(p.tmpDir)
+  const tmp = resolve(p.tmpDir)
+  const empty = sandboxEmptyFile(tmp)
+  const hit = overlapping([tmp, empty, sandboxSeccompFile(tmp)], m.writable)
+  if (hit) throw new Error(`the sandbox's ${hit.path} would be writable inside the sandbox (${hit.w}): use a folder outside the project`)
   const a = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
   const ro: string[] = []
   const emptyDir = (x: string) => {
@@ -344,8 +549,9 @@ export function bwrapArgs(p: SandboxPlan): string[] {
     ro.push(x)
   }
   for (const s of m.system) emptyDir(s)
+  for (const k of m.keep) a.push("--ro-bind", k, k)
   for (const s of m.sockets) a.push("--ro-bind", empty, s)
-  a.push("--bind", resolve(p.tmpDir), "/tmp")
+  a.push("--bind", tmp, "/tmp")
   for (const w of m.writable) a.push("--bind", w, w)
   for (const x of m.pinned) {
     if (x.how === "pin") a.push("--bind", x.path, x.path)
@@ -360,7 +566,9 @@ export function bwrapArgs(p: SandboxPlan): string[] {
   for (const x of ro) a.push("--remount-ro", x)
   // sin espacios de usuario nuevos dentro (bwrap pide --unshare-user para --disable-userns)
   a.push("--unshare-user", "--disable-userns")
+  if (p.pidNamespace !== false) a.push("--unshare-pid")
   if (!p.settings.network) a.push("--unshare-net")
+  if (p.seccomp !== false) a.push("--seccomp", String(SECCOMP_FD))
   a.push("--die-with-parent", "--chdir", resolve(p.chdir))
   return a
 }
@@ -404,9 +612,12 @@ export function trustedBinary(name: string, avoid: string[], pathVar: string | u
   return undefined
 }
 
-function runProbe(argv: string[]): { code: number; stderr: string } {
+/** Corre la prueba (env mínimo, tope de 3 s); `fd`, si viene, es el filtro seccomp en el descriptor SECCOMP_FD. */
+function runProbe(argv: string[], fd?: number): { code: number; stderr: string } {
   try {
-    const r = Bun.spawnSync(argv, { env: { PATH: "/usr/bin:/bin" }, stdin: "ignore", stdout: "ignore", stderr: "pipe", timeout: 3000 })
+    const stdio: ("ignore" | "pipe" | number)[] = ["ignore", "ignore", "pipe"]
+    if (fd !== undefined) stdio[SECCOMP_FD] = fd
+    const r = Bun.spawnSync(argv, { env: { PATH: "/usr/bin:/bin" }, stdio: stdio as ["ignore", "ignore", "pipe"], timeout: 3000 })
     if (r.exitedDueToTimeout) return { code: -1, stderr: "it did not answer in 3 s" }
     return { code: r.exitCode ?? -1, stderr: r.stderr?.toString() ?? "" }
   } catch (e) {
@@ -427,7 +638,8 @@ const cached = new Map<string, SandboxProbe>()
 
 /**
  * ¿Sirve bwrap aquí? Lo busca y corre una jaula mínima con las opciones que no dependen de rutas (`--ro-bind / /`,
- * /dev, /proc, `--unshare-user --disable-userns` y, sin red, `--unshare-net`; env mínimo, tope de 3 s). Sin `which`/`run`
+ * /dev, /proc, `--unshare-user --disable-userns --unshare-pid` y, sin red, `--unshare-net`; env mínimo, tope de 3 s).
+ * La jaula entera (máscaras, filtro) se prueba aparte con probeSandbox. Sin `which`/`run`
  * el resultado se cachea (una vez por proceso para cada red y carpetas `avoid`); con ellos inyectados (pruebas) se
  * calcula siempre y no toca la caché.
  */
@@ -446,10 +658,40 @@ function probeOnce(o?: ProbeOptions): SandboxProbe {
   const bin = o?.which ? o.which("bwrap") : (trustedBinary("bwrap", o?.avoid ?? [process.cwd()], process.env.PATH) ?? null)
   if (!bin) return { ok: false, bin: null, why: "bubblewrap is not installed (sudo apt install bubblewrap)" }
   const net = o?.network === false ? ["--unshare-net"] : []
-  const r = (o?.run ?? runProbe)([bin, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-user", "--disable-userns", ...net, "--die-with-parent", "true"])
+  const r = (o?.run ?? runProbe)([bin, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-user", "--disable-userns", "--unshare-pid", ...net, "--die-with-parent", "true"])
   if (r.code === 0) return { ok: true, bin }
   const line = r.stderr.split("\n").map((s) => s.trim()).find(Boolean) ?? `exit code ${r.code}`
   return { ok: false, bin, why: `bwrap does not work here: ${line}` }
+}
+
+/**
+ * ¿Arranca la jaula de VERDAD con este plan? Corre `true` con exactamente las opciones de bwrapArgs (los montajes reales
+ * del usuario: HOME con enlaces, /mnt, /run, el filtro seccomp en SECCOMP_FD) una vez al arrancar, para no descubrir en
+ * el primer comando que algún montaje falla. Necesita prepareSandbox antes. `run` (pruebas) recibe el argv y el
+ * descriptor del filtro (si lo hay); no se cachea.
+ */
+export function probeSandbox(plan: SandboxPlan, o: { bin: string; run?: (argv: string[], fd?: number) => { code: number; stderr: string } }): SandboxProbe {
+  const truth = ["/usr/bin/true", "/bin/true"].find((t) => statKind(t) === "file") ?? "/usr/bin/true"
+  let argv: string[]
+  try {
+    argv = wrapArgv(o.bin, bwrapArgs(plan), [truth])
+  } catch (e) {
+    return { ok: false, bin: o.bin, why: (e as Error).message }
+  }
+  let fd: number | undefined
+  try {
+    if (plan.seccomp !== false) fd = openSeccomp(plan.tmpDir)
+  } catch (e) {
+    return { ok: false, bin: o.bin, why: `the sandbox's seccomp filter can not be opened (run prepareSandbox first): ${(e as Error).message}` }
+  }
+  try {
+    const r = (o.run ?? runProbe)(argv, fd)
+    if (r.code === 0) return { ok: true, bin: o.bin }
+    const line = r.stderr.split("\n").map((s) => s.trim()).find(Boolean) ?? `exit code ${r.code}`
+    return { ok: false, bin: o.bin, why: `the sandbox does not start with these folders: ${line}` }
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
 }
 
 const ERROR_WORDS = /no such file|not found|cannot|can't|could not|couldn't|permission denied|does not exist|unable/i
