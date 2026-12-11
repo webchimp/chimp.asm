@@ -2211,8 +2211,11 @@ export class Controller implements AppActions {
   // ---------- turnos ----------
 
   interrupt(): void {
+    // los mensajes en cola (con sus imágenes pegadas) se pierden: un aviso, no en silencio
+    const dropped = this.queue.length
     this.queue = []
     this.dispatchQueue()
+    if (dropped) this.info(`${dropped} queued ${dropped === 1 ? "message" : "messages"} dropped.`, "warn")
     this.agent?.interrupt()
   }
 

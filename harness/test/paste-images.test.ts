@@ -95,6 +95,30 @@ describe("pasted images (SP6 §3.1): the controller", () => {
     }
   })
 
+  test("Esc drops the queued messages (with their pasted images) with one warning; an empty queue says nothing", async () => {
+    const u = await startUi({ responses: [reply({ think: "y ".repeat(200), text: "first done" }), reply({ text: "later" })], tokDelayMs: 3 })
+    const dropped = () => u.store.getState().items.filter((it) => it.kind === "notice" && /queued messages? dropped/.test(it.text))
+    try {
+      await u.ready()
+      const a = await u.controller.attachImage({ bytes: PNG_1x1 })
+      u.controller.submit("first")
+      await u.until((x) => x.includes("thinking…"), "busy")
+      u.controller.submit("second")
+      u.controller.submit("third [Image #1]", [{ n: 1, ref: refOf(a) }])
+      expect(u.store.getState().queued).toEqual(["second", "third [Image #1]"])
+      u.controller.interrupt()
+      expect(u.store.getState().queued).toEqual([])
+      expect(dropped()).toEqual([expect.objectContaining({ kind: "notice", level: "warn", text: "2 queued messages dropped." })])
+      await u.until(() => !u.controller.busy, "idle")
+      // sin cola: Esc no avisa nada más
+      u.controller.interrupt()
+      expect(dropped()).toHaveLength(1)
+      expect(u.controller.agent!.messages.filter((m) => m.role === "user").map((m) => m.content)).not.toContain("second")
+    } finally {
+      await u.close()
+    }
+  })
+
   test("each image carries its chip number: the parts follow the order given, with alt Image #n", async () => {
     const u = await startUi({ responses: [reply({ text: "two images" })] })
     try {
