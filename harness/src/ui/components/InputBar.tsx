@@ -8,6 +8,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { PaletteItem } from "../../app/command-registry"
 import { matchCommands, parseCommand } from "../../app/commands"
 import type { PermissionMode } from "../../control/permission-modes"
+import type { ImageRef } from "../../core/conversation"
 import { mentionQuery, replaceMention } from "../../app/mentions"
 import { useUi } from "../context"
 import type { InputHistory } from "../history-store"
@@ -21,7 +22,12 @@ export interface FileMatches {
 }
 
 export interface InputActions {
-  submit(text: string): void
+  /** `images`: las imágenes pegadas (attachImage) que van con el mensaje, en el orden de sus etiquetas [Image #n]. */
+  submit(text: string, images?: ImageRef[]): void
+  /** Guarda una imagen pegada (una ruta) o del portapapeles (sus bytes) (spec SP6 §3.1); sin ella, no se pegan imágenes. */
+  attachImage?(src: { path: string } | { bytes: Uint8Array }): Promise<{ ref: ImageRef } | { error: string }>
+  /** Una línea de aviso ("warn") en la transcripción. */
+  notice?(text: string): void
   searchFiles(query: string): Promise<FileMatches>
   /** Historial que sobrevive entre sesiones (HistoryFile); sin él, solo el de esta sesión. */
   history?: InputHistory

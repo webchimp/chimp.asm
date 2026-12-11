@@ -35,12 +35,12 @@ import {
 import { TreeSnapshotter } from "../control/snapshot-git"
 import { SnapshotStore } from "../control/snapshots"
 import { newestCheckpoints, type Checkpoint } from "../control/types"
-import { LOCAL_ORIGIN, type ContentPart, type Msg } from "../core/conversation"
+import { LOCAL_ORIGIN, type ContentPart, type ImageRef, type Msg } from "../core/conversation"
 import { routerVision } from "../core/vision"
 import { EngineClient, type EngineCrashed } from "../engine/client"
 import { findOtherEngines } from "../engine/others"
 import { Browser } from "../browser/launch"
-import { imagesDir } from "../images"
+import { imagesDir, storeImage } from "../images"
 import type { Catalog } from "../catalog/models-dev"
 import { FormatGuard } from "../hooks/format-on-edit"
 import { ImpeccableGuard, impeccableStatus, type ImpeccableStatus } from "../hooks/impeccable"
@@ -85,7 +85,7 @@ import { isInside } from "../tools/util"
 import { makeScreenshotTool } from "../tools/screenshot"
 import { JOB_TOOLS } from "../tools/job-tools"
 import { fmtUptime, JobManager } from "../tools/jobs"
-import { makeViewImageTool } from "../tools/view-image"
+import { makeViewImageTool, readImageFile } from "../tools/view-image"
 import { makeWebFetchTool } from "../tools/web-fetch"
 import { makeWebSearchTool, SEARCH_DEFAULTS } from "../tools/web-search"
 import type { AppActions } from "../ui/App"
@@ -323,9 +323,14 @@ export class Controller implements AppActions {
   private createdAt = new Date().toISOString()
   /** La petición de permiso abierta: contestarla (una sola vez) cierra el diálogo. */
   private pending: { id: string; esc: PermissionReply; answer: (a: PermissionReply) => void } | null = null
-  /** Los mensajes en espera: un texto, o una skill o un comando propio invocado con `/nombre args` (`typed`: lo que escribió
-   * el usuario; `name`: el nombre como se escribió, p. ej. `cmd:review`). */
-  private queue: (string | { typed: string; skill: Skill; args: string } | { typed: string; cmd: CustomCommand; args: string; name: string })[] = []
+  /** Los mensajes en espera: un texto, un texto con imágenes pegadas, o una skill o un comando propio invocado con
+   * `/nombre args` (`typed`: lo que escribió el usuario; `name`: el nombre como se escribió, p. ej. `cmd:review`). */
+  private queue: (
+    | string
+    | { typed: string; images: ImageRef[] }
+    | { typed: string; skill: Skill; args: string }
+    | { typed: string; cmd: CustomCommand; args: string; name: string }
+  )[] = []
   private draining = false
   /** Un comando que usa al agente (/clear, /compact, /resume) está corriendo. */
   private commandBusy = false
@@ -2036,10 +2041,12 @@ export class Controller implements AppActions {
 
   /** Enter en la entrada: un comando "/" conocido, o un mensaje (en cola si el agente está ocupado). Todo lo
    * que empieza con "/" es un comando: "/algo" desconocido, "/" solo o "/ texto" se avisan y nunca van al
-   * modelo (con un espacio antes, sí es un mensaje). */
-  submit(text: string): void {
+   * modelo (con un espacio antes, sí es un mensaje). `images`: las imágenes pegadas (attachImage), que van con el mensaje
+   * como partes; un comando no las lleva (se avisa). */
+  submit(text: string, images?: ImageRef[]): void {
     if (this.exiting) return
     if (text.startsWith("/")) {
+      if (images?.length) this.info("Images are only sent with messages.", "warn")
       const cmd = parseCommand(text, this.registry)
       if (cmd?.known) void this.command(cmd.name, cmd.arg)
       else if (cmd) {
@@ -2055,9 +2062,25 @@ export class Controller implements AppActions {
     }
     const t = text.trim()
     if (!t || !this.agent || this.store.getState().phase !== "ready") return
-    this.queue.push(t)
+    this.queue.push(images?.length ? { typed: t, images } : t)
     if (this.busy) this.dispatchQueue()
     void this.drain()
+  }
+
+  /** Una imagen pegada (ruta) o del portapapeles (bytes) (spec SP6 §3.1): se guarda como las de @ (sin la regla de
+   * dentro del proyecto); el error, en inglés, para el aviso de la entrada. */
+  async attachImage(src: { path: string } | { bytes: Uint8Array }): Promise<{ ref: ImageRef } | { error: string }> {
+    try {
+      const bytes = "path" in src ? readImageFile(src.path) : src.bytes
+      return { ref: storeImage(bytes) }
+    } catch (e) {
+      return { error: errMsg(e) }
+    }
+  }
+
+  /** Una línea de aviso ("warn") en la transcripción (p. ej. de la entrada: el portapapeles no tiene imagen). */
+  notice(text: string): void {
+    this.info(text, "warn")
   }
 
   /** Corre los mensajes de la cola, uno por turno, mientras nada más ocupe al agente. */
@@ -2069,6 +2092,7 @@ export class Controller implements AppActions {
         const next = this.queue.shift()!
         this.dispatchQueue()
         if (typeof next === "string") await this.runTurn(this.agent, next)
+        else if ("images" in next) await this.runTurn(this.agent, next.typed, next.images)
         else if ("skill" in next) await this.runSkillTurn(this.agent, next)
         else await this.runCommandTurn(this.agent, next)
       }
@@ -2077,15 +2101,18 @@ export class Controller implements AppActions {
     }
   }
 
-  private async runTurn(agent: Agent, typed: string): Promise<void> {
+  /** `images`: las imágenes pegadas (attachImage), antes que las de @; en el texto queda la etiqueta [Image #n] que puso
+   * la entrada y cada parte lleva ese nombre (alt "Image #n", en orden). */
+  private async runTurn(agent: Agent, typed: string, images: ImageRef[] = []): Promise<void> {
     let sent = typed
     // @imagen.png (Task 50): las imágenes van aparte, en `parts` del mensaje (el núcleo pone su marcador y la revisión de
     // visión si el modelo activo no ve)
-    let parts: ContentPart[] = []
+    const pasted = images.map((ref, i): ContentPart => ({ type: "image", ref, alt: `Image #${i + 1}` }))
+    let parts: ContentPart[] = pasted
     try {
       const x = expandMentionsWithImages(typed, this.o.cwd)
       sent = x.text
-      parts = x.parts
+      parts = [...pasted, ...x.parts]
     } catch (e) {
       this.info(`Could not attach the mentioned files: ${errMsg(e)}`, "warn")
     }
