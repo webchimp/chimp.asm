@@ -6,6 +6,7 @@ import { act } from "react"
 import { Controller } from "../src/app/controller"
 import type { Clipboard } from "../src/clipboard"
 import { defaultConfig, saveConfigPatch, type ChimpConfig } from "../src/config"
+import type { PathEnv } from "../src/input/image-paths"
 import { ConsentStore } from "../src/privacy"
 import type { ProviderSet } from "../src/providers/registry"
 import { SessionStore } from "../src/sessions"
@@ -117,6 +118,8 @@ export async function startUi(o: {
   beforeStart?: (o: { consent: ConsentStore; dataDir: string }) => void
   /** El portapapeles de la App (por omisión uno falso: las pruebas nunca tocan el del sistema). */
   clipboard?: FakeClipboard
+  /** Cómo la entrada convierte las rutas pegadas (InputBar `pathEnv`); por omisión, el del sistema. */
+  pathEnv?: PathEnv
 }): Promise<UiRig> {
   const clipboard = o.clipboard ?? fakeClipboard()
   const dir = o.dir ?? tempDir()
@@ -155,7 +158,7 @@ export async function startUi(o: {
       exits.push(error === undefined ? { code } : { code, error })
     },
   })
-  const t = await testRender(<App store={store} actions={controller} animate={false} permissionArmMs={0} clipboard={clipboard} />, {
+  const t = await testRender(<App store={store} actions={controller} animate={false} permissionArmMs={0} clipboard={clipboard} {...(o.pathEnv ? { pathEnv: o.pathEnv } : {})} />, {
     width: o.width ?? 100,
     height: o.height ?? 40,
     exitOnCtrlC: false,

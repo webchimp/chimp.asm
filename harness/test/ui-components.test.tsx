@@ -1478,7 +1478,7 @@ describe("choice dialog over the splash and its arm delay", () => {
     }
     const answers: (string | null)[] = []
     const req: ChoiceRequest = { id: "c", title: "Send conversations and files to nvidia? (all projects)", lines: ["x"], options: [{ key: "y", label: "yes (always)", alias: ["s"] }, { key: "n", label: "no" }] }
-    const ctx = { theme: THEMES["tokyo-night"], syntax: null as never, animate: false, ticker: new Ticker(), input: { listOpen: false }, width: 80, height: 24 }
+    const ctx = { theme: THEMES["tokyo-night"], syntax: null as never, animate: false, ticker: new Ticker(), input: { listOpen: false }, clipboard: fakeClipboard(), width: 80, height: 24 }
     const t = await testRender(
       <UiContext.Provider value={ctx}>
         <ChoiceDialog req={req} onAnswer={(k) => void answers.push(k)} armMs={ARM_MS} clock={clock} />

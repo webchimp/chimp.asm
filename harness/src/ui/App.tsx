@@ -4,6 +4,7 @@ import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
 import { useEffect, useMemo, useRef } from "react"
 import type { DialogAnswer } from "../agent/events"
 import { systemClipboard, type Clipboard } from "../clipboard"
+import type { PathEnv } from "../input/image-paths"
 import { Footer } from "./components/Footer"
 import { Header } from "./components/Header"
 import { InputBar, type InputActions, type PastedImage } from "./components/InputBar"
@@ -37,6 +38,7 @@ export function App({
   armClock,
   windowItems = WINDOW_ITEMS,
   clipboard,
+  pathEnv,
 }: {
   store: UiStore
   actions: AppActions
@@ -49,6 +51,8 @@ export function App({
   windowItems?: number
   /** El portapapeles (las pruebas pasan uno falso; por omisión, el del sistema con el OSC 52 del renderer). */
   clipboard?: Clipboard
+  /** Cómo la entrada convierte las rutas pegadas (las pruebas pasan uno fijo; por omisión, defaultPathEnv). */
+  pathEnv?: PathEnv
 }) {
   const s = useUiState(store)
   const renderer = useRenderer()
@@ -59,7 +63,11 @@ export function App({
   const ticker = useMemo(() => new Ticker(), [])
   const input = useMemo<InputShared>(() => ({ listOpen: false }), [])
   const links = useHyperlinks()
-  const ctx = useMemo(() => ({ theme, syntax, animate, ticker, input, width, height, links }), [theme, syntax, animate, ticker, input, width, height, links])
+  const clip = useMemo(() => clipboard ?? systemClipboard((t) => renderer.copyToClipboardOSC52(t)), [clipboard, renderer])
+  const ctx = useMemo(
+    () => ({ theme, syntax, animate, ticker, input, clipboard: clip, width, height, links }),
+    [theme, syntax, animate, ticker, input, clip, width, height, links],
+  )
   const scrollRef = useRef<ScrollBoxRenderable>(null)
   const dialogRef = useRef<PermissionDialogApi>(null)
   const exitTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -71,7 +79,6 @@ export function App({
     [s.engine, s.loading.expectedMs, s.loading.modelBytes],
   )
 
-  const clip = useMemo(() => clipboard ?? systemClipboard((t) => renderer.copyToClipboardOSC52(t)), [clipboard, renderer])
   const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const alive = useRef(true)
   /** Copia y lo dice en el pie unos 2 s. */
@@ -107,7 +114,8 @@ export function App({
     renderer.setSelectionColors(theme.selBg, theme.fg)
   }, [renderer, theme])
 
-  /** Clic derecho: con selección la copia (y la limpia); sin ella pega el texto del portapapeles en la entrada. */
+  /** Clic derecho: con selección la copia (y la limpia); sin ella adjunta la imagen del portapapeles como una ficha
+   * [Image #n] o, si no hay imagen, pega su texto en la entrada. */
   const onRightClick = (e: MouseEvent) => {
     if (e.button !== 2) return
     const text = selectedText()
@@ -118,10 +126,16 @@ export function App({
     }
     // nada que pegar (diálogo abierto, entrada sin montar): ni se lee el portapapeles
     if (!input.paste) return
-    clip.readText().then(
-      (t) => (t ? input.paste?.(t) : tell("nothing to paste")),
-      () => tell("nothing to paste"),
-    )
+    void clip
+      .readImage()
+      .catch(() => null)
+      .then(async (bytes) => {
+        if (bytes) return input.attachImageBytes?.(bytes)
+        const t = await clip.readText()
+        if (t) input.paste?.(t)
+        else tell("nothing to paste")
+      })
+      .catch(() => tell("nothing to paste"))
   }
 
   useEffect(() => {
@@ -224,7 +238,7 @@ export function App({
               ) : null}
               {/* oculta (no desmontada) mientras hay un diálogo: conserva lo escrito y el historial */}
               <box visible={s.permission === null && s.choice === null && s.picker === null} flexShrink={0} flexDirection="column">
-                <InputBar actions={actions} busy={s.status !== "idle"} disabled={s.permission !== null || s.choice !== null || s.picker !== null} restore={s.inputRestore} plan={s.mode === "plan"} permissions={s.permissionMode} />
+                <InputBar actions={actions} busy={s.status !== "idle"} disabled={s.permission !== null || s.choice !== null || s.picker !== null} restore={s.inputRestore} plan={s.mode === "plan"} permissions={s.permissionMode} pathEnv={pathEnv} />
               </box>
             </box>
             <Footer s={s} />

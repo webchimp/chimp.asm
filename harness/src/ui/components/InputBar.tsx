@@ -2,13 +2,14 @@
 // Los manejadores de useKeyboard corren antes que la textarea enfocada y preventDefault() le quita la tecla:
 // así ↑/↓/Tab/Enter/Esc sirven a la lista y al historial sin llegar al editor. Sin lista abierta, Tab alterna build / plan
 // y Shift+Tab recorre los modos de permiso.
-import { stripAnsiSequences, type TextareaRenderable } from "@opentui/core"
+import { decodePasteBytes, stripAnsiSequences, type PasteEvent, type TextareaRenderable } from "@opentui/core"
 import { useKeyboard } from "@opentui/react"
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import type { PaletteItem } from "../../app/command-registry"
 import { matchCommands, parseCommand } from "../../app/commands"
 import type { PermissionMode } from "../../control/permission-modes"
 import type { ImageRef } from "../../core/conversation"
+import { defaultPathEnv, pastedImagePaths, type PathEnv } from "../../input/image-paths"
 import { mentionQuery, replaceMention } from "../../app/mentions"
 import { useUi } from "../context"
 import type { InputHistory } from "../history-store"
@@ -80,6 +81,11 @@ export function suggestionsFor(text: string, ranked: string[], palette?: (prefix
 
 /** Los caracteres de control que OpenTUI quita al pegar (pastedControlCharacters en @opentui/core). */
 const PASTED_CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g
+/** Lo pegado como lo deja el pegado normal de la textarea de OpenTUI (handlePaste): sin secuencias ANSI ni caracteres de
+ * control (salvo tab, salto de línea y retorno); su regex no se exporta, PASTED_CONTROL es la misma. */
+const cleanPaste = (text: string) => stripAnsiSequences(text).replace(PASTED_CONTROL, "")
+/** Las fichas crudas de lo pegado, con sus comillas (las mismas y en el mismo orden que splitPasted). */
+const rawTokens = (text: string) => text.trim().match(/"[^"]*"|'[^']*'|\S+/g) ?? []
 const MAX_ROWS = 8
 const MAX_LIST = 10
 /** Celdas máximas de la columna de comandos de la paleta "/". */
@@ -120,6 +126,7 @@ export const InputBar = memo(function InputBar({
   restore = null,
   plan = false,
   permissions = "ask",
+  pathEnv,
 }: {
   actions: InputActions
   busy: boolean
@@ -130,9 +137,15 @@ export const InputBar = memo(function InputBar({
   plan?: boolean
   /** Modo de permiso: con auto el borde va en rojo (`err`) y con edits en el acento, como su insignia (plan manda). */
   permissions?: PermissionMode
+  /** Cómo se convierten las rutas pegadas (C:\…, \\wsl.localhost\…, ~/…); por omisión, defaultPathEnv(). */
+  pathEnv?: PathEnv
 }) {
-  const { theme: t, input: shared, width } = useUi()
+  const { theme: t, input: shared, clipboard, width } = useUi()
   const ref = useRef<TextareaRenderable>(null)
+  /** Las imágenes del mensaje en curso: la ficha [Image #n] → su ImageRef (n desde 1; se vacía al enviar). */
+  const atts = useRef(new Map<number, ImageRef>())
+  const nextImg = useRef(1)
+  const env = useMemo(() => pathEnv ?? defaultPathEnv(), [pathEnv])
   const [text, setText] = useState("")
   /** Filas visuales según el propio editor (partición por palabras); se suma a la estimación por celdas. */
   const [editorRows, setEditorRows] = useState(1)
@@ -169,19 +182,57 @@ export const InputBar = memo(function InputBar({
     [shared],
   )
 
-  // el clic derecho sin selección (App) pega aquí el texto del portapapeles, en el cursor
+  /** Una ficha [Image #n] en el cursor para una imagen ya guardada. */
+  const addChip = (img: ImageRef) => {
+    const n = nextImg.current++
+    atts.current.set(n, img)
+    ref.current?.insertText(`[Image #${n}] `)
+  }
+  /** Guarda la imagen (una ruta o bytes) y pone su ficha; si no se puede, lo dice y devuelve false. */
+  const attach = async (src: { path: string } | { bytes: Uint8Array }): Promise<boolean> => {
+    if (!actions.attachImage) return false
+    const r = await actions.attachImage(src).catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }))
+    if ("ref" in r) {
+      addChip(r.ref)
+      return true
+    }
+    actions.notice?.(`Could not attach ${"path" in src ? src.path : "the clipboard image"}: ${r.error}`)
+    return false
+  }
+  /** Lo pegado (o el texto del clic derecho): si todo son rutas de imagen, fichas; si no, el texto tal cual. Una ruta
+   * que no se pudo adjuntar entra como se pegó (la ficha cruda, no la ruta convertida). */
+  const pasteText = async (raw: string) => {
+    const text = cleanPaste(raw)
+    const paths = actions.attachImage ? pastedImagePaths(text, env) : null
+    if (!paths) {
+      ref.current?.insertText(text)
+      return
+    }
+    const toks = rawTokens(text)
+    for (let i = 0; i < paths.length; i++) if (!(await attach({ path: paths[i]! }))) ref.current?.insertText((toks[i] ?? paths[i]!) + " ")
+  }
+  /** La imagen del portapapeles como ficha; `quiet`: sin aviso cuando no hay (el pegado vacío). */
+  const clipboardImage = async (quiet: boolean) => {
+    const bytes = await clipboard.readImage().catch(() => null)
+    if (bytes) await attach({ bytes })
+    else if (!quiet) actions.notice?.("no image in the clipboard")
+  }
+
+  // el clic derecho sin selección (App) pega aquí el texto del portapapeles en el cursor, o adjunta su imagen
   useEffect(() => {
     shared.paste = (text: string) => {
-      const ta = ref.current
-      if (!ta || disabled) return
-      // igual que el pegado normal de la textarea de OpenTUI (handlePaste): sin secuencias ANSI ni caracteres de control
-      // (salvo tab, salto de línea y retorno); su regex no se exporta, esta es la misma
-      ta.insertText(stripAnsiSequences(text).replace(PASTED_CONTROL, ""))
+      if (!ref.current || disabled) return
+      void pasteText(text)
+    }
+    shared.attachImageBytes = (bytes: Uint8Array) => {
+      if (!ref.current || disabled) return
+      void attach({ bytes })
     }
     return () => {
       shared.paste = undefined
+      shared.attachImageBytes = undefined
     }
-  }, [shared, disabled])
+  }, [shared, disabled, actions, env])
 
   // Rutas para la consulta "@" actual; una respuesta vieja (consulta anterior) se descarta.
   useEffect(() => {
@@ -232,6 +283,12 @@ export const InputBar = memo(function InputBar({
     if (disabled) return
     const ta = ref.current
     if (!ta) return
+    // Alt+V: la imagen del portapapeles como ficha (la terminal manda ESC v: OpenTUI lo da como meta; option en kitty)
+    if (k.name === "v" && (k.meta || k.option) && !k.ctrl && actions.attachImage) {
+      void clipboardImage(false)
+      k.preventDefault()
+      return
+    }
     if (open) {
       if (k.name === "up") {
         setSel((cur0 + all.length - 1) % all.length)
@@ -285,7 +342,16 @@ export const InputBar = memo(function InputBar({
     // "/th" + Enter corre el comando elegido en la paleta
     if (open && sugg.kind === "command" && !items.some((x) => x.value === value.trim())) value = items[cur]!.value
     if (!value.trim()) return
-    actions.submit(value)
+    // solo las fichas que siguen en el texto: cada imagen viaja con el número de su ficha (alt "Image #n" del modelo)
+    const images: PastedImage[] = []
+    for (const m of value.matchAll(/\[Image #(\d+)\]/g)) {
+      const n = Number(m[1])
+      const img = atts.current.get(n)
+      if (img && !images.some((x) => x.n === n)) images.push({ n, ref: img })
+    }
+    actions.submit(value, images.length ? images : undefined)
+    atts.current.clear()
+    nextImg.current = 1
     const hist = history.current!
     if (hist.at(-1) !== value) hist.push(value)
     actions.history?.add(value)
@@ -367,7 +433,7 @@ export const InputBar = memo(function InputBar({
           ref={ref}
           flexGrow={1}
           focused={!disabled}
-          placeholder={busy ? "Type to queue a message · Esc interrupts" : "Ask chimp anything · / for commands · @ to attach a file"}
+          placeholder={busy ? "Type to queue a message · Esc interrupts" : "Ask chimp anything · / for commands · @ to attach a file · drop an image"}
           placeholderColor={t.faint}
           textColor={t.fg}
           backgroundColor={t.bg}
@@ -387,6 +453,21 @@ export const InputBar = memo(function InputBar({
             setEditorRows(ta ? Math.max(1, ta.virtualLineCount) : 1)
             setDismissed(false)
             setSel(0)
+          }}
+          onPaste={(e: PasteEvent) => {
+            if (!actions.attachImage) return
+            const text = cleanPaste(decodePasteBytes(e.bytes))
+            // un pegado vacío (Windows Terminal con una imagen en el portapapeles): la imagen, sin aviso si no hay
+            if (!text.trim()) {
+              e.preventDefault()
+              void clipboardImage(true)
+              return
+            }
+            // solo si TODO son rutas de imagen (lo arrastrado desde el Explorador); lo demás, el pegado normal
+            if (pastedImagePaths(text, env)) {
+              e.preventDefault()
+              void pasteText(text)
+            }
           }}
           onSubmit={onSubmit}
         />

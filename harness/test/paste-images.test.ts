@@ -4,7 +4,9 @@ import { join } from "node:path"
 import type { ImageRef } from "../src/core/conversation"
 import { EngineError } from "../src/engine/client"
 import { readImageFile } from "../src/tools/view-image"
+import { act } from "react"
 import { reply } from "./agent-helpers"
+import { tempDir } from "./helpers"
 import { startUi, type UiRig } from "./ui-helpers"
 
 /** Una PNG mínima de 1×1 (cabecera e IHDR): lo que storeImage necesita para aceptarla. */
@@ -208,6 +210,183 @@ describe("pasted images (SP6 §3.1): the controller", () => {
       u.controller.notice("clipboard has no image")
       await u.until((x) => x.includes("clipboard has no image"), "notice")
       expect(u.store.getState().items.some((it) => it.kind === "notice" && it.level === "warn" && it.text === "clipboard has no image")).toBe(true)
+    } finally {
+      await u.close()
+    }
+  })
+})
+
+/** Las partes de imagen del primer mensaje del usuario. */
+const userImages = (u: UiRig) => u.controller.agent!.messages.find((m) => m.role === "user")!.parts?.filter((p) => p.type === "image") ?? []
+const paste = (u: UiRig, text: string) =>
+  act(async () => {
+    await u.t.mockInput.pasteBracketedText(text)
+  })
+const notices = (u: UiRig, prefix: string) => u.store.getState().items.filter((it) => it.kind === "notice" && it.text.startsWith(prefix))
+const altV = (u: UiRig) => u.key((m) => m.pressKey("v", { meta: true }))
+
+describe("pasted images (SP6 §3.1): the input", () => {
+  test("a pasted image path becomes an [Image #1] chip and is sent as an image part", async () => {
+    const u = await startUi({ responses: [reply({ text: "I see it." })] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      const file = join(u.dir, "shot.png")
+      writeFileSync(file, PNG_1x1)
+      await paste(u, file)
+      await u.until((x) => x.includes("[Image #1]"), "chip")
+      expect(u.frame()).not.toContain("shot.png")
+      await u.key("return")
+      await u.until((x) => x.includes("I see it.") && x.includes("▣ 1 image"), "answer with the image line")
+      expect(userImages(u)).toHaveLength(1)
+      expect(userImages(u)[0]).toMatchObject({ type: "image", alt: "Image #1" })
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("two pasted paths (one quoted, with a space) become two chips", async () => {
+    const u = await startUi({ responses: [] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      const a = join(u.dir, "a.png")
+      const b = join(u.dir, "my shot.png")
+      writeFileSync(a, PNG_1x1)
+      writeFileSync(b, PNG_2x1)
+      await paste(u, `${a} "${b}"`)
+      await u.until((x) => x.includes("[Image #1] [Image #2]"), "two chips")
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("an image path that cannot be attached is pasted as is, with a notice", async () => {
+    const u = await startUi({ responses: [reply({ text: "ok then" })] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      const file = join(u.dir, "nope.png")
+      // con texto antes: una entrada que empieza con "/" sería un comando
+      await u.type("see ")
+      await paste(u, file)
+      await u.until((x) => x.includes("Could not attach") && x.includes("nope.png"), "notice and text")
+      expect(notices(u, "Could not attach")).toHaveLength(1)
+      expect(u.frame()).not.toContain("[Image #")
+      await u.key("return")
+      await u.until((x) => x.includes("ok then"), "answer")
+      const user = u.controller.agent!.messages.find((m) => m.role === "user")!
+      expect(user.content).toContain(`see ${file}`)
+      expect(userImages(u)).toHaveLength(0)
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("pasted plain text goes in as is, without chips", async () => {
+    const u = await startUi({ responses: [] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      await paste(u, "just some words.png and more")
+      await u.until((x) => x.includes("just some words.png and more"), "text")
+      expect(u.frame()).not.toContain("[Image #")
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("Alt+V attaches the clipboard image; without one it says so", async () => {
+    const u = await startUi({ responses: [] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      u.clipboard.image = PNG_1x1
+      await altV(u)
+      await u.until((x) => x.includes("[Image #1]"), "chip")
+      // la tecla no llega al editor como una "v"
+      expect(u.frame()).not.toContain("[Image #1] v")
+      u.clipboard.image = null
+      await altV(u)
+      await u.until((x) => x.includes("no image in the clipboard"), "notice")
+      expect(u.frame()).not.toContain("[Image #2]")
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("an empty paste attaches the clipboard image; without one it does nothing", async () => {
+    const u = await startUi({ responses: [] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      u.clipboard.image = null
+      await paste(u, "")
+      await act(async () => {
+        await Bun.sleep(50)
+      })
+      expect(notices(u, "no image")).toHaveLength(0)
+      u.clipboard.image = PNG_1x1
+      await paste(u, "")
+      await u.until((x) => x.includes("[Image #1]"), "chip")
+      expect(notices(u, "no image")).toHaveLength(0)
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("a chip deleted from the text before Enter sends no image", async () => {
+    const u = await startUi({ responses: [reply({ text: "no picture" })] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      u.clipboard.image = PNG_1x1
+      await altV(u)
+      await u.until((x) => x.includes("[Image #1]"), "chip")
+      for (let i = 0; i < "[Image #1] ".length; i++) await u.key((m) => m.pressBackspace())
+      await u.type("hello")
+      await u.until((x) => x.includes("hello") && !x.includes("[Image #1]"), "chip gone")
+      await u.key("return")
+      await u.until((x) => x.includes("no picture"), "answer")
+      expect(userImages(u)).toHaveLength(0)
+      expect(u.frame()).not.toContain("▣")
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("right-click without a selection attaches a clipboard image (and pastes no text)", async () => {
+    const u = await startUi({ responses: [] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      u.clipboard.image = PNG_1x1
+      u.clipboard.text = "should not be pasted"
+      await act(async () => {
+        await u.t.mockMouse.click(5, 5, 2)
+      })
+      await u.until((x) => x.includes("[Image #1]"), "chip")
+      expect(u.frame()).not.toContain("should not be pasted")
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("a Windows path goes through the input's PathEnv (wslpath)", async () => {
+    const dir = tempDir()
+    const file = join(dir, "a.png")
+    writeFileSync(file, PNG_1x1)
+    const u = await startUi({ responses: [], pathEnv: { wslpath: (w) => (w === "C:\\shots\\a.png" ? file : null) } })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      await paste(u, "C:\\shots\\a.png")
+      await u.until((x) => x.includes("[Image #1]"), "chip")
+      expect(u.frame()).not.toContain("shots")
+      // una que no se puede adjuntar entra como se pegó (la ruta de Windows, no la convertida)
+      await paste(u, "C:\\gone\\b.png")
+      await u.until((x) => x.includes("Could not attach") && x.includes("[Image #1] C:\\gone\\b.png"), "original text and notice")
+      expect(notices(u, "Could not attach /mnt/c/gone/b.png")).toHaveLength(1)
     } finally {
       await u.close()
     }

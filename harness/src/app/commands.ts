@@ -40,6 +40,8 @@ export const KEYS: [string, string][] = [
   ["Ctrl+C twice", "quit (with a selection, Ctrl+C copies it)"],
   ["Mouse", "select with the mouse to copy · Shift+drag uses the terminal's own selection"],
   ["Right-click", "copy the selection, or paste when nothing is selected"],
+  ["Alt+V", "attach the image in the clipboard"],
+  ["Drag a file", "drop an image (or paste its path) to attach it"],
   ["PgUp / PgDn", "scroll the conversation"],
   ["Ctrl+O", "expand thinking and tool output"],
   ["↑ / ↓", "input history"],

@@ -1,6 +1,7 @@
 import type { SyntaxStyle } from "@opentui/core"
 import { useAnimationTick, useRenderer } from "@opentui/react"
 import { createContext, useContext, useEffect, useState, useSyncExternalStore } from "react"
+import type { Clipboard } from "../clipboard"
 import type { Theme } from "./theme"
 
 /**
@@ -69,8 +70,11 @@ export class Ticker {
 export interface InputShared {
   /** La lista de "/" o "@" está abierta: Esc solo la cierra. */
   listOpen: boolean
-  /** Inserta texto en la entrada como un pegado (el clic derecho sin selección); la pone la entrada al montarse. */
+  /** Inserta texto en la entrada como un pegado (el clic derecho sin selección; rutas de imagen → fichas [Image #n]);
+   * la pone la entrada al montarse. */
   paste?: (text: string) => void
+  /** Adjunta una imagen (sus bytes, del portapapeles) como una ficha [Image #n] en la entrada; la pone la entrada. */
+  attachImageBytes?: (bytes: Uint8Array) => void
 }
 
 export interface UiCtx {
@@ -80,6 +84,8 @@ export interface UiCtx {
   animate: boolean
   ticker: Ticker
   input: InputShared
+  /** El portapapeles de App (Alt+V y el pegado vacío leen de aquí su imagen). */
+  clipboard: Clipboard
   /** Tamaño de la terminal. Lo lee App una sola vez (useTerminalDimensions) y lo reparte aquí: cada componente que
    * se suscribiera por su cuenta agregaría un listener "resize" al renderer (con 150 turnos, cientos). */
   width: number
