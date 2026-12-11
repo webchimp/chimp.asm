@@ -27,6 +27,7 @@ export const task: Tool = {
       "Hand a self-contained task to a subagent that works on its own and returns a final report.",
       "Use it to research or search in parallel, for long self-contained work, and to keep your own context small.",
       "The subagent does not see this conversation: write a complete prompt with every detail it needs (goal, files, what to report back).",
+      "The subagent cannot see images from this conversation (pasted [Image #n] or screenshots): describe what matters in the prompt, or give it a file path for view_image.",
       "type explore: read-only (read, list, glob, grep, web); it never writes or runs commands. type general: the usual tools (it can edit files and run commands).",
       "The user does not see the subagent's result: tell them what matters from it.",
       "Several task calls in one reply run in parallel (explore ones at once; a general one runs alone).",

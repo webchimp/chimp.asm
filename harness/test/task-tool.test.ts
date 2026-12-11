@@ -25,7 +25,7 @@ function ctxWith(sub?: ToolContext["subagent"], resultMaxChars = 12000): ToolCon
     bashTimeoutMs: 1000,
     toolId: "t9",
     cloud: true,
-    ...(sub ? { subagent: sub, subagentLimits: { maxParallel: 3, resultMaxChars } } : {}),
+    ...(sub ? { subagent: sub, subagentLimits: { resultMaxChars } } : {}),
   }
 }
 const result = (o: Partial<SubagentResult> = {}): SubagentResult => ({ text: "Found it in a.ts.", toolUses: 4, model: "nvidia/kimi", ms: 2500, reason: "done", ...o })
@@ -39,6 +39,9 @@ describe("task tool", () => {
     expect(task.summary(args())).toBe("explore · find the parser")
     expect(task.paths(args(), "/x")).toEqual([])
     expect(task.spec.parameters.required).toEqual(["description", "prompt", "type"])
+    // el hijo no ve las imágenes del padre: la descripción lo dice
+    expect(task.spec.description).toContain("The subagent cannot see images from this conversation (pasted [Image #n] or screenshots)")
+    expect(task.spec.description).toContain("give it a file path for view_image")
   })
 
   test("validates description, prompt and type before delegating", async () => {
@@ -256,7 +259,7 @@ describe("ToolRunner with task calls", () => {
     const ctx = r.runner.toolCtx("t3")
     expect(ctx.toolId).toBe("t3")
     expect(typeof ctx.subagent).toBe("function")
-    expect(ctx.subagentLimits).toEqual({ maxParallel: 2, resultMaxChars: 5000 })
+    expect(ctx.subagentLimits).toEqual({ resultMaxChars: 5000 })
     const { subagent: _, ...bare } = r.host
     const ctx2 = new ToolRunner(bare).toolCtx()
     expect(ctx2.subagent).toBeUndefined()

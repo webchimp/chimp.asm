@@ -26,8 +26,8 @@ export interface ToolContext {
   callId?: string
   /** Lanza un subagente (spec SP6 §4); sin ella, la herramienta task no corre. */
   subagent?: SubagentRun
-  /** subagents.maxParallel y resultMaxChars de la configuración. */
-  subagentLimits?: { maxParallel: number; resultMaxChars: number }
+  /** subagents.resultMaxChars de la configuración (subagents.maxParallel lo lee el ToolRunner). */
+  subagentLimits?: { resultMaxChars: number }
 }
 
 /** Lo que pide la herramienta task (spec SP6 §4.1). */

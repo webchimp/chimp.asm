@@ -209,7 +209,7 @@ export class ToolRunner {
       ...(heavy ? { confirmHeavy: (skill: string, tokens: number) => this.confirmHeavy(heavy, skill, tokens) } : {}),
       ...(toolId !== undefined ? { toolId } : {}),
       ...(callId !== undefined ? { callId } : {}),
-      ...(sub ? { subagent: sub, subagentLimits: { maxParallel: limits.maxParallel, resultMaxChars: limits.resultMaxChars } } : {}),
+      ...(sub ? { subagent: sub, subagentLimits: { resultMaxChars: limits.resultMaxChars } } : {}),
     }
   }
 
@@ -402,11 +402,10 @@ export class ToolRunner {
       index++
     }
     // guardias: todas las llamadas de la respuesta, en el orden de la respuesta (las de un grupo pudieron llegar a
-    // decide() en otro orden)
+    // decide() en otro orden). Solo cambian `content` (sin 0x00); los estados y el resto de cada resultado son los
+    // reales. Una guardia que lanza no pierde resultados: se quedan como estaban antes de ella, con una nota en los de las
+    // llamadas que recibió.
     ran.sort((a, b) => a.index - b.index)
-    // guardias: todas las llamadas de la respuesta. Solo cambian `content` (sin 0x00); los estados y el resto de cada
-    // resultado son los reales. Una guardia que lanza no pierde resultados: se quedan como estaban antes de ella, con una
-    // nota en los de las llamadas que recibió.
     for (const g of this.guards) {
       if (!g.afterBatch) continue
       const before = results.map((r) => ({ ...r }))
