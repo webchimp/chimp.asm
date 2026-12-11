@@ -61,6 +61,41 @@ corre como `setsid bwrap <opciones> -- bash -c -- <comando>` (el `setsid` de hoy
 - `--disable-userns`; la prueba de arranque también prueba `--unshare-net` cuando la red está apagada.
 - `sandboxHint` reconoce también "Host key verification failed", "Could not resolve host" y "Network is unreachable".
 
+### 2.2 Segunda revisión de seguridad (11 dic) y decisiones de Rodrigo
+
+- **Git aparte (decisión de Rodrigo):** dentro de la jaula `.git` (y todo `.git` anidado o de submódulo, y `.git/modules`) es
+  de solo lectura. Los comandos git que escriben (`add`, `commit`, `checkout`, `switch`, `restore`, `reset`, `stash`,
+  `merge`, `rebase`, `cherry-pick`, `revert`, `tag`, `branch`, `fetch`, `pull`, `push`, `clone`, `init`, `rm`, `mv`,
+  `apply`, `am`, `worktree`, `submodule`, `config`…) cuando el comando de bash es SOLO git (una o varias llamadas a git
+  unidas por `&&`/`;`, sin otras herramientas) corren en un perfil "git" de la jaula con `.git` escribible; al terminar
+  chimp revisa la integridad: sin `commondir`/`gitdir` nuevos o cambiados, sin `.git` nuevos en el árbol, `config` e
+  `hooks` iguales (hash antes/después; si cambiaron, se restauran y se avisa), `info/attributes` sin filtros nuevos. Un
+  comando mixto (git + otras cosas) corre en la jaula normal (`.git` de solo lectura) y, si falla por eso, la ayuda dice
+  que separe el git.
+- **Bypass (decisión de Rodrigo):** `sandbox: false` se aprueba solo como el resto de bypass, marcado `⚠ outside the
+  sandbox` en la tarjeta y con el aviso de `notify`.
+- **Enlaces en HOME:** un oculto que es enlace (p. ej. `~/.aws` → `/mnt/c/...`) se resuelve con `lstat`/`realpath`; si el
+  destino ya queda tapado (dentro de `/mnt` o de otra máscara) no se monta nada encima; si no, se tapa el destino real. La
+  prueba de arranque usa los montajes reales del usuario.
+- **Lo de chimp, de solo lectura:** `<XDG_CACHE_HOME|~/.cache>/chimp` (navegador, caché de prefijo) nunca es escribible
+  en la jaula.
+- **Cachés de la jaula aparte:** los comandos de la jaula usan cachés propias en `<cache>/chimp-jail/` (variables
+  `XDG_CACHE_HOME`, `npm_config_cache`, `BUN_INSTALL_CACHE_DIR`, `YARN_CACHE_FOLDER`, `PNPM_HOME`/`store-dir`, `GOCACHE`,
+  `GOMODCACHE`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `CARGO_HOME` (registry), `GRADLE_USER_HOME`, `MAVEN_OPTS` repo); las
+  cachés reales del usuario quedan de solo lectura. Nada de fuera ejecuta desde `chimp-jail`.
+- **`/run` tapado** con tmpfs de solo lectura salvo `/run/systemd/resolve` (DNS); cubre `docker-cli.sock`, snapd, bus del
+  sistema, journal.
+- **vsock:** un filtro seccomp (BPF clásico generado por chimp para x86_64/aarch64) niega `socket(AF_VSOCK)`.
+- **`--unshare-pid`** si `sessionMembers`/puertos/`job_kill` siguen funcionando desde el `/proc` de fuera (verificar);
+  así ningún nieto `setsid` sobrevive a la jaula.
+- **Ocultos:** + `~/.claude.json`, `~/.openclaw`, `~/.hermes`, `~/.config/opencode`, `~/.local/share/pki`, todos los
+  `~/.*_history`.
+- **`tmpDir` y el archivo vacío** fuera de todo lo escribible (y sin enlaces), para evitar carreras.
+- **Navegador de screenshot** (fuera del sandbox de bash pero alcanzable): CDP por `--remote-debugging-pipe`, no por puerto.
+- **Riesgo residual documentado:** archivos del proyecto que el usuario ejecuta después (`.envrc`, scripts de
+  `package.json`, `Makefile`, `.vscode/tasks.json`); servicios de localhost con la red encendida (usar `network: false`
+  para cortarlos).
+
 ## 3. Configuración
 
 `sandbox: { mode: "auto" | "on" | "off", network: true, writable: [], hidden: [] }` (solo configuración del usuario; la
