@@ -3,13 +3,16 @@
 // Las lecturas (read_file, list_dir, glob, grep) que van bien son UNA línea sin caja: "✓ ⌕ grep  patrón · 12 lines · 41ms".
 // Las imágenes que agregó la herramienta (Task 47) van como una línea "▣ desktop.jpg 1440×900 · 184 KB" cada una: el
 // nombre enlaza al archivo con OSC 8 si la terminal lo admite (OpenTUI lo detecta); si no, la ruta va después en gris.
+// La tarjeta de una llamada task (spec SP6 §4.5) muestra el avance del subagente ("⑂ explore · … · 3 steps · read_file
+// a.ts") y, con Ctrl+O, la transcripción del hijo sangrada debajo (renderItems, la misma que dibuja la transcripción).
 import { pathToFileURL } from "node:url"
-import { memo, useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState, type ReactNode } from "react"
 import { diffStats } from "../../tools/util"
 import { fmtMs, useFrame, useSpinner, useUi } from "../context"
 import type { Item, ToolStatus } from "../state"
 import { cutLine } from "../text"
 import { mix, type Theme } from "../theme"
+import { AssistantMessage, assistantVisible, Compacted, Notice, UserMessage } from "./Messages"
 
 type ToolItem = Extract<Item, { kind: "tool" }>
 
@@ -231,6 +234,51 @@ function OneLine({ item, marginTop }: { item: ToolItem; marginTop: number }) {
   )
 }
 
+/**
+ * La línea de resumen de una llamada task con subagente. Mientras corre: "⑂ explore · <descripción> · <proveedor ·
+ * modelo> · 3 steps · <herramienta en curso>"; terminada: el resumen de siempre con el modelo y los pasos (el modelo
+ * queda a la vista: es quien recibió los datos del hijo; la insignia de la cabecera es solo la del padre). En dos partes:
+ * `head` (el resumen, lo que se recorta si no cabe) y `meta` (" · modelo · pasos · herramienta", que se ve siempre).
+ */
+export function subLine(item: ToolItem, active: boolean): { head: string; meta: string } {
+  const sub = item.sub
+  if (!sub) return { head: item.summary, meta: "" }
+  const steps = `${sub.steps} step${sub.steps === 1 ? "" : "s"}`
+  const parts = [...(sub.model ? [sub.model] : []), steps, ...(active && sub.current ? [sub.current] : [])]
+  return { head: active ? `⑂ ${item.summary}` : item.summary, meta: ` · ${parts.join(" · ")}` }
+}
+
+/** Columnas mínimas del resumen de una tarjeta de subagente (el resto de la fila es para el modelo y los pasos). */
+const SUB_HEAD_MIN = 16
+
+/**
+ * Los items de una transcripción (la de la sesión o la de un subagente dentro de su tarjeta). `prev`: el item visible
+ * anterior a `items` (para pegar lecturas seguidas en líneas seguidas).
+ */
+export function renderItems(items: Item[], expanded: boolean, prev?: Item): ReactNode[] {
+  let last = prev
+  return items.map((it) => {
+    const before = last
+    // una respuesta que solo trae la llamada no se dibuja: no separa dos líneas de herramienta
+    if (it.kind !== "assistant" || assistantVisible(it)) last = it
+    switch (it.kind) {
+      case "user":
+        return <UserMessage key={it.id} item={it} />
+      case "assistant":
+        return <AssistantMessage key={it.id} item={it} expanded={expanded} />
+      case "tool": {
+        // lecturas seguidas en líneas seguidas (sin fila en blanco entre ellas)
+        const tight = before?.kind === "tool" && isOneLine(before, expanded) && isOneLine(it, expanded)
+        return <ToolCard key={it.id} item={it} expanded={expanded} tight={tight} />
+      }
+      case "notice":
+        return <Notice key={it.id} item={it} />
+      case "compacted":
+        return <Compacted key={it.id} item={it} expanded={expanded} />
+    }
+  })
+}
+
 function Card({ item, expanded, marginTop }: { item: ToolItem; expanded: boolean; marginTop: number }) {
   const { theme: t, syntax, width, links } = useUi()
   const active = item.status === "pending" || item.status === "running"
@@ -247,6 +295,7 @@ function Card({ item, expanded, marginTop }: { item: ToolItem; expanded: boolean
   const quiet = item.status === "denied" || item.status === "skipped"
   const showText = !diff && out !== "" && item.status !== "asking" && !active && (expanded || !quiet)
   const body = showText ? preview(out, expanded, cardCols(width)) : null
+  const sub = item.sub ? subLine(item, active) : null
   return (
     <box
       marginTop={marginTop}
@@ -261,9 +310,21 @@ function Card({ item, expanded, marginTop }: { item: ToolItem; expanded: boolean
       flexShrink={0}
     >
       <box flexDirection="row" justifyContent="space-between" gap={2}>
-        <text fg={quiet ? t.muted : t.fg} wrapMode="none" truncate flexShrink={1}>
-          {item.summary || " "}
-        </text>
+        {sub ? (
+          // subagente: el resumen se recorta; el modelo, los pasos y la herramienta en curso se ven siempre
+          <box flexDirection="row" flexShrink={1}>
+            <text fg={quiet ? t.muted : t.fg} wrapMode="none" truncate flexShrink={1}>
+              {sub.head || " "}
+            </text>
+            <text fg={t.muted} wrapMode="none" flexShrink={0}>
+              {cutLine(sub.meta, Math.max(8, cardCols(width) - st.mark.length - st.text.length - 3 - SUB_HEAD_MIN))}
+            </text>
+          </box>
+        ) : (
+          <text fg={quiet ? t.muted : t.fg} wrapMode="none" truncate flexShrink={1}>
+            {item.summary || " "}
+          </text>
+        )}
         <text fg={color} flexShrink={0} wrapMode="none">{`${st.mark} ${st.text}`}</text>
       </box>
       {item.images?.length ? (
@@ -307,6 +368,12 @@ function Card({ item, expanded, marginTop }: { item: ToolItem; expanded: boolean
           </box>
           {!expanded && rows > COLLAPSED_DIFF_ROWS ? <text fg={t.muted}>{`… ${rows - COLLAPSED_DIFF_ROWS} more lines (ctrl+o)`}</text> : null}
           {diff.note ? <text fg={t.warn}>{diff.note}</text> : null}
+        </box>
+      ) : null}
+      {expanded && item.sub?.items.length ? (
+        // la transcripción del hijo, sangrada (sus ids son de su propia lista)
+        <box flexDirection="column" paddingLeft={2} flexShrink={0}>
+          {renderItems(item.sub.items, expanded)}
         </box>
       ) : null}
       {body ? (

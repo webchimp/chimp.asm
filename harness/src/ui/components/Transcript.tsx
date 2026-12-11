@@ -5,8 +5,7 @@ import type { ScrollBoxRenderable } from "@opentui/core"
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react"
 import { useUi } from "../context"
 import type { Item, UiState } from "../state"
-import { AssistantMessage, assistantVisible, Compacted, Notice, UserMessage } from "./Messages"
-import { isOneLine, ToolCard } from "./ToolCard"
+import { renderItems } from "./ToolCard"
 
 /** Items que se dibujan de entrada; cada PgUp desde arriba agrega otros tantos. */
 export const WINDOW_ITEMS = 300
@@ -114,7 +113,7 @@ export function Transcript({ s, scrollRef, start }: { s: UiState; scrollRef: Ref
     }
   }, [scrollRef, t])
 
-  let prev: Item | undefined = start > 0 ? s.items[start - 1] : undefined
+  const prev: Item | undefined = start > 0 ? s.items[start - 1] : undefined
   return (
     <scrollbox
       ref={scrollRef}
@@ -133,26 +132,7 @@ export function Transcript({ s, scrollRef, start }: { s: UiState; scrollRef: Ref
           {`↑ ${start} earlier message${start === 1 ? "" : "s"} (PgUp)`}
         </text>
       ) : null}
-      {shown.map((it) => {
-        const before = prev
-        // una respuesta que solo trae la llamada no se dibuja: no separa dos líneas de herramienta
-        if (it.kind !== "assistant" || assistantVisible(it)) prev = it
-        switch (it.kind) {
-          case "user":
-            return <UserMessage key={it.id} item={it} />
-          case "assistant":
-            return <AssistantMessage key={it.id} item={it} expanded={s.expanded} />
-          case "tool": {
-            // lecturas seguidas en líneas seguidas (sin fila en blanco entre ellas)
-            const tight = before?.kind === "tool" && isOneLine(before, s.expanded) && isOneLine(it, s.expanded)
-            return <ToolCard key={it.id} item={it} expanded={s.expanded} tight={tight} />
-          }
-          case "notice":
-            return <Notice key={it.id} item={it} />
-          case "compacted":
-            return <Compacted key={it.id} item={it} expanded={s.expanded} />
-        }
-      })}
+      {renderItems(shown, s.expanded, prev)}
       <box height={1} />
     </scrollbox>
   )
