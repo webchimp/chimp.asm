@@ -6,12 +6,12 @@
 // servidor vivo está run_in_background: el comando pasa a ser un trabajo (tools/jobs.ts) con el mismo permiso y el mismo
 // entorno, y la herramienta vuelve en ~1,5 s con su id, pid, registro, si sigue vivo y los puertos en los que escucha.
 import { statSync } from "node:fs"
-import { isAbsolute, join } from "node:path"
+import { trustedBinary } from "../sandbox/bwrap"
 import { childScrubNames, inheritEnv } from "../secrets"
 import { jobStatusLine, portsPhrase } from "./jobs"
 import { groupAlive, hasProc, sessionMembers, sessionPorts, signalSession } from "./procs"
 import { ToolError, type RunOptions, type Tool, type ToolContext, type ToolOutput } from "./types"
-import { bool, int, isInside, resolvePath, str, userPath } from "./util"
+import { bool, int, resolvePath, str, userPath } from "./util"
 
 const MAX_TIMEOUT = 600_000
 /** Tras terminar el proceso principal, tiempo que se espera por el resto de la salida antes de matar al grupo. */
@@ -25,34 +25,6 @@ const BACKGROUND_HEAD_LINES = 20
 export function stoppedWarning(ports: string[]): string {
   const p = ports.length ? ` ${portsPhrase(ports).replace(/^p/, "P")} no longer listening.` : ""
   return `WARNING: the background process(es) you started were stopped when this command finished — nothing started here is still running (e.g. no server is listening).${p} Use run_in_background: true to keep a server running.`
-}
-
-const WELL_KNOWN = ["/usr/bin", "/bin", "/usr/local/bin"]
-
-/**
- * Busca un ejecutable por nombre y devuelve su ruta ABSOLUTA. Primero los sitios del sistema; luego solo
- * las entradas absolutas del PATH (se saltan vacías y relativas, p. ej. un `:` al final) y que no queden
- * dentro de ninguno de los directorios de trabajo `avoid`. Así un `setsid`/`bash` plantado en el proyecto
- * nunca se ejecuta. Devuelve undefined si no hay ninguno.
- */
-function pinLauncher(name: string, avoid: string[], pathVar: string | undefined): string | undefined {
-  const ok = (p: string) => {
-    try {
-      const st = statSync(p)
-      return st.isFile() && (st.mode & 0o111) !== 0
-    } catch {
-      return false
-    }
-  }
-  for (const d of WELL_KNOWN) if (ok(`${d}/${name}`)) return `${d}/${name}`
-  for (const d of (pathVar ?? "").split(":")) {
-    if (!d || !isAbsolute(d)) continue
-    const p = join(d, name)
-    if (!ok(p)) continue
-    if (avoid.some((a) => isInside(p, a))) continue
-    return p
-  }
-  return undefined
 }
 
 function killGroup(pid: number, sig: NodeJS.Signals) {
@@ -231,8 +203,8 @@ function launch(command: string, ctx: ToolContext, opts: RunOptions | undefined,
   const env: Record<string, string> = {}
   for (const [k, v] of Object.entries(merged)) if (v !== undefined) env[k] = v
   const avoid = [ctx.cwd, cwd]
-  const setsid = pinLauncher("setsid", avoid, env.PATH)
-  const bashBin = pinLauncher("bash", avoid, env.PATH)
+  const setsid = trustedBinary("setsid", avoid, env.PATH)
+  const bashBin = trustedBinary("bash", avoid, env.PATH)
   if (!setsid) throw new ToolError("cannot find a trusted setsid (looked in /usr/bin, /bin and the absolute PATH entries outside the project)")
   if (!bashBin) throw new ToolError("cannot find a trusted bash (looked in /usr/bin, /bin and the absolute PATH entries outside the project)")
   return { env, argv: [setsid, bashBin, "-c", "--", command] }
