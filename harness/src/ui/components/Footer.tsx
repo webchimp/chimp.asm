@@ -1,6 +1,6 @@
-// Pie: atajos de teclado a la izquierda; a la derecha la confirmación de salida, la carga del motor local (motor
-// perezoso), el aviso de la caché por reconstruir o "ready". Lo que hace el agente va en la fila de estado sobre la
-// entrada (StatusRow), no aquí.
+// Pie: atajos de teclado a la izquierda; a la derecha la confirmación de salida, un aviso breve (lo copiado), la carga
+// del motor local (motor perezoso), el aviso de la caché por reconstruir o "ready". Lo que hace el agente va en la
+// fila de estado sobre la entrada (StatusRow), no aquí.
 import { useUi } from "../context"
 import type { UiState } from "../state"
 import { NARROW } from "./Header"
@@ -14,6 +14,8 @@ export function Footer({ s }: { s: UiState }) {
   const busy = s.status !== "idle"
   let right: { text: string; fg: string } | null = null
   if (s.exitArmed) right = { text: "press Ctrl+C again to quit", fg: t.warn }
+  // "copied 12 chars" o el fallo, unos 2 s
+  else if (s.flash) right = { text: s.flash.text, fg: t.accent }
   // el motor local cargándose con el agente en reposo (/model local, motor perezoso): no está "ready" (los mensajes esperan)
   else if (s.engine.loading) right = { text: width > NARROW ? "◌ loading the local engine…" : "◌ loading engine", fg: t.accent }
   else if (!busy && !s.cacheValid) right = { text: width > NARROW ? "⟲ engine cache rebuilt on the next message" : "⟲ cache rebuilt next", fg: t.warn }

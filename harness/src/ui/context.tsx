@@ -69,6 +69,8 @@ export class Ticker {
 export interface InputShared {
   /** La lista de "/" o "@" está abierta: Esc solo la cierra. */
   listOpen: boolean
+  /** Inserta texto en la entrada como un pegado (el clic derecho sin selección); la pone la entrada al montarse. */
+  paste?: (text: string) => void
 }
 
 export interface UiCtx {

@@ -141,6 +141,8 @@ export interface UiState {
   picker: PickerState | null
   expanded: boolean
   exitArmed: boolean
+  /** Un aviso breve del pie ("copied 12 chars"); `id` cambia con cada uno (para su temporizador). */
+  flash: { text: string; id: number } | null
   queued: string[]
   /** Texto que la entrada debe recuperar (una pregunta que el agente devolvió sin contestar, `user-returned`).
    * `seq` cambia en cada devolución: la entrada lo aplica una vez por valor. */
@@ -177,6 +179,7 @@ export type UiAction =
   | { type: "permission-mode"; mode: PermissionMode }
   | { type: "toggle-expanded" }
   | { type: "exit-armed"; on: boolean }
+  | { type: "flash"; text: string | null }
   | { type: "clear-items" }
   | { type: "info"; level: "info" | "warn" | "error"; text: string }
   | { type: "queue"; queued: string[] }
@@ -222,6 +225,7 @@ export function initialState(o: {
     picker: null,
     expanded: false,
     exitArmed: false,
+    flash: null,
     queued: [],
     inputRestore: null,
     route: null,
@@ -489,6 +493,8 @@ export function reduce(s: UiState, a: UiAction): UiState {
       return { ...s, expanded: !s.expanded }
     case "exit-armed":
       return { ...s, exitArmed: a.on }
+    case "flash":
+      return { ...s, flash: a.text === null ? null : { text: a.text, id: (s.flash?.id ?? 0) + 1 } }
     case "clear-items":
       return { ...s, items: [] }
     case "queue":

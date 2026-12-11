@@ -1,8 +1,9 @@
 // La aplicación: arranque o (encabezado, transcripción, estado, permiso/entrada, pie) y las teclas globales.
-import type { ScrollBoxRenderable } from "@opentui/core"
+import type { MouseEvent, ScrollBoxRenderable, Selection } from "@opentui/core"
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
 import { useEffect, useMemo, useRef } from "react"
 import type { DialogAnswer } from "../agent/events"
+import { systemClipboard, type Clipboard } from "../clipboard"
 import { Footer } from "./components/Footer"
 import { Header } from "./components/Header"
 import { InputBar, type InputActions } from "./components/InputBar"
@@ -35,6 +36,7 @@ export function App({
   permissionArmMs = ARM_MS,
   armClock,
   windowItems = WINDOW_ITEMS,
+  clipboard,
 }: {
   store: UiStore
   actions: AppActions
@@ -45,6 +47,8 @@ export function App({
   armClock?: ArmClock
   /** Items de la transcripción que se dibujan de entrada. */
   windowItems?: number
+  /** El portapapeles (las pruebas pasan uno falso; por omisión, el del sistema con el OSC 52 del renderer). */
+  clipboard?: Clipboard
 }) {
   const s = useUiState(store)
   const renderer = useRenderer()
@@ -67,15 +71,68 @@ export function App({
     [s.engine, s.loading.expectedMs, s.loading.modelBytes],
   )
 
+  const clip = useMemo(() => clipboard ?? systemClipboard((t) => renderer.copyToClipboardOSC52(t)), [clipboard, renderer])
+  const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  /** Copia y lo dice en el pie unos 2 s. */
+  const copyAndTell = (text: string) => {
+    void clip.copy(text).then((ok) => {
+      store.dispatch({ type: "flash", text: ok ? `copied ${text.length} chars` : "could not copy to the clipboard" })
+      if (flashTimer.current) clearTimeout(flashTimer.current)
+      flashTimer.current = setTimeout(() => store.dispatch({ type: "flash", text: null }), 2000)
+    })
+  }
+  const selectedText = () => (renderer.hasSelection ? (renderer.getSelection()?.getSelectedText() ?? "") : "")
+
+  // copiar al soltar una selección del mouse (spec SP6 §2.2)
+  useEffect(() => {
+    const onSel = (sel: Selection | null) => {
+      const text = sel?.getSelectedText() ?? ""
+      if (text) copyAndTell(text)
+    }
+    renderer.on("selection", onSel)
+    return () => {
+      renderer.off("selection", onSel)
+    }
+  }, [renderer, clip])
+
+  // la selección con los colores del tema
+  useEffect(() => {
+    renderer.setSelectionColors(theme.selBg, theme.fg)
+  }, [renderer, theme])
+
+  /** Clic derecho: con selección la copia (y la limpia); sin ella pega el texto del portapapeles en la entrada. */
+  const onRightClick = (e: MouseEvent) => {
+    if (e.button !== 2) return
+    const text = selectedText()
+    if (text) {
+      copyAndTell(text)
+      renderer.clearSelection()
+      return
+    }
+    void clip.readText().then((t) => {
+      if (t) input.paste?.(t)
+    })
+  }
+
   useEffect(
     () => () => {
       if (exitTimer.current) clearTimeout(exitTimer.current)
+      if (flashTimer.current) clearTimeout(flashTimer.current)
     },
     [],
   )
 
   useKeyboard((k) => {
     const st = store.getState()
+    // Ctrl+C con una selección del mouse la copia (no arma la salida)
+    if (k.ctrl && k.name === "c") {
+      const text = selectedText()
+      if (text) {
+        copyAndTell(text)
+        renderer.clearSelection()
+        return
+      }
+    }
     if (k.ctrl && k.name === "c") {
       // una sola salida aunque lleguen más Ctrl+C mientras se cierra
       if (exiting.current) return
@@ -118,7 +175,7 @@ export function App({
   return (
     <UiContext.Provider value={ctx}>
       <TickDriver ticker={ticker} animate={animate} />
-      <box flexDirection="column" width="100%" height="100%" backgroundColor={theme.bg}>
+      <box flexDirection="column" width="100%" height="100%" backgroundColor={theme.bg} onMouseDown={onRightClick}>
         {s.phase !== "ready" ? (
           <>
             {/* el logo se achica (o el arranque pasa a dos filas) para que el diálogo no lo tape */}

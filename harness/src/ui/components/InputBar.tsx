@@ -154,6 +154,18 @@ export const InputBar = memo(function InputBar({
     [shared],
   )
 
+  // el clic derecho sin selección (App) pega aquí el texto del portapapeles, en el cursor
+  useEffect(() => {
+    shared.paste = (text: string) => {
+      const ta = ref.current
+      if (!ta || disabled) return
+      ta.insertText(text)
+    }
+    return () => {
+      shared.paste = undefined
+    }
+  }, [shared, disabled])
+
   // Rutas para la consulta "@" actual; una respuesta vieja (consulta anterior) se descarta.
   useEffect(() => {
     if (query === null) {

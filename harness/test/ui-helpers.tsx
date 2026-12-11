@@ -4,6 +4,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { join } from "node:path"
 import { act } from "react"
 import { Controller } from "../src/app/controller"
+import type { Clipboard } from "../src/clipboard"
 import { defaultConfig, saveConfigPatch, type ChimpConfig } from "../src/config"
 import { ConsentStore } from "../src/privacy"
 import type { ProviderSet } from "../src/providers/registry"
@@ -14,6 +15,31 @@ import { fakeCommand, tempDir, type ScriptItem } from "./helpers"
 
 /** El archivo de estado del controlador (lastLoadMs), dentro de la carpeta de trabajo del rig. */
 export const STATE_FILE = ".state.json"
+
+/** Un portapapeles en memoria: lo copiado se anota en `copied`; `text`/`image` son lo que se lee; `fail` hace fallar la copia. */
+export interface FakeClipboard extends Clipboard {
+  copied: string[]
+  text: string | null
+  image: Uint8Array | null
+  fail: boolean
+}
+
+export function fakeClipboard(): FakeClipboard {
+  const c: FakeClipboard = {
+    copied: [],
+    text: null,
+    image: null,
+    fail: false,
+    copy: async (t) => {
+      if (c.fail) return false
+      c.copied.push(t)
+      return true
+    },
+    readText: async () => c.text,
+    readImage: async () => c.image,
+  }
+  return c
+}
 
 export interface UiRig {
   t: Awaited<ReturnType<typeof testRender>>
@@ -46,6 +72,8 @@ export interface UiRig {
   projectRoot: string
   /** El trust.json temporal de los hooks (Task 41). */
   trustPath: string
+  /** El portapapeles falso de la App (nunca el del sistema). */
+  clipboard: FakeClipboard
 }
 
 export async function startUi(o: {
@@ -87,7 +115,10 @@ export async function startUi(o: {
   providers?: ProviderSet
   /** Antes de arrancar: p. ej. consentimientos guardados en el consent.json del rig. */
   beforeStart?: (o: { consent: ConsentStore; dataDir: string }) => void
+  /** El portapapeles de la App (por omisión uno falso: las pruebas nunca tocan el del sistema). */
+  clipboard?: FakeClipboard
 }): Promise<UiRig> {
+  const clipboard = o.clipboard ?? fakeClipboard()
   const dir = o.dir ?? tempDir()
   if (!o.dir) await Bun.write(join(dir, "README.md"), "# demo\nhello\n")
   const config = { ...defaultConfig({ HOME: dir }), ...o.config }
@@ -124,7 +155,7 @@ export async function startUi(o: {
       exits.push(error === undefined ? { code } : { code, error })
     },
   })
-  const t = await testRender(<App store={store} actions={controller} animate={false} permissionArmMs={0} />, {
+  const t = await testRender(<App store={store} actions={controller} animate={false} permissionArmMs={0} clipboard={clipboard} />, {
     width: o.width ?? 100,
     height: o.height ?? 40,
     exitOnCtrlC: false,
@@ -210,6 +241,7 @@ export async function startUi(o: {
     consent: () => consent,
     projectRoot: realpathSync(dir),
     trustPath: join(cfgDir, "trust.json"),
+    clipboard,
   }
   return rig
 }
