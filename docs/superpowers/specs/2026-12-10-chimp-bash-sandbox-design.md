@@ -68,9 +68,9 @@ La revisión de la red de seguridad mostró que desactivar repos "nuevos" rompe 
 archivos abre carreras y casos raros. Decisión del controlador (Rodrigo puede revertirla): **la red de seguridad nunca
 modifica nada**. Tras cada comando detecta repos nuevos (por `dev:ino`, nombres sin distinguir mayúsculas), punteros
 `.git` nuevos, `commondir` nuevos y llaves o hooks peligrosos nuevos o cambiados, y AVISA con el detalle (nombres de llaves
-y rutas, sin valores): aviso en la transcripción + hook `Notification` con `kind: "waiting"`… no: con un aviso de nivel
-"warn" (y "error" si hay llaves que ejecutan código: fsmonitor, hooksPath, sshCommand, filtros, textconv, include,
-commondir hacia fuera). El usuario decide.
+y rutas, sin valores): un aviso en la transcripción de nivel "warn" — "error" si hay llaves que ejecutan código
+(fsmonitor, hooksPath, sshCommand, filtros, textconv, include, `commondir` hacia fuera) — y el hook `Notification` (kind
+nuevo `"git"`). El usuario decide.
 
 ### 2.3 Decisión final sobre git (11 dic, Rodrigo: "Simplificar") — REEMPLAZA lo de git de §2.1 y §2.2
 
