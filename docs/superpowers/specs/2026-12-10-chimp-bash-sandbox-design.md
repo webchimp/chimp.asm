@@ -61,6 +61,32 @@ corre como `setsid bwrap <opciones> -- bash -c -- <comando>` (el `setsid` de hoy
 - `--disable-userns`; la prueba de arranque también prueba `--unshare-net` cuando la red está apagada.
 - `sandboxHint` reconoce también "Host key verification failed", "Could not resolve host" y "Network is unreachable".
 
+### 2.3 Decisión final sobre git (11 dic, Rodrigo: "Simplificar") — REEMPLAZA lo de git de §2.1 y §2.2
+
+La cuarta revisión probó que en `/mnt` (drvfs, sin distinguir mayúsculas) `.GIT` brinca cualquier montaje sobre `.git`
+(y sobre máscaras dentro del proyecto), que forzar el tope de la búsqueda deja todo abierto, y que la "neutralización"
+podía borrar la configuración de repos reales. Además la jaula no puede ser más estricta que `write_file`/`edit_file`
+(sin jaula; en bypass escriben `.git/config` sin preguntar). Decisión:
+
+- **La jaula protege lo de FUERA del proyecto** (llaves, `~/.ssh`, Windows, sistema, sockets, `/run`, vsock, cachés del
+  usuario, `~/.cache/chimp`). Eso quedó verificado en cuatro rondas.
+- **Dentro del proyecto rige lo mismo que para las herramientas de archivos:** el proyecto (con su `.git`) es escribible;
+  no hay perfil "git", ni `.git` de solo lectura, ni carpeta vacía en la raíz, ni búsqueda de `.git` anidados antes de
+  cada comando.
+- **Red de seguridad ligera (después de cada comando, asíncrona, con presupuesto de tiempo):**
+  - Un registro por sesión de los repos conocidos (por `dev:ino` del `.git` resuelto), sembrado al arrancar con una
+    búsqueda acotada que no bloquea la interfaz; los nombres se comparan sin distinguir mayúsculas.
+  - Repo NUEVO (un `.git` cuyo `dev:ino` no estaba en el registro y que el comando creó): se desactiva moviendo su
+    `config` a `config.chimp-disabled` y su `hooks` a `hooks.chimp-disabled` (nunca se borra nada) y se avisa.
+  - Repo EXISTENTE con llaves peligrosas nuevas en su configuración (`core.fsmonitor`, `core.hooksPath`,
+    `core.sshCommand`, `core.pager`, `filter.*`, `diff.*.textconv`/`command`, `include*`, `alias.*` nuevos, hooks nuevos
+    o cambiados, un rebase/sequencer con `exec` nuevos): SOLO se avisa (aviso en la transcripción + hook `Notification`)
+    con el detalle; chimp nunca modifica un repo que ya existía.
+  - Un enlace o archivo `.git` nuevo que apunta a un repo existente: se quita el enlace/archivo nuevo (no el repo).
+- **Riesgo residual documentado:** mientras corre un comando, un `git` de fuera (VS Code, el de Windows en `/mnt`) puede
+  honrar lo que el comando planta antes de que chimp avise; archivos del proyecto que el usuario ejecuta después.
+  Recomendación: proyectos en el disco de WSL (`~/…`, ext4) son más rápidos y distinguen mayúsculas.
+
 ### 2.2 Segunda revisión de seguridad (11 dic) y decisiones de Rodrigo
 
 - **Git aparte (decisión de Rodrigo):** dentro de la jaula `.git` (y todo `.git` anidado o de submódulo, y `.git/modules`) es
