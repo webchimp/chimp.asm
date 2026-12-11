@@ -555,8 +555,10 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   progreso (OSC 9;4) en la pestaña mientras corre el turno. El hook `hooks.Notification` (mismas
   fuentes y confianza que los demás; `matcher` contra el tipo) recibe por stdin
   `{ "kind": "done" | "error" | "limit" | "waiting", "message", "sessionId", "cwd" }` y corre en
-  segundo plano, sin frenar el turno, p. ej. `jq -r .message | curl -d @- ntfy.sh/mi-tema`. Los
-  subagentes no avisan.
+  segundo plano, sin frenar el turno, p. ej. `jq -r .message | curl -d @- ntfy.sh/mi-tema`. Solo el fin
+  de turno de un subagente nunca avisa (sus diálogos de permiso sí disparan el aviso de espera). Los hooks
+  `Notification` importados de Claude Code (`importClaude`) corren con los tipos de chimp
+  (`done|error|limit|waiting`), así que sus `matcher` deben usar esos nombres.
 - **`web_fetch` y `web_search`:** solo con modelos de la nube, salvo `web.inLocal` (`false`).
   `web_fetch` hace GET de http(s) con 15 s, 5 MiB y hasta 5 redirecciones, convierte el HTML a
   texto y regresa hasta 20,000 caracteres marcados como contenido no confiable; niega IPs privadas

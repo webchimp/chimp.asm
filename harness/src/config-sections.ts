@@ -117,7 +117,7 @@ type S =
   | { k: "str"; one?: readonly string[]; abs?: boolean; re?: boolean; env?: boolean; emptyOk?: boolean }
   | { k: "list"; of: S }
   // req: campos obligatorios (un objeto de una lista o una alternativa no tiene valores por omisión que lo completen)
-  | { k: "obj"; f: Record<string, S>; req?: readonly string[] }
+  | { k: "obj"; f: Record<string, S>; req?: readonly string[]; no?: Record<string, string> }
   | { k: "map"; of: S; absKey?: boolean }
   | { k: "or"; of: S[]; what: string }
   | { k: "null" }
@@ -130,18 +130,17 @@ const strs: S = { k: "list", of: { k: "str" } }
 const absStrs: S = { k: "list", of: { k: "str", abs: true } }
 const level = one("local", "no-train", "any")
 const extCmds: S = { k: "list", of: { k: "obj", f: { ext: strs, command: { k: "str" } }, req: ["ext", "command"] } }
-const hookGroups: S = {
-  k: "list",
-  of: {
-    k: "obj",
-    f: {
-      matcher: { k: "str", re: true },
-      paths: strs,
-      hooks: { k: "list", of: { k: "obj", f: { type: one("command"), command: { k: "str" }, timeout: int(1, 120) }, req: ["type", "command"] } },
-    },
-    req: ["hooks"],
+const NOTIFICATION_NO_PATHS = "Notification hooks have no paths; use matcher on done|error|limit|waiting"
+const hookGroup: S & { k: "obj" } = {
+  k: "obj",
+  f: {
+    matcher: { k: "str", re: true },
+    paths: strs,
+    hooks: { k: "list", of: { k: "obj", f: { type: one("command"), command: { k: "str" }, timeout: int(1, 120) }, req: ["type", "command"] } },
   },
+  req: ["hooks"],
 }
+const hookGroups: S = { k: "list", of: hookGroup }
 const modeSpec: S = {
   k: "or",
   what: '{"class": "heavy" | "fast" | "auto"} or {"model": "<provider>:<model>"}',
@@ -179,7 +178,8 @@ const SPECS: Record<(typeof SECTION_NAMES)[number], S> = {
     f: {
       PostToolUse: hookGroups,
       Stop: hookGroups,
-      Notification: hookGroups,
+      // los avisos no tocan archivos: sin paths (un grupo con paths nunca coincidiría)
+      Notification: { k: "list", of: { ...hookGroup, no: { paths: NOTIFICATION_NO_PATHS } } },
       builtin: {
         k: "obj",
         f: {
@@ -248,6 +248,8 @@ function check(s: S, v: unknown, at: string, file: string): unknown {
       const out: Record<string, unknown> = {}
       for (const key of Object.keys(v)) {
         if (FORBIDDEN.has(key)) throw new ConfigError(`${file}: unknown key "${at}.${key}"`)
+        // una clave que existe en otros contextos pero aquí no tiene sentido: error con su explicación
+        if (s.no && Object.hasOwn(s.no, key)) throw new ConfigError(`${file}: "${at}.${key}": ${s.no[key]}`)
         if (!Object.hasOwn(s.f, key)) {
           if (looksLikeSecretKey(key)) throw secretKeyError(file, `${at}.${key}`)
           throw new ConfigError(`${file}: unknown key "${at}.${key}"`)

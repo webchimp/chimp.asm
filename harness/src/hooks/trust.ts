@@ -106,7 +106,7 @@ function matcherOk(m: string): boolean {
  * de la huella es estable). `strict` (la configuración de chimp de un repositorio): un hook de otro tipo es un problema;
  * sin él (Claude Code), se ignora sin aviso.
  */
-export function parseHookGroups(raw: unknown, at: string, strict: boolean, problems: string[]): HookGroup[] {
+export function parseHookGroups(raw: unknown, at: string, strict: boolean, problems: string[], noPaths = false): HookGroup[] {
   if (raw === undefined) return []
   if (!Array.isArray(raw)) {
     problems.push(`${at} must be a list`)
@@ -121,6 +121,7 @@ export function parseHookGroups(raw: unknown, at: string, strict: boolean, probl
     const hooks = own(g, "hooks")
     if (matcher !== undefined && (typeof matcher !== "string" || !matcherOk(matcher)))
       return void problems.push(`${where}.matcher is not a valid regular expression of up to ${MATCHER_MAX} characters (group ignored)`)
+    if (noPaths && paths !== undefined) return void problems.push(`${where}.paths: Notification hooks have no paths; use matcher on done|error|limit|waiting (group ignored)`)
     if (paths !== undefined && (!Array.isArray(paths) || !paths.every((p) => typeof p === "string" && p !== "" && p.length <= 1024)))
       return void problems.push(`${where}.paths must be a list of globs (group ignored)`)
     if (!Array.isArray(hooks)) return void problems.push(`${where}.hooks must be a list (group ignored)`)
@@ -182,7 +183,7 @@ function fileSource(source: string, path: string, o: { strict: boolean; followLi
   const s = empty()
   s.groups.PostToolUse = parseHookGroups(own(hooks, "PostToolUse"), "hooks.PostToolUse", o.strict, problems)
   s.groups.Stop = parseHookGroups(own(hooks, "Stop"), "hooks.Stop", o.strict, problems)
-  const notification = parseHookGroups(own(hooks, "Notification"), "hooks.Notification", o.strict, problems)
+  const notification = parseHookGroups(own(hooks, "Notification"), "hooks.Notification", o.strict, problems, true)
   if (notification.length) s.groups.Notification = notification
   return s
 }

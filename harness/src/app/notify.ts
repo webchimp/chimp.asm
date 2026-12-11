@@ -77,15 +77,17 @@ export const notifyTitle = (cwd: string) => notifyText(`chimp · ${basename(cwd)
  * propios bytes fuera del cuadro): en orden con los cuadros, sin romper el dibujo. Es un campo privado de la 0.9.10 (una
  * prueba verifica que exista): sin él, o si la terminal ya se cerró, no escribe nada.
  */
-export function rendererWriter(renderer: unknown): (seq: string) => void {
+export function rendererWriter(renderer: unknown): (seq: string) => unknown {
   const session = (renderer as { nativeSession?: { write?: (b: Uint8Array) => boolean } } | null)?.nativeSession
   if (!session || typeof session.write !== "function") return () => {}
   const enc = new TextEncoder()
   return (seq) => {
     try {
-      session.write!(enc.encode(seq))
+      // false: la cola nativa está llena y la secuencia se perdió (quien la necesite puede reintentarla)
+      return session.write!(enc.encode(seq))
     } catch {
-      // la terminal se cerró o la cola está llena: un aviso menos
+      // la terminal se cerró: un aviso menos
+      return true
     }
   }
 }
@@ -93,7 +95,7 @@ export function rendererWriter(renderer: unknown): (seq: string) => void {
 export interface NotifierOptions {
   settings: () => NotifySettings
   /** Escribe a la terminal (rendererWriter); sin él no se escribe nada (pruebas). */
-  write?: (seq: string) => void
+  write?: (seq: string) => unknown
   /** Reloj monótono en ms (por omisión performance.now(): el del sistema puede saltar en WSL). */
   now?: () => number
   /** Hay Windows Terminal (WT_SESSION): solo entonces el progreso OSC 9;4. */
@@ -114,14 +116,23 @@ export class Notifier {
   /** Desde cuándo el usuario no interviene en el turno en curso (null: no hay turno). */
   private since: number | null = null
   private progressOn = false
+  /** El quitar-progreso (OSC 9;4;0) se perdió por cola llena: se reintenta en el siguiente tick y en el siguiente idle. */
+  private clearLost = false
   private closed = false
   constructor(private o: NotifierOptions) {}
 
   private now(): number {
     return this.o.now ? this.o.now() : performance.now()
   }
-  private write(seq: string): void {
-    this.o.write?.(seq)
+  /** false si el escritor avisa que la cola está llena (la secuencia se perdió). */
+  private write(seq: string): boolean {
+    return this.o.write?.(seq) !== false
+  }
+  /** Reintenta el quitar-progreso perdido (si no empezó otro progreso entretanto); true si ya no queda pendiente. */
+  private retryClear(): boolean {
+    if (!this.clearLost) return true
+    if (this.progressOn || this.write(PROGRESS_CLEAR)) this.clearLost = false
+    return !this.clearLost
   }
   private settings(): NotifySettings {
     return this.o.settings() ?? NOTIFY_DEFAULTS
@@ -134,6 +145,7 @@ export class Notifier {
     if (this.o.progress && this.settings().desktop) {
       this.write(PROGRESS_BUSY)
       this.progressOn = true
+      this.clearLost = false
     }
   }
 
@@ -159,8 +171,11 @@ export class Notifier {
     this.since = null
     if (this.progressOn) {
       this.progressOn = false
-      this.write(PROGRESS_CLEAR)
-    }
+      if (!this.write(PROGRESS_CLEAR)) {
+        this.clearLost = true
+        setTimeout(() => void this.retryClear(), 0)
+      }
+    } else this.retryClear()
   }
 
   /** Se abrió un diálogo que espera al usuario a mitad de un turno (`what`: "allow bash?", el título del diálogo). */

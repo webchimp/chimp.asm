@@ -61,6 +61,11 @@ describe("config sections", () => {
     expect(n.hooks.Notification).toEqual([{ matcher: "waiting", hooks: [{ type: "command", command: "curl -d hi ntfy.sh/x", timeout: 10 }] }])
     expect(n.hooks.Stop).toEqual([])
     expect(() => load({ hooks: { Notification: [{ hooks: [{ type: "command", command: "x", timeout: 0 }] }] } })).toThrow("hooks.Notification[0].hooks[0].timeout")
+    // un grupo Notification con paths nunca coincidiría: se rechaza con un error claro (Stop sigue aceptándolos)
+    expect(() => load({ hooks: { Notification: [{ paths: ["src/**"], hooks: [{ type: "command", command: "x" }] }] } })).toThrow(
+      "Notification hooks have no paths; use matcher on done|error|limit|waiting",
+    )
+    expect(load({ hooks: { Stop: [{ paths: ["src/**"], hooks: [{ type: "command", command: "x" }] }] } }).hooks.Stop).toHaveLength(1)
   })
 
   test("custom providers need kind, baseUrl, keyEnv, dataPolicy and models", () => {

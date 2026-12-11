@@ -98,6 +98,42 @@ describe("notify", () => {
     expect(r.writes).toEqual([])
   })
 
+  test("a progress-clear lost to a full native queue is retried on the next tick and, if lost again, on the next idle", async () => {
+    let failures = 1
+    const writes: string[] = []
+    const n = new Notifier({
+      settings: () => ({ ...ON, bell: false }),
+      write: (s) => {
+        if (s === PROGRESS_CLEAR && failures > 0) return failures--, false
+        writes.push(s)
+        return true
+      },
+      progress: true,
+      title: "t",
+      hooks: () => [],
+      runHook: async () => ({ ok: true }) as never,
+      input: () => ({}),
+      notice: () => {},
+      now: () => 0,
+    })
+    n.turnStart()
+    n.idle()
+    expect(writes).toEqual([PROGRESS_BUSY])
+    await new Promise((res) => setTimeout(res, 5))
+    expect(writes).toEqual([PROGRESS_BUSY, PROGRESS_CLEAR])
+    // ya no hay nada pendiente: otro idle no repite
+    n.idle()
+    expect(writes).toEqual([PROGRESS_BUSY, PROGRESS_CLEAR])
+    // si el reintento del tick también se pierde, el siguiente idle lo vuelve a intentar
+    failures = 2
+    n.turnStart()
+    n.idle()
+    await new Promise((res) => setTimeout(res, 5))
+    expect(writes).toEqual([PROGRESS_BUSY, PROGRESS_CLEAR, PROGRESS_BUSY])
+    n.idle()
+    expect(writes).toEqual([PROGRESS_BUSY, PROGRESS_CLEAR, PROGRESS_BUSY, PROGRESS_CLEAR])
+  })
+
   test("the progress ring (Windows Terminal) runs during the turn and is cleared at its end", () => {
     const r = rig({ progress: true, settings: { bell: false } })
     r.n.turnStart()
@@ -191,6 +227,16 @@ describe("notify", () => {
     // sin Notification, el JSON confiado es el de antes (trust.json sigue valiendo)
     writeFileSync(join(project, ".chimp", "config.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "x" }] }] } }))
     expect(sourceJson(hookSources({ config: defaultConfig({ HOME: project }), project })[0]!)).toBe('{"PostToolUse":[],"Stop":[{"hooks":[{"type":"command","command":"x"}]}]}')
+  })
+
+  test("a Notification hook group with paths is a problem and is ignored (a project source)", () => {
+    const project = tempDir()
+    mkdirSync(join(project, ".chimp"))
+    const cmd = [{ type: "command" as const, command: "x" }]
+    writeFileSync(join(project, ".chimp", "config.json"), JSON.stringify({ hooks: { Notification: [{ paths: ["src/**"], hooks: cmd }, { matcher: "done", hooks: cmd }] } }))
+    const src = hookSources({ config: defaultConfig({ HOME: project }), project })[0]!
+    expect(src.problems).toEqual(["hooks.Notification[0].paths: Notification hooks have no paths; use matcher on done|error|limit|waiting (group ignored)"])
+    expect(src.groups.Notification).toEqual([{ matcher: "done", hooks: cmd }])
   })
 
   test("a failing Notification hook is a notice", async () => {
