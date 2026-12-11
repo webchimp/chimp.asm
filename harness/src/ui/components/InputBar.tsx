@@ -88,10 +88,22 @@ const cleanPaste = (text: string) => stripAnsiSequences(text).replace(PASTED_CON
 const rawTokens = (text: string) => text.trim().match(/"[^"]*"|'[^']*'|\S+/g) ?? []
 /** Una ficha de imagen en el texto de la entrada. */
 const CHIP = /\[Image #(\d+)\]/g
-/** El número más alto de las fichas [Image #n] del texto (0 sin fichas). */
-const maxChip = (text: string) => Math.max(0, ...Array.from(text.matchAll(CHIP), (m) => Number(m[1])))
+/** Números de ficha más grandes que esto (escritos a mano) no cuentan para el contador. */
+const CHIP_MAX = 1_000_000
+/** El número más alto de las fichas [Image #n] del texto (0 sin fichas; los de más de CHIP_MAX se ignoran). */
+const maxChip = (text: string) => {
+  let max = 0
+  for (const m of text.matchAll(CHIP)) {
+    const n = Number(m[1])
+    if (n <= CHIP_MAX && n > max) max = n
+  }
+  return max
+}
 const LATE_IMAGE = "The image arrived after the message was sent; paste it again."
-/** Cómo terminó adjuntar una imagen: su ficha quedó en la entrada, no se pudo, o llegó después de un Enter (descartada). */
+const LATE_TEXT = "The clipboard text arrived after the message was sent; paste it again."
+const NO_INPUT_IMAGE = "The image could not be added to the input; paste it again."
+/** Cómo terminó adjuntar una imagen: su ficha quedó en la entrada, no se pudo, o ya no tiene a dónde ir (llegó después
+ * de un Enter o la entrada ya no está): se descarta con un aviso y el resto de lo pegado tampoco entra. */
 type Attached = "ok" | "failed" | "late"
 const MAX_ROWS = 8
 const MAX_LIST = 10
@@ -149,11 +161,13 @@ export const InputBar = memo(function InputBar({
 }) {
   const { theme: t, input: shared, clipboard, width } = useUi()
   const ref = useRef<TextareaRenderable>(null)
-  /** Las imágenes del mensaje en curso: la ficha [Image #n] → su ImageRef (n desde 1; se vacía al enviar). */
+  /** Las imágenes del mensaje en curso: la ficha [Image #n] → su ImageRef (se vacía al enviar). */
   const atts = useRef(new Map<number, ImageRef>())
-  const nextImg = useRef(1)
   /** Cuántos mensajes se enviaron: una imagen que termina de guardarse después de un Enter ya no es de este mensaje. */
   const submits = useRef(0)
+  /** La entrada está deshabilitada (un diálogo): el clic derecho no lee el portapapeles. */
+  const off = useRef(disabled)
+  off.current = disabled
   const env = useMemo(() => pathEnv ?? defaultPathEnv(), [pathEnv])
   const [text, setText] = useState("")
   /** Filas visuales según el propio editor (partición por palabras); se suma a la estimación por celdas. */
@@ -163,6 +177,11 @@ export const InputBar = memo(function InputBar({
   const [files, setFiles] = useState<(FileMatches & { query: string }) | null>(null)
   const history = useRef<string[] | null>(null)
   if (history.current === null) history.current = actions.history?.entries() ?? []
+  /** El número de la próxima ficha. Solo crece mientras viva la entrada (no vuelve a 1 al enviar) y empieza arriba de
+   * las fichas del historial: un mensaje enviado, una pregunta devuelta o una entrada del historial (de esta sesión o de
+   * otras) nunca comparten número con una ficha nueva; sus fichas quedan sin imagen y se avisan al enviar. */
+  const nextImg = useRef(0)
+  if (nextImg.current === 0) nextImg.current = 1 + Math.max(0, ...history.current.map(maxChip))
   const histIdx = useRef<number | null>(null)
   /** Lo que se estaba escribiendo al entrar al historial; vuelve al bajar más allá de la entrada más nueva. */
   const draft = useRef("")
@@ -192,8 +211,8 @@ export const InputBar = memo(function InputBar({
   )
 
   /** Una ficha [Image #n] en el cursor para una imagen ya guardada; sin editor, ni ficha ni imagen (false). El número
-   * no repite uno que ya esté en el texto (una pregunta devuelta o una entrada del historial traen sus fichas) ni uno
-   * ya usado en este mensaje. */
+   * sale del contador (nextImg) y tampoco repite uno escrito en el texto actual (a mano, o una pregunta devuelta de una
+   * sesión que no está en el historial). */
   const addChip = (img: ImageRef): boolean => {
     const ta = ref.current
     if (!ta) return false
@@ -213,15 +232,18 @@ export const InputBar = memo(function InputBar({
         actions.notice?.(LATE_IMAGE)
         return "late"
       }
-      return addChip(r.ref) ? "ok" : "failed"
+      if (addChip(r.ref)) return "ok"
+      // sin editor (la entrada se desmontó): no se pierde en silencio
+      actions.notice?.(NO_INPUT_IMAGE)
+      return "late"
     }
     actions.notice?.(`Could not attach ${"path" in src ? src.path : "the clipboard image"}: ${r.error}`)
     return submits.current !== seq ? "late" : "failed"
   }
   /** Rutas de imagen pegadas (`paths`, ya convertidas de `text`: wslpath una sola vez) como fichas. Una ruta que no se
-   * pudo adjuntar entra como se pegó (la ficha cruda, no la ruta convertida; un espacio solo entre fichas). */
-  const pastePaths = async (text: string, paths: string[]) => {
-    const seq = submits.current
+   * pudo adjuntar entra como se pegó (la ficha cruda, no la ruta convertida; un espacio solo entre fichas). `seq`: los
+   * envíos cuando empezó el pegado (el clic derecho lo toma al hacer clic, antes de leer el portapapeles). */
+  const pastePaths = async (text: string, paths: string[], seq = submits.current) => {
     const toks = rawTokens(text)
     for (let i = 0; i < paths.length; i++) {
       const r = await attach({ path: paths[i]! }, seq)
@@ -230,13 +252,6 @@ export const InputBar = memo(function InputBar({
       if (r === "failed") ref.current?.insertText((toks[i] ?? paths[i]!) + (i < paths.length - 1 ? " " : ""))
     }
   }
-  /** El texto del clic derecho: si todo son rutas de imagen, fichas; si no, el texto tal cual. */
-  const pasteText = (raw: string) => {
-    const text = cleanPaste(raw)
-    const paths = actions.attachImage ? pastedImagePaths(text, env) : null
-    if (paths) void pastePaths(text, paths)
-    else ref.current?.insertText(text)
-  }
   /** La imagen del portapapeles como ficha; `quiet`: sin aviso cuando no hay (el pegado vacío). */
   const clipboardImage = async (quiet: boolean) => {
     const seq = submits.current
@@ -244,22 +259,37 @@ export const InputBar = memo(function InputBar({
     if (bytes) await attach({ bytes }, seq)
     else if (!quiet) actions.notice?.("no image in the clipboard")
   }
+  /** El clic derecho sin selección: la imagen del portapapeles como ficha o, si no hay, su texto en el cursor (si todo
+   * son rutas de imagen, fichas). Los envíos se toman al hacer clic: lo que llega después de un Enter se descarta con un
+   * aviso. false: el portapapeles no tenía nada (App lo dice en el pie). */
+  const pasteClipboard = async (): Promise<boolean> => {
+    if (!ref.current || off.current) return true
+    const seq = submits.current
+    // la imagen y el texto a la vez (cada lectura puede ser un proceso); la imagen manda
+    const [bytes, raw] = await Promise.all([clipboard.readImage().catch(() => null), clipboard.readText().catch(() => null)])
+    if (bytes) {
+      await attach({ bytes }, seq)
+      return true
+    }
+    if (!raw) return false
+    if (submits.current !== seq) {
+      actions.notice?.(LATE_TEXT)
+      return true
+    }
+    const text = cleanPaste(raw)
+    const paths = actions.attachImage ? pastedImagePaths(text, env) : null
+    if (paths) await pastePaths(text, paths, seq)
+    else ref.current?.insertText(text)
+    return true
+  }
 
-  // el clic derecho sin selección (App) pega aquí el texto del portapapeles en el cursor, o adjunta su imagen
+  // el clic derecho sin selección (App) pega aquí lo del portapapeles
   useEffect(() => {
-    shared.paste = (text: string) => {
-      if (!ref.current || disabled) return
-      pasteText(text)
-    }
-    shared.attachImageBytes = (bytes: Uint8Array) => {
-      if (!ref.current || disabled) return
-      void attach({ bytes })
-    }
+    shared.pasteClipboard = pasteClipboard
     return () => {
-      shared.paste = undefined
-      shared.attachImageBytes = undefined
+      shared.pasteClipboard = undefined
     }
-  }, [shared, disabled, actions, env])
+  }, [shared, actions, env, clipboard])
 
   // Rutas para la consulta "@" actual; una respuesta vieja (consulta anterior) se descarta.
   useEffect(() => {
@@ -384,8 +414,8 @@ export const InputBar = memo(function InputBar({
     actions.submit(value, images.length ? images : undefined)
     if (missing.length === 1) actions.notice?.(`Image #${missing[0]} is not attached (paste it again).`)
     else if (missing.length > 1) actions.notice?.(`Images ${missing.map((n) => `#${n}`).join(", ")} are not attached (paste them again).`)
+    // las imágenes ya salieron; el contador sigue (las fichas de este mensaje, si vuelve, quedan sin imagen)
     atts.current.clear()
-    nextImg.current = 1
     const hist = history.current!
     if (hist.at(-1) !== value) hist.push(value)
     actions.history?.add(value)

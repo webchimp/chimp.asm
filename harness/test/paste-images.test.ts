@@ -4,6 +4,7 @@ import { join } from "node:path"
 import type { ImageRef } from "../src/core/conversation"
 import { EngineError } from "../src/engine/client"
 import { readImageFile } from "../src/tools/view-image"
+import type { InputHistory } from "../src/ui/history-store"
 import { act } from "react"
 import { reply } from "./agent-helpers"
 import { tempDir } from "./helpers"
@@ -227,6 +228,12 @@ const altV = (u: UiRig) => u.key((m) => m.pressKey("v", { meta: true }))
 /** El texto del editor de la entrada (el enfocado), tal cual. */
 const inputText = (u: UiRig) => u.t.renderer.currentFocusedEditor?.plainText ?? ""
 const LATE_WARN = "The image arrived after the message was sent; paste it again."
+const LATE_TEXT_WARN = "The clipboard text arrived after the message was sent; paste it again."
+/** Un historial de la entrada en memoria, con estas entradas (de la más vieja a la más nueva). */
+const memHistory = (seed: string[]): InputHistory => {
+  const list = [...seed]
+  return { entries: () => [...list], add: (e) => void list.push(e) }
+}
 /** Cuenta las lecturas de la imagen del portapapeles y guarda la última promesa (para esperarla sin dormir). */
 function spyReadImage(u: UiRig) {
   const orig = u.clipboard.readImage
@@ -528,6 +535,155 @@ describe("pasted images (SP6 §3.1): the input", () => {
       })
       await u.until((x) => x.includes("[Image #1]"), "chip")
       expect(u.frame()).not.toContain("should not be pasted")
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("a chip bound in the draft does not travel with a recalled history entry that has the same-looking chip", async () => {
+    const u = await startUi({ responses: [reply({ text: "old entry sent" })], history: memHistory(["look [Image #1]"]) })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      u.clipboard.image = PNG_1x1
+      await altV(u)
+      // el contador empieza arriba del historial: la ficha nueva no es la #1 de la entrada vieja
+      await u.until((x) => x.includes("[Image #2]"), "chip")
+      await u.key("up")
+      await u.until(() => inputText(u) === "look [Image #1]", "history entry")
+      await u.key("return")
+      await u.until((x) => x.includes("old entry sent"), "answer")
+      expect(userImages(u)).toHaveLength(0)
+      expect(notices(u, "Image #1 is not attached (paste it again).")).toHaveLength(1)
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("a returned question with [Image #1] keeps the bound chip's own number: only that image is sent, #1 is noticed", async () => {
+    const u = await startUi({ responses: [reply({ text: "first seen" }), reply({ text: "second seen" })] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      u.clipboard.image = PNG_1x1
+      await u.type("see ")
+      await altV(u)
+      await u.until((x) => x.includes("[Image #1]"), "first chip")
+      await u.key("return")
+      await u.until((x) => x.includes("first seen") && !u.controller.busy, "first answer")
+      u.clipboard.image = PNG_2x1
+      await altV(u)
+      await u.until(() => inputText(u) === "[Image #2] ", "second chip")
+      // la pregunta devuelta llega después de la ficha ligada
+      await act(async () => {
+        u.store.dispatch({ type: "user-returned", text: "see [Image #1]" })
+      })
+      await u.until(() => inputText(u) === "see [Image #1]\n[Image #2] ", "returned question before the chip")
+      await u.key("return")
+      await u.until((x) => x.includes("second seen"), "second answer")
+      const second = u.controller.agent!.messages.filter((m) => m.role === "user")[1]!
+      const imgs = second.parts?.filter((p) => p.type === "image") ?? []
+      expect(imgs).toEqual([expect.objectContaining({ type: "image", alt: "Image #2" })])
+      // la imagen nueva (la 2×1), no la del primer mensaje
+      const first = userImages(u)[0]!
+      expect(imgs[0]!.type === "image" && first.type === "image" && imgs[0]!.ref.sha256 !== first.ref.sha256).toBe(true)
+      expect(notices(u, "Image #1 is not attached (paste it again).")).toHaveLength(1)
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("the chip counter is not reset after a submit: the next pasted image is [Image #2]", async () => {
+    const u = await startUi({ responses: [reply({ text: "seen" })] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      u.clipboard.image = PNG_1x1
+      await altV(u)
+      await u.until((x) => x.includes("[Image #1]"), "chip")
+      await u.key("return")
+      await u.until((x) => x.includes("seen") && !u.controller.busy, "answer")
+      expect(inputText(u)).toBe("")
+      await altV(u)
+      await u.until(() => inputText(u) === "[Image #2] ", "next chip")
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("the chip counter starts above the history: with [Image #7] in it, the first chip is [Image #8]; huge numbers are ignored", async () => {
+    const u = await startUi({ responses: [], history: memHistory(["a [Image #7]", "b [Image #3]", "typed [Image #99999999]"]) })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      u.clipboard.image = PNG_1x1
+      await altV(u)
+      await u.until(() => inputText(u) === "[Image #8] ", "chip above the history")
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("right-click then Enter before the clipboard is read: no chip and no text in the next input, one late notice", async () => {
+    const u = await startUi({ responses: [reply({ text: "text only" })] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      let releaseImage!: (b: Uint8Array | null) => void
+      let releaseText!: (t: string | null) => void
+      const image = new Promise<Uint8Array | null>((r) => {
+        releaseImage = r
+      })
+      const text = new Promise<string | null>((r) => {
+        releaseText = r
+      })
+      u.clipboard.readImage = () => image
+      u.clipboard.readText = () => text
+      await u.type("hello")
+      await act(async () => {
+        await u.t.mockMouse.click(5, 5, 2)
+      })
+      await u.key("return")
+      await u.until((x) => x.includes("text only") && !u.controller.busy, "answer")
+      await act(async () => {
+        releaseImage(PNG_1x1)
+        releaseText("late words")
+        await Promise.all([image, text])
+      })
+      await u.until((x) => x.includes(LATE_WARN), "late notice")
+      expect(notices(u, LATE_WARN)).toHaveLength(1)
+      expect(inputText(u)).toBe("")
+      expect(userImages(u)).toHaveLength(0)
+      expect(u.frame()).not.toContain("late words")
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("right-click text that arrives after Enter is dropped with a notice", async () => {
+    const u = await startUi({ responses: [reply({ text: "text only" })] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      let releaseText!: (t: string | null) => void
+      const text = new Promise<string | null>((r) => {
+        releaseText = r
+      })
+      u.clipboard.image = null
+      u.clipboard.readText = () => text
+      await u.type("hello")
+      await act(async () => {
+        await u.t.mockMouse.click(5, 5, 2)
+      })
+      await u.key("return")
+      await u.until((x) => x.includes("text only") && !u.controller.busy, "answer")
+      await act(async () => {
+        releaseText("late words")
+        await text
+      })
+      await u.until((x) => x.includes(LATE_TEXT_WARN), "late notice")
+      expect(notices(u, LATE_TEXT_WARN)).toHaveLength(1)
+      expect(inputText(u)).toBe("")
     } finally {
       await u.close()
     }

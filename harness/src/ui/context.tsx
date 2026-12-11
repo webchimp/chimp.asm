@@ -70,11 +70,10 @@ export class Ticker {
 export interface InputShared {
   /** La lista de "/" o "@" está abierta: Esc solo la cierra. */
   listOpen: boolean
-  /** Inserta texto en la entrada como un pegado (el clic derecho sin selección; rutas de imagen → fichas [Image #n]);
-   * la pone la entrada al montarse. */
-  paste?: (text: string) => void
-  /** Adjunta una imagen (sus bytes, del portapapeles) como una ficha [Image #n] en la entrada; la pone la entrada. */
-  attachImageBytes?: (bytes: Uint8Array) => void
+  /** El clic derecho sin selección: lee el portapapeles (del contexto) y pega en la entrada su imagen como una ficha
+   * [Image #n] o su texto (rutas de imagen → fichas). La pone la entrada al montarse; toma su contador de envíos al
+   * llamarse (lo que llega después de un Enter se descarta con un aviso). Resuelve false si no había nada que pegar. */
+  pasteClipboard?: () => Promise<boolean>
 }
 
 export interface UiCtx {

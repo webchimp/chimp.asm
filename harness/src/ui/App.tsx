@@ -124,14 +124,13 @@ export function App({
       renderer.clearSelection()
       return
     }
-    // nada que pegar (diálogo abierto, entrada sin montar): ni se lee el portapapeles
-    if (!input.paste) return
-    // la imagen y el texto a la vez (cada lectura puede ser un proceso); la imagen manda
-    void Promise.all([clip.readImage().catch(() => null), clip.readText().catch(() => null)]).then(([bytes, t]) => {
-      if (bytes) input.attachImageBytes?.(bytes)
-      else if (t) input.paste?.(t)
-      else tell("nothing to paste")
-    })
+    // la entrada lee el portapapeles (con su contador de envíos de este momento); sin entrada montada ni se lee
+    void input.pasteClipboard?.().then(
+      (pasted) => {
+        if (!pasted) tell("nothing to paste")
+      },
+      () => tell("nothing to paste"),
+    )
   }
 
   useEffect(() => {

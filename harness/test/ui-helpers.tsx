@@ -10,6 +10,7 @@ import type { PathEnv } from "../src/input/image-paths"
 import { ConsentStore } from "../src/privacy"
 import type { ProviderSet } from "../src/providers/registry"
 import { SessionStore } from "../src/sessions"
+import type { InputHistory } from "../src/ui/history-store"
 import { App } from "../src/ui/App"
 import { initialState, UiStore } from "../src/ui/state"
 import { fakeCommand, tempDir, type ScriptItem } from "./helpers"
@@ -120,6 +121,8 @@ export async function startUi(o: {
   clipboard?: FakeClipboard
   /** Cómo la entrada convierte las rutas pegadas (InputBar `pathEnv`); por omisión, el del sistema. */
   pathEnv?: PathEnv
+  /** El historial de la entrada (ControllerOptions.history); por omisión ninguno (solo el de la sesión). */
+  history?: InputHistory
 }): Promise<UiRig> {
   const clipboard = o.clipboard ?? fakeClipboard()
   const dir = o.dir ?? tempDir()
@@ -149,6 +152,7 @@ export async function startUi(o: {
     protectedDirs: [join(dir, ".config", "chimp")],
     ...(o.resume !== undefined ? { resume: o.resume } : {}),
     ...(o.skipPermissions ? { skipPermissions: true } : {}),
+    ...(o.history ? { history: o.history } : {}),
     saveConfigPatch: o.saveConfigPatch ?? ((p) => saveConfigPatch(p, cfgPath)),
     consent,
     // la confianza de los hooks (Task 41), también en la carpeta temporal (nunca ~/.config/chimp/trust.json)
