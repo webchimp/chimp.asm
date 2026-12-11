@@ -4,12 +4,13 @@
 // CHIMP_BROWSER_NO_SANDBOX=1: lanzar sin sandbox (browser.noSandbox). CHIMP_SHOT_OUT=<archivo>: copia ahí la captura de
 // escritorio (para revisarla a ojo).
 import { describe, expect, test } from "bun:test"
-import { copyFileSync, existsSync, writeFileSync } from "node:fs"
+import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { Browser, browserCacheDir, findBrowser, isWindowsBrowser } from "../src/browser/launch"
 import { capture, VIEWPORTS } from "../src/browser/page"
 import { serveFolder } from "../src/browser/static-server"
 import { imageInfo } from "../src/images-info"
+import { sessionMembers, sessionPorts } from "../src/tools/procs"
 import { makeScreenshotTool } from "../src/tools/screenshot"
 import { tempDir } from "./helpers"
 
@@ -90,5 +91,29 @@ describe("screenshot with a real headless browser", () => {
     // cerrado: ni el grupo de procesos ni el perfil temporal quedan
     expect(existsSync(profile)).toBe(false)
     expect(() => process.kill(-pid, 0)).toThrow()
+  })
+
+  test.skipIf(!usable)("CDP goes over the pipe: --remote-debugging-pipe, no debugging port, nothing of the browser listens on TCP", async () => {
+    const b = await Browser.launch({ path: path!, noSandbox })
+    try {
+      const argv = readFileSync(`/proc/${b.pid}/cmdline`, "utf8").split("\0")
+      expect(argv).toContain("--remote-debugging-pipe")
+      expect(argv.filter((a) => a.startsWith("--remote-debugging-port") || a.startsWith("--remote-debugging-address"))).toEqual([])
+      expect(existsSync(join(b.profileDir!, "DevToolsActivePort"))).toBe(false)
+      // una página cargada (el navegador ya hizo todo lo que hace al arrancar) y ningún proceso suyo escucha un puerto
+      const dir = tempDir()
+      writeFileSync(join(dir, "index.html"), "<!doctype html><title>Pipe</title><h1>pipe</h1>")
+      const s = serveFolder(dir)
+      try {
+        const m = await capture(b, { url: `${s.url}/index.html`, viewport: VIEWPORTS.desktop, fullPage: false, waitMs: 0, blockRemote: true })
+        expect(m.report.title).toBe("Pipe")
+      } finally {
+        s.stop()
+      }
+      expect(sessionMembers(b.pid!).length).toBeGreaterThan(1)
+      expect(sessionPorts(b.pid!)).toEqual([])
+    } finally {
+      await b.close()
+    }
   })
 })

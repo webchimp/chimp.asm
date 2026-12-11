@@ -153,7 +153,7 @@ const ALLOWED: Record<string, string[]> = {
   fetch: ["net/egress.ts"],
   "node:dns": ["net/url-safety.ts"],
   "Bun.dns": ["net/url-safety.ts"],
-  WebSocket: ["browser/cdp.ts"],
+  // WebSocket en ningún archivo: CDP va por el pipe del navegador (--remote-debugging-pipe), sin puerto ni conexión
   // Task 49: el servidor estático de screenshot (127.0.0.1, solo lectura) es el único que escucha un puerto
   "Bun.serve": ["browser/static-server.ts"],
 }
@@ -374,9 +374,8 @@ describe("architecture: the single HTTP egress (spec §3, §7.5)", () => {
     expect(flagged('globalThis["fetch"](url)').sort()).toEqual(["sample.ts: fetch", "sample.ts: globalThis or Bun aliased"])
     expect(flagged('import { lookup } from "node:dns/promises"')).toEqual(["sample.ts: node:dns"])
     expect(checkNetworkSource("net/url-safety.ts", 'import { lookup } from "node:dns/promises"')).toEqual([])
-    expect(checkNetworkSource("browser/cdp.ts", "const ws = new WebSocket(u)")).toEqual([])
-    // WebSocket solo en browser/cdp.ts: cualquier otro archivo (aun en browser/ o con nombre parecido) sigue marcado
-    for (const rel of ["browser/other.ts", "browser/cdp.tsx", "tools/browser/cdp.ts", "net/cdp.ts", "cdp.ts", "net/egress.ts"])
+    // WebSocket en ningún archivo, tampoco en browser/cdp.ts (CDP va por el pipe del navegador)
+    for (const rel of ["browser/cdp.ts", "browser/launch.ts", "browser/other.ts", "browser/cdp.tsx", "tools/browser/cdp.ts", "net/cdp.ts", "cdp.ts", "net/egress.ts"])
       expect([rel, checkNetworkSource(rel, "const ws = new WebSocket(u)")]).toEqual([rel, [`${rel}: WebSocket`]])
     expect(checkNetworkSource("browser/other.ts", 'const ws = globalThis["WebSocket"]').length).toBeGreaterThan(0)
     expect(checkNetworkSource("browser/cdp.ts", "await fetch(u)")).toEqual(["browser/cdp.ts: fetch"])

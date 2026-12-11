@@ -1,7 +1,9 @@
-// El navegador sin ventana (spec SP5 §13.2): browser.path → CHIMP_BROWSER → ~/.cache/chimp/browser/chrome-headless-shell*
-// → chromium, chromium-browser, google-chrome del PATH, con las mismas reglas que el lanzador para Bun: nada bajo la carpeta
-// actual, /proc ni /mnt (salvo browser.allowWindows). Se lanza con un perfil temporal 0700 y el puerto de DevTools que elija
-// (DevToolsActivePort); vive durante la sesión.
+// El navegador sin ventana (spec SP5 §13.2): browser.path → CHIMP_BROWSER → ~/.cache/chimp/browser (solo la estructura de
+// Chrome for Testing: <versión>/chrome-headless-shell-linux64/chrome-headless-shell, de la versión más nueva a la más vieja,
+// y luego chrome-headless-shell-linux64/chrome-headless-shell sin carpeta de versión) → chromium, chromium-browser,
+// google-chrome del PATH, con las mismas reglas que el lanzador para Bun: nada bajo la carpeta actual, /proc ni /mnt (salvo
+// browser.allowWindows). Se lanza con un perfil temporal 0700 y CDP por pipe (--remote-debugging-pipe, descriptores 3 y 4);
+// vive durante la sesión.
 //
 // Invariantes:
 // - chimp nunca descarga un navegador: el spec (§19) deja la instalación de chrome-headless-shell en
@@ -9,7 +11,10 @@
 // - El hijo corre en su propio grupo de procesos (setsid fijado a /usr/bin o /bin) con un entorno explícito (PATH del
 //   sistema, HOME = el perfil temporal, idioma y zona horaria): ninguna llave ni CLOUDFLARE_API_TOKEN, porque no se hereda
 //   nada. close() (y la salida de chimp, también la de un error fatal) mata al grupo completo y borra el perfil.
-// - CDP solo por loopback: el puerto sale de DevToolsActivePort y CdpClient.connect exige ws://127.0.0.1 (assertLoopbackWs).
+// - CDP solo por pipe (spec SP8): el navegador no abre ningún puerto de DevTools; con uno en 127.0.0.1 cualquier proceso
+//   local (un bash del sandbox con red) podría manejarlo y leer file:// o descargar donde quisiera.
+// - En la caché solo cuenta la estructura exacta de Chrome for Testing: una carpeta cualquiera (`0evil/chrome-headless-shell`,
+//   que antes ganaba por orden alfabético) no se ejecuta.
 // - El tráfico propio del navegador (la página y lo que ella pide) NO pasa por net/egress.ts: en el nivel local lo cortan
 //   un proxy muerto por contexto y Fetch.requestPaused (page.ts); en los demás, page.ts niega las direcciones privadas.
 // - Chrome de Windows (browser.allowWindows): modo reducido sin CDP (screenshotOnly), una captura por proceso.
@@ -46,6 +51,34 @@ const real = (p: string) => {
 /** ¿Es el Chrome de Windows (bajo /mnt o un .exe)? Ese solo corre en el modo reducido. */
 export const isWindowsBrowser = (p: string) => inside(p, "/mnt") || /\.exe$/i.test(p)
 
+/** La estructura del zip de Chrome for Testing (chrome-headless-shell-linux64.zip) dentro de <caché>/browser[/<versión>]. */
+const CACHE_LAYOUT = ["chrome-headless-shell-linux64", "chrome-headless-shell"] as const
+/** Una carpeta de versión de Chrome for Testing: 131.0.6778.85 (o linux-131.0.6778.85, como la deja @puppeteer/browsers). */
+const VERSION_DIR = /^(?:linux-)?(\d{1,6})\.(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/
+
+/**
+ * Los navegadores posibles de la caché, en orden: <versión>/chrome-headless-shell-linux64/chrome-headless-shell de la
+ * versión más nueva a la más vieja, y luego chrome-headless-shell-linux64/chrome-headless-shell (el zip descomprimido tal
+ * cual). Ninguna otra carpeta cuenta: el orden no depende de cómo se llamen las demás.
+ */
+export function cachedBrowsers(cacheDir: string): string[] {
+  const root = join(cacheDir, "browser")
+  let names: string[]
+  try {
+    names = readdirSync(root)
+  } catch {
+    return [] // sin caché
+  }
+  const versions = names
+    .map((n) => ({ n, v: VERSION_DIR.exec(n)?.slice(1).map(Number) }))
+    .filter((x): x is { n: string; v: number[] } => x.v !== undefined)
+    .sort((a, b) => {
+      for (let i = 0; i < 4; i++) if (a.v[i] !== b.v[i]) return b.v[i]! - a.v[i]!
+      return a.n < b.n ? -1 : a.n > b.n ? 1 : 0
+    })
+  return [...versions.map((x) => join(root, x.n, ...CACHE_LAYOUT)), join(root, ...CACHE_LAYOUT)]
+}
+
 export function findBrowser(o: { configured: string | null; env: Record<string, string | undefined>; cacheDir: string; cwd: string; allowWindows: boolean }): string | null {
   const cwd = real(o.cwd)
   const ok = (p: string) => {
@@ -62,12 +95,7 @@ export function findBrowser(o: { configured: string | null; env: Record<string, 
   const cands: string[] = []
   if (o.configured) cands.push(o.configured)
   if (o.env.CHIMP_BROWSER) cands.push(o.env.CHIMP_BROWSER)
-  try {
-    for (const d of readdirSync(join(o.cacheDir, "browser")).sort())
-      for (const name of ["chrome-headless-shell", "chrome"]) cands.push(join(o.cacheDir, "browser", d, name))
-  } catch {
-    // sin caché
-  }
+  cands.push(...cachedBrowsers(o.cacheDir))
   for (const dir of (o.env.PATH ?? "").split(":")) if (dir.startsWith("/")) for (const n of ["chromium", "chromium-browser", "google-chrome"]) cands.push(join(dir, n))
   const hit = cands.find(ok)
   return hit === undefined ? null : real(hit)
@@ -98,7 +126,8 @@ function browserEnv(home: string, windows: boolean): Record<string, string> {
 
 const FLAGS = [
   "--headless=new",
-  "--remote-debugging-port=0",
+  // CDP por los descriptores 3 (lee) y 4 (escribe), nunca por un puerto que otro proceso local pueda usar
+  "--remote-debugging-pipe",
   "--no-first-run",
   "--disable-extensions",
   "--disable-background-networking",
@@ -197,15 +226,17 @@ export class Browser {
     const setsid = setsidPath()
     let proc: Subprocess
     try {
-      proc = Bun.spawn(setsid ? [setsid, ...args] : args, { cwd: profile, env: browserEnv(profile, false), stdin: "ignore", stdout: "ignore", stderr: "pipe" })
+      // descriptores 3 y 4: el pipe de CDP (--remote-debugging-pipe); los extremos del padre quedan en proc.stdio[3] y [4]
+      proc = Bun.spawn(setsid ? [setsid, ...args] : args, { cwd: profile, env: browserEnv(profile, false), stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"] })
     } catch (e) {
       rmSync(profile, { recursive: true, force: true })
       throw new Error(`cannot start the browser ${o.path}: ${(e as Error).message}`)
     }
     const err = drain(proc.stderr as ReadableStream<Uint8Array>)
-    const until = Date.now() + (o.timeoutMs ?? 15_000)
-    const portFile = join(profile, "DevToolsActivePort")
+    const [, , , toBrowser, fromBrowser] = proc.stdio
+    let cdp: CdpClient | null = null
     const fail = async (why: string): Promise<never> => {
+      cdp?.close()
       killGroup(proc.pid, "SIGKILL")
       await Promise.race([proc.exited, Bun.sleep(2000)])
       rmSync(profile, { recursive: true, force: true })
@@ -213,28 +244,23 @@ export class Browser {
       const sandbox = /sandbox|namespace/i.test(text) && !o.noSandbox
       throw new Error(`the browser did not start (${why})${sandbox ? "; the sandbox was denied: set browser.noSandbox to true (see chimp --doctor)" : ""}${text ? `: ${text.slice(-400)}` : ""}`)
     }
-    let port = ""
-    let wsPath = ""
-    for (;;) {
-      if (proc.exitCode !== null || proc.signalCode !== null) return await fail(`exited with ${proc.exitCode ?? proc.signalCode}`)
-      if (Date.now() > until) return await fail("no DevTools port in time")
-      try {
-        const [p, w] = readFileSync(portFile, "utf8").split("\n")
-        if (p && w && /^\d{1,5}$/.test(p.trim()) && /^\/devtools\/browser\/[\w-]+$/.test(w.trim())) {
-          port = p.trim()
-          wsPath = w.trim()
-          break
-        }
-      } catch {
-        // todavía no está
-      }
-      await Bun.sleep(50)
-    }
-    let cdp: CdpClient
-    try {
-      cdp = await CdpClient.connect(`ws://127.0.0.1:${port}${wsPath}`)
-    } catch (e) {
-      return await fail((e as Error).message)
+    if (typeof toBrowser !== "number" || typeof fromBrowser !== "number") return await fail("no DevTools pipe")
+    const timeoutMs = o.timeoutMs ?? 15_000
+    cdp = CdpClient.overPipe({ write: toBrowser, read: fromBrowser })
+    // el navegador lee el pipe cuando está listo: la primera respuesta dice que arrancó; si se cae, el pipe se cierra
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const ready = await Promise.race([
+      cdp.send("Browser.getVersion").then(
+        () => "ok",
+        (e: Error) => e.message,
+      ),
+      new Promise<string>((r) => (timer = setTimeout(() => r("no DevTools answer in time"), timeoutMs))),
+    ])
+    clearTimeout(timer)
+    if (ready !== "ok") {
+      // un navegador que se cayó al arrancar: su código de salida explica más que "connection closed"
+      await Promise.race([proc.exited, Bun.sleep(500)])
+      return await fail(proc.exitCode !== null || proc.signalCode !== null ? `exited with ${proc.exitCode ?? proc.signalCode}` : ready)
     }
     return new Browser(cdp, proc, profile, o.path)
   }
@@ -350,7 +376,7 @@ export async function browserDoctor(o: { configured: string | null; env: Record<
   const head = "  browser   "
   const path = findBrowser(o)
   if (!path)
-    return `${head}not found: screenshot is off (install Chrome for Testing chrome-headless-shell for linux64 into ${tilde(join(o.cacheDir, "browser"), o.env.HOME)}/, or set browser.path / CHIMP_BROWSER; a Windows Chrome needs browser.allowWindows)`
+    return `${head}not found: screenshot is off (unzip Chrome for Testing chrome-headless-shell for linux64 into ${tilde(join(o.cacheDir, "browser"), o.env.HOME)}/ so it is at chrome-headless-shell-linux64/chrome-headless-shell (optionally under a version folder such as 131.0.6778.85/), or set browser.path / CHIMP_BROWSER; a Windows Chrome needs browser.allowWindows)`
   const where = tilde(dirname(path), o.env.HOME)
   if (isWindowsBrowser(path)) return `${head}${tilde(path, o.env.HOME)} ✓ (Windows browser, reduced mode: screenshots only, no console or network report)`
   let version = ""

@@ -1,6 +1,9 @@
-// Cliente mínimo del Chrome DevTools Protocol por WebSocket (spec SP5 §13.2). Es el único archivo de chimp que puede usar
-// WebSocket, y solo hacia 127.0.0.1 / ::1 / localhost (lo comprueba antes de conectar, sin DNS propio); la prueba de
-// arquitectura lo exige.
+// Cliente mínimo del Chrome DevTools Protocol por pipe (spec SP5 §13.2, SP8 §94): el navegador se lanza con
+// --remote-debugging-pipe y habla por dos descriptores heredados, el 3 (lee los comandos) y el 4 (escribe respuestas y
+// eventos), con mensajes JSON terminados en NUL. Sin puerto de DevTools: ningún otro proceso local (un bash del sandbox
+// con red, por ejemplo) puede conectarse al navegador para leer file:// o descargar donde quiera.
+import { closeSync } from "node:fs"
+import type { FileSink } from "bun"
 
 /** Tope por mensaje (las capturas de pantalla llegan en base64 y son grandes), en recibir y en enviar. */
 export const MAX_MESSAGE_BYTES = 64 * 1024 * 1024
@@ -15,72 +18,82 @@ export class CdpError extends Error {
   }
 }
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "[::1]", "localhost"])
-
-/**
- * Solo ws:// hacia un literal de loopback (127.0.0.1, [::1] o localhost), sin usuario ni contraseña. Sin resolver nombres:
- * cualquier otro host (incluidos ::ffff:127.0.0.1, 127.0.0.1. o un nombre que resuelva a loopback) se rechaza.
- */
-export function assertLoopbackWs(url: string): URL {
-  let u: URL
-  try {
-    u = new URL(url)
-  } catch {
-    throw new Error("the DevTools endpoint is not a valid URL")
-  }
-  if (u.protocol !== "ws:" || !LOOPBACK_HOSTS.has(u.hostname)) throw new Error(`the DevTools endpoint must be ws:// on a loopback address (got ${u.protocol}//${u.host})`)
-  if (u.username !== "" || u.password !== "") throw new Error("the DevTools endpoint must not carry credentials (loopback only, no userinfo)")
-  return u
-}
-
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
 type Listener = (params: any, sessionId?: string) => void
+
+/** Cierra un descriptor propio una sola vez (cerrar dos veces podría cerrar otro que reusó el número). */
+const closeFd = (fd: number) => {
+  try {
+    closeSync(fd)
+  } catch {
+    // ya cerrado
+  }
+}
 
 export class CdpClient {
   private next = 0
   private pending = new Map<number, Pending>()
   private listeners = new Map<string, Set<Listener>>()
+  private readonly sink: FileSink
+  private readonly reader: ReadableStreamDefaultReader<Uint8Array>
+  private fdsOpen = true
   closed = false
 
   private constructor(
-    private ws: WebSocket,
+    private readonly writeFd: number,
+    private readonly readFd: number,
     private timeoutMs: number,
   ) {
-    ws.onmessage = (ev) => this.onMessage(ev.data)
-    ws.onclose = () => this.shutdown(new Error("the browser connection closed"))
-    ws.onerror = () => this.shutdown(new Error("the browser connection failed"))
+    this.sink = Bun.file(writeFd).writer()
+    this.reader = (Bun.file(readFd).stream() as ReadableStream<Uint8Array>).getReader()
+    void this.readLoop()
   }
 
-  static async connect(wsUrl: string, o: { timeoutMs?: number } = {}): Promise<CdpClient> {
-    const u = assertLoopbackWs(wsUrl)
-    return await new Promise<CdpClient>((resolve, reject) => {
-      const ws = new WebSocket(u.toString())
-      let settled = false
-      const fail = (msg: string) => {
-        if (settled) return
-        settled = true
-        clearTimeout(t)
-        try {
-          ws.close()
-        } catch {
-          // ya cerrado
+  /**
+   * El cliente sobre los extremos del padre de los descriptores 3 y 4 del navegador (Bun.spawn con
+   * `stdio: [..., "pipe", "pipe"]`, `proc.stdio[3]` y `proc.stdio[4]`): escribe en `write` y lee de `read`. Los dos pasan a
+   * ser de este cliente, que los cierra en close() o cuando el navegador cierra su lado.
+   */
+  static overPipe(fds: { write: number; read: number }, o: { timeoutMs?: number } = {}): CdpClient {
+    if (!Number.isInteger(fds.write) || !Number.isInteger(fds.read) || fds.write < 0 || fds.read < 0) throw new Error("the browser pipe is missing")
+    return new CdpClient(fds.write, fds.read, o.timeoutMs ?? 30_000)
+  }
+
+  /** Lee mensajes terminados en NUL hasta que el navegador cierra su lado (o close()). */
+  private async readLoop() {
+    const dec = new TextDecoder()
+    // lo que llegó sin NUL todavía, en trozos (una captura de 5 MB llega en muchos; no se vuelve a recorrer lo ya visto)
+    let parts: string[] = []
+    let size = 0
+    try {
+      for (;;) {
+        const { value, done } = await this.reader.read()
+        if (done || this.closed) break
+        let text = dec.decode(value, { stream: true })
+        for (let i = text.indexOf("\0"); i >= 0; i = text.indexOf("\0")) {
+          parts.push(text.slice(0, i))
+          const msg = parts.join("")
+          parts = []
+          size = 0
+          text = text.slice(i + 1)
+          this.onMessage(msg)
+          if (this.closed) return
         }
-        reject(new Error(msg))
+        parts.push(text)
+        size += text.length
+        if (size > MAX_MESSAGE_BYTES) {
+          this.close()
+          return
+        }
       }
-      const t = setTimeout(() => fail("the browser did not accept the DevTools connection"), o.timeoutMs ?? 10_000)
-      ws.onopen = () => {
-        if (settled) return
-        settled = true
-        clearTimeout(t)
-        resolve(new CdpClient(ws, o.timeoutMs ?? 30_000))
-      }
-      ws.onerror = () => fail("cannot connect to the browser")
-      ws.onclose = () => fail("cannot connect to the browser")
-    })
+    } catch {
+      // el pipe se rompió
+    }
+    this.shutdown(new Error("the browser connection closed"))
+    this.closeFds()
   }
 
-  private onMessage(data: unknown) {
-    if (typeof data !== "string") return // CDP habla texto; lo binario se ignora
+  private onMessage(data: string) {
     if (data.length > MAX_MESSAGE_BYTES) {
       this.close()
       return
@@ -121,18 +134,21 @@ export class CdpClient {
       return Promise.reject(new Error(`${method}: cannot serialize the parameters (${(e as Error).message})`))
     }
     if (payload.length > MAX_MESSAGE_BYTES) return Promise.reject(new Error(`${method}: the message is larger than ${MAX_MESSAGE_BYTES} bytes`))
+    // JSON.stringify escapa los caracteres de control: un NUL nunca aparece dentro de un mensaje
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
         reject(new Error(`${method} timed out`))
       }, this.timeoutMs)
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer })
+      const broken = () => this.close(new Error("the browser connection closed"))
       try {
-        this.ws.send(payload)
-      } catch (e) {
-        clearTimeout(timer)
-        this.pending.delete(id)
-        reject(e instanceof Error ? e : new Error(String(e)))
+        const w = this.sink.write(payload + "\0")
+        if (w instanceof Promise) w.catch(broken)
+        const f = this.sink.flush()
+        if (f instanceof Promise) f.catch(broken)
+      } catch {
+        broken()
       }
     })
   }
@@ -160,12 +176,27 @@ export class CdpClient {
     }
   }
 
-  close(): void {
-    this.shutdown(new Error("closed"))
+  private closeFds() {
+    if (!this.fdsOpen) return
+    this.fdsOpen = false
+    // cerrar el lado de escritura le da EOF al navegador en su descriptor 3; el FileSink tiene su propia copia del
+    // descriptor, que solo suelta con end()
     try {
-      this.ws.close()
+      const r = this.sink.end()
+      if (r instanceof Promise) r.catch(() => {})
     } catch {
-      // ya cerrado
+      // el pipe ya estaba roto
     }
+    closeFd(this.writeFd)
+    closeFd(this.readFd)
+  }
+
+  close(e: Error = new Error("closed")): void {
+    this.shutdown(e)
+    // la lectura pendiente termina (done) antes de cerrar su descriptor
+    this.reader.cancel().then(
+      () => this.closeFds(),
+      () => this.closeFds(),
+    )
   }
 }
