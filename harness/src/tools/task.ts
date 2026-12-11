@@ -69,7 +69,7 @@ export const task: Tool = {
     const raw = r.text.length > max ? `${r.text.slice(0, max)}\n[cut at ${max} chars]` : r.text
     const text = raw.trim() === "" ? "(no answer)" : raw
     const body = r.reason === "error" ? `The subagent failed: ${text}` : r.reason === "done" ? text : `${HEADS[r.reason]}\n${text}`
-    const line = `(subagent: ${r.steps} ${r.steps === 1 ? "step" : "steps"}, ${r.model}, ${(r.ms / 1000).toFixed(1)} s)`
+    const line = `(subagent: ${r.toolUses} ${r.toolUses === 1 ? "tool use" : "tool uses"}, ${r.model}, ${(r.ms / 1000).toFixed(1)} s)`
     return { ok: r.reason !== "error", output: `${body}\n\n${line}` }
   },
 }

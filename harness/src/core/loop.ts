@@ -213,6 +213,7 @@ export class Agent {
   private stopActive = false
   /** Los pasos con herramientas del último turno (send) y cómo terminó (null: ninguno todavía); lastAnswer(). */
   private lastSteps = 0
+  private lastToolUses = 0
   private lastReason: TurnEndReason | null = null
   /** La pregunta del último turno (send): lastAnswer() solo mira los mensajes que la siguen. */
   private lastQuestion: TurnQuestion | null = null
@@ -709,6 +710,7 @@ export class Agent {
     // un turno nuevo puede seguir una vez por un hook Stop
     this.stopActive = false
     this.lastSteps = 0
+    this.lastToolUses = 0
     this.lastReason = null
     this.lastQuestion = t
     try {
@@ -753,11 +755,11 @@ export class Agent {
 
   /**
    * La respuesta final de un subagente (spec SP6 §4.2): el texto del último mensaje del asistente con texto DEL ÚLTIMO
-   * TURNO ("" si ninguno: nunca el de un turno anterior), los pasos con herramientas del último turno y cómo terminó (null
+   * TURNO ("" si ninguno: nunca el de un turno anterior), los pasos con herramientas y las llamadas a herramientas (`toolUses`) del último turno y cómo terminó (null
    * si todavía no hubo ninguno).
    */
-  lastAnswer(): { text: string; steps: number; reason: TurnEndReason | null } {
-    const empty = { text: "", steps: this.lastSteps, reason: this.lastReason }
+  lastAnswer(): { text: string; steps: number; toolUses: number; reason: TurnEndReason | null } {
+    const empty = { text: "", steps: this.lastSteps, toolUses: this.lastToolUses, reason: this.lastReason }
     const q = this.lastQuestion
     // la pregunta del turno no quedó en la conversación (se devolvió a la entrada): ese turno no contestó nada
     if (q && !q.added) return empty
@@ -897,6 +899,7 @@ export class Agent {
       }
       let results = await this.runner.run(g.calls)
       this.lastSteps++
+      this.lastToolUses += g.calls.length
       this.turn.pendingResults = results
       // imágenes nuevas y un modelo que no las ve: la sub-llamada de visión (Task 50) las describe antes de agregarlas;
       // resultados nuevos, nunca cambiados en su lugar (Task 22). Un Esc a media sub-llamada deja la nota y sigue: los

@@ -31,7 +31,7 @@ describe("Agent as a child (subagent)", () => {
     expect(await r.agent.send("go")).toBe("limit")
     expect(r.genLines().length).toBe(2)
     expect(notices(r)).toContain("Stopped after 2 tool steps.")
-    expect(r.agent.lastAnswer()).toMatchObject({ steps: 2, reason: "limit" })
+    expect(r.agent.lastAnswer()).toMatchObject({ steps: 2, toolUses: 2, reason: "limit" })
     await r.engine.quit()
   })
 
@@ -39,9 +39,17 @@ describe("Agent as a child (subagent)", () => {
     const r = await makeAgent({
       responses: [reply({ text: "Looking.", calls: [{ name: "read_file", arguments: { path: "README.md" } }] }), reply({ text: "The file says hello." })],
     })
-    expect(r.agent.lastAnswer()).toEqual({ text: "", steps: 0, reason: null })
+    expect(r.agent.lastAnswer()).toEqual({ text: "", steps: 0, toolUses: 0, reason: null })
     expect(await r.agent.send("what does it say?")).toBe("done")
-    expect(r.agent.lastAnswer()).toEqual({ text: "The file says hello.", steps: 1, reason: "done" })
+    expect(r.agent.lastAnswer()).toEqual({ text: "The file says hello.", steps: 1, toolUses: 1, reason: "done" })
+    await r.engine.quit()
+  })
+
+  test("lastAnswer: toolUses counts the calls (3 in one response = 3 tool uses, 1 step)", async () => {
+    const call = { name: "read_file", arguments: { path: "README.md" } }
+    const r = await makeAgent({ responses: [reply({ calls: [call, call, call] }), reply({ text: "done." })] })
+    expect(await r.agent.send("go")).toBe("done")
+    expect(r.agent.lastAnswer()).toMatchObject({ steps: 1, toolUses: 3 })
     await r.engine.quit()
   })
 
@@ -53,7 +61,7 @@ describe("Agent as a child (subagent)", () => {
     expect(await r.agent.send("one")).toBe("done")
     expect(r.agent.lastAnswer().text).toBe("First answer.")
     expect(await r.agent.send("two")).toBe("limit")
-    expect(r.agent.lastAnswer()).toEqual({ text: "", steps: 1, reason: "limit" })
+    expect(r.agent.lastAnswer()).toEqual({ text: "", steps: 1, toolUses: 1, reason: "limit" })
     await r.engine.quit()
   })
 

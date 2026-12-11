@@ -35,10 +35,10 @@ export interface SubagentRequest {
   type: "explore" | "general"
 }
 
-/** Cómo terminó un subagente: su último texto, sus pasos con herramientas, el modelo y el tiempo. */
+/** Cómo terminó un subagente: su último texto, sus llamadas a herramientas, el modelo y el tiempo. */
 export interface SubagentResult {
   text: string
-  steps: number
+  toolUses: number
   model: string
   ms: number
   reason: "done" | "limit" | "interrupted" | "error"

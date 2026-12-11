@@ -146,7 +146,7 @@ export function makeSubagentRunner(h: SubagentHost): (req: SubagentRequest, o: {
     child.think = h.think()
     const result = (reason: SubagentResult["reason"], text?: string): SubagentResult => {
       const a = child.lastAnswer()
-      return { text: text ?? a.text, steps: a.steps, model: model ?? "cloud", ms: Math.round(performance.now() - t0), reason }
+      return { text: text ?? a.text, toolUses: a.toolUses, model: model ?? "cloud", ms: Math.round(performance.now() - t0), reason }
     }
     // Esc del padre: el hijo se interrumpe (si ya está ocupado; si no, se mira la señal antes de mandar)
     const onAbort = () => child.interrupt()

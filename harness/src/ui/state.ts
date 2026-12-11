@@ -67,14 +67,14 @@ export type Item =
 /**
  * Lo que la tarjeta de una llamada task sabe de su subagente (spec SP6 §4.5), armado con los eventos envueltos
  * `{ type: "subagent", toolId, event }`. `type`: "explore" o "general" (del resumen "explore · …"); `model`: "proveedor ·
- * modelo" del último route del hijo; `steps`: las herramientas que empezó; `current`: la que corre ahora ("read_file
+ * modelo" del último route del hijo; `toolUses`: las llamadas a herramientas que empezó; `current`: la que corre ahora ("read_file
  * README.md"); `items`: la transcripción del hijo (sus ids pueden repetir los del padre: nunca van a `s.items`);
  * `done`: llegó el turn-end del hijo.
  */
 export interface SubagentView {
   type: string
   model?: string
-  steps: number
+  toolUses: number
   current?: string
   items: Item[]
   done: boolean
@@ -443,11 +443,11 @@ export function reduceItems(items: Item[], a: UiAction): Item[] {
 
 /** La tarjeta de un subagente recién creada: el tipo sale del resumen de la llamada task ("explore · <descripción>"). */
 function newSub(summary: string): SubagentView {
-  return { type: summary.split(" · ")[0] ?? "", steps: 0, items: [], done: false }
+  return { type: summary.split(" · ")[0] ?? "", toolUses: 0, items: [], done: false }
 }
 
 /**
- * Un evento del hijo sobre su tarjeta: route da el modelo; tool-start cuenta un paso y dice qué corre; tool-end lo borra;
+ * Un evento del hijo sobre su tarjeta: route da el modelo; tool-start cuenta una llamada y dice qué corre; provider-wait (espera por límite de tasa) pone "waiting · <proveedor>" hasta el siguiente tool-start/assistant-start; tool-end lo borra;
  * turn-end la marca terminada. Su transcripción se reduce con reduceItems. Lo que solo es del estado global (status,
  * context, privacy, quota, cache, la cola…) y las compactaciones del hijo se ignoran. Devuelve el mismo objeto si nada
  * cambió.
@@ -460,7 +460,7 @@ function reduceSub(sub: SubagentView, e: AgentEvent): SubagentView {
       return model === sub.model ? sub : { ...sub, model }
     }
     case "tool-start":
-      return { ...sub, steps: sub.steps + 1, current: `${e.name} ${e.summary}`.trim(), items: reduceItems(sub.items, e) }
+      return { ...sub, toolUses: sub.toolUses + 1, current: `${e.name} ${e.summary}`.trim(), items: reduceItems(sub.items, e) }
     case "tool-end": {
       const { current: _, ...rest } = sub
       return { ...rest, items: reduceItems(sub.items, e) }
@@ -469,7 +469,20 @@ function reduceSub(sub: SubagentView, e: AgentEvent): SubagentView {
       const { current: _, ...rest } = sub
       return { ...rest, items: reduceItems(sub.items, e), done: true }
     }
-    case "assistant-start":
+    case "provider-wait": {
+      // untilMs 0 = la espera terminó
+      if (e.untilMs === 0) {
+        if (!sub.current?.startsWith("waiting · ")) return sub
+        const { current: _, ...rest } = sub
+        return rest
+      }
+      return { ...sub, current: `waiting · ${e.provider}` }
+    }
+    case "assistant-start": {
+      // la espera ya pasó: el hijo empieza a contestar
+      const { current: _, ...rest } = sub
+      return { ...(sub.current?.startsWith("waiting · ") ? rest : sub), items: reduceItems(sub.items, e) }
+    }
     case "assistant-delta":
     case "assistant-end":
     case "assistant-discard":

@@ -68,7 +68,7 @@ describe("plan and build modes", () => {
         reply({ text: "Done." }),
       ],
       tools: [...ALL_TOOLS, task],
-      agentOptions: () => ({ subagent: async () => ({ text: "ok", steps: 1, model: "m", ms: 10, reason: "done" as const }) }),
+      agentOptions: () => ({ subagent: async () => ({ text: "ok", toolUses: 1, model: "m", ms: 10, reason: "done" as const }) }),
     })
     r.agent.mode = "plan"
     expect(await r.agent.send("plan it")).toBe("done")

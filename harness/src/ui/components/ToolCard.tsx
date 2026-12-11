@@ -236,16 +236,16 @@ function OneLine({ item, marginTop }: { item: ToolItem; marginTop: number }) {
 
 /**
  * La línea de resumen de una llamada task con subagente. Mientras corre: "⑂ explore · <descripción> · <proveedor ·
- * modelo> · 3 steps · <herramienta en curso>"; terminada: el resumen de siempre con el modelo y los pasos (el modelo
+ * modelo> · 3 tool uses · <herramienta en curso>"; terminada (o con el hijo ya terminado aunque el tool-end del padre no llegue): el resumen de siempre con el modelo y las llamadas (el modelo
  * queda a la vista: es quien recibió los datos del hijo; la insignia de la cabecera es solo la del padre). En dos partes:
- * `head` (el resumen, lo que se recorta si no cabe) y `meta` (" · modelo · pasos · herramienta", que se ve siempre).
+ * `head` (el resumen, lo que se recorta si no cabe) y `meta` (" · modelo · llamadas · herramienta", que se ve siempre).
  */
 export function subLine(item: ToolItem, active: boolean): { head: string; meta: string } {
   const sub = item.sub
   if (!sub) return { head: item.summary, meta: "" }
-  const steps = `${sub.steps} step${sub.steps === 1 ? "" : "s"}`
-  const parts = [...(sub.model ? [sub.model] : []), steps, ...(active && sub.current ? [sub.current] : [])]
-  return { head: active ? `⑂ ${item.summary}` : item.summary, meta: ` · ${parts.join(" · ")}` }
+  const uses = `${sub.toolUses} tool use${sub.toolUses === 1 ? "" : "s"}`
+  const parts = [...(sub.model ? [sub.model] : []), uses, ...(!sub.done && active && sub.current ? [sub.current] : [])]
+  return { head: active && !sub.done ? `⑂ ${item.summary}` : item.summary, meta: ` · ${parts.join(" · ")}` }
 }
 
 /** Columnas mínimas del resumen de una tarjeta de subagente (el resto de la fila es para el modelo y los pasos). */

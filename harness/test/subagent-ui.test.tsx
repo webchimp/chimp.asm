@@ -13,6 +13,7 @@ import { defaultConfig } from "../src/config"
 import { createEgress } from "../src/net/egress"
 import { ProviderSet } from "../src/providers/registry"
 import { Secrets } from "../src/secrets"
+import { subLine } from "../src/ui/components/ToolCard"
 import { App, type AppActions } from "../src/ui/App"
 import { initialState, reduce, UiStore, type Item, type UiAction, type UiState } from "../src/ui/state"
 import { chunk, DONE, startFakeOpenAI, type FakeServer, type FakeStep } from "./fixtures/fake-openai"
@@ -87,7 +88,7 @@ describe("subagent card: the reducer", () => {
     const card = toolOf(s1, "t1")!
     expect(card.name).toBe("task")
     expect(card.status).toBe("running")
-    expect(card.sub).toMatchObject({ type: "explore", model: "openrouter · child-model", steps: 1, current: "read_file README.md", done: false })
+    expect(card.sub).toMatchObject({ type: "explore", model: "openrouter · child-model", toolUses: 1, current: "read_file README.md", done: false })
     // la transcripción del hijo, en su propia lista (con sus ids repetidos)
     expect(card.sub!.items.map((it) => `${it.kind}:${it.id}`)).toEqual(["assistant:a1", "tool:t1"])
     expect(card.sub!.items[1]).toMatchObject({ kind: "tool", name: "read_file", status: "running" })
@@ -99,7 +100,7 @@ describe("subagent card: the reducer", () => {
     const sub = toolOf(s2, "t1")!.sub!
     expect(sub.current).toBeUndefined()
     expect(sub.done).toBe(true)
-    expect(sub.steps).toBe(1)
+    expect(sub.toolUses).toBe(1)
     // el turn-end del hijo no toca la tarjeta del padre (sigue corriendo hasta su tool-end)
     expect(toolOf(s2, "t1")!.status).toBe("running")
     expect(sub.items.map((it) => it.kind)).toEqual(["assistant", "tool", "notice", "assistant"])
@@ -108,13 +109,13 @@ describe("subagent card: the reducer", () => {
 
     // el tool-end del padre cierra la tarjeta y conserva `sub`
     const s3 = reduce(s2, { type: "tool-end", id: "t1", ok: true, denied: false, output: "The readme says hello.", durationMs: 900 })
-    expect(toolOf(s3, "t1")).toMatchObject({ status: "ok", sub: { done: true, steps: 1 } })
+    expect(toolOf(s3, "t1")).toMatchObject({ status: "ok", sub: { done: true, toolUses: 1 } })
   })
 
   test("the type comes from the summary; the sub is created by the first wrapped event; hooks and images go to the child's cards", () => {
     const s0 = run(base(), [{ type: "tool-start", id: "t9", name: "task", icon: "⑂", summary: "general · fix the bug", args: {} }])
     const s1 = reduce(s0, wrap({ type: "status", status: "generating" }, "t9"))
-    expect(toolOf(s1, "t9")!.sub).toEqual({ type: "general", steps: 0, items: [], done: false })
+    expect(toolOf(s1, "t9")!.sub).toEqual({ type: "general", toolUses: 0, items: [], done: false })
     const s2 = run(s1, [
       wrap({ type: "tool-start", id: "c1", name: "edit_file", icon: "✎", summary: "a.ts", args: {} }, "t9"),
       wrap({ type: "hook-start", toolId: "c1", name: "fmt" }, "t9"),
@@ -122,7 +123,7 @@ describe("subagent card: the reducer", () => {
       wrap({ type: "tool-start", id: "c2", name: "bash", icon: "$", summary: "bun test", args: {} }, "t9"),
     ])
     const sub = toolOf(s2, "t9")!.sub!
-    expect(sub.steps).toBe(2)
+    expect(sub.toolUses).toBe(2)
     expect(sub.current).toBe("bash bun test")
     expect(sub.items[0]).toMatchObject({ id: "c1", hooks: [{ name: "fmt", ok: true, ms: 3 }] })
     expect(toolOf(s2, "t9")!.hooks).toBeUndefined()
@@ -141,6 +142,34 @@ describe("subagent card: the reducer", () => {
     const s1 = reduce(s0, wrap({ type: "status", status: "generating" }))
     expect(reduce(s1, wrap({ type: "context", pos: 1, ctx: 2 }))).toBe(s1)
     expect(reduce(s1, wrap({ type: "quota", provider: "groq", text: "1 left" }))).toBe(s1)
+  })
+
+  test("a child provider-wait sets current to \"waiting · <provider>\"; the next tool-start or assistant-start clears it; untilMs 0 too", () => {
+    const s0 = run(base(), parentTurn)
+    const wait: AgentEvent = { type: "provider-wait", provider: "groq", model: "m", untilMs: 5000 }
+    const s1 = reduce(s0, wrap(wait))
+    expect(toolOf(s1, "t1")!.sub!.current).toBe("waiting · groq")
+    // la espera no cuenta como llamada ni toca la transcripción
+    expect(toolOf(s1, "t1")!.sub!.toolUses).toBe(0)
+    const s2 = reduce(s1, wrap({ type: "tool-start", id: "c1", name: "read_file", icon: "⌕", summary: "a.ts", args: {} }))
+    expect(toolOf(s2, "t1")!.sub!.current).toBe("read_file a.ts")
+    const s3 = reduce(s1, wrap({ type: "assistant-start", id: "a9", think: false }))
+    expect(toolOf(s3, "t1")!.sub!.current).toBeUndefined()
+    const s4 = reduce(s1, wrap({ ...wait, untilMs: 0 }))
+    expect(toolOf(s4, "t1")!.sub!.current).toBeUndefined()
+    // un quota del hijo se ignora
+    expect(reduce(s1, wrap({ type: "quota", provider: "groq", text: "1 left" }))).toBe(s1)
+  })
+})
+
+describe("subLine", () => {
+  const card = (sub: Partial<NonNullable<Extract<Item, { kind: "tool" }>["sub"]>>) =>
+    ({ kind: "tool", id: "t1", name: "task", icon: "⑂", summary: "explore · x", status: "running", sub: { type: "explore", toolUses: 1, items: [], done: false, ...sub } }) as unknown as Extract<Item, { kind: "tool" }>
+
+  test("singular and plural; a finished child shows the finished line even while the parent's card still runs", () => {
+    expect(subLine(card({ current: "read_file a" }), true)).toEqual({ head: "⑂ explore · x", meta: " · 1 tool use · read_file a" })
+    expect(subLine(card({ toolUses: 3 }), true).meta).toBe(" · 3 tool uses")
+    expect(subLine(card({ done: true, toolUses: 2, current: "stale" }), true)).toEqual({ head: "explore · x", meta: " · 2 tool uses" })
   })
 })
 
@@ -177,28 +206,28 @@ async function mount(width = 120, height = 40) {
 }
 
 describe("subagent card: rendering", () => {
-  test("running: ⑂ type · description · child model · steps · current tool; the child's text is not shown collapsed", async () => {
+  test("running: ⑂ type · description · child model · tool uses · current tool; the child's text is not shown collapsed", async () => {
     const m = await mount()
     await m.send(...parentTurn, ...childStart.map((e) => wrap(e)))
     const f = await m.frame()
-    expect(f).toContain("⑂ explore · look at the readme · openrouter · child-model · 1 step · read_file README.md")
+    expect(f).toContain("⑂ explore · look at the readme · openrouter · child-model · 1 tool use · read_file README.md")
     expect(f).not.toContain("Reading the file")
     // el header sigue con el modelo del padre
     expect(f).toContain("parent-model")
   })
 
-  test("narrow: the summary is cut, the child's model and steps stay visible", async () => {
+  test("narrow: the summary is cut, the child's model and tool uses stay visible", async () => {
     const m = await mount(80)
     await m.send(...parentTurn, ...childStart.map((e) => wrap(e)))
     const f = await m.frame()
     const line = f.split("\n").find((l) => l.includes("child-model"))
     expect(line).toBeDefined()
     expect(line).toContain("⑂ ")
-    expect(line).toContain("· openrouter · child-model · 1 step")
+    expect(line).toContain("· openrouter · child-model · 1 tool use")
     expect(line).not.toContain("look at the readme ·")
   })
 
-  test("done: the usual summary plus the model and the steps; the parent's output under it", async () => {
+  test("done: the usual summary plus the model and the tool uses; the parent's output under it", async () => {
     const m = await mount()
     await m.send(
       ...parentTurn,
@@ -208,7 +237,7 @@ describe("subagent card: rendering", () => {
       { type: "tool-end", id: "t1", ok: true, denied: false, output: "Final report from the child.", durationMs: 900 },
     )
     const f = await m.frame()
-    expect(f).toContain("explore · look at the readme · openrouter · child-model · 2 steps")
+    expect(f).toContain("explore · look at the readme · openrouter · child-model · 2 tool uses")
     expect(f).not.toContain("⑂ explore")
     expect(f).toContain("Final report from the child.")
     expect(f).not.toContain("The readme says hello.")
@@ -237,7 +266,7 @@ describe("subagent card: rendering", () => {
 })
 
 describe("subagent card: end to end", () => {
-  test("the parent calls task against the fake cloud server: the card shows the child's provider · model and its steps", async () => {
+  test("the parent calls task against the fake cloud server: the card shows the child's provider · model and its tool uses", async () => {
     const isChild = (body: any): boolean => typeof body?.messages?.[0]?.content === "string" && body.messages[0].content.includes("# Subagent")
     const answer = (text: string): FakeStep => ({ kind: "sse", events: [chunk({ content: text }, "stop"), DONE] })
     const call = (id: string, name: string, args: object): FakeStep => ({
@@ -245,7 +274,16 @@ describe("subagent card: end to end", () => {
       events: [chunk({ tool_calls: [{ index: 0, id, function: { name, arguments: JSON.stringify(args) } }] }), chunk({}, "tool_calls"), DONE],
     })
     const parent = [call("call_task", "task", { description: "look at the readme", prompt: "Read README.md.", type: "explore" }), answer("all done")]
-    const child = [call("call_r", "read_file", { path: "README.md" }), answer("the readme says demo")]
+    // tres lecturas en UNA respuesta: la tarjeta y la línea del resultado cuentan 3 llamadas (aunque sea una sola ronda)
+    const three: FakeStep = {
+      kind: "sse",
+      events: [
+        chunk({ tool_calls: [0, 1, 2].map((i) => ({ index: i, id: `call_r${i}`, function: { name: "read_file", arguments: JSON.stringify({ path: "README.md" }) } })) }),
+        chunk({}, "tool_calls"),
+        DONE,
+      ],
+    }
+    const child = [three, answer("the readme says demo")]
     const server = startFakeOpenAI((_n, body) => (isChild(body) ? child.shift() : parent.shift()) ?? { kind: "json", status: 500, body: "no more steps" })
     servers.push(server)
     const home = tempDir()
@@ -265,10 +303,11 @@ describe("subagent card: end to end", () => {
     rigs.push(u)
     await u.ready()
     u.controller.submit("what is in the readme?")
-    const f = await u.until((s) => /explore · look at the readme · openrouter · \S+ · 1 step/.test(s) && s.includes("all done"), "the finished subagent card")
+    const f = await u.until((s) => /explore · look at the readme · openrouter · \S+ · 3 tool uses/.test(s) && s.includes("all done"), "the finished subagent card")
     expect(f).toContain("the readme says demo")
     const card = u.store.getState().items.find((it) => it.kind === "tool" && it.name === "task") as Extract<Item, { kind: "tool" }>
-    expect(card.sub).toMatchObject({ type: "explore", steps: 1, done: true })
+    expect(card.sub).toMatchObject({ type: "explore", toolUses: 3, done: true })
+    expect(card.output).toContain("(subagent: 3 tool uses,")
     expect(card.sub!.model).toMatch(/^openrouter · /)
     expect(card.sub!.items.some((it) => it.kind === "tool" && it.name === "read_file")).toBe(true)
     // la lectura del hijo no es una tarjeta del padre

@@ -28,7 +28,7 @@ function ctxWith(sub?: ToolContext["subagent"], resultMaxChars = 12000): ToolCon
     ...(sub ? { subagent: sub, subagentLimits: { maxParallel: 3, resultMaxChars } } : {}),
   }
 }
-const result = (o: Partial<SubagentResult> = {}): SubagentResult => ({ text: "Found it in a.ts.", steps: 4, model: "nvidia/kimi", ms: 2500, reason: "done", ...o })
+const result = (o: Partial<SubagentResult> = {}): SubagentResult => ({ text: "Found it in a.ts.", toolUses: 4, model: "nvidia/kimi", ms: 2500, reason: "done", ...o })
 const args = (o: Record<string, unknown> = {}) => ({ description: "find the parser", prompt: "Find where the parser lives and report the file.", type: "explore", ...o })
 
 describe("task tool", () => {
@@ -73,30 +73,30 @@ describe("task tool", () => {
     expect(got!.req).toEqual({ description: "find the parser", prompt: "Find where the parser lives and report the file.", type: "general" })
     expect(got!.toolId).toBe("t9")
     expect(got!.signal).toBe(ctx.signal)
-    expect(out).toEqual({ ok: true, output: "Found it in a.ts.\n\n(subagent: 4 steps, nvidia/kimi, 2.5 s)" })
+    expect(out).toEqual({ ok: true, output: "Found it in a.ts.\n\n(subagent: 4 tool uses, nvidia/kimi, 2.5 s)" })
   })
 
   test("cuts the answer at resultMaxChars and says so", async () => {
     const out = await task.run(args(), ctxWith(async () => result({ text: "a".repeat(1500) }), 1000))
-    expect(out.output).toBe(`${"a".repeat(1000)}\n[cut at 1000 chars]\n\n(subagent: 4 steps, nvidia/kimi, 2.5 s)`)
+    expect(out.output).toBe(`${"a".repeat(1000)}\n[cut at 1000 chars]\n\n(subagent: 4 tool uses, nvidia/kimi, 2.5 s)`)
   })
 
-  test("an empty answer reads (no answer), also when it failed; one step is singular", async () => {
-    const empty = await task.run(args(), ctxWith(async () => result({ text: "", steps: 1 })))
-    expect(empty).toEqual({ ok: true, output: "(no answer)\n\n(subagent: 1 step, nvidia/kimi, 2.5 s)" })
+  test("an empty answer reads (no answer), also when it failed; one tool use is singular", async () => {
+    const empty = await task.run(args(), ctxWith(async () => result({ text: "", toolUses: 1 })))
+    expect(empty).toEqual({ ok: true, output: "(no answer)\n\n(subagent: 1 tool use, nvidia/kimi, 2.5 s)" })
     const blank = await task.run(args(), ctxWith(async () => result({ reason: "limit", text: "" })))
     expect(blank.output).toStartWith("The subagent stopped at its step limit; its last answer:\n(no answer)\n\n")
-    const err = await task.run(args(), ctxWith(async () => result({ reason: "error", text: "", steps: 0 })))
-    expect(err).toEqual({ ok: false, output: "The subagent failed: (no answer)\n\n(subagent: 0 steps, nvidia/kimi, 2.5 s)" })
+    const err = await task.run(args(), ctxWith(async () => result({ reason: "error", text: "", toolUses: 0 })))
+    expect(err).toEqual({ ok: false, output: "The subagent failed: (no answer)\n\n(subagent: 0 tool uses, nvidia/kimi, 2.5 s)" })
   })
 
   test("limit, interrupted and error say so in a first line; only error is not ok", async () => {
     const limit = await task.run(args(), ctxWith(async () => result({ reason: "limit", text: "Partial." })))
-    expect(limit).toEqual({ ok: true, output: "The subagent stopped at its step limit; its last answer:\nPartial.\n\n(subagent: 4 steps, nvidia/kimi, 2.5 s)" })
+    expect(limit).toEqual({ ok: true, output: "The subagent stopped at its step limit; its last answer:\nPartial.\n\n(subagent: 4 tool uses, nvidia/kimi, 2.5 s)" })
     const esc = await task.run(args(), ctxWith(async () => result({ reason: "interrupted", text: "Half." })))
-    expect(esc).toEqual({ ok: true, output: "The subagent was interrupted; its last answer:\nHalf.\n\n(subagent: 4 steps, nvidia/kimi, 2.5 s)" })
-    const err = await task.run(args(), ctxWith(async () => result({ reason: "error", text: "no cloud provider", steps: 0, ms: 100 })))
-    expect(err).toEqual({ ok: false, output: "The subagent failed: no cloud provider\n\n(subagent: 0 steps, nvidia/kimi, 0.1 s)" })
+    expect(esc).toEqual({ ok: true, output: "The subagent was interrupted; its last answer:\nHalf.\n\n(subagent: 4 tool uses, nvidia/kimi, 2.5 s)" })
+    const err = await task.run(args(), ctxWith(async () => result({ reason: "error", text: "no cloud provider", toolUses: 0, ms: 100 })))
+    expect(err).toEqual({ ok: false, output: "The subagent failed: no cloud provider\n\n(subagent: 0 tool uses, nvidia/kimi, 0.1 s)" })
   })
 })
 
@@ -146,7 +146,7 @@ function rig(o: { answer?: (r: PermissionRequest) => PermissionReply; maxParalle
       } else await sleep(o.ms ? o.ms(req) : 20)
       log.push(`end:${req.description}`)
       inFlight--
-      return { text: `${req.description} answer (${x.toolId})`, steps: 1, model: "m", ms: 10, reason }
+      return { text: `${req.description} answer (${x.toolId})`, toolUses: 1, model: "m", ms: 10, reason }
     },
   }
   return { dir, host, abort, events, asks, log, maxInFlight: () => maxInFlight, runner: new ToolRunner(host) }
@@ -274,7 +274,7 @@ describe("Agent threads the subagent capability to the task tool", () => {
       agentOptions: () => ({
         subagent: async (req) => {
           seen.push(req)
-          return { text: "README.md only.", steps: 1, model: "m", ms: 1000, reason: "done" }
+          return { text: "README.md only.", toolUses: 1, model: "m", ms: 1000, reason: "done" }
         },
       }),
     })

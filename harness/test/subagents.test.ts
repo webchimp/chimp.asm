@@ -131,7 +131,7 @@ describe("subagents: the controller's factory", () => {
     expect(r.c.agent!.messages.at(-1)).toMatchObject({ role: "assistant", content: "done" })
     const out = toolResult(r.c)
     expect(out).toContain("found it")
-    expect(out).toMatch(/\(subagent: 1 step, openrouter · [^,]+, \d+\.\d s\)/)
+    expect(out).toMatch(/\(subagent: 1 tool use, openrouter · [^,]+, \d+\.\d s\)/)
     // el hijo leyó el archivo: su resultado llegó al modelo del hijo en su segunda petición
     const childPosts = r.posts().filter((q) => isChild(q.body))
     expect(childPosts.length).toBe(2)
@@ -223,7 +223,7 @@ describe("subagents: the controller's factory", () => {
     await expect(run({ description: "x", prompt: "write", type: "general" }, { toolId: "t1", signal })).rejects.toThrow(/plan mode/)
     expect(r.posts().length).toBe(0)
     const res = await run({ description: "x", prompt: "look", type: "explore" }, { toolId: "t2", signal })
-    expect(res).toMatchObject({ text: "looked", reason: "done", steps: 0 })
+    expect(res).toMatchObject({ text: "looked", reason: "done", toolUses: 0 })
   })
 
   test("subagents.enabled false: no task tool and no runner", async () => {
