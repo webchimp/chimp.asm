@@ -111,8 +111,8 @@ por el usuario en Markdown, subagentes que lanzan subagentes, imágenes en `/ski
 
 ### 4.3 Paralelo
 
-- En `ToolRunner.run`, las llamadas `task` consecutivas de una misma respuesta corren a la vez (hasta
-  `subagents.maxParallel`; las demás esperan turno) y sus resultados se guardan por índice. El resto de las
+- En `ToolRunner.run`, las llamadas `task` `explore` consecutivas de una misma respuesta corren a la vez (hasta
+  `subagents.maxParallel`; las demás esperan turno) y sus resultados se guardan por índice. Un `general` corre solo (escribe en el punto de control del padre, cuyo respaldo no es seguro con escritores en paralelo). El resto de las
   llamadas sigue en orden, como hoy.
 
 ### 4.4 Permisos
