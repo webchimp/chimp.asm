@@ -192,6 +192,15 @@ interface PersistedState {
   lastLoadMs?: number
 }
 
+/** Una petición de permiso en la cola del diálogo. */
+interface PendingPermission {
+  req: PermissionRequest
+  /** Esc: un "no", o con escSkips (verificador, formateador) solo saltar esta vez (m4). */
+  esc: PermissionReply
+  /** La resuelve y la saca de la cola (una sola vez). */
+  answer: (a: PermissionReply) => void
+}
+
 export function readPersisted(path: string): PersistedState {
   try {
     const v: unknown = JSON.parse(readFileSync(path, "utf8"))
@@ -325,8 +334,9 @@ export class Controller implements AppActions {
   readonly registry: CommandRegistry = new CommandRegistry({ builtin: COMMANDS, skills: () => this.skills, custom: () => this.commands })
   private sessionId = newSessionId()
   private createdAt = new Date().toISOString()
-  /** La petición de permiso abierta: contestarla (una sola vez) cierra el diálogo. */
-  private pending: { id: string; esc: PermissionReply; answer: (a: PermissionReply) => void } | null = null
+  /** Las peticiones de permiso vivas, en orden de llegada (spec SP6 §4.4): el diálogo muestra la primera; contestarla
+   * (una sola vez) la saca y muestra la siguiente. */
+  private permissionQueue: PendingPermission[] = []
   /** Los mensajes en espera: un texto, un texto con imágenes pegadas, o una skill o un comando propio invocado con
    * `/nombre args` (`typed`: lo que escribió el usuario; `name`: el nombre como se escribió, p. ej. `cmd:review`). */
   private queue: (
@@ -1907,9 +1917,9 @@ export class Controller implements AppActions {
     this.restarts = this.restarts.filter((t) => now - t < RESTART_WINDOW_MS)
     // I3: con la sesión de la nube activa la caída del motor local no toca su turno ni sus permisos
     const cloud = this.cloudActive()
-    // un permiso abierto de la sesión local ya no sirve: el turno falla con el motor caído. Se cancela (la llamada queda
-    // omitida), no se niega: el usuario no contestó
-    if (!cloud) this.pending?.answer("cancelled")
+    // los permisos abiertos de la sesión local ya no sirven: el turno falla con el motor caído. Se cancelan (las llamadas
+    // quedan omitidas), no se niegan: el usuario no contestó
+    if (!cloud) this.cancelPermissions()
     if (this.restarts.length >= MAX_RESTARTS) {
       this.info(
         cloud
@@ -1959,8 +1969,10 @@ export class Controller implements AppActions {
 
   // ---------- permisos ----------
 
-  /** Abre el diálogo. "cancelled" (no "deny") cuando se cierra sin respuesta del usuario: chimp sale, el
-   * motor está caído, Esc (el agente ya lo trata como interrupción) u otra petición lo reemplaza. */
+  /** Encola la petición (spec SP6 §4.4): el diálogo muestra la primera viva; una nueva espera detrás de la abierta
+   * (los subagentes en paralelo preguntan cada uno). "cancelled" (no "deny") cuando se cierra sin respuesta del
+   * usuario: chimp sale, el motor está caído, o Esc (el agente aborta la señal de ESA petición; ya lo trata como
+   * interrupción). */
   private ask(r: PermissionRequest, signal: AbortSignal): Promise<PermissionReply> {
     return new Promise((resolve) => {
       // con el motor caído y la sesión local activa el turno va a fallar: no se pregunta por una llamada que no correría.
@@ -1975,25 +1987,37 @@ export class Controller implements AppActions {
         resolve("once")
         return
       }
-      const entry = {
-        id: r.id,
-        /** Esc: un "no", o con escSkips (verificador, formateador) solo saltar esta vez (m4). */
-        esc: (r.escSkips ? "cancelled" : "deny") as PermissionReply,
+      const entry: PendingPermission = {
+        req: r,
+        esc: r.escSkips ? "cancelled" : "deny",
         answer: (a: PermissionReply) => {
-          if (this.pending !== entry) return
-          this.pending = null
+          const i = this.permissionQueue.indexOf(entry)
+          if (i < 0) return
+          this.permissionQueue.splice(i, 1)
           signal.removeEventListener("abort", onAbort)
-          this.store.dispatch({ type: "permission", request: null })
+          // si era la visible, el diálogo pasa a la siguiente (o se cierra)
+          if (i === 0) this.showPermission()
           resolve(a)
         },
       }
-      // Esc: el agente aborta la señal; el diálogo se cierra (la respuesta ya no cuenta)
+      // Esc: el agente aborta la señal; esa petición sale de la cola (su respuesta ya no cuenta), las demás siguen
       const onAbort = () => entry.answer("cancelled")
-      this.pending?.answer("cancelled")
-      this.pending = entry
+      this.permissionQueue.push(entry)
       signal.addEventListener("abort", onAbort, { once: true })
-      this.store.dispatch({ type: "permission", request: r })
+      if (this.permissionQueue.length === 1) this.showPermission()
     })
+  }
+
+  /** El diálogo muestra la primera petición de la cola (null: se cierra). */
+  private showPermission(): void {
+    this.store.dispatch({ type: "permission", request: this.permissionQueue[0]?.req ?? null })
+  }
+
+  /** Cierra sin respuesta todas las peticiones (la abierta y las en espera): chimp sale o el motor se cayó. */
+  private cancelPermissions(): void {
+    // de la última a la primera: las que esperan salen sin tocar el diálogo y la visible, al final, lo cierra (sin
+    // mostrar de paso las demás)
+    for (const p of [...this.permissionQueue].reverse()) p.answer("cancelled")
   }
 
   /**
@@ -2028,13 +2052,13 @@ export class Controller implements AppActions {
     return a === "cancelled" ? null : a === "session" ? "session" : a === "once"
   }
 
-  /** La respuesta del diálogo. Solo cuenta para la petición abierta: la que se muestra en la interfaz (y,
-   * si se da, con ese `id`); una respuesta para otra petición (vieja o tardía) se ignora. */
+  /** La respuesta del diálogo. Solo cuenta para la petición abierta: la primera de la cola, la que se muestra en la
+   * interfaz (y, si se da, con ese `id`); una respuesta para otra petición (vieja, tardía o en espera) se ignora. */
   answerPermission(a: DialogAnswer, id?: string): void {
-    const p = this.pending
+    const p = this.permissionQueue[0]
     if (!p) return
-    if (this.store.getState().permission?.id !== p.id) return
-    if (id !== undefined && id !== p.id) return
+    if (this.store.getState().permission?.id !== p.req.id) return
+    if (id !== undefined && id !== p.req.id) return
     p.answer(a === "esc" ? p.esc : a)
   }
 
@@ -3093,8 +3117,8 @@ export class Controller implements AppActions {
         // los diálogos de opciones (el abierto y los en cola) se cierran sin respuesta (nivel: local sin guardar;
         // consentimiento: no)
         this.cancelChoices()
-        if (this.pending) {
-          this.pending.answer("cancelled")
+        if (this.permissionQueue.length > 0) {
+          this.cancelPermissions()
           // que el agente reciba la cancelación antes que el Esc de abajo (con el Esc primero la llamada
           // quedaría como "interrupted by the user")
           await Bun.sleep(0)
@@ -3137,7 +3161,7 @@ export class Controller implements AppActions {
     this.exiting = true
     this.queue = []
     try {
-      this.pending?.answer("cancelled")
+      this.cancelPermissions()
     } catch {
       // seguir
     }
