@@ -6,14 +6,39 @@ import { imageLabel } from "../images"
 import { isHookNote } from "../core/conversation"
 import type { Msg } from "../agent/template"
 import type { SubagentTranscript } from "../sessions"
+import type { Egress } from "../net/egress"
 import { JOB_TOOLS } from "../tools/job-tools"
 import { ALL_TOOLS } from "../tools/registry"
+import { makeScreenshotTool } from "../tools/screenshot"
+import { task } from "../tools/task"
+import type { Tool } from "../tools/types"
+import { makeViewImageTool } from "../tools/view-image"
+import { makeWebFetchTool } from "../tools/web-fetch"
+import { makeWebSearchTool, SEARCH_DEFAULTS } from "../tools/web-search"
 import type { Item, SubagentView, ToolStatus } from "../ui/state"
 
-const byName = new Map([...ALL_TOOLS, ...JOB_TOOLS].map((t) => [t.spec.name, t]))
+/** Una salida que nunca se usa: las herramientas de abajo solo dan su ícono y su resumen, nunca corren. */
+const noEgress: Egress = () => Promise.reject(new Error("not available"))
+
+let tools: Map<string, Tool> | null = null
+/** Ícono y resumen de cada herramienta que pudo quedar en una sesión (las de fábrica, armadas una vez sin dependencias). */
+function byName(): Map<string, Tool> {
+  tools ??= new Map(
+    [
+      ...ALL_TOOLS,
+      ...JOB_TOOLS,
+      task,
+      makeViewImageTool({ imagesDir: "" }),
+      makeWebFetchTool({ egress: noEgress }),
+      makeWebSearchTool({ egress: noEgress, braveKey: () => undefined, settings: () => SEARCH_DEFAULTS }),
+      makeScreenshotTool({ browser: async () => null, level: () => "local", imagesDir: "" }),
+    ].map((t) => [t.spec.name, t]),
+  )
+  return tools
+}
 
 function describeCall(name: string, args: Record<string, unknown> | string): { icon: string; summary: string } {
-  const tool = byName.get(name)
+  const tool = byName().get(name)
   const a = typeof args === "string" ? {} : args
   let summary = ""
   try {

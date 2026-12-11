@@ -2,7 +2,7 @@
 // (`<sesiones>/<id>.subagents/<callId>.json`) y /resume la vuelve a poner en la tarjeta task; un `general` corre solo los
 // hooks PostToolUse del usuario (no los Stop).
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { Msg } from "../src/agent/template"
 import { itemsFromMessages } from "../src/app/history"
@@ -14,7 +14,7 @@ import { createEgress } from "../src/net/egress"
 import { ConsentStore, PrivacyState } from "../src/privacy"
 import { ProviderSet } from "../src/providers/registry"
 import { Secrets } from "../src/secrets"
-import { SessionStore, subagentFileName, type SubagentTranscript } from "../src/sessions"
+import { MAX_SESSION_BYTES, SessionStore, subagentFileName, type SubagentTranscript } from "../src/sessions"
 import { initialState, UiStore, type Item } from "../src/ui/state"
 import { chunk, DONE, startFakeOpenAI, type FakeServer, type FakeStep } from "./fixtures/fake-openai"
 import { fakeCommand, tempDir } from "./helpers"
@@ -176,6 +176,76 @@ describe("subagent transcripts: the session store", () => {
     const parts = (back.messages[1] as { parts?: { ref: { path: string } }[] }).parts ?? []
     expect(parts.every((p) => !p.ref.path.includes("passwd"))).toBe(true)
   })
+
+  test("any call id lands inside the sidecar folder (traversal, absolute path, NUL, long, Unicode)", () => {
+    const root = tempDir()
+    const dir = join(root, "sessions")
+    const s = new SessionStore(dir)
+    const ids = ["../evil", "../../evil", join(root, "abs-evil"), "/tmp/abs-evil", "a\u0000b", "x".repeat(200), "llamada_ñ_é_漢字_🐒"]
+    for (const id of ids) {
+      s.saveSubagent("sess-1", id, t)
+      expect(s.loadSubagent("sess-1", id)).toEqual(t)
+    }
+    const files = readdirSync(join(dir, "sess-1.subagents"))
+    expect(files.length).toBe(ids.length)
+    for (const f of files) expect(f).toMatch(/^~?[A-Za-z0-9_-]{1,128}\.json$/)
+    // nada fuera de la carpeta de la sesión
+    expect(readdirSync(dir)).toEqual(["sess-1.subagents"])
+    expect(readdirSync(root)).toEqual(["sessions"])
+  })
+
+  test("a hook marker in a child's messages is dropped on load (a child never runs Stop hooks)", () => {
+    const dir = join(tempDir(), "sessions")
+    const s = new SessionStore(dir)
+    s.saveSubagent("sess-1", "call_h", { ...t, messages: [{ role: "user", content: "[hook x] keep going", note: "hook" }, ...t.messages] })
+    const back = s.loadSubagent("sess-1", "call_h")!
+    expect(back.messages[0]).toEqual({ role: "user", content: "[hook x] keep going" })
+    expect(back.messages.some((m) => "note" in m)).toBe(false)
+  })
+
+  test("an oversized transcript file → null", () => {
+    const dir = join(tempDir(), "sessions")
+    const s = new SessionStore(dir)
+    s.saveSubagent("sess-1", "call_big", t)
+    // disperso: no escribe 50 MB de verdad
+    truncateSync(join(dir, "sess-1.subagents", "call_big.json"), MAX_SESSION_BYTES + 1)
+    expect(s.loadSubagent("sess-1", "call_big")).toBeNull()
+  })
+
+  test.skipIf(process.platform === "win32")("a symlinked transcript file → null", () => {
+    const root = tempDir()
+    const dir = join(root, "sessions")
+    const s = new SessionStore(dir)
+    s.saveSubagent("sess-1", "call_real", t)
+    const real = join(dir, "sess-1.subagents", "call_real.json")
+    // otra llamada cuyo archivo es un enlace a uno válido (con su callId)
+    const other = join(root, "planted.json")
+    writeFileSync(other, readFileSync(real, "utf8").replace('"callId": "call_real"', '"callId": "call_link"'))
+    symlinkSync(other, join(dir, "sess-1.subagents", "call_link.json"))
+    expect(s.loadSubagent("sess-1", "call_link")).toBeNull()
+    // un FIFO con nombre de transcripción no cuelga la carga
+    const fifo = join(dir, "sess-1.subagents", "call_fifo.json")
+    Bun.spawnSync(["mkfifo", fifo])
+    expect(existsSync(fifo)).toBe(true)
+    expect(s.loadSubagent("sess-1", "call_fifo")).toBeNull()
+  })
+
+  test.skipIf(process.platform === "win32")("a symlinked sidecar folder → nothing written there and null on load", () => {
+    const root = tempDir()
+    const dir = join(root, "sessions")
+    const elsewhere = join(root, "elsewhere")
+    mkdirSync(elsewhere)
+    // una transcripción válida en la carpeta de destino
+    const good = new SessionStore(join(root, "good"))
+    good.saveSubagent("sess-1", "call_x", t)
+    writeFileSync(join(elsewhere, "call_x.json"), readFileSync(join(root, "good", "sess-1.subagents", "call_x.json")))
+    mkdirSync(dir)
+    symlinkSync(elsewhere, join(dir, "sess-1.subagents"))
+    const s = new SessionStore(dir)
+    expect(() => s.saveSubagent("sess-1", "call_y", t)).toThrow(/not a folder/)
+    expect(readdirSync(elsewhere)).toEqual(["call_x.json"])
+    expect(s.loadSubagent("sess-1", "call_x")).toBeNull()
+  })
 })
 
 describe("subagent transcripts: itemsFromMessages", () => {
@@ -222,6 +292,42 @@ describe("subagent transcripts: itemsFromMessages", () => {
     ).toBeUndefined()
     expect(plain(itemsFromMessages(parent, () => ({ ...child, description: "other" })))).toBeUndefined()
     expect(plain(itemsFromMessages(parent, () => ({ ...child, type: "general" })))).toBeUndefined()
+  })
+
+  test("a resumed task card has the task icon and summary, with or without a saved transcript", () => {
+    const card = (items: Item[]) => items.find((i) => i.kind === "tool") as Extract<Item, { kind: "tool" }>
+    for (const subs of [undefined, () => null, (id: string) => (id === "call_task" ? child : null)]) {
+      const c = card(itemsFromMessages(parent, subs))
+      expect(c.icon).toBe("⑂")
+      expect(c.summary).toBe("explore · look")
+    }
+  })
+
+  test("the cloud tools (view_image, web_fetch, web_search, screenshot) keep their icon and summary on resume", () => {
+    const msgs: Msg[] = [
+      { role: "user", content: "go" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          { id: "c1", name: "view_image", arguments: { path: "shot.png" } },
+          { id: "c2", name: "web_fetch", arguments: { url: "https://example.com" } },
+          { id: "c3", name: "web_search", arguments: { query: "bun test" } },
+          { id: "c4", name: "screenshot", arguments: { url: "http://localhost:3000" } },
+        ],
+      },
+      { role: "tool", content: "ok", toolCallId: "c1", name: "view_image", status: "ok" },
+      { role: "tool", content: "ok", toolCallId: "c2", name: "web_fetch", status: "ok" },
+      { role: "tool", content: "ok", toolCallId: "c3", name: "web_search", status: "ok" },
+      { role: "tool", content: "ok", toolCallId: "c4", name: "screenshot", status: "ok" },
+    ]
+    const tools = itemsFromMessages(msgs).filter((i): i is Extract<Item, { kind: "tool" }> => i.kind === "tool")
+    expect(tools.map((t) => [t.icon, t.summary])).toEqual([
+      ["▣", "shot.png"],
+      ["⇣", "https://example.com"],
+      ["⌕", "bun test"],
+      ["▣", "http://localhost:3000"],
+    ])
   })
 
   test("only task cards ask for a transcript", () => {

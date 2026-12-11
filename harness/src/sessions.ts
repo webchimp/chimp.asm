@@ -1,7 +1,7 @@
 // Sesiones guardadas en ~/.local/share/chimp/sessions/<id>.json (spec §4.6) para /sessions y /resume. Las transcripciones
 // de los subagentes van al lado, en <id>.subagents/<callId>.json (spec SP6 §4.5).
 import { createHash } from "node:crypto"
-import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync, type Stats } from "node:fs"
+import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync, type Stats } from "node:fs"
 import { join } from "node:path"
 import { stripNotes } from "./agent/prompt"
 import type { Msg } from "./agent/template"
@@ -47,6 +47,40 @@ function lstatOrNull(path: string): Stats | null {
   } catch (e) {
     if ((e as { code?: unknown }).code === "ENOENT") return null
     throw e
+  }
+}
+
+/**
+ * El texto de `path` si es un archivo regular de a lo más `max` bytes; null si no existe, es un enlace simbólico, un FIFO,
+ * una carpeta o es más grande. Sin seguir enlaces (lstat y, donde existe, O_NOFOLLOW) y sin bloquear (O_NONBLOCK); el
+ * tipo y el tamaño se comprueban con fstat en el mismo descriptor que se lee (nada se cambia entre la comprobación y la
+ * lectura). Otros errores se propagan.
+ */
+function readRegularFile(path: string, max: number): string | null {
+  const st = lstatOrNull(path)
+  if (!st || !st.isFile()) return null
+  let fd: number
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0))
+  } catch (e) {
+    const code = (e as { code?: unknown }).code
+    // desapareció o lo cambiaron por un enlace después del lstat
+    if (code === "ENOENT" || code === "ELOOP") return null
+    throw e
+  }
+  try {
+    const fst = fstatSync(fd)
+    if (!fst.isFile() || fst.size > max) return null
+    const b = Buffer.alloc(fst.size)
+    let off = 0
+    while (off < b.length) {
+      const n = readSync(fd, b, off, b.length - off, off)
+      if (n <= 0) break
+      off += n
+    }
+    return b.toString("utf8", 0, off)
+  } finally {
+    closeSync(fd)
   }
 }
 
@@ -395,17 +429,26 @@ export class SessionStore {
     return join(this.dir, `${id}.subagents`)
   }
 
+  /** true si la carpeta de transcripciones de la sesión es una carpeta de verdad (lstat: un enlace simbólico plantado
+   * con su nombre, aunque apunte a una carpeta, no cuenta). */
+  private realSubagentsDir(dir: string): boolean {
+    return lstatOrNull(dir)?.isDirectory() === true
+  }
+
   /**
    * Guarda la transcripción de un subagente de la sesión `id` (la llamada task `callId`) con la misma escritura atómica
-   * que save(): temporal 0600 en la misma carpeta (0700) + fsync + rename. Lanza si no se puede (el llamador avisa).
+   * que save(): temporal 0600 en la misma carpeta (0700) + fsync + rename. Lanza si no se puede (el llamador avisa),
+   * también si el nombre de la carpeta lo ocupa otra cosa (un archivo, un enlace simbólico): nunca escribe a través de él.
    */
   saveSubagent(id: string, callId: string, t: SubagentTranscript): void {
     if (!isSafeSessionId(id)) throw new Error(`unsafe session id "${id}"`)
     mkdirSync(this.dir, { recursive: true, mode: 0o700 })
     this.tightenDir()
     const dir = this.subagentsDir(id)
-    mkdirSync(dir, { recursive: true, mode: 0o700 })
-    if (process.platform !== "win32" && statSync(dir).mode & 0o077) chmodSync(dir, 0o700)
+    // recursive: no falla si ya existe (tampoco con un enlace a una carpeta); el lstat de abajo lo rechaza
+    if (lstatOrNull(dir) === null) mkdirSync(dir, { recursive: true, mode: 0o700 })
+    if (!this.realSubagentsDir(dir)) throw new Error(`${dir} exists but is not a folder`)
+    if (process.platform !== "win32" && lstatSync(dir).mode & 0o077) chmodSync(dir, 0o700)
     // los temporales de un corte en esta carpeta
     const now = Date.now()
     for (const f of readdirSync(dir)) this.sweepOrphan(f, now, dir, ORPHAN_SUB_TMP)
@@ -443,20 +486,27 @@ export class SessionStore {
 
   /**
    * La transcripción de la llamada `callId` de la sesión `id`, o null si no hay, está dañada, es de otra llamada o
-   * supera el tope (nunca lanza: la tarjeta queda como una herramienta normal). Los mensajes se limpian como al retomar
-   * una sesión (sanitizeMsg): las imágenes solo si están en `imagesDir` (sin él, se descartan).
+   * supera el tope (nunca lanza: la tarjeta queda como una herramienta normal). La carpeta y el archivo tienen que ser de
+   * verdad (lstat: un enlace simbólico plantado no se sigue); el archivo se abre sin bloquear (un FIFO no cuelga /resume)
+   * y se comprueba con fstat en el mismo descriptor (archivo regular, a lo más MAX_SESSION_BYTES) antes de leerlo. Los
+   * mensajes se limpian como al retomar una sesión (sanitizeMsg): las imágenes solo si están en `imagesDir` (sin él, se
+   * descartan), y sin la marca de nota de hook (un hijo nunca corre hooks Stop: una sería falsa).
    */
   loadSubagent(id: string, callId: string, imagesDir?: string): SubagentTranscript | null {
     if (!isSafeSessionId(id)) return null
     try {
-      const path = join(this.subagentsDir(id), subagentFileName(callId))
-      const st = lstatOrNull(path)
-      if (!st || !st.isFile() || st.size > MAX_SESSION_BYTES) return null
-      const s = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown> | null
+      const dir = this.subagentsDir(id)
+      if (!this.realSubagentsDir(dir)) return null
+      const text = readRegularFile(join(dir, subagentFileName(callId)), MAX_SESSION_BYTES)
+      if (text === null) return null
+      const s = JSON.parse(text) as Record<string, unknown> | null
       if (!s || typeof s !== "object" || s.version !== 1 || s.callId !== callId) return null
       if (typeof s.type !== "string" || !SUB_TYPES.includes(s.type) || typeof s.description !== "string") return null
       if (typeof s.toolUses !== "number" || !Number.isSafeInteger(s.toolUses) || s.toolUses < 0 || !Array.isArray(s.messages)) return null
-      const messages = s.messages.map((m) => sanitizeMsg(m, imagesDir !== undefined ? { imagesDir } : {})).filter((m): m is Msg => m !== null)
+      const messages = s.messages
+        .map((m) => sanitizeMsg(m, imagesDir !== undefined ? { imagesDir } : {}))
+        .filter((m): m is Msg => m !== null)
+        .map((m) => (m.role === "user" && m.note !== undefined ? { role: m.role, content: m.content, ...(m.parts ? { parts: m.parts } : {}) } : m))
       return {
         type: s.type as SubagentTranscript["type"],
         description: s.description,
