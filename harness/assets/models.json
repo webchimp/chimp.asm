@@ -390,14 +390,6 @@
     "context": 204800,
     "maxOutput": 131072
    },
-   "baidu/ernie-5.5-flash-preview:free": {
-    "id": "baidu/ernie-5.5-flash-preview:free",
-    "tools": true,
-    "reasoning": true,
-    "vision": false,
-    "context": 1024000,
-    "maxOutput": 921600
-   },
    "baidu/ernie-light-dt-1.0-intl": {
     "id": "baidu/ernie-light-dt-1.0-intl",
     "tools": true,
@@ -493,14 +485,6 @@
     "vision": false,
     "context": 131072,
     "maxOutput": 117964
-   },
-   "particle-ai/particle-1:free": {
-    "id": "particle-ai/particle-1:free",
-    "tools": true,
-    "reasoning": true,
-    "vision": true,
-    "context": 1048576,
-    "maxOutput": 943718
    },
    "particle-ai/particle-1": {
     "id": "particle-ai/particle-1",
@@ -2430,14 +2414,6 @@
     "vision": true,
     "context": 1000000,
     "maxOutput": 128000
-   },
-   "recursive/flint-v1.0:free": {
-    "id": "recursive/flint-v1.0:free",
-    "tools": true,
-    "reasoning": true,
-    "vision": false,
-    "context": 262144,
-    "maxOutput": 235929
    },
    "~z-ai/glm-latest": {
     "id": "~z-ai/glm-latest",

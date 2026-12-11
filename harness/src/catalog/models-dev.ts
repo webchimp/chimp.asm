@@ -110,6 +110,7 @@ export function mergeInfo(own: Partial<ModelInfo> | undefined, cat: Partial<Mode
     ...(context !== undefined ? { context } : {}),
     maxOutput: (num(own?.maxOutput) ? own.maxOutput : num(cat?.maxOutput) ? cat.maxOutput : 8192),
     ...(own?.deprecated || cat?.deprecated ? { deprecated: true } : {}),
+    ...(own?.reasoningMandatory || cat?.reasoningMandatory ? { reasoningMandatory: true as const } : {}),
   }
 }
 

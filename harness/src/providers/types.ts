@@ -28,6 +28,9 @@ export interface ModelInfo {
   context?: number
   maxOutput: number
   deprecated?: boolean
+  /** El modelo no se deja apagar el razonamiento (OpenRouter: reasoning.mandatory de /models): un esfuerzo "none" o
+   * "minimal" da 400, así que el perfil pide al menos "low". */
+  reasoningMandatory?: true
 }
 
 export interface GenRequest {

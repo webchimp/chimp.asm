@@ -38,15 +38,37 @@ describe("classification and chains", () => {
   })
 
   test("default chains follow the spec order; @heavy expands; config overrides one class and level", () => {
-    expect(DEFAULT_CHAINS.heavy.any[0]).toBe("nvidia:moonshotai/kimi-k3.1-pro")
-    expect(DEFAULT_CHAINS.heavy.any.at(-1)).toBe("local")
-    // particle-1:free salió el 2 dic (404: ya no existe en OpenRouter)
-    expect(Object.values(DEFAULT_CHAINS).flatMap((c) => Object.values(c).flat())).not.toContain("openrouter:particle-ai/particle-1:free")
+    // cadenas del 10 dic (ids comprobados contra el /models público de OpenRouter y NVIDIA ese día)
+    expect(DEFAULT_CHAINS.heavy.any).toEqual([
+      "nvidia:moonshotai/kimi-k3.1-pro",
+      "openrouter:meta/muse-ember-1.1:free",
+      "nvidia:nvidia/nemotron-3-ultra-550b-a55b",
+      "openrouter:nvidia/nemotron-3-ultra-550b-a55b:free",
+      "nvidia:z-ai/glm-5.3-flash",
+      "gemini:gemini-4-hydrogen",
+      "local",
+    ])
+    expect(DEFAULT_CHAINS.heavy["no-train"]).toEqual(["openrouter:*", "cloudflare:@cf/openai/gpt-oss-120b", "groq:qwen/qwen3.8-27b", "local"])
+    expect(DEFAULT_CHAINS.fast.any).toEqual(["groq:qwen/qwen3.8-27b", "openrouter:meta/muse-ember-1.1:free", "groq:openai/gpt-oss-120b", "gemini:gemini-3.6-flash", "@heavy"])
+    expect(DEFAULT_CHAINS.aux.any).toEqual(["gemini:gemini-3.5-flash-lite", "groq:openai/gpt-oss-20b", "openrouter:nvidia/nemotron-3.5-lightning:free", "gemini:gemini-3.1-flash-lite", "local"])
+    expect(DEFAULT_CHAINS.vision.any).toEqual([
+      "gemini:gemini-3.5-flash-lite",
+      "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b",
+      "openrouter:meta/muse-ember-1.1:free",
+      "openrouter:nvidia/nemotron-3.5-super-vl:free",
+      "openrouter:google/gemma-4-31b-it:free",
+    ])
+    expect(DEFAULT_CHAINS.vision["no-train"]).toEqual(["cloudflare:*vision", "openrouter:*vision", "groq:*vision"])
+    // muertos (ya no están en /models): particle-1 (2 dic), ernie-5.5-flash-preview y flint-v1.0 (10 dic); freeai es de un usuario
+    const all = Object.values(DEFAULT_CHAINS).flatMap((c) => Object.values(c).flat())
+    for (const dead of ["particle-ai/particle-1", "baidu/ernie-5.5-flash-preview", "recursive/flint-v1.0", "freeai:"]) expect(all.filter((r) => r.includes(dead))).toEqual([])
     expect(DEFAULT_CHAINS.heavy.local).toEqual(["local"])
     expect(DEFAULT_CHAINS.vision.local).toEqual([])
     const fast = expandChain("fast", "any", defaultSections().routing.chains)
-    expect(fast.slice(0, 3)).toEqual(["groq:qwen/qwen3.8-27b", "groq:openai/gpt-oss-120b", "gemini:gemini-3.5-flash-lite"])
+    expect(fast.slice(0, 4)).toEqual(["groq:qwen/qwen3.8-27b", "openrouter:meta/muse-ember-1.1:free", "groq:openai/gpt-oss-120b", "gemini:gemini-3.6-flash"])
     expect(fast).toContain("nvidia:nvidia/nemotron-3-ultra-550b-a55b")
+    // @heavy no repite a Ember (ya va segundo en fast)
+    expect(fast.filter((r) => r === "openrouter:meta/muse-ember-1.1:free")).toHaveLength(1)
     const custom = { ...defaultSections().routing.chains, heavy: { any: ["groq:qwen/qwen3.8-27b", "local"] } }
     expect(expandChain("heavy", "any", custom)).toEqual(["groq:qwen/qwen3.8-27b", "local"])
   })
@@ -96,7 +118,10 @@ describe("candidate filters", () => {
     const groq = (p: string) => (p === "groq" ? ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"] : null)
     const vis = candidates(base({ cls: "vision", level: "no-train", available: groq, vision: (_p, m) => m === "qwen/qwen3.8-27b" }))
     expect(vis.ok.map((c) => c.ref)).toEqual(["groq:qwen/qwen3.8-27b"])
-    expect(vis.skipped).toEqual([{ ref: "cloudflare:*vision", why: "the provider's model list is not known yet" }])
+    expect(vis.skipped).toEqual([
+      { ref: "cloudflare:*vision", why: "the provider's model list is not known yet" },
+      { ref: "openrouter:*vision", why: "the provider's model list is not known yet" },
+    ])
     expect(candidates(base({ cls: "vision", level: "no-train", available: groq })).ok).toEqual([])
     // una referencia sin "proveedor:" se salta con su motivo
     const bad = candidates(base({ chains: { ...defaultSections().routing.chains, heavy: { any: ["typo", "local"] } } }))

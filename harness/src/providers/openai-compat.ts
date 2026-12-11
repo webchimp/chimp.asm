@@ -44,6 +44,7 @@ export function modelList(v: unknown): ModelInfo[] {
       ...(pos(x.context) ? { context: Math.floor(x.context) } : {}),
       maxOutput: pos(x.maxOutput) ? Math.floor(x.maxOutput) : 8192,
       ...(x.deprecated === true ? { deprecated: true } : {}),
+      ...(x.reasoningMandatory === true ? { reasoningMandatory: true as const } : {}),
     })
   }
   return out
@@ -240,13 +241,16 @@ export class OpenAICompatProvider implements ModelProvider {
       vision: req.class === "vision" || this.sees(req.model),
     })
     const aux = req.class === "aux" || req.class === "vision"
+    // lo que se sabe del modelo (/models y, si no está ahí, el catálogo): el perfil ajusta el esfuerzo (p. ej. un
+    // razonamiento obligatorio nunca recibe uno que lo apague)
+    const info = this.list.find((m) => m.id === req.model) ?? this.o.info?.(req.model)
     const b: Record<string, unknown> = {
       model: req.model,
       messages,
       stream: true,
       stream_options: { include_usage: true },
       max_tokens: req.maxTokens,
-      ...((aux ? this.o.profile.reasoning.aux?.(req.model) : undefined) ?? this.o.profile.reasoning.params?.(aux ? false : req.think, req.model) ?? {}),
+      ...((aux ? this.o.profile.reasoning.aux?.(req.model, info) : undefined) ?? this.o.profile.reasoning.params?.(aux ? false : req.think, req.model, info) ?? {}),
       ...(this.o.profile.requestExtras?.(req, this.o.level()) ?? {}),
     }
     if (req.tools.length) {

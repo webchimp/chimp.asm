@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { CALL_ID_RE, sanitizeMsg, type Msg } from "../src/core/conversation"
 import { createEgress } from "../src/net/egress"
-import { OpenAICompatProvider, safeCallId } from "../src/providers/openai-compat"
+import { modelList, OpenAICompatProvider, safeCallId } from "../src/providers/openai-compat"
 import { genericParseError, retryAfterMs } from "../src/providers/profiles/common"
 import { nextUtcMidnight, openrouterParseError, openrouterProfile } from "../src/providers/profiles/openrouter"
 import type { ProviderProfile } from "../src/providers/profiles/types"
@@ -321,6 +321,45 @@ describe("openai-compatible client (OpenRouter profile)", () => {
     const ms = await p.refreshModels()
     expect(ms.map((m) => m.context)).toEqual([undefined, undefined])
     expect(p.window("a/b:free").context).toBe(32768)
+  })
+
+  test("catalog: reasoning.mandatory of /models becomes reasoningMandatory (kept through the cache)", async () => {
+    const p = provider([], {
+      models: {
+        data: [
+          { id: "meta/muse-ember-1.1:free", supported_parameters: ["tools", "reasoning"], reasoning: { mandatory: true, supported_efforts: ["max", "low", "minimal"] } },
+          { id: "nvidia/nemotron-3.5-lightning:free", supported_parameters: ["tools", "reasoning"], reasoning: { mandatory: false } },
+          { id: "a/b:free", supported_parameters: ["tools"] },
+        ],
+      },
+    })
+    const ms = await p.refreshModels()
+    expect(ms.map((m) => [m.id, m.reasoningMandatory])).toEqual([
+      ["meta/muse-ember-1.1:free", true],
+      ["nvidia/nemotron-3.5-lightning:free", undefined],
+      ["a/b:free", undefined],
+    ])
+    expect(modelList([{ id: "x", reasoningMandatory: true }, { id: "y", reasoningMandatory: "yes" }]).map((m) => m.reasoningMandatory)).toEqual([true, undefined])
+  })
+
+  test("a model with mandatory reasoning never gets an effort that turns it off (aux: low, not minimal); a normal one keeps its own", async () => {
+    const answer = { kind: "sse" as const, events: [chunk({ content: "x" }, "stop"), DONE] }
+    const p = provider([answer, answer, answer, answer], {
+      models: {
+        data: [
+          { id: "must:free", supported_parameters: ["tools", "reasoning"], reasoning: { mandatory: true } },
+          { id: "may:free", supported_parameters: ["tools", "reasoning"], reasoning: { mandatory: false } },
+        ],
+      },
+    })
+    await p.refreshModels()
+    const ac = new AbortController()
+    await p.generate(req({ model: "must:free", class: "aux", think: false }), () => {}, ac.signal)
+    await p.generate(req({ model: "may:free", class: "aux", think: false }), () => {}, ac.signal)
+    await p.generate(req({ model: "must:free", class: "vision", think: false }), () => {}, ac.signal)
+    await p.generate(req({ model: "must:free", class: "heavy", think: false }), () => {}, ac.signal)
+    const chats = server!.requests.filter((q) => q.path.endsWith("/chat/completions")).map((q) => q.body.reasoning)
+    expect(chats).toEqual([{ effort: "low" }, { effort: "minimal" }, { effort: "low" }, { effort: "low" }])
   })
 
   test("ids of a new answer are kept as the provider sent them, never mapped through the ids of the history", async () => {

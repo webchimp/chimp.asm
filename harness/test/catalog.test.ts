@@ -32,6 +32,14 @@ describe("catalog", () => {
     spy.mockRestore()
   })
 
+  test("the bundled copy has none of the dead free models (gone from OpenRouter's /models on 10 Dec)", async () => {
+    const bundled = JSON.parse(await Bun.file(join(import.meta.dir, "..", "assets", "models.json")).text())
+    const ids = Object.keys(bundled.providers.openrouter)
+    for (const dead of ["particle-ai/particle-1:free", "baidu/ernie-5.5-flash-preview:free", "recursive/flint-v1.0:free"]) expect(ids).not.toContain(dead)
+    // los de pago del mismo nombre siguen en /models
+    expect(ids).toContain("particle-ai/particle-1")
+  })
+
   test("the cache expires after 24 h", async () => {
     const dir = tempDir()
     const cachePath = join(dir, "cache.json")

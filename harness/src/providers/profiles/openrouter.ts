@@ -38,8 +38,14 @@ export const openrouterProfile: ProviderProfile = {
   headers: { "HTTP-Referer": "https://github.com/webchimp/chimp.asm", "X-Title": "chimp" },
   dataPolicy: (_model: string, level: PrivacyLevel) => (level === "no-train" ? "no-train" : "trains"),
   dropParams: [],
-  // aux: "minimal" (lo más bajo que acepta OpenRouter con esfuerzo; un modelo sin ese nivel lo mapea al suyo)
-  reasoning: { params: (on) => ({ reasoning: { effort: on ? "medium" : "low" } }), aux: () => ({ reasoning: { effort: "minimal" } }), extrasFields: ["reasoning_details"] },
+  // aux: "minimal" (lo más bajo que acepta OpenRouter con esfuerzo; un modelo sin ese nivel lo mapea al suyo). Un modelo
+  // con razonamiento obligatorio (reasoning.mandatory de /models: Muse Ember, Flint) recibe "low": "none" da 400 y
+  // "minimal" no lo aceptan todos; nunca se omite el parámetro (su esfuerzo por omisión puede ser "max")
+  reasoning: {
+    params: (on) => ({ reasoning: { effort: on ? "medium" : "low" } }),
+    aux: (_model, info) => ({ reasoning: { effort: info?.reasoningMandatory ? "low" : "minimal" } }),
+    extrasFields: ["reasoning_details"],
+  },
   limits: { rpm: 20, rpd: FREE_TIER_RPD },
   parseError: openrouterParseError,
   dailyResetAt: nextUtcMidnight,
@@ -54,15 +60,17 @@ export const openrouterProfile: ProviderProfile = {
       const arch = isObj(m.architecture) ? m.architecture : {}
       const inputs = Array.isArray(arch.input_modalities) ? arch.input_modalities : []
       const top = isObj(m.top_provider) ? m.top_provider : {}
+      const mandatory = isObj(m.reasoning) && m.reasoning.mandatory === true
       out.push({
         id: m.id,
         tools: params.includes("tools"),
         vision: inputs.includes("image"),
-        reasoning: params.includes("reasoning"),
+        reasoning: mandatory || params.includes("reasoning"),
         parallelCalls: true,
         // sin context_length se deja sin ventana: window() usa su valor por omisión (un 0 la volvería inservible)
         ...(typeof m.context_length === "number" && m.context_length > 0 ? { context: m.context_length } : {}),
         maxOutput: typeof top.max_completion_tokens === "number" ? top.max_completion_tokens : 8192,
+        ...(mandatory ? { reasoningMandatory: true as const } : {}),
       })
     }
     return out

@@ -191,7 +191,7 @@ describe("routing with fallback (spec §8.5, §8.6)", () => {
 /**
  * Una configuración típica: solo una llave de OpenRouter, nivel any, las cadenas por omisión. El agente con el
  * ruteo automático (AgentOptions.router/cloud/level) y el motor falso cargado como respaldo. `heavy` reemplaza la cadena
- * heavy del nivel any (la de omisión tiene un solo :free de OpenRouter desde que particle-1 salió el 2 dic).
+ * heavy del nivel any.
  */
 async function onlyOpenRouter(steps: FakeStep[], local: string[] = [], o: { noKey?: boolean; heavy?: string[] } = {}) {
   const or = startFakeOpenAI(steps)
@@ -247,9 +247,11 @@ async function onlyOpenRouter(steps: FakeStep[], local: string[] = [], o: { noKe
   return { or, agent, engine, feeds, events, router, template, notices }
 }
 
+/** El primer :free de OpenRouter de las cadenas fast y heavy por omisión (desde el 10 dic). */
+const EMBER = "meta/muse-ember-1.1:free"
 const NEMOTRON = "nvidia/nemotron-3-ultra-550b-a55b:free"
 const LIGHTNING = "nvidia/nemotron-3.5-lightning:free"
-/** La cadena heavy por omisión con un segundo :free de OpenRouter, para probar el paso de un modelo gratis al siguiente. */
+/** Una cadena heavy con dos :free de OpenRouter sin Ember, para probar el paso de un modelo gratis al siguiente. */
 const HEAVY2 = [`openrouter:${NEMOTRON}`, `openrouter:${LIGHTNING}`, "local"]
 const callRead = (id: string): FakeStep => ({ kind: "sse", events: [chunk({ tool_calls: [{ index: 0, id, function: { name: "read_file", arguments: '{"path":"a.txt"}' } }] }), chunk({}, "tool_calls"), DONE] })
 
@@ -257,10 +259,10 @@ describe("automatic routing with only an OpenRouter key (default chains, level a
   test("fast and heavy skip the providers without a key and land on OpenRouter; a 429 at the start of a task falls to the next free model", async () => {
     const r = await onlyOpenRouter([ok("Hola."), { kind: "json", status: 429, body: { error: { message: "Rate limit exceeded: free-models-per-min" } }, headers: { "retry-after": "30" } }, ok("Hola otra vez.")], [], { heavy: HEAVY2 })
     expect(await r.agent.send("hi")).toBe("done")
-    expect(r.or.requests[0]!.body.model).toBe(NEMOTRON)
-    expect(r.or.requests[0]!.body.messages[0].content).toBe(`CLOUD ${NEMOTRON}`)
-    expect(r.events.find((e) => e.type === "route")).toMatchObject({ provider: "openrouter", model: NEMOTRON, class: "fast" })
-    expect(r.agent.messages.at(-1)).toMatchObject({ content: "Hola.", origin: { provider: "openrouter", model: NEMOTRON } })
+    expect(r.or.requests[0]!.body.model).toBe(EMBER)
+    expect(r.or.requests[0]!.body.messages[0].content).toBe(`CLOUD ${EMBER}`)
+    expect(r.events.find((e) => e.type === "route")).toMatchObject({ provider: "openrouter", model: EMBER, class: "fast" })
+    expect(r.agent.messages.at(-1)).toMatchObject({ content: "Hola.", origin: { provider: "openrouter", model: EMBER } })
     // otra tarea larga (heavy): nemotron en cooldown por el 429 al inicio, sin esperar; sigue lightning
     expect(await r.agent.send("explain this codebase to me in detail, file by file, ".repeat(8))).toBe("done")
     expect(r.or.requests.slice(1).map((q) => q.body.model)).toEqual([NEMOTRON, LIGHTNING])
@@ -273,11 +275,12 @@ describe("automatic routing with only an OpenRouter key (default chains, level a
     const r = await onlyOpenRouter([{ kind: "sse", events: [chunk({ content: "Half an ans" }), chunk({ content: "wer" })], cutAfter: 1, delayMs: 20 }, ok("A whole answer.")], [], { heavy: HEAVY2 })
     expect(await r.agent.send("hi")).toBe("done")
     const starts = r.events.filter((e): e is Extract<AgentEvent, { type: "assistant-start" }> => e.type === "assistant-start")
-    expect(starts.map((e) => e.origin?.model)).toEqual([NEMOTRON, LIGHTNING])
+    // fast: Ember se corta; sin llave de Groq ni Gemini sigue @heavy (HEAVY2)
+    expect(starts.map((e) => e.origin?.model)).toEqual([EMBER, NEMOTRON])
     expect(r.events.some((e) => e.type === "assistant-discard" && e.id === starts[0]!.id)).toBe(true)
-    expect(r.notices().some((t) => t === `openrouter · ${NEMOTRON} stopped; openrouter · ${LIGHTNING} continues.`)).toBe(true)
+    expect(r.notices().some((t) => t === `openrouter · ${EMBER} stopped; openrouter · ${NEMOTRON} continues.`)).toBe(true)
     expect(r.agent.messages.map((m) => m.role)).toEqual(["system", "user", "assistant"])
-    expect(r.agent.messages.at(-1)).toMatchObject({ content: "A whole answer.", origin: { model: LIGHTNING } })
+    expect(r.agent.messages.at(-1)).toMatchObject({ content: "A whole answer.", origin: { model: NEMOTRON } })
     expect(r.or.requests.length).toBe(2)
     await r.engine.quit()
   })
@@ -294,7 +297,8 @@ describe("automatic routing with only an OpenRouter key (default chains, level a
   })
 
   test("no cloud model answers and the local engine is loaded: the step goes to the local engine, which reads only the new messages", async () => {
-    const r = await onlyOpenRouter([ok("Cloud two."), { kind: "json", status: 401, body: "bad key" }], [reply({ think: "t", text: "Local one." }), reply({ think: "u", text: "Local three." })])
+    const denied: FakeStep = { kind: "json", status: 401, body: "bad key" }
+    const r = await onlyOpenRouter([ok("Cloud two."), denied, denied], [reply({ think: "t", text: "Local one." }), reply({ think: "u", text: "Local three." })])
     r.router.pin = "local"
     expect(await r.agent.send("first question")).toBe("done")
     expect(r.agent.session).toBe(r.agent.local)
@@ -303,8 +307,8 @@ describe("automatic routing with only an OpenRouter key (default chains, level a
     expect(r.agent.messages.at(-1)).toMatchObject({ content: "Cloud two." })
     const before = r.feeds.length
     expect(await r.agent.send("third")).toBe("done")
-    // la cadena heavy por omisión tiene un solo :free de OpenRouter: tras su 401 sigue el motor local
-    expect(r.or.requests.map((q) => q.body.model)).toEqual([NEMOTRON, NEMOTRON])
+    // los :free de OpenRouter de las cadenas por omisión (Ember en fast, Nemotron por @heavy) dan 401: sigue el motor local
+    expect(r.or.requests.map((q) => q.body.model)).toEqual([EMBER, EMBER, NEMOTRON])
     expect(r.events.some((e) => e.type === "route" && e.provider === "local" && /fallback/.test(e.reason))).toBe(true)
     expect(r.agent.messages.map((m) => m.role)).toEqual(["system", "user", "assistant", "user", "assistant", "user", "assistant"])
     expect(r.agent.messages.at(-1)).toMatchObject({ content: "Local three." })
@@ -331,7 +335,7 @@ describe("automatic routing with only an OpenRouter key (default chains, level a
     expect(ends[0]!).toBeLessThan(wait)
     expect(wait).toBeLessThan(starts[1]!)
     // la espera es una cuenta regresiva de la fila de estado (provider-wait), no un aviso en la transcripción (Task 32)
-    expect(r.events[wait]).toMatchObject({ type: "provider-wait", provider: "openrouter", model: NEMOTRON })
+    expect(r.events[wait]).toMatchObject({ type: "provider-wait", provider: "openrouter", model: EMBER })
     expect(r.notices().some((n) => /waiting|Pacing/.test(n))).toBe(false)
     await r.engine.quit()
     r = await onlyOpenRouter([{ kind: "json", status: 503, body: "x" }, ok("A.")])
@@ -401,14 +405,14 @@ describe("controller wiring", () => {
     await c.start()
     c.submit("hola")
     await answers(1)
-    expect(chats()[0]!.body.model).toBe(NEMOTRON)
-    expect(store.getState().route).toMatchObject({ provider: "openrouter", model: NEMOTRON, class: "fast" })
+    expect(chats()[0]!.body.model).toBe(EMBER)
+    expect(store.getState().route).toMatchObject({ provider: "openrouter", model: EMBER, class: "fast" })
     expect(store.getState().privacy).toMatchObject({ level: "any", seenBy: "openrouter" })
     expect(existsSync(join(data, "router.json"))).toBe(true)
-    expect(JSON.parse(readFileSync(join(data, "router.json"), "utf8")).telemetry[`openrouter:${NEMOTRON}`].ok).toBe(1)
+    expect(JSON.parse(readFileSync(join(data, "router.json"), "utf8")).telemetry[`openrouter:${EMBER}`].ok).toBe(1)
     // /model sin argumento abre el selector (Task 32) con el activo
     await c.command("model", "")
-    expect(store.getState().picker?.active).toBe(`auto (last: openrouter:${NEMOTRON})`)
+    expect(store.getState().picker?.active).toBe(`auto (last: openrouter:${EMBER})`)
     c.pickModel(null)
     await c.command("model", `openrouter:${LIGHTNING}`)
     expect(c.router!.pin).toBe(`openrouter:${LIGHTNING}`)
@@ -421,7 +425,7 @@ describe("controller wiring", () => {
     expect(notices().at(-1)).toContain("Automatic routing")
     c.submit("y otra")
     await answers(3)
-    expect(chats()[2]!.body.model).toBe(NEMOTRON)
+    expect(chats()[2]!.body.model).toBe(EMBER)
     // lo negado por privacidad o consentimiento en esta sesión se vuelve a evaluar con un consentimiento o un nivel nuevo;
     // una llave rechazada no (se arregla con otra llave, que se lee al arrancar)
     const st = c["routerState"]!
