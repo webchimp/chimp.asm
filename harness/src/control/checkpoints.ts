@@ -195,7 +195,22 @@ export class CheckpointRecorder {
   end(): Checkpoint | null {
     const c = this.cur
     this.cur = null
+    return c ? this.close(c) : null
+  }
+
+  /**
+   * El turno abierto como si se cerrara ahora, sin cerrarlo (el guardado de la sesión a media vuelta, SP7 Task 3): el
+   * mismo id que dará end(), los archivos que cambiaron hasta ahora con su "después" ya en el almacén (/redo tras
+   * retomar la sesión lo necesita). El turno abierto no cambia. null sin turno abierto o si todavía no cambió nada.
+   */
+  peek(): Checkpoint | null {
+    const c = this.cur
     if (!c) return null
+    return this.close({ ...c, cp: { ...c.cp, files: [...c.cp.files], uncovered: [...c.cp.uncovered] } })
+  }
+
+  /** Los "después" de `c` y su punto de control (end y peek; `c` ya está fuera del recorder o es una copia). */
+  private close(c: OpenTurn): Checkpoint | null {
     const add = (entry: string) => pushUncovered(c, entry)
     let extraFiles = 0
     for (const [path, b] of c.before) {

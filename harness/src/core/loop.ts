@@ -110,6 +110,12 @@ export interface AgentOptions {
   joinSnapshots?: boolean
   /** Lanza un subagente (la herramienta task, spec SP6 §4): llega a las herramientas como ToolContext.subagent. */
   subagent?: SubagentRun
+  /**
+   * Tras cada paso con herramientas de un turno, con sus resultados ya en la conversación (después de appendResults) y
+   * antes de pedir el paso siguiente: nunca a media respuesta (SP7 Task 3: el controlador guarda la sesión ahí, con su
+   * límite de frecuencia; openCheckpoint() da el punto de control abierto). Un error suyo se ignora: el turno sigue.
+   */
+  onStep?: () => void
 }
 
 /** Opciones de un turno (send). */
@@ -623,6 +629,42 @@ export class Agent {
     if (this.checkpoints.length > CHECKPOINT_LIMITS.checkpoints) this.checkpoints = newestCheckpoints(this.checkpoints)
   }
 
+  /** Un paso con herramientas terminó, con sus resultados en la conversación (AgentOptions.onStep). */
+  private stepDone() {
+    try {
+      this.o.onStep?.()
+    } catch {
+      // el turno importa más que quien lo observa (el controlador avisa sus propias fallas)
+    }
+  }
+
+  /**
+   * El punto de control del turno en curso tal como quedaría si el turno terminara ahora (CheckpointRecorder.peek), con
+   * el índice de su pregunta validado como al cerrarlo: lo guarda la sesión a media vuelta para que /undo lo tenga si el
+   * proceso muere. null sin turno abierto, sin cambios todavía, en un subagente unido (el punto es del padre) o si no se
+   * pudo leer.
+   */
+  openCheckpoint(): Checkpoint | null {
+    const rec = this.o.snapshots?.recorder
+    const t = this.turn.question
+    if (!rec || this.joined || !this.busy || !t) return null
+    let cp: Checkpoint | null
+    try {
+      cp = rec.peek()
+    } catch {
+      return null
+    }
+    if (!cp) return null
+    if (cp.msgIndex >= 0 && (t.msg === undefined || this.messages[cp.msgIndex] !== t.msg)) cp.msgIndex = -1
+    return cp
+  }
+
+  /** El pin que debe guardarse en lugar de `pin` (el de Router.pin ahora): el de un comando o del modo vale solo en su
+   * turno, así que a media vuelta se guarda el que vuelve al terminarlo. */
+  lastingPin(pin: string | null): string | null {
+    return this.modePin !== null && pin === this.modePin ? this.modePinPrev : pin
+  }
+
   private status(s: AgentStatus) {
     this.emit({ type: "status", status: s })
   }
@@ -917,6 +959,7 @@ export class Agent {
         this.turn.pendingResults = results
       }
       await s.appendResults(results)
+      this.stepDone()
       if (this.turn.interrupted) return "interrupted"
       // las llamadas cortadas ya recibieron su error (con el mismo consejo que la nota)
       if (cut && !(await this.continueAfterCut(s, g.cutAt!, ++cuts, false))) {

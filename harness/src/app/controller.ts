@@ -171,6 +171,9 @@ export interface ControllerOptions {
    * herramienta screenshot (también en el preámbulo local: su reporte de texto sirve sin visión, spec §15.1) y el
    * navegador se lanza la primera vez que se usa. Sin ella (pruebas, ningún navegador) no hay screenshot. */
   browserPath?: string | null
+  /** Reloj en ms del límite de frecuencia del guardado a media vuelta (STEP_SAVE_MS; pruebas: uno falso); por omisión
+   * performance.now(). */
+  now?: () => number
   /** Al terminar: código 0 en una salida normal; 1 y el error tras un error fatal (fatal()). */
   onExit: (code: number, error?: unknown) => void
 }
@@ -180,6 +183,9 @@ export interface ControllerOptions {
  * OpenTUI (que con ellas solo restaura la terminal): con SIGABRT, SIGPIPE o SIGBUS el proceso seguía vivo con
  * el motor y sin interfaz. Un EPIPE interno (escribir al motor caído) no entrega SIGPIPE en Bun. */
 export const EXIT_SIGNALS = ["SIGTERM", "SIGHUP", "SIGINT", "SIGQUIT", "SIGABRT", "SIGPIPE", "SIGBUS"] as const
+
+/** Guardado a media vuelta (SP7 Task 3): como mucho uno cada tanto, contando desde el inicio del turno o el último. */
+export const STEP_SAVE_MS = 10_000
 
 /** Instala en `proc` las señales de salida y los manejadores de errores no atrapados (que llaman a fatal()). */
 export function installProcessHandlers(
@@ -366,6 +372,12 @@ export class Controller implements AppActions {
   /** El turno en curso: el texto escrito y el que se mandó (con los archivos adjuntos); `pasted`: llevaba imágenes pegadas
    * (si la pregunta vuelve a la entrada, ellas no vuelven: se avisa). */
   private turnText: { typed: string; sent: string; pasted: boolean } | null = null
+  /** El reloj del guardado a media vuelta (ControllerOptions.now). */
+  private readonly now: () => number
+  /** Cuándo empezó el turno en curso o se guardó a media vuelta por última vez (stepSave). */
+  private stepSavedAt = 0
+  /** Un guardado a media vuelta ya falló en este turno (se avisa una sola vez). */
+  private stepSaveWarned = false
   /** Hubo una compactación (el agente resumió la conversación) desde que se puso en false. */
   private sawCompacted = false
   /** Los respaldos de /undo de esta corrida (undefined: apagados o no se pudieron preparar). */
@@ -442,6 +454,7 @@ export class Controller implements AppActions {
   readonly jobs: JobManager
 
   constructor(private o: ControllerOptions) {
+    this.now = o.now ?? (() => performance.now())
     const egress = o.egress
     const web = egress
       ? [
@@ -748,6 +761,8 @@ export class Controller implements AppActions {
       ask: (r, signal) => this.ask(r, signal),
       emit: (e) => this.onAgentEvent(e),
       confirmHeavy: (skill, tokens, signal) => this.confirmHeavy(skill, tokens, signal),
+      // la sesión se guarda también entre los pasos de un turno largo (SP7 Task 3)
+      onStep: () => this.stepSave(),
       jobs: this.jobs,
       // tras compactar con el motor local: los nombres de las skills activas al final del resumen (Task 38)
       skillsNote: () => reattachSkills(this.activeSkillList(), true).note,
@@ -2275,6 +2290,9 @@ export class Controller implements AppActions {
       while (this.queue.length && !this.exiting && !this.restarting && this.agent && !this.agent.busy) {
         const next = this.queue.shift()!
         this.dispatchQueue()
+        // el límite del guardado a media vuelta cuenta desde el inicio del turno: uno corto se guarda solo al final
+        this.stepSavedAt = this.now()
+        this.stepSaveWarned = false
         if (typeof next === "string") await this.runTurn(this.agent, next)
         else if ("images" in next) await this.runTurn(this.agent, next.typed, next.images)
         else if ("skill" in next) await this.runSkillTurn(this.agent, next)
@@ -2481,13 +2499,36 @@ export class Controller implements AppActions {
     return this.registry.resolve(name.toLowerCase()) !== null
   }
 
+  /**
+   * Tras cada paso con herramientas de un turno (AgentOptions.onStep: sus resultados ya están en la conversación, nunca a
+   * media respuesta): guarda la sesión si pasaron STEP_SAVE_MS desde el inicio del turno o el último guardado a media
+   * vuelta (en 4 MB de sesión un guardado cuesta ~22 ms). Si el proceso muere, el archivo tiene los pasos hasta ese
+   * guardado y el punto de control abierto con los archivos que cambiaron hasta entonces (/undo los restaura tras
+   * /resume); lo de después se pierde: los pasos siguientes y los archivos que tocaron (que /undo no restaura). Un fallo
+   * se avisa una sola vez por turno; el guardado del final del turno avisa como siempre.
+   */
+  private stepSave(): void {
+    const now = this.now()
+    if (now - this.stepSavedAt < STEP_SAVE_MS) return
+    this.stepSavedAt = now
+    this.save(false, (e) => {
+      if (this.stepSaveWarned) return
+      this.stepSaveWarned = true
+      this.info(`Could not save the session during the turn: ${errMsg(e)}`, "warn")
+    })
+  }
+
   /** Guarda la sesión. Sin mensajes del usuario no se guarda, salvo `evenIfEmpty` con un archivo ya guardado (/undo
-   * del único turno: el archivo no debe quedarse con el turno deshecho). */
-  private save(evenIfEmpty = false): void {
+   * del único turno: el archivo no debe quedarse con el turno deshecho). Con un turno en curso (stepSave, o salir o un
+   * error fatal a media vuelta) van también su punto de control abierto y el pin de fuera del turno (Agent.lastingPin). */
+  private save(evenIfEmpty = false, failed: (e: unknown) => void = (e) => this.info(`Could not save the session: ${errMsg(e)}`, "warn")): void {
     const agent = this.agent
     if (!agent) return
     if (!agent.messages.some((m) => m.role === "user") && !(evenIfEmpty && existsSync(join(this.o.sessions.dir, `${this.sessionId}.json`)))) return
     try {
+      const open = agent.openCheckpoint()
+      // /undo regresa a la entrada lo que escribió el usuario (como runTurn al cerrar el turno)
+      if (open && this.turnText && open.question === this.turnText.sent) open.question = this.turnText.typed
       this.o.sessions.save({
         version: 2,
         id: this.sessionId,
@@ -2498,13 +2539,13 @@ export class Controller implements AppActions {
         think: agent.think,
         messages: agent.messages,
         privacy: this.level,
-        pin: this.router?.pin ?? null,
+        pin: agent.lastingPin(this.router?.pin ?? null),
         mode: agent.mode,
         activeSkills: [...this.skillsActive].sort(),
-        checkpoints: checkpointsFor(agent.checkpoints, agent.messages),
+        checkpoints: checkpointsFor(open ? [...agent.checkpoints, open] : agent.checkpoints, agent.messages),
       })
     } catch (e) {
-      this.info(`Could not save the session: ${errMsg(e)}`, "warn")
+      failed(e)
     }
   }
 

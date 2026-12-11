@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { appendIndex, HARD_LINK_WHY, pruneStore, readIndex, summarize, type StoreIndexEntry, type UndoReport } from "../src/control/checkpoints"
 import { SnapshotStore } from "../src/control/snapshots"
 import type { Checkpoint } from "../src/control/types"
@@ -739,5 +739,174 @@ describe("undo through the controller", () => {
     // el objeto lo usa un punto de la sesión guardada (aunque sea viejo en disco y no esté en index.json)
     expect(sn.has(liveSha)).toBe(true)
     await b.c.exit()
+  }, 30000)
+})
+
+describe("the session is saved during long turns (SP7 Task 3)", () => {
+  test("onStep runs after each tool step with its results already in the conversation; openCheckpoint has the files changed so far", async () => {
+    const seen: { last: string; files: string[]; question?: string; atUser: boolean; id?: string }[] = []
+    let rig: AgentRig | undefined
+    const r = await makeAgent({
+      responses: [
+        reply({ calls: [{ name: "write_file", arguments: { path: "a.txt", content: "a" } }] }),
+        reply({ calls: [{ name: "write_file", arguments: { path: "b.txt", content: "b" } }] }),
+        reply({ text: "Done." }),
+        reply({ text: "Plain." }),
+      ],
+      snapshots: true,
+      agentOptions: () => ({
+        onStep: () => {
+          const a = rig!.agent
+          const cp = a.openCheckpoint()
+          seen.push({
+            last: a.messages.at(-1)!.role,
+            files: cp?.files.map((f) => basename(f.path)) ?? [],
+            question: cp?.question,
+            atUser: cp !== null && a.messages[cp.msgIndex]?.role === "user",
+            id: cp?.id,
+          })
+          // un onStep que lanza no rompe el turno
+          if (seen.length === 1) throw new Error("boom")
+        },
+      }),
+    })
+    rig = r
+    expect(await r.agent.send("write them")).toBe("done")
+    const id = r.agent.checkpoints.at(-1)!.id
+    expect(seen).toEqual([
+      { last: "tool", files: ["a.txt"], question: "write them", atUser: true, id },
+      { last: "tool", files: ["a.txt", "b.txt"], question: "write them", atUser: true, id },
+    ])
+    expect(r.agent.checkpoints.at(-1)!.files.map((f) => basename(f.path))).toEqual(["a.txt", "b.txt"])
+    // sin turno abierto no hay punto abierto; un turno sin herramientas no tiene pasos
+    expect(r.agent.openCheckpoint()).toBeNull()
+    expect(await r.agent.send("hi")).toBe("done")
+    expect(seen).toHaveLength(2)
+    await r.engine.quit()
+  })
+
+  const makeCtl = (o: { dir: string; sessions: SessionStore; data: string; responses: string[]; now?: () => number }) => {
+    const store = new UiStore(initialState({ cwd: o.dir, model: "m", theme: "tokyo-night", think: true, expectedLoadMs: 0 }))
+    const c = new Controller({
+      config: defaultConfig({ HOME: o.dir }),
+      cwd: o.dir,
+      engineCommand: fakeCommand({ responses: o.responses, ctx: 32768 }),
+      store,
+      sessions: o.sessions,
+      statePath: join(tempDir(), "state.json"),
+      dataDir: o.data,
+      protectedDirs: [join(o.dir, ".config", "chimp")],
+      ...(o.now ? { now: o.now } : {}),
+      onExit: () => {},
+    })
+    return { c, store }
+  }
+  const notices = (s: UiStore) => s.getState().items.filter((i) => i.kind === "notice").map((i) => (i as { text: string }).text)
+
+  test("a killed process keeps the finished steps and their /undo checkpoint; at most one save every 10 s; /resume of that file works", async () => {
+    const dir = tempDir()
+    writeFileSync(join(dir, "README.md"), "# demo\n")
+    const sessionsDir = join(tempDir(), "sessions")
+    const sessions = new SessionStore(sessionsDir)
+    const data = tempDir("chimp-data-")
+    let now = 0
+    const write = (n: string) => reply({ calls: [{ name: "write_file", arguments: { path: `${n}.txt`, content: n } }] })
+    const a = makeCtl({ dir, sessions, data, now: () => now, responses: [write("a"), write("b"), write("c"), write("d"), reply({ text: "Done." })] })
+    await a.c.start()
+    a.c.submit("write them")
+    const results = (m: { messages: { role: string; content: string }[] }) => m.messages.filter((x) => x.role === "tool").length
+    const file = () => {
+      const list = sessions.list(dir)
+      return list.length ? join(sessionsDir, `${list[0]!.id}.json`) : null
+    }
+    let dialogs = 0
+    let crashed = ""
+    const until = Date.now() + 20000
+    while (Date.now() < until) {
+      if (a.store.getState().permission) {
+        dialogs++
+        if (dialogs === 2) {
+          // el paso 1 terminó a los 0 s del turno: no se guardó (menos de 10 s)
+          expect(file()).toBeNull()
+          now = 11_000
+        } else if (dialogs === 3) {
+          // el paso 2 terminó a los 11 s: el archivo ya tiene los resultados de los pasos 1 y 2 y el punto abierto
+          const s = sessions.load(sessions.list(dir)[0]!.id)
+          expect(results(s)).toBe(2)
+          expect(s.messages.at(-1)!.role).toBe("tool")
+          expect(s.checkpoints).toHaveLength(1)
+          const cp = s.checkpoints![0]!
+          expect(cp.files.map((f) => basename(f.path))).toEqual(["a.txt", "b.txt"])
+          expect(cp.question).toBe("write them")
+          expect(s.messages[cp.msgIndex]!.role).toBe("user")
+          crashed = readFileSync(file()!, "utf8")
+          now = 15_000
+        } else if (dialogs === 4) {
+          // el paso 3 terminó a los 15 s, solo 4 s después del último guardado: el archivo sigue igual
+          expect(readFileSync(file()!, "utf8")).toBe(crashed)
+          now = 21_500
+        }
+        a.c.answerPermission("once")
+      }
+      if (dialogs >= 4 && !a.c.busy) break
+      await Bun.sleep(10)
+    }
+    expect(dialogs).toBe(4)
+    const id = sessions.list(dir)[0]!.id
+    // al terminar el turno se guarda como siempre: los cuatro archivos en el mismo punto (el mismo id)
+    const end = sessions.load(id)
+    expect(results(end)).toBe(4)
+    expect(end.checkpoints!.map((c) => c.id)).toEqual([JSON.parse(crashed).checkpoints[0].id])
+    expect(end.checkpoints![0]!.files.map((f) => basename(f.path))).toEqual(["a.txt", "b.txt", "c.txt", "d.txt"])
+    await a.c.exit()
+
+    // el proceso murió en el tercer diálogo: en disco quedó el guardado de a media vuelta
+    writeFileSync(file()!, crashed)
+    const b = makeCtl({ dir, sessions, data, responses: [reply({ text: "Hi again." })] })
+    await b.c.start()
+    await b.c.command("resume", id)
+    expect(notices(b.store)).toContain(`Resumed session ${id}.`)
+    expect(results({ messages: b.c.agent!.messages })).toBe(2)
+    expect(b.c.agent!.checkpoints).toHaveLength(1)
+    // la conversación sigue después de los resultados de herramientas
+    b.c.submit("go on")
+    const until2 = Date.now() + 20000
+    while (Date.now() < until2 && (b.c.busy || b.c.agent!.messages.at(-1)?.role !== "assistant")) await Bun.sleep(10)
+    expect(b.c.agent!.messages.at(-1)!.content).toBe("Hi again.")
+    // /undo deshace los pasos guardados (a y b); c y d se hicieron después del último guardado y se quedan
+    await b.c.command("undo", "")
+    expect(existsSync(join(dir, "a.txt"))).toBe(false)
+    expect(existsSync(join(dir, "b.txt"))).toBe(false)
+    expect(readFileSync(join(dir, "c.txt"), "utf8")).toBe("c")
+    expect(readFileSync(join(dir, "d.txt"), "utf8")).toBe("d")
+    expect(b.c.agent!.messages.map((m) => m.role)).toEqual(["system"])
+    expect(b.store.getState().inputRestore?.text).toBe("write them")
+    await b.c.exit()
+  }, 40000)
+
+  test("a save that fails during the turn is one warning, and the turn goes on", async () => {
+    class BrokenSessions extends SessionStore {
+      override save(): void {
+        throw new Error("disk full")
+      }
+    }
+    const dir = tempDir()
+    writeFileSync(join(dir, "README.md"), "# demo\n")
+    let t = 0
+    const read = reply({ calls: [{ name: "read_file", arguments: { path: "README.md" } }] })
+    const a = makeCtl({ dir, sessions: new BrokenSessions(join(tempDir(), "sessions")), data: tempDir("chimp-data-"), now: () => (t += 20_000), responses: [read, read, read, reply({ text: "Read." })] })
+    await a.c.start()
+    a.c.submit("read it")
+    const until = Date.now() + 20000
+    while (Date.now() < until) {
+      if (a.store.getState().permission) a.c.answerPermission("once")
+      if (!a.c.busy && a.c.agent!.messages.at(-1)?.role === "assistant") break
+      await Bun.sleep(10)
+    }
+    expect(a.c.agent!.messages.at(-1)!.content).toBe("Read.")
+    const warned = notices(a.store).filter((n) => n.startsWith("Could not save the session"))
+    // uno de los tres pasos (cada uno pasó el límite de 10 s) y el del final del turno, como siempre
+    expect(warned).toEqual(["Could not save the session during the turn: disk full", "Could not save the session: disk full"])
+    await a.c.exit()
   }, 30000)
 })

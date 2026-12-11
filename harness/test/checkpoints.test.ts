@@ -37,6 +37,41 @@ describe("checkpoint recorder", () => {
     expect(r.end()).toBeNull()
   })
 
+  test("peek: the open turn as a checkpoint so far, without closing it (the same id end() gives later)", () => {
+    const store = new SnapshotStore(join(tempDir(), "s"), 1 << 20)
+    const dir = tempDir()
+    writeFileSync(join(dir, "a"), "1")
+    const r = new CheckpointRecorder(store)
+    expect(r.peek()).toBeNull()
+    r.begin("fix a", 1)
+    r.beforeWrite(join(dir, "a"))
+    // sin cambios todavía: nada que deshacer
+    expect(r.peek()).toBeNull()
+    writeFileSync(join(dir, "a"), "2")
+    const p1 = r.peek()!
+    expect(p1).toMatchObject({ question: "fix a", msgIndex: 1, uncovered: [] })
+    expect(p1.files).toEqual([{ path: join(dir, "a"), before: sha256Hex("1"), after: sha256Hex("2"), modeBefore: expect.any(Number), modeAfter: expect.any(Number) }])
+    // el "después" queda en el almacén (/redo tras retomar la sesión lo necesita)
+    expect(store.has(sha256Hex("2"))).toBe(true)
+    r.noteUncovered("rm -rf build (no git)")
+    r.beforeWrite(join(dir, "b"))
+    writeFileSync(join(dir, "b"), "new")
+    const p2 = r.peek()!
+    expect(p2.id).toBe(p1.id)
+    expect(p2.files.map((f) => f.path)).toEqual([join(dir, "a"), join(dir, "b")])
+    expect(p2.uncovered).toEqual(["rm -rf build (no git)"])
+    // ver el turno no lo cambia: el primero sigue igual y peek otra vez da lo mismo
+    expect(p1.files).toHaveLength(1)
+    expect(r.peek()).toEqual(p2)
+    expect(r.active).toBe(true)
+    writeFileSync(join(dir, "a"), "3")
+    const cp = r.end()!
+    expect(cp.id).toBe(p1.id)
+    expect(cp.files[0]!.after).toBe(sha256Hex("3"))
+    expect(cp.uncovered).toEqual(["rm -rf build (no git)"])
+    expect(r.peek()).toBeNull()
+  })
+
   test("a turn without changes leaves no checkpoint", () => {
     const store = new SnapshotStore(join(tempDir(), "s"), 1 << 20)
     const r = new CheckpointRecorder(store)

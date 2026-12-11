@@ -379,7 +379,15 @@ describe("custom commands: untrusted input", () => {
       cloud: (h) => new CloudSession(h, { router, system: () => "CLOUD", maxTokens: 1024 }),
     })
     await agent.init()
-    expect(await agent.send("/x", { pin: "openrouter:second/model:free", mode: "plan", expand: async () => ({ ok: true, text: "do x" }) })).toBe("done")
+    // un guardado a media vuelta (Task 3 de SP7) guarda el pin de antes, nunca el del turno
+    let saved: (string | null)[] = []
+    const expand = async () => {
+      saved = [router.pin, agent.lastingPin(router.pin)]
+      return { ok: true as const, text: "do x" }
+    }
+    expect(await agent.send("/x", { pin: "openrouter:second/model:free", mode: "plan", expand })).toBe("done")
+    expect(saved).toEqual(["openrouter:second/model:free", "openrouter:first/model:free"])
+    expect(agent.lastingPin(router.pin)).toBe("openrouter:first/model:free")
     expect(server.requests.filter((q) => q.method === "POST")[0]!.body.model).toBe("second/model:free")
     expect(router.pin).toBe("openrouter:first/model:free")
     expect(agent.mode).toBe("build")
