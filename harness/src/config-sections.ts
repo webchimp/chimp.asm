@@ -59,10 +59,11 @@ export interface Sections {
   memory: { localMaxTokens: number; cloudMaxBytes: number; followImports: boolean }
   snapshots: { enabled: boolean; maxFileMB: number; maxTreeFiles: number; maxTreeMB: number; keepTurns: number; keepDays: number; maxStoreMB: number }
   loopDetect: { warnAt: number; askAt: number }
+  subagents: { enabled: boolean; maxParallel: number; maxSteps: number; resultMaxChars: number }
 }
 
 export const KNOWN_PROVIDERS = ["openrouter", "nvidia", "gemini", "groq", "cloudflare"] as const
-export const SECTION_NAMES = ["providers", "privacy", "routing", "engine", "skills", "hooks", "web", "browser", "modes", "memory", "snapshots", "loopDetect"] as const
+export const SECTION_NAMES = ["providers", "privacy", "routing", "engine", "skills", "hooks", "web", "browser", "modes", "memory", "snapshots", "loopDetect", "subagents"] as const
 
 export function defaultSections(): Sections {
   return {
@@ -78,6 +79,7 @@ export function defaultSections(): Sections {
     memory: { localMaxTokens: 1000, cloudMaxBytes: 32768, followImports: false },
     snapshots: { enabled: true, maxFileMB: 10, maxTreeFiles: 20000, maxTreeMB: 200, keepTurns: 50, keepDays: 14, maxStoreMB: 1024 },
     loopDetect: { warnAt: 3, askAt: 5 },
+    subagents: { enabled: true, maxParallel: 3, maxSteps: 200, resultMaxChars: 12000 },
   }
 }
 
@@ -193,6 +195,7 @@ const SPECS: Record<(typeof SECTION_NAMES)[number], S> = {
     f: { enabled: bool, maxFileMB: int(1, 1024), maxTreeFiles: int(100, 10_000_000), maxTreeMB: int(1, 100000), keepTurns: int(1, 10000), keepDays: int(1, 3650), maxStoreMB: int(16, 1 << 20) },
   },
   loopDetect: { k: "obj", f: { warnAt: int(2, 100), askAt: int(3, 1000) } },
+  subagents: { k: "obj", f: { enabled: bool, maxParallel: int(1, 8), maxSteps: int(1, 100000), resultMaxChars: int(1000, 200000) } },
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)

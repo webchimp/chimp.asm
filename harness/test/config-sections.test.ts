@@ -36,6 +36,18 @@ describe("config sections", () => {
     expect(load({ privacy: { default: "any" } }).privacy).toEqual({ default: "any", projects: {} })
   })
 
+  test("subagents: defaults, partial merge, ranges and unknown keys", () => {
+    const d = { enabled: true, maxParallel: 3, maxSteps: 200, resultMaxChars: 12000 }
+    expect(defaultSections().subagents).toEqual(d)
+    expect(load({}).subagents).toEqual(d)
+    expect(load({ subagents: { maxParallel: 2 } }).subagents).toEqual({ ...d, maxParallel: 2 })
+    for (const n of [0, 9]) expect(() => load({ subagents: { maxParallel: n } })).toThrow('"subagents.maxParallel" must be an integer from 1 to 8')
+    expect(() => load({ subagents: { maxSteps: 0 } })).toThrow('"subagents.maxSteps" must be an integer from 1 to 100000')
+    expect(() => load({ subagents: { resultMaxChars: 999 } })).toThrow('"subagents.resultMaxChars" must be an integer from 1000 to 200000')
+    expect(() => load({ subagents: { enabled: "yes" } })).toThrow("subagents.enabled")
+    expect(() => load({ subagents: { x: 1 } })).toThrow('unknown key "subagents.x"')
+  })
+
   test("custom providers need kind, baseUrl, keyEnv, dataPolicy and models", () => {
     const ok = load({ providers: { "mi-gateway": { kind: "openai-compatible", baseUrl: "https://gw.example/v1", keyEnv: "MI_GATEWAY_KEY", dataPolicy: "no-train", models: ["m"] } } })
     expect(ok.providers["mi-gateway"]!.dataPolicy).toBe("no-train")

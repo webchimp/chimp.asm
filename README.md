@@ -357,7 +357,7 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   `~/.local/share/chimp/history` no se lee ni se escribe) y `permissions`. Una clave desconocida, un
   valor del tipo equivocado o fuera de rango es un error al arrancar. `/theme` guarda el tema elegido.
   Las secciones `providers`, `privacy`, `routing`, `engine`, `skills`, `hooks`, `web`, `browser`,
-  `modes`, `memory`, `snapshots` y `loopDetect` se describen abajo, cada una con sus valores por
+  `modes`, `memory`, `snapshots`, `loopDetect` y `subagents` se describen abajo, cada una con sus valores por
   omisión; una clave que parezca una llave (`apiKey`, `token`, `secret`…) es un error que dice dónde
   ponerla.
 
