@@ -49,6 +49,8 @@ export interface Sections {
   hooks: {
     PostToolUse: HookGroup[]
     Stop: HookGroup[]
+    /** Avisos para chat o push (app/notify.ts): corren en segundo plano cuando un turno largo termina o espera al usuario. */
+    Notification: HookGroup[]
     builtin: { linkCheck: boolean; impeccable: "auto" | boolean; verify: "auto" | false | ExtCommand[]; format: boolean | ExtCommand[] }
     importClaude: boolean
   }
@@ -60,10 +62,12 @@ export interface Sections {
   snapshots: { enabled: boolean; maxFileMB: number; maxTreeFiles: number; maxTreeMB: number; keepTurns: number; keepDays: number; maxStoreMB: number }
   loopDetect: { warnAt: number; askAt: number }
   subagents: { enabled: boolean; maxParallel: number; maxSteps: number; resultMaxChars: number }
+  /** Avisos al terminar un turno largo o al esperar al usuario (app/notify.ts); solo de la configuración del usuario. */
+  notify: { bell: boolean; desktop: boolean; minTurnSeconds: number; onWaiting: boolean }
 }
 
 export const KNOWN_PROVIDERS = ["openrouter", "nvidia", "gemini", "groq", "cloudflare"] as const
-export const SECTION_NAMES = ["providers", "privacy", "routing", "engine", "skills", "hooks", "web", "browser", "modes", "memory", "snapshots", "loopDetect", "subagents"] as const
+export const SECTION_NAMES = ["providers", "privacy", "routing", "engine", "skills", "hooks", "web", "browser", "modes", "memory", "snapshots", "loopDetect", "subagents", "notify"] as const
 
 export function defaultSections(): Sections {
   return {
@@ -72,7 +76,7 @@ export function defaultSections(): Sections {
     routing: { pin: null, chains: { heavy: {}, fast: {}, aux: {}, vision: {} }, maxAttempts: 6, maxWaitMs: 60000, cloudCompactAtTokens: 96000, cloudMaxTokens: 32768 },
     engine: { start: "auto" },
     skills: { extraDirs: [], disabled: [], localMaxTokens: 1500, allow: {} },
-    hooks: { PostToolUse: [], Stop: [], builtin: { linkCheck: true, impeccable: "auto", verify: "auto", format: false }, importClaude: false },
+    hooks: { PostToolUse: [], Stop: [], Notification: [], builtin: { linkCheck: true, impeccable: "auto", verify: "auto", format: false }, importClaude: false },
     web: { inLocal: false, search: { provider: "auto", maxResults: 8, searxng: "" } },
     browser: { path: null, allowWindows: false, noSandbox: false },
     modes: { plan: { class: "heavy" }, build: { class: "auto" } },
@@ -80,6 +84,7 @@ export function defaultSections(): Sections {
     snapshots: { enabled: true, maxFileMB: 10, maxTreeFiles: 20000, maxTreeMB: 200, keepTurns: 50, keepDays: 14, maxStoreMB: 1024 },
     loopDetect: { warnAt: 3, askAt: 5 },
     subagents: { enabled: true, maxParallel: 3, maxSteps: 200, resultMaxChars: 12000 },
+    notify: { bell: true, desktop: true, minTurnSeconds: 20, onWaiting: true },
   }
 }
 
@@ -174,6 +179,7 @@ const SPECS: Record<(typeof SECTION_NAMES)[number], S> = {
     f: {
       PostToolUse: hookGroups,
       Stop: hookGroups,
+      Notification: hookGroups,
       builtin: {
         k: "obj",
         f: {
@@ -196,6 +202,7 @@ const SPECS: Record<(typeof SECTION_NAMES)[number], S> = {
   },
   loopDetect: { k: "obj", f: { warnAt: int(2, 100), askAt: int(3, 1000) } },
   subagents: { k: "obj", f: { enabled: bool, maxParallel: int(1, 8), maxSteps: int(1, 100000), resultMaxChars: int(1000, 200000) } },
+  notify: { k: "obj", f: { bell: bool, desktop: bool, minTurnSeconds: int(0, 86400), onWaiting: bool } },
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)

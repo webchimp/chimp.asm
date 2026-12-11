@@ -357,7 +357,7 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   `~/.local/share/chimp/history` no se lee ni se escribe) y `permissions`. Una clave desconocida, un
   valor del tipo equivocado o fuera de rango es un error al arrancar. `/theme` guarda el tema elegido.
   Las secciones `providers`, `privacy`, `routing`, `engine`, `skills`, `hooks`, `web`, `browser`,
-  `modes`, `memory`, `snapshots`, `loopDetect` y `subagents` se describen abajo (`subagents` en "Subagentes"), cada una con sus valores por
+  `modes`, `memory`, `snapshots`, `loopDetect`, `subagents` y `notify` se describen abajo (`subagents` en "Subagentes", `notify` en "Hooks"), cada una con sus valores por
   omisión; una clave que parezca una llave (`apiKey`, `token`, `secret`…) es un error que dice dónde
   ponerla.
 
@@ -547,6 +547,16 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   falla; `format` (`false`) formatea con prettier, biome, `ruff format`, gofmt o rustfmt y avisa al
   modelo que relea; `impeccable` (`"auto"`) corre el detector de la skill `impeccable` si es personal
   y su motor ya está bajado (correr una vez `impeccable context`; `/hooks impeccable on|off`).
+- **Avisos:** sección `notify` (solo en tu `config.json`): cuando un turno termina (listo, error o
+  límite de pasos; Esc no) o, con `onWaiting` (`true`), cuando se abre un diálogo a mitad de un turno, y
+  llevas `minTurnSeconds` (20) sin intervenir, `bell` (`true`) manda BEL y `desktop` (`true`) manda
+  la notificación OSC 777 (Windows Terminal 1.26 o más nuevo con `"compatibility.allowOSC777": true`
+  en el perfil; también kitty, Ghostty, WezTerm y foot); en Windows Terminal además va el anillo de
+  progreso (OSC 9;4) en la pestaña mientras corre el turno. El hook `hooks.Notification` (mismas
+  fuentes y confianza que los demás; `matcher` contra el tipo) recibe por stdin
+  `{ "kind": "done" | "error" | "limit" | "waiting", "message", "sessionId", "cwd" }` y corre en
+  segundo plano, sin frenar el turno, p. ej. `jq -r .message | curl -d @- ntfy.sh/mi-tema`. Los
+  subagentes no avisan.
 - **`web_fetch` y `web_search`:** solo con modelos de la nube, salvo `web.inLocal` (`false`).
   `web_fetch` hace GET de http(s) con 15 s, 5 MiB y hasta 5 redirecciones, convierte el HTML a
   texto y regresa hasta 20,000 caracteres marcados como contenido no confiable; niega IPs privadas

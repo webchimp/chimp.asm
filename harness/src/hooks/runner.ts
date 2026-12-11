@@ -17,9 +17,10 @@ export interface HookSpec {
   matcher?: string
   paths?: string[]
   source: string
-  /** El evento del hook (por omisión PostToolUse). */
-  event?: "PostToolUse" | "Stop"
+  /** El evento del hook (por omisión PostToolUse). Notification: los avisos de app/notify.ts (su matcher filtra el tipo). */
+  event?: HookEvent
 }
+export type HookEvent = "PostToolUse" | "Stop" | "Notification"
 export interface HookResult {
   name: string
   ok: boolean
@@ -93,10 +94,11 @@ export function matches(h: HookSpec, toolName: string, relPaths: string[]): bool
   return true
 }
 
-export function specsFrom(groups: HookGroup[], source: string, event: "PostToolUse" | "Stop" = "PostToolUse"): HookSpec[] {
+export function specsFrom(groups: HookGroup[], source: string, event: HookEvent = "PostToolUse"): HookSpec[] {
   const out: HookSpec[] = []
-  // los de Stop llevan el evento en el nombre: "config#1.1" y "config Stop#1.1" no se confunden en /hooks ni en avisos
-  const base = event === "Stop" ? `${source} Stop` : source
+  // los de Stop y Notification llevan el evento en el nombre: "config#1.1" y "config Stop#1.1" no se confunden en /hooks
+  // ni en avisos
+  const base = event === "PostToolUse" ? source : `${source} ${event}`
   groups.forEach((g, gi) =>
     g.hooks.forEach((h, hi) =>
       out.push({

@@ -47,8 +47,9 @@ import { FormatGuard } from "../hooks/format-on-edit"
 import { ImpeccableGuard, impeccableStatus, type ImpeccableStatus } from "../hooks/impeccable"
 import { LinkCheckGuard } from "../hooks/link-check"
 import { shownArgv, VerifyGuard, type SessionAnswers, type VerifyCmd } from "../hooks/verify"
-import { specsFrom, type HookSpec } from "../hooks/runner"
-import { hookSources, sourceJson, TrustStore, type HookSource } from "../hooks/trust"
+import { notificationInput } from "../hooks/format"
+import { hookEnv, runHook, specsFrom, type HookSpec } from "../hooks/runner"
+import { hookCount, hookSources, sourceJson, TrustStore, type HookSource } from "../hooks/trust"
 import { findMemoryFiles, fitMemory, initPrompt, loadMemory, memoryBlock, memoryTokens, type MemoryFile } from "../memory"
 import type { Egress } from "../net/egress"
 import { PermissionPolicy, trustedProgram } from "../permissions"
@@ -98,6 +99,7 @@ import { CommandRegistry, invocationMessage, reattachSkills, skillBody, skillsRe
 import { COMMANDS, helpText, parseCommand } from "./commands"
 import { itemsFromMessages, type SubagentLoader } from "./history"
 import { expandMentions, expandMentionsWithImages, FileIndex } from "./mentions"
+import { Notifier, NOTIFY_DEFAULTS, notifyTitle } from "./notify"
 import { makeSubagentRunner, type ChildGuardOptions } from "./subagents"
 
 export interface ControllerOptions {
@@ -171,8 +173,13 @@ export interface ControllerOptions {
    * herramienta screenshot (también en el preámbulo local: su reporte de texto sirve sin visión, spec §15.1) y el
    * navegador se lanza la primera vez que se usa. Sin ella (pruebas, ningún navegador) no hay screenshot. */
   browserPath?: string | null
-  /** Reloj en ms del límite de frecuencia del guardado a media vuelta (STEP_SAVE_MS; pruebas: uno falso); por omisión
-   * performance.now(). */
+  /** Escribe los avisos (BEL, OSC 777, OSC 9;4; app/notify.ts) a la terminal: main.tsx pasa rendererWriter(renderer).
+   * Sin él no se escribe nada (pruebas: uno falso que las guarda). */
+  terminalWrite?: (seq: string) => void
+  /** Windows Terminal (WT_SESSION): el progreso OSC 9;4 en la pestaña mientras corre un turno. */
+  terminalProgress?: boolean
+  /** Reloj en ms (monótono; por omisión performance.now()) del límite de frecuencia del guardado a media vuelta
+   * (STEP_SAVE_MS) y de los avisos (`notify.minTurnSeconds`); las pruebas pasan uno falso. */
   now?: () => number
   /** Al terminar: código 0 en una salida normal; 1 y el error tras un error fatal (fatal()). */
   onExit: (code: number, error?: unknown) => void
@@ -454,9 +461,27 @@ export class Controller implements AppActions {
    * /clear no los toca. La fila de estado muestra cuántos corren.
    */
   readonly jobs: JobManager
+  /** Los avisos al terminar un turno largo o al esperar al usuario (app/notify.ts). */
+  private notifier: Notifier
 
   constructor(private o: ControllerOptions) {
     this.now = o.now ?? (() => performance.now())
+    this.notifier = new Notifier({
+      settings: () => o.config.notify ?? NOTIFY_DEFAULTS,
+      ...(o.terminalWrite ? { write: o.terminalWrite } : {}),
+      ...(o.now ? { now: o.now } : {}),
+      progress: o.terminalProgress === true,
+      title: notifyTitle(o.cwd),
+      hooks: () => this.hookSpecs,
+      // como los Stop: en la raíz del proyecto, con el entorno mínimo (sin llaves) y el tope de tiempo de cada hook
+      runHook: (h, input) =>
+        runHook(h, input, {
+          cwd: this.memoryRoot ?? o.cwd,
+          env: hookEnv({ project: this.memoryRoot ?? o.cwd, ...(o.config.providers ? { providers: o.config.providers } : {}) }),
+        }),
+      input: (kind, message) => notificationInput({ sessionId: this.sessionId, cwd: o.cwd, kind, message }),
+      notice: (t, level) => this.info(t, level),
+    })
     const egress = o.egress
     const web = egress
       ? [
@@ -533,6 +558,12 @@ export class Controller implements AppActions {
       this.store.dispatch(e)
       return
     }
+    // los avisos (app/notify.ts): el turno empieza con el primer estado ocupado y termina con su turn-end (el "idle" de
+    // después, o el de una operación sin turno como /compact, solo quita el progreso)
+    if (e.type === "status") {
+      if (e.status === "idle") this.notifier.idle()
+      else this.notifier.turnStart()
+    } else if (e.type === "turn-end") this.notifier.turnEnd(e.reason)
     if (e.type === "notice" && e.engineStopped) return
     if (e.type === "compacted") {
       this.sawCompacted = true
@@ -1212,10 +1243,15 @@ export class Controller implements AppActions {
     const specs: HookSpec[] = []
     for (const s of this.hookSrc) {
       const runs = this.hookTrusted(s, store)
-      if (runs) specs.push(...specsFrom(s.groups.PostToolUse, s.source), ...specsFrom(s.groups.Stop, s.source, "Stop"))
+      if (runs)
+        specs.push(
+          ...specsFrom(s.groups.PostToolUse, s.source),
+          ...specsFrom(s.groups.Stop, s.source, "Stop"),
+          ...specsFrom(s.groups.Notification ?? [], s.source, "Notification"),
+        )
       if (!warn) continue
       for (const p of s.problems) this.info(`Hooks: ${p}`, "warn")
-      const count = s.groups.PostToolUse.length + s.groups.Stop.length
+      const count = hookCount(s)
       if (!runs && count > 0 && !this.hookWarned.has(s.path)) {
         this.hookWarned.add(s.path)
         this.info(`Hooks in ${s.source} are not run until you review them with /hooks and run /hooks trust.`, "warn")
@@ -1231,9 +1267,14 @@ export class Controller implements AppActions {
       return one.length > n ? `${one.slice(0, n - 1)}…` : one
     }
     const lines: string[] = []
-    for (const ev of ["PostToolUse", "Stop"] as const)
-      for (const g of s.groups[ev]) {
-        const when = ev === "Stop" ? "Stop" : `PostToolUse ${clean(g.matcher || "*", 40)}${g.paths?.length ? ` ${clean(g.paths.join(","), 40)}` : ""}`
+    for (const ev of ["PostToolUse", "Stop", "Notification"] as const)
+      for (const g of s.groups[ev] ?? []) {
+        const when =
+          ev === "Stop"
+            ? "Stop"
+            : ev === "Notification"
+              ? `Notification ${clean(g.matcher || "*", 40)}`
+              : `PostToolUse ${clean(g.matcher || "*", 40)}${g.paths?.length ? ` ${clean(g.paths.join(","), 40)}` : ""}`
         for (const h of g.hooks) lines.push(`    ${when}  ${clean(h.command, 100)}${h.timeout ? `  (${h.timeout} s)` : ""}`)
       }
     return lines.length > max ? [...lines.slice(0, max), `    … ${lines.length - max} more`] : lines
@@ -1243,10 +1284,10 @@ export class Controller implements AppActions {
   private hooksReport(): string {
     const store = this.trustStore()
     const out = ["Hooks"]
-    if (this.hookSrc.length === 0) out.push("  None. Add them to hooks.PostToolUse / hooks.Stop in ~/.config/chimp/config.json (Claude Code format).")
+    if (this.hookSrc.length === 0) out.push("  None. Add them to hooks.PostToolUse / hooks.Stop / hooks.Notification in ~/.config/chimp/config.json (Claude Code format).")
     let waiting = 0
     for (const s of this.hookSrc) {
-      const count = s.groups.PostToolUse.length + s.groups.Stop.length
+      const count = hookCount(s)
       const runs = this.hookTrusted(s, store)
       if (!runs && count > 0) waiting++
       out.push(`  ${s.source}  ${count === 0 ? "no usable hooks" : runs ? "trusted" : "waiting for /hooks trust"}`)
@@ -1287,7 +1328,7 @@ export class Controller implements AppActions {
       return
     }
     const store = this.trustStore()
-    const pending = this.hookSrc.filter((s) => s.groups.PostToolUse.length + s.groups.Stop.length > 0 && !this.hookTrusted(s, store))
+    const pending = this.hookSrc.filter((s) => hookCount(s) > 0 && !this.hookTrusted(s, store))
     if (pending.length === 0) {
       this.info("No hooks are waiting for trust.")
       return
@@ -1529,7 +1570,11 @@ export class Controller implements AppActions {
     return new Promise((resolve) => {
       const id = `choice-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
       this.choices.push({ id, req: { ...req, id }, resolve })
-      if (this.choices.length === 1) this.store.dispatch({ type: "choice", request: this.choices[0]!.req })
+      if (this.choices.length === 1) {
+        this.store.dispatch({ type: "choice", request: this.choices[0]!.req })
+        // un diálogo que se abre a mitad de un turno largo: el aviso de espera (app/notify.ts)
+        this.notifier.waiting(req.title)
+      }
       // `signal` (p. ej. el Esc del turno): el diálogo se quita sin respuesta (abierto o en la cola)
       signal?.addEventListener(
         "abort",
@@ -1549,6 +1594,7 @@ export class Controller implements AppActions {
   answerChoice(id: string, key: string | null): void {
     const open = this.choices[0]
     if (!open || open.id !== id) return
+    this.notifier.attended()
     this.choices.shift()
     this.store.dispatch({ type: "choice", request: this.choices[0]?.req ?? null })
     open.resolve(key)
@@ -2151,7 +2197,11 @@ export class Controller implements AppActions {
       const onAbort = () => entry.answer("cancelled")
       this.permissionQueue.push(entry)
       signal.addEventListener("abort", onAbort, { once: true })
-      if (this.permissionQueue.length === 1) this.showPermission()
+      if (this.permissionQueue.length === 1) {
+        this.showPermission()
+        // el diálogo se abre (no si espera detrás de otro): el aviso de espera de un turno largo (app/notify.ts)
+        this.notifier.waiting(r.rule === REPEATED_CALL_RULE ? "the same call keeps repeating" : `allow ${r.tool}?`)
+      }
     })
   }
 
@@ -2222,6 +2272,7 @@ export class Controller implements AppActions {
     if (!p) return
     if (this.store.getState().permission?.dialogId !== p.dialogId) return
     if (id !== undefined && id !== p.dialogId) return
+    this.notifier.attended()
     p.answer(a === "esc" ? p.esc : a)
   }
 
@@ -3319,6 +3370,8 @@ export class Controller implements AppActions {
     this.exiting = true
     this.exitPromise = (async () => {
       try {
+        // sin avisos al salir, y el progreso de la pestaña se quita
+        this.notifier.close()
         this.queue = []
         // los diálogos de opciones (el abierto y los en cola) se cierran sin respuesta (nivel: local sin guardar;
         // consentimiento: no)
@@ -3366,6 +3419,11 @@ export class Controller implements AppActions {
     this.fatalDone = true
     this.exiting = true
     this.queue = []
+    try {
+      this.notifier.close()
+    } catch {
+      // seguir
+    }
     try {
       this.cancelPermissions()
     } catch {

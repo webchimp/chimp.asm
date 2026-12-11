@@ -48,6 +48,21 @@ describe("config sections", () => {
     expect(() => load({ subagents: { x: 1 } })).toThrow('unknown key "subagents.x"')
   })
 
+  test("notify: defaults, partial merge, ranges and unknown keys; hooks.Notification is validated like Stop", () => {
+    const d = { bell: true, desktop: true, minTurnSeconds: 20, onWaiting: true }
+    expect(defaultSections().notify).toEqual(d)
+    expect(load({}).notify).toEqual(d)
+    expect(load({ notify: { bell: false, minTurnSeconds: 0 } }).notify).toEqual({ ...d, bell: false, minTurnSeconds: 0 })
+    for (const n of [-1, 86401, 1.5]) expect(() => load({ notify: { minTurnSeconds: n } })).toThrow('"notify.minTurnSeconds" must be an integer from 0 to 86400')
+    expect(() => load({ notify: { desktop: "yes" } })).toThrow("notify.desktop")
+    expect(() => load({ notify: { x: 1 } })).toThrow('unknown key "notify.x"')
+    expect(defaultSections().hooks.Notification).toEqual([])
+    const n = load({ hooks: { Notification: [{ matcher: "waiting", hooks: [{ type: "command", command: "curl -d hi ntfy.sh/x", timeout: 10 }] }] } })
+    expect(n.hooks.Notification).toEqual([{ matcher: "waiting", hooks: [{ type: "command", command: "curl -d hi ntfy.sh/x", timeout: 10 }] }])
+    expect(n.hooks.Stop).toEqual([])
+    expect(() => load({ hooks: { Notification: [{ hooks: [{ type: "command", command: "x", timeout: 0 }] }] } })).toThrow("hooks.Notification[0].hooks[0].timeout")
+  })
+
   test("custom providers need kind, baseUrl, keyEnv, dataPolicy and models", () => {
     const ok = load({ providers: { "mi-gateway": { kind: "openai-compatible", baseUrl: "https://gw.example/v1", keyEnv: "MI_GATEWAY_KEY", dataPolicy: "no-train", models: ["m"] } } })
     expect(ok.providers["mi-gateway"]!.dataPolicy).toBe("no-train")

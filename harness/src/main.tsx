@@ -8,6 +8,7 @@ import { appendFileSync, existsSync, mkdirSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { Controller, EXIT_SIGNALS, installProcessHandlers, readPersisted, readyTimeoutFor } from "./app/controller"
+import { rendererWriter } from "./app/notify"
 import { browserCacheDir, browserDoctor, findBrowser } from "./browser/launch"
 import { Catalog, catalogCacheDir } from "./catalog/models-dev"
 import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, prefixLine, USAGE, type Check, type CliArgs } from "./cli"
@@ -317,6 +318,10 @@ async function main() {
     history: new HistoryFile(undefined, undefined, { enabled: config.history }),
     // el navegador sin ventana de screenshot (spec §13.2); sin él, la herramienta no existe
     browserPath: findBrowser({ configured: config.browser.path, env: process.env, cacheDir: browserCacheDir(), cwd, allowWindows: config.browser.allowWindows }),
+    // los avisos (notify): BEL y OSC por la sesión del renderer (en orden con los cuadros); el progreso OSC 9;4 solo en
+    // Windows Terminal (WT_SESSION, que WSL hereda)
+    terminalWrite: rendererWriter(renderer),
+    terminalProgress: Boolean(process.env.WT_SESSION),
     onExit: (code, error) => exitNow(code, error),
   })
   // señales de salida (también SIGINT: OpenTUI solo restaura la terminal con él) y errores no atrapados

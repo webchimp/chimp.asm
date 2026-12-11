@@ -7,7 +7,7 @@
 //
 // Los archivos se leen con las guardas de las skills y los comandos: solo archivos regulares (lstat; en el proyecto ni el
 // archivo ni su carpeta pueden ser enlaces), abiertos con O_NONBLOCK (un FIFO no cuelga), con tope de tamaño, y el JSON
-// en objetos sin prototipo. Solo se toman hooks.PostToolUse y hooks.Stop, con la validación de la Task 6 (grupos con
+// en objetos sin prototipo. Solo se toman hooks.PostToolUse, hooks.Stop y hooks.Notification, con la validación de la Task 6 (grupos con
 // hooks[].type "command"); los grupos y hooks que no sirven se descartan con un aviso (los de Claude Code de otro tipo,
 // como "prompt", se ignoran). Un matcher se compila a prueba (try/catch) y con tope de largo (runner.ts MATCHER_MAX).
 import { createHash } from "node:crypto"
@@ -24,7 +24,9 @@ export interface HookSource {
   source: string
   /** La ruta absoluta del archivo (la clave de trust.json); "config" para la configuración del usuario. */
   path: string
-  groups: { PostToolUse: HookGroup[]; Stop: HookGroup[] }
+  /** `Notification` solo está si la fuente trae alguno: así el JSON (la huella de trust.json) de una fuente sin ellos es el
+   * de antes y su confianza sigue valiendo. */
+  groups: { PostToolUse: HookGroup[]; Stop: HookGroup[]; Notification?: HookGroup[] }
   /** De la configuración del usuario: corre sin /hooks trust. */
   userOwned: boolean
   /** Lo que no se pudo leer o se descartó (para /hooks). */
@@ -145,7 +147,7 @@ export function parseHookGroups(raw: unknown, at: string, strict: boolean, probl
   return out
 }
 
-/** Los hooks de un archivo ajeno (`hooks.PostToolUse` y `hooks.Stop`); null si no existe. */
+/** Los hooks de un archivo ajeno (`hooks.PostToolUse`, `hooks.Stop` y `hooks.Notification`); null si no existe. */
 function fileSource(source: string, path: string, o: { strict: boolean; followLink: boolean; dirMustBeReal?: string }): HookSource | null {
   const problems: string[] = []
   const empty = (): HookSource => ({ source, path, groups: { PostToolUse: [], Stop: [] }, userOwned: false, problems })
@@ -180,10 +182,15 @@ function fileSource(source: string, path: string, o: { strict: boolean; followLi
   const s = empty()
   s.groups.PostToolUse = parseHookGroups(own(hooks, "PostToolUse"), "hooks.PostToolUse", o.strict, problems)
   s.groups.Stop = parseHookGroups(own(hooks, "Stop"), "hooks.Stop", o.strict, problems)
+  const notification = parseHookGroups(own(hooks, "Notification"), "hooks.Notification", o.strict, problems)
+  if (notification.length) s.groups.Notification = notification
   return s
 }
 
-const hasHooks = (s: HookSource) => s.groups.PostToolUse.length + s.groups.Stop.length > 0 || s.problems.length > 0
+/** Cuántos grupos de hooks trae una fuente (de los tres eventos). */
+export const hookCount = (s: HookSource): number => s.groups.PostToolUse.length + s.groups.Stop.length + (s.groups.Notification?.length ?? 0)
+
+const hasHooks = (s: HookSource) => hookCount(s) > 0 || s.problems.length > 0
 
 /**
  * Las fuentes de hooks, en orden: la configuración del usuario (confiada), `<proyecto>/.chimp/config.json` y, con
@@ -196,7 +203,7 @@ export function hookSources(o: { config: ChimpConfig; project: string; home?: st
     {
       source: "config",
       path: "config",
-      groups: { PostToolUse: cfg?.PostToolUse ?? [], Stop: cfg?.Stop ?? [] },
+      groups: { PostToolUse: cfg?.PostToolUse ?? [], Stop: cfg?.Stop ?? [], ...(cfg?.Notification?.length ? { Notification: cfg.Notification } : {}) },
       userOwned: true,
       problems: [],
     },

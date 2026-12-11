@@ -91,6 +91,14 @@ export function hookInput(o: {
   }
 }
 
+/**
+ * La entrada de un hook Notification (app/notify.ts): la de Claude Code (`session_id`, `cwd`, `hook_event_name`,
+ * `message`) más `kind` ("done" | "error" | "limit" | "waiting") y `sessionId`.
+ */
+export function notificationInput(o: { sessionId: string; cwd: string; kind: string; message: string }): Record<string, unknown> {
+  return { session_id: o.sessionId, sessionId: o.sessionId, cwd: o.cwd, hook_event_name: "Notification", kind: o.kind, message: o.message }
+}
+
 /** Un glob compilado: `test(ruta relativa)`. */
 export interface PathGlob {
   readonly source: string

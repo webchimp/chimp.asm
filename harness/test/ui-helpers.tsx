@@ -156,6 +156,12 @@ export async function startUi(o: {
   permissionArmMs?: number
   /** El reloj de ese armado (fakeClock). */
   armClock?: ArmClock
+  /** ControllerOptions.terminalWrite (los avisos de app/notify.ts): por omisión ninguno (no se escribe nada). */
+  terminalWrite?: (seq: string) => void
+  /** ControllerOptions.terminalProgress. */
+  terminalProgress?: boolean
+  /** ControllerOptions.now (el reloj de los avisos). */
+  now?: () => number
 }): Promise<UiRig> {
   const clipboard = o.clipboard ?? fakeClipboard()
   const dir = o.dir ?? tempDir()
@@ -191,6 +197,9 @@ export async function startUi(o: {
     // la confianza de los hooks (Task 41), también en la carpeta temporal (nunca ~/.config/chimp/trust.json)
     trustPath: join(cfgDir, "trust.json"),
     interactive: o.interactive ?? false,
+    ...(o.terminalWrite ? { terminalWrite: o.terminalWrite } : {}),
+    ...(o.terminalProgress ? { terminalProgress: true } : {}),
+    ...(o.now ? { now: o.now } : {}),
     onExit: (code, error) => {
       exits.push(error === undefined ? { code } : { code, error })
     },
