@@ -36,6 +36,7 @@ import { TreeSnapshotter } from "../control/snapshot-git"
 import { SnapshotStore } from "../control/snapshots"
 import { newestCheckpoints, type Checkpoint } from "../control/types"
 import { LOCAL_ORIGIN, type ContentPart, type ImageRef, type Msg } from "../core/conversation"
+import type { ToolGuard } from "../core/tool-runner"
 import { routerVision } from "../core/vision"
 import { EngineClient, type EngineCrashed } from "../engine/client"
 import { findOtherEngines } from "../engine/others"
@@ -62,7 +63,7 @@ import { CloudSession } from "../providers/cloud"
 import { parseModelRef, profilesFor, ProviderSet } from "../providers/registry"
 import { levelAllows, type DataPolicy, type PrivacyLevel, type TaskClass } from "../providers/types"
 import { Limiter } from "../router/limiter"
-import { abortableSleep, Router } from "../router/router"
+import { abortableSleep, Router, type RouteDeps } from "../router/router"
 import { expandChain } from "../router/select"
 import { RouterState, routerStatePath } from "../router/state"
 import { groupItems, LOCAL_ITEM_MODEL, pickerItems, quotaLine, usageText, type KeyInfo, type PickerItem, type SessionUsage } from "../router/usage"
@@ -80,7 +81,8 @@ import { CLOUD_LISTING_TOKENS, fitLocalSkills, LOCAL_LISTING_TOKENS, skillsListi
 import { skillAllowRules, skillPrepare } from "../skills/prepare"
 import { ALL_TOOLS, ToolRegistry } from "../tools/registry"
 import { makeSkillTool } from "../tools/skill"
-import type { Tool, ToolContext } from "../tools/types"
+import { task } from "../tools/task"
+import type { SubagentRun, Tool, ToolContext } from "../tools/types"
 import { isInside } from "../tools/util"
 import { makeScreenshotTool } from "../tools/screenshot"
 import { JOB_TOOLS } from "../tools/job-tools"
@@ -96,6 +98,7 @@ import { CommandRegistry, invocationMessage, reattachSkills, skillBody, skillsRe
 import { COMMANDS, helpText, parseCommand } from "./commands"
 import { itemsFromMessages } from "./history"
 import { expandMentions, expandMentionsWithImages, FileIndex } from "./mentions"
+import { makeSubagentRunner, type ChildGuardOptions } from "./subagents"
 
 export interface ControllerOptions {
   config: ChimpConfig
@@ -382,6 +385,15 @@ export class Controller implements AppActions {
   private cloud: CloudSession | null = null
   /** El ruteo (Task 29): pin = /model fijo; sin pin, automático. null sin proveedores de la nube. */
   router: Router | null = null
+  /** Las dependencias del ruteo (makeRouter): el Router de cada subagente se arma sobre ellas (estado, limitador,
+   * consentimiento y uso compartidos con el padre). */
+  private routeDeps: RouteDeps | null = null
+  /** El runner de la herramienta task (spec SP6 §4.2): null sin subagents.enabled o sin proveedores de la nube. */
+  private subagentRun: SubagentRun | null = null
+  /** La nota de entorno de esta corrida (cwd, fecha, plataforma, git), fijada al arrancar. */
+  private env: { cwd: string; date: string; platform: string; gitRepo: boolean } | null = null
+  /** Lo que refreshImpeccable encendió (las guardias de impeccable de los subagentes empiezan con esto). */
+  private impeccableTarget: { launcher: string; exts: string[] } | null = null
   /** Estado por modelo y telemetría (router.json, se guarda al terminar cada turno). */
   private routerState: RouterState | null = null
   /** El limitador del cliente del ruteo (la línea de cuotas lee lo que queda en el minuto). */
@@ -450,10 +462,17 @@ export class Controller implements AppActions {
     // view_image (Task 50): solo para la nube (el motor local no ve: nunca en su prompt ni en sus herramientas)
     const view = makeViewImageTool({ imagesDir: imagesDir(), project: () => this.memoryRoot ?? o.cwd })
     this.jobs = new JobManager({ onChange: (n) => this.store.dispatch({ type: "jobs", running: n }) })
-    this.baseTools = [...ALL_TOOLS, ...web, ...shot, view, ...JOB_TOOLS]
+    // task (spec SP6 §4): los subagentes corren en la nube; subagents.enabled false la quita
+    const sub = o.config.subagents.enabled ? [task] : []
+    this.baseTools = [...ALL_TOOLS, ...web, ...shot, view, ...JOB_TOOLS, ...sub]
     // job_output y job_kill no caben en el preámbulo local (1,500 tokens): solo la nube; el local tiene run_in_background y
     // lee el registro o detiene el grupo con bash (el resultado del trabajo lo dice)
-    this.baseCloudOnly = [...(o.config.web?.inLocal === true ? [] : ["web_fetch", "web_search"]), "view_image", ...JOB_TOOLS.map((t) => t.spec.name)]
+    this.baseCloudOnly = [
+      ...(o.config.web?.inLocal === true ? [] : ["web_fetch", "web_search"]),
+      "view_image",
+      ...JOB_TOOLS.map((t) => t.spec.name),
+      ...sub.map((t) => t.spec.name),
+    ]
     // screenshot en el local solo si el preámbulo sigue cabiendo en 1,500 tokens (con web.inLocal no cabe: solo la nube)
     if (shot.length > 0 && !localPreambleFits(new ToolRegistry(this.baseTools, { variant: "short", cloudOnly: this.baseCloudOnly }).specs())) {
       this.baseCloudOnly = [...this.baseCloudOnly, "screenshot"]
@@ -489,6 +508,12 @@ export class Controller implements AppActions {
    * aviso del agente de que el turno falló por la caída del motor no se muestra: onCrash() ya avisa de esa
    * caída (y del reinicio), así que una caída da un solo aviso de error. */
   private onAgentEvent(e: AgentEvent) {
+    // un evento de un subagente (spec SP6 §4.5) va tal cual al store: nunca cuenta como del padre (ni skills, ni
+    // privacidad, ni la pregunta devuelta a la entrada)
+    if (e.type === "subagent") {
+      this.store.dispatch(e)
+      return
+    }
     if (e.type === "notice" && e.engineStopped) return
     if (e.type === "compacted") {
       this.sawCompacted = true
@@ -702,6 +727,9 @@ export class Controller implements AppActions {
     const names = this.tools.specs("full", { cloud: true }).map((s) => s.name)
     // la fecha se fija al arrancar (la nota es la misma en toda la corrida); la memoria, con el tope de la sesión activa
     const env = { cwd: this.o.cwd, date: localDate(), platform: `${process.platform} (${process.arch})`, gitRepo }
+    this.env = env
+    // subagentes (spec SP6 §4.2): solo con proveedores de la nube; la herramienta task dice por qué no corre sin ellos
+    this.subagentRun = this.o.config.subagents.enabled && router ? this.makeSubagents(router, snapshots) : null
     this.agent = new Agent({
       engine: this.engine,
       // motor perezoso: la sesión local lo pide al usarse sin él (nivel o pin local a media sesión, el ruteo que cae al
@@ -726,77 +754,22 @@ export class Controller implements AppActions {
       ...(snapshots ? { snapshots } : {}),
       // la carpeta de planes del modo plan: la de la raíz del proyecto (y la de la carpeta de trabajo)
       project: this.memoryRoot ?? this.o.cwd,
-      // con la sesión de la nube activa, leer un archivo sensible pregunta (su contenido iría al proveedor)
-      guards: [
-        new SensitiveReadGuard({
-          cwd: this.o.cwd,
-          target: () => {
-            const t = this.cloudTarget()
-            return t ? `${t.provider} · ${t.model}` : this.cloudActive() ? "a cloud model" : null
-          },
-        }),
-        // formateador al editar (Task 45, apagado por omisión): antes de link-check y de la verificación; el permiso es el
-        // de la verificación (regla format:<comando>, solo de la configuración del usuario)
-        new FormatGuard({
-          project: this.memoryRoot ?? this.o.cwd,
-          cwd: this.o.cwd,
-          config: () => this.o.config.hooks.builtin.format,
-          which: (bin) => trustedProgram(bin, this.memoryRoot ?? this.o.cwd),
-          ask: (_label, _rule, v, toolId) => this.askVerify(v, toolId, "format"),
-          notice: (t) => this.info(t, "warn"),
-          emit: (e) => this.onAgentEvent(e),
-          signal: () => this.agent?.signal ?? NEVER_ABORTED,
-          providers: this.o.config.providers ?? {},
-        }),
-        // link-check (Task 43): tras write_file/edit_file en archivos web, los recursos que no existen (solo lo nuevo de
-        // la sesión y solo si hay algo roto); lo remoto por egress "link_check", fuera del nivel local
-        ...(this.o.config.hooks.builtin.linkCheck
-          ? [
-              new LinkCheckGuard({
-                project: this.memoryRoot ?? this.o.cwd,
-                cwd: this.o.cwd,
-                level: () => this.level,
-                ...(this.o.egress ? { egress: this.o.egress } : {}),
-                webInLocal: () => this.o.config.web?.inLocal === true,
-                read: (p) => {
-                  try {
-                    // un archivo enorme (un bundle minificado) no se revisa
-                    return statSync(p).size > LINK_CHECK_MAX_BYTES ? null : readFileSync(p, "utf8")
-                  } catch {
-                    return null
-                  }
-                },
-                sessionId: () => this.sessionId,
-                emit: (e) => this.onAgentEvent(e),
-                signal: () => this.agent?.signal ?? NEVER_ABORTED,
-              }),
-            ]
-          : []),
-        // impeccable (Task 46): tras ediciones de interfaz, el verbo hook del lanzador de la skill PERSONAL (o detect --json);
-        // empieza apagado y lo enciende refreshImpeccable cuando el saludo responde
-        (this.impeccable = new ImpeccableGuard({
-          project: this.memoryRoot ?? this.o.cwd,
-          cwd: this.o.cwd,
-          sessionId: () => this.sessionId,
-          emit: (e) => this.onAgentEvent(e),
-          notice: (t, level) => this.info(t, level),
-          signal: () => this.agent?.signal ?? NEVER_ABORTED,
-          providers: this.o.config.providers ?? {},
-        })),
-        // verificación después de editar (Task 44): tsc/ruff/cargo check/go vet o un comando propio de la configuración
-        // del usuario (nunca de <proyecto>/.chimp/config.json), una vez por respuesta, con permiso la primera vez
-        new VerifyGuard({
-          project: this.memoryRoot ?? this.o.cwd,
-          cwd: this.o.cwd,
-          config: () => this.o.config.hooks.builtin.verify,
-          which: (bin) => trustedProgram(bin, this.memoryRoot ?? this.o.cwd),
-          ask: (_label, _rule, v, toolId) => this.askVerify(v, toolId),
-          notice: (t) => this.info(t, "warn"),
-          emit: (e) => this.onAgentEvent(e),
-          signal: () => this.agent?.signal ?? NEVER_ABORTED,
-          providers: this.o.config.providers ?? {},
-        }),
-      ],
+      // las guardias del controlador (archivos sensibles, formateador, link-check, impeccable, verificación); cada
+      // subagente recibe las suyas de la misma fábrica
+      guards: this.makeGuards({
+        signal: () => this.agent?.signal ?? NEVER_ABORTED,
+        emit: (e) => this.onAgentEvent(e),
+        ask: (r, signal) => this.ask(r, signal),
+        // con la sesión de la nube activa, leer un archivo sensible pregunta (su contenido iría al proveedor)
+        target: () => {
+          const t = this.cloudTarget()
+          return t ? `${t.provider} · ${t.model}` : this.cloudActive() ? "a cloud model" : null
+        },
+        notice: (t, level) => this.info(t, level),
+        parent: true,
+      }),
+      // la herramienta task (spec SP6 §4): el runner de subagentes de esta corrida
+      ...(this.subagentRun ? { subagent: this.subagentRun } : {}),
       // la sub-llamada de visión (Task 50): las imágenes nuevas, si el modelo activo no ve, con la cadena vision del nivel
       // (en el nivel local, solo la nota); sin proveedores de la nube, la nota de por qué no hay revisión
       level: () => this.level,
@@ -852,6 +825,118 @@ export class Controller implements AppActions {
     this.snapshots = snapshots
     if (snapshots) this.pruneInBackground(snapshots)
     if (this.o.resume !== undefined) await this.withAgent(() => this.doResume(this.o.resume!))
+  }
+
+  /**
+   * Las guardias del controlador para un agente: las del agente principal (`parent`: su impeccable es el que enciende
+   * refreshImpeccable) y unas NUEVAS para cada subagente (spec SP6 §4.2), con la señal, los eventos, los diálogos y el
+   * destino de ese agente. El orden importa: archivos sensibles, formateador (antes de link-check y de la verificación),
+   * link-check, impeccable y la verificación.
+   */
+  private makeGuards(o: ChildGuardOptions & { notice?: (t: string, level: "info" | "warn") => void; parent?: boolean }): ToolGuard[] {
+    const project = this.memoryRoot ?? this.o.cwd
+    const notice = o.notice ?? ((text: string, level: "info" | "warn") => o.emit({ type: "notice", level, text }))
+    const verifyVia = { signal: o.signal, emit: o.emit, ask: o.ask }
+    const impeccable = new ImpeccableGuard({
+      ...(this.impeccableTarget ? { launcher: this.impeccableTarget.launcher, exts: this.impeccableTarget.exts } : {}),
+      project,
+      cwd: this.o.cwd,
+      sessionId: () => this.sessionId,
+      emit: o.emit,
+      notice,
+      signal: o.signal,
+      providers: this.o.config.providers ?? {},
+    })
+    if (o.parent) this.impeccable = impeccable
+    return [
+      // leer un archivo sensible con la nube pregunta (su contenido iría al proveedor)
+      new SensitiveReadGuard({ cwd: this.o.cwd, target: o.target }),
+      // formateador al editar (Task 45, apagado por omisión): antes de link-check y de la verificación; el permiso es el
+      // de la verificación (regla format:<comando>, solo de la configuración del usuario)
+      new FormatGuard({
+        project,
+        cwd: this.o.cwd,
+        config: () => this.o.config.hooks.builtin.format,
+        which: (bin) => trustedProgram(bin, project),
+        ask: (_label, _rule, v, toolId) => this.askVerify(v, toolId, "format", verifyVia),
+        notice: (t) => notice(t, "warn"),
+        emit: o.emit,
+        signal: o.signal,
+        providers: this.o.config.providers ?? {},
+      }),
+      // link-check (Task 43): tras write_file/edit_file en archivos web, los recursos que no existen (solo lo nuevo de
+      // la sesión y solo si hay algo roto); lo remoto por egress "link_check", fuera del nivel local
+      ...(this.o.config.hooks.builtin.linkCheck
+        ? [
+            new LinkCheckGuard({
+              project,
+              cwd: this.o.cwd,
+              level: () => this.level,
+              ...(this.o.egress ? { egress: this.o.egress } : {}),
+              webInLocal: () => this.o.config.web?.inLocal === true,
+              read: (p) => {
+                try {
+                  // un archivo enorme (un bundle minificado) no se revisa
+                  return statSync(p).size > LINK_CHECK_MAX_BYTES ? null : readFileSync(p, "utf8")
+                } catch {
+                  return null
+                }
+              },
+              sessionId: () => this.sessionId,
+              emit: o.emit,
+              signal: o.signal,
+            }),
+          ]
+        : []),
+      // impeccable (Task 46): tras ediciones de interfaz, el verbo hook del lanzador de la skill PERSONAL (o detect --json);
+      // la del padre empieza apagada y la enciende refreshImpeccable cuando el saludo responde; la de un hijo, como esté
+      impeccable,
+      // verificación después de editar (Task 44): tsc/ruff/cargo check/go vet o un comando propio de la configuración
+      // del usuario (nunca de <proyecto>/.chimp/config.json), una vez por respuesta, con permiso la primera vez
+      new VerifyGuard({
+        project,
+        cwd: this.o.cwd,
+        config: () => this.o.config.hooks.builtin.verify,
+        which: (bin) => trustedProgram(bin, project),
+        ask: (_label, _rule, v, toolId) => this.askVerify(v, toolId, "verify", verifyVia),
+        notice: (t) => notice(t, "warn"),
+        emit: o.emit,
+        signal: o.signal,
+        providers: this.o.config.providers ?? {},
+      }),
+    ]
+  }
+
+  /**
+   * El runner de la herramienta task (spec SP6 §4.2, src/app/subagents.ts): cada hijo con su Router sobre las RouteDeps
+   * del padre, el pin y el modo del padre, guardias nuevas de makeGuards, los diálogos del padre (con ⑂) y sus eventos
+   * envueltos (onAgentEvent los manda tal cual al store).
+   */
+  private makeSubagents(router: Router, snapshots: Snapshots | undefined): SubagentRun | null {
+    const deps = this.routeDeps
+    const env = this.env
+    if (!deps || !env) return null
+    return makeSubagentRunner({
+      config: this.o.config,
+      cwd: this.o.cwd,
+      project: this.memoryRoot ?? this.o.cwd,
+      policy: this.policy,
+      level: () => this.level,
+      pin: () => router.pin,
+      mode: () => this.mode,
+      routeDeps: deps,
+      hasCloud: () => router.hasCloud(),
+      baseTools: () => this.baseTools,
+      guards: (g) => this.makeGuards(g),
+      ...(snapshots ? { snapshots } : {}),
+      ask: (r, signal) => this.ask(r, signal),
+      emit: (e) => this.onAgentEvent(e),
+      // el prompt de la nube del padre, sin la lista de skills (el hijo no tiene la herramienta skill)
+      systemFor: (c, tools) => systemPrompt({ kind: "cloud", provider: c.provider, model: c.model, tools }),
+      // el hijo siempre es de la nube: la memoria con el tope de la nube
+      envNote: () => envNote(env, this.cloudMemoryText()),
+      jobs: this.jobs,
+    })
   }
 
   /**
@@ -1211,7 +1296,8 @@ export class Controller implements AppActions {
     }
     if (seq !== this.impeccableSeq) return
     this.impeccableWhy = st.why
-    this.impeccable?.set(st.active && st.launcher ? { launcher: st.launcher, exts: st.exts } : null)
+    this.impeccableTarget = st.active && st.launcher ? { launcher: st.launcher, exts: st.exts } : null
+    this.impeccable?.set(this.impeccableTarget)
   }
 
   /** /hooks impeccable [on|off]: el estado, o encenderlo/apagarlo (hooks.builtin.impeccable en la configuración del usuario). */
@@ -1591,7 +1677,7 @@ export class Controller implements AppActions {
     const profiles = profilesFor(this.o.config)
     const limiter = new Limiter(Date.now)
     this.limiter = limiter
-    const r = new Router({
+    const deps: RouteDeps = {
       set,
       state,
       limiter,
@@ -1617,7 +1703,10 @@ export class Controller implements AppActions {
       vision: (p, m) => set.get(p)?.models().find((x) => x.id === m)?.vision ?? this.o.catalog?.info(p, m)?.vision === true,
       rpm: (p) => (Object.hasOwn(profiles, p) ? profiles[p]!.limits.rpm : undefined),
       compactAt: () => this.o.config.routing.cloudCompactAtTokens,
-    })
+    }
+    // los subagentes arman su Router sobre estas mismas dependencias (spec SP6 §4.2)
+    this.routeDeps = deps
+    const r = new Router(deps)
     r.pin = this.o.config.routing.pin
     this.router = r
     return r
@@ -2041,13 +2130,23 @@ export class Controller implements AppActions {
    * (la única que se lee aquí: <proyecto>/.chimp/config.json no trae reglas) o el diálogo con el argv exacto. null: sin
    * respuesta (Esc, el diálogo se canceló).
    */
-  private async askVerify(v: VerifyCmd, toolId: string, kind: "verify" | "format" = "verify"): Promise<boolean | "session" | null> {
+  private async askVerify(
+    v: VerifyCmd,
+    toolId: string,
+    kind: "verify" | "format" = "verify",
+    // el agente que pregunta: el principal, o un subagente (su señal, sus eventos envueltos y sus diálogos con ⑂)
+    via: Pick<ChildGuardOptions, "signal" | "emit" | "ask"> = {
+      signal: () => this.agent?.signal ?? NEVER_ABORTED,
+      emit: (e) => this.onAgentEvent(e),
+      ask: (r, s) => this.ask(r, s),
+    },
+  ): Promise<boolean | "session" | null> {
     const p = this.o.config.permissions
     if (p.deny.includes(v.rule)) return false
     if (p.allow.includes(v.rule)) return "session"
-    const signal = this.agent?.signal ?? NEVER_ABORTED
-    this.onAgentEvent({ type: "status", status: "asking" })
-    const a = await this.ask(
+    const signal = via.signal()
+    via.emit({ type: "status", status: "asking" })
+    const a = await via.ask(
       {
         id: toolId,
         tool: kind,
@@ -2064,7 +2163,7 @@ export class Controller implements AppActions {
       },
       signal,
     )
-    if (!signal.aborted) this.onAgentEvent({ type: "status", status: "tool" })
+    if (!signal.aborted) via.emit({ type: "status", status: "tool" })
     return a === "cancelled" ? null : a === "session" ? "session" : a === "once"
   }
 

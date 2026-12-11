@@ -1,0 +1,157 @@
+// La fábrica de subagentes del controlador (spec SP6 §4.2): la herramienta task corre aquí un Agent hijo en la nube.
+//
+// - El hijo: `engine: null` (nunca el motor local), su propio Router sobre las MISMAS RouteDeps del padre (estado de salud,
+//   limitador, consentimiento y uso compartidos; pin, modelo pegado y clase propios, siempre heavy) con `localReady` en
+//   false, y su propia CloudSession con el prompt de la nube más SUBAGENT_NOTE. Hereda el pin de la nube del padre.
+// - Misma PermissionPolicy (con `child: true`: no borra las reglas del turno del padre), el nivel de privacidad del padre,
+//   y guardias NUEVAS por hijo (archivos sensibles, formateador, link-check, impeccable, verificación) desde la fábrica del
+//   controlador. Sus diálogos de permiso llevan `⑂ <description>` delante del resumen.
+// - Herramientas: `explore` solo las de lectura (la protección real en el modo plan: nunca escribe ni corre comandos);
+//   `general` las base del padre menos task (sin recursión). Un `general` escribe en el punto de control ABIERTO del turno
+//   del padre (/undo del padre lo revierte); `explore` no respalda nada.
+// - TODO evento del hijo sale envuelto en `{ type: "subagent", toolId, event }`: nunca llega crudo al store (sus ids
+//   chocarían con los del padre y su turn-end, status, route o privacy pisarían los del padre).
+// - Esc del padre (la señal de la llamada) → interrupt() del hijo.
+import { Agent } from "../agent/agent"
+import type { AgentEvent, PermissionReply, PermissionRequest } from "../agent/events"
+import type { ChimpConfig } from "../config"
+import type { Snapshots } from "../control/checkpoints"
+import type { Mode } from "../control/modes"
+import type { ToolGuard } from "../core/tool-runner"
+import { routerVision } from "../core/vision"
+import type { PermissionPolicy } from "../permissions"
+import { CloudSession } from "../providers/cloud"
+import type { PrivacyLevel } from "../providers/types"
+import { label, Router, type RouteDeps } from "../router/router"
+import type { JobManager } from "../tools/jobs"
+import { ToolRegistry } from "../tools/registry"
+import { ToolError, type SubagentRequest, type SubagentResult, type Tool } from "../tools/types"
+
+/** Lo que el hijo lee al final de su prompt de sistema (el de la nube). */
+export const SUBAGENT_NOTE =
+  "\n\n# Subagent\nYou are a subagent started by another agent for one task. Work on your own: never ask the user anything. Use your tools, then end with a concise final report for the parent agent: what you found or did, the exact files and lines involved, and anything left undone. The parent only sees that final report."
+
+/** Las herramientas de un hijo `explore`: solo lectura (spec SP6 §4.1). */
+export const EXPLORE_TOOLS = ["read_file", "list_dir", "glob", "grep", "web_search", "web_fetch", "view_image"]
+
+/** Lo que la fábrica de guardias del controlador recibe para un hijo. */
+export interface ChildGuardOptions {
+  /** La señal de la operación en curso del hijo (se aborta con su interrupt()). */
+  signal: () => AbortSignal
+  /** Los eventos de las guardias (hook-start/hook-end, status): ya envueltos para el padre. */
+  emit: (e: AgentEvent) => void
+  /** Los diálogos de las guardias (formateador, verificación), ya con `⑂ <description>`. */
+  ask: (r: PermissionRequest, signal: AbortSignal) => Promise<PermissionReply>
+  /** Quién vería un archivo sensible ("proveedor · modelo" del hijo o "a cloud model"). */
+  target: () => string | null
+}
+
+export interface SubagentHost {
+  config: ChimpConfig
+  cwd: string
+  /** La raíz del proyecto (carpeta de planes del modo plan); por omisión `cwd`. */
+  project?: string
+  policy: PermissionPolicy
+  level: () => PrivacyLevel
+  /** El pin del padre ("local", "proveedor:modelo" o null). */
+  pin: () => string | null
+  /** El modo del padre (plan/build): en plan solo `explore`. */
+  mode: () => Mode
+  /** Las dependencias de ruteo del padre (estado, limitador, consentimiento, uso: compartidos). */
+  routeDeps: RouteDeps
+  hasCloud: () => boolean
+  /** Las herramientas base del padre (task se quita aquí). */
+  baseTools: () => Tool[]
+  /** Guardias nuevas para un hijo (sensibles, formateador, link-check, impeccable, verificación). */
+  guards: (o: ChildGuardOptions) => ToolGuard[]
+  /** Los respaldos del padre (solo `general`: sus escrituras van al punto de control abierto del padre). */
+  snapshots?: Snapshots
+  ask: (r: PermissionRequest, signal: AbortSignal) => Promise<PermissionReply>
+  emit: (e: AgentEvent) => void
+  /** El prompt de sistema de la nube para ese modelo con esas herramientas (sin la nota del subagente). */
+  systemFor: (c: { provider: string; model: string }, toolNames: string[]) => string
+  /** La nota de entorno del primer mensaje (la de la nube). */
+  envNote: () => string
+  jobs?: JobManager
+}
+
+/** Por qué no puede correr un subagente ahora, o null. */
+function refusal(h: SubagentHost, req: SubagentRequest): string | null {
+  if (h.level() === "local") return "subagents need a cloud model, and the privacy level is local"
+  if (h.pin() === "local") return "subagents need a cloud model, and the model is pinned to local (/model auto routes again)"
+  if (!h.hasCloud()) return "subagents need a cloud model, and no cloud provider with a key can be used at this privacy level"
+  if (req.type === "general" && h.mode() === "plan") return "plan mode allows only explore subagents (a general one can write files and run commands)"
+  return null
+}
+
+/** El fin del turno del hijo como lo ve la herramienta task. */
+function reasonOf(r: string | null): SubagentResult["reason"] {
+  return r === "done" || r === "limit" || r === "interrupted" ? r : "error"
+}
+
+/** La función que la herramienta task recibe como ToolContext.subagent. */
+export function makeSubagentRunner(h: SubagentHost): (req: SubagentRequest, o: { toolId: string; signal: AbortSignal }) => Promise<SubagentResult> {
+  return async (req, o) => {
+    const why = refusal(h, req)
+    if (why) throw new ToolError(why)
+    const t0 = performance.now()
+    /** El modelo que atendió el último paso del hijo ("proveedor · modelo"). */
+    let model: string | null = null
+    const wrap = (e: AgentEvent) => {
+      if (e.type === "route" && e.provider !== "local") model = label(e)
+      h.emit({ type: "subagent", toolId: o.toolId, event: e })
+    }
+    const base = h.baseTools().filter((t) => t.spec.name !== "task")
+    const tools = req.type === "explore" ? base.filter((t) => EXPLORE_TOOLS.includes(t.spec.name)) : base
+    const registry = new ToolRegistry(tools, { variant: "short" })
+    const names = registry.specs("full", { cloud: true }).map((s) => s.name)
+    const router = new Router({ ...h.routeDeps, localReady: () => false, emit: wrap })
+    const pin = h.pin()
+    if (pin !== null && pin !== "local") router.pin = pin
+    const ask = (r: PermissionRequest, s: AbortSignal) => h.ask({ ...r, summary: `⑂ ${req.description} · ${r.summary}` }, s)
+    const child: Agent = new Agent({
+      engine: null,
+      tools: registry,
+      policy: h.policy,
+      config: h.config,
+      cwd: h.cwd,
+      ...(h.project !== undefined ? { project: h.project } : {}),
+      system: "",
+      envNote: h.envNote,
+      ask,
+      emit: wrap,
+      guards: h.guards({ signal: () => child.signal, emit: wrap, ask, target: () => model ?? "a cloud model" }),
+      level: h.level,
+      router,
+      // siempre heavy (sin pin): una tarea de subagente nunca es una pregunta rápida
+      modeRoute: () => ({ class: "heavy" }),
+      child: true,
+      maxSteps: h.config.subagents.maxSteps,
+      ...(req.type === "general" && h.snapshots ? { snapshots: h.snapshots, joinSnapshots: true } : {}),
+      ...(h.jobs ? { jobs: h.jobs } : {}),
+      vision: routerVision(router, () => child.signal),
+      cloud: (host) => new CloudSession(host, { router, system: (c) => h.systemFor(c, names) + SUBAGENT_NOTE, maxTokens: h.config.maxTokensPerTurn }),
+    })
+    child.think = h.config.think
+    const result = (reason: SubagentResult["reason"], text?: string): SubagentResult => {
+      const a = child.lastAnswer()
+      return { text: text ?? a.text, steps: a.steps, model: model ?? "cloud", ms: Math.round(performance.now() - t0), reason }
+    }
+    // Esc del padre: el hijo se interrumpe (si ya está ocupado; si no, se mira la señal antes de mandar)
+    const onAbort = () => child.interrupt()
+    o.signal.addEventListener("abort", onAbort, { once: true })
+    try {
+      // como el controlador sin motor: la sesión de la nube activa y leída (la elige de nuevo el ruteo en send)
+      const cloud = child.cloudSession()
+      if (cloud) child.setSession(cloud)
+      await child.init()
+      if (o.signal.aborted) return result("interrupted")
+      const reason = await child.send(req.prompt)
+      return result(reasonOf(reason))
+    } catch (e) {
+      return result("error", e instanceof Error ? e.message : String(e))
+    } finally {
+      o.signal.removeEventListener("abort", onAbort)
+    }
+  }
+}

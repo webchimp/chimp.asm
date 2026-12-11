@@ -512,6 +512,9 @@ export function reduce(s: UiState, a: UiAction): UiState {
         ...s,
         engine: { loaded: a.loaded, loading: a.loading, startedAt: a.loading ? (a.startedAt ?? (s.engine.loading ? s.engine.startedAt : Date.now())) : 0 },
       }
+    case "subagent":
+      // los eventos de un subagente (envueltos por el controlador) todavía no se dibujan: nunca tocan los items del padre
+      return s
     default:
       // Eventos que esta versión no conoce (el agente puede agregar más): se ignoran sin romper.
       return s

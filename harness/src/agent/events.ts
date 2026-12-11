@@ -89,6 +89,12 @@ export type AgentEvent =
   /** Nivel de privacidad activo y quién ve los datos ahora ("local", "groq"…). */
   | { type: "privacy"; level: PrivacyLevel; seenBy: string }
   | { type: "turn-end"; reason: TurnEndReason }
+  /**
+   * Un evento de un subagente (spec SP6 §4.5): el controlador envuelve TODO evento del hijo de la llamada task `toolId`
+   * (la tarjeta del padre); nunca llega crudo al store (los ids del hijo chocarían y su turn-end, status, context, route,
+   * privacy o compacted pisarían los del padre).
+   */
+  | { type: "subagent"; toolId: string; event: AgentEvent }
 
 export interface PermissionRequest {
   /** El mismo id que el `tool-start` de la llamada. */

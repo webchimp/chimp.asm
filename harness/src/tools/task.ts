@@ -10,6 +10,8 @@ const DESCRIPTION_MAX = 80
 /** Tope del resultado sin `ctx.subagentLimits` (el de subagents.resultMaxChars por omisión). */
 const RESULT_MAX_CHARS = 12000
 const TYPES = ["explore", "general"] as const
+/** Líneas del prompt que muestra el diálogo de permiso de una llamada task. */
+const PREVIEW_LINES = 6
 
 /** La primera línea del resultado cuando el subagente no terminó normalmente. */
 const HEADS: Record<"limit" | "interrupted", string> = {
@@ -42,6 +44,12 @@ export const task: Tool = {
   icon: "⑂",
   summary: (a) => `${str(a, "type")} · ${str(a, "description")}`,
   paths: () => [],
+  // si una regla hace preguntar por task, el diálogo muestra la tarea (no la carpeta de trabajo)
+  async preview(a, ctx) {
+    const lines = str(a, "prompt").trim().split("\n")
+    const head = lines.slice(0, PREVIEW_LINES).join("\n") + (lines.length > PREVIEW_LINES ? "\n…" : "")
+    return { kind: "command", command: `⑂ ${str(a, "type")} · ${str(a, "description")}\n${head}`, cwd: ctx.cwd }
+  },
   async run(a, ctx) {
     const description = str(a, "description").trim()
     const prompt = str(a, "prompt").trim()
