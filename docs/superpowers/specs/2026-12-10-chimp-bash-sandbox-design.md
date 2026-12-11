@@ -61,6 +61,17 @@ corre como `setsid bwrap <opciones> -- bash -c -- <comando>` (el `setsid` de hoy
 - `--disable-userns`; la prueba de arranque también prueba `--unshare-net` cuando la red está apagada.
 - `sandboxHint` reconoce también "Host key verification failed", "Could not resolve host" y "Network is unreachable".
 
+### 2.4 Ajuste (11 dic): la red de seguridad solo avisa — REEMPLAZA las acciones de §2.3
+
+La revisión de la red de seguridad mostró que desactivar repos "nuevos" rompe usos legítimos (`git submodule update
+--init` dejó el submódulo desactivado; un `git clone` del agente quedaría sin su config) y que cada acción que modifica
+archivos abre carreras y casos raros. Decisión del controlador (Rodrigo puede revertirla): **la red de seguridad nunca
+modifica nada**. Tras cada comando detecta repos nuevos (por `dev:ino`, nombres sin distinguir mayúsculas), punteros
+`.git` nuevos, `commondir` nuevos y llaves o hooks peligrosos nuevos o cambiados, y AVISA con el detalle (nombres de llaves
+y rutas, sin valores): aviso en la transcripción + hook `Notification` con `kind: "waiting"`… no: con un aviso de nivel
+"warn" (y "error" si hay llaves que ejecutan código: fsmonitor, hooksPath, sshCommand, filtros, textconv, include,
+commondir hacia fuera). El usuario decide.
+
 ### 2.3 Decisión final sobre git (11 dic, Rodrigo: "Simplificar") — REEMPLAZA lo de git de §2.1 y §2.2
 
 La cuarta revisión probó que en `/mnt` (drvfs, sin distinguir mayúsculas) `.GIT` brinca cualquier montaje sobre `.git`
