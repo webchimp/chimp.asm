@@ -1,0 +1,62 @@
+// La herramienta task (spec SP6 §4.1): pasa una tarea completa a un subagente y devuelve su respuesta final. Solo valida
+// y delega en la capacidad inyectada `ctx.subagent` (la arma el controlador con el Agent hijo: `tools/` nunca importa
+// `core/loop`). Es de lectura: lo que haga el hijo pasa por sus propios permisos. Las llamadas `explore` consecutivas de
+// una respuesta corren a la vez en el ToolRunner; una `general` corre sola.
+import { ToolError, type SubagentRequest, type Tool } from "./types"
+import { str } from "./util"
+
+/** Tope de la descripción (la tarjeta la muestra en una línea). */
+const DESCRIPTION_MAX = 80
+/** Tope del resultado sin `ctx.subagentLimits` (el de subagents.resultMaxChars por omisión). */
+const RESULT_MAX_CHARS = 12000
+const TYPES = ["explore", "general"] as const
+
+/** La primera línea del resultado cuando el subagente no terminó normalmente. */
+const HEADS: Record<"limit" | "interrupted", string> = {
+  limit: "The subagent stopped at its step limit; its last answer:",
+  interrupted: "The subagent was interrupted; its last answer:",
+}
+
+export const task: Tool = {
+  spec: {
+    name: "task",
+    description: [
+      "Hand a self-contained task to a subagent that works on its own and returns a final report.",
+      "Use it to research or search in parallel, for long self-contained work, and to keep your own context small.",
+      "The subagent does not see this conversation: write a complete prompt with every detail it needs (goal, files, what to report back).",
+      "type explore: read-only (read, list, glob, grep, web); it never writes or runs commands. type general: the usual tools (it can edit files and run commands).",
+      "The user does not see the subagent's result: tell them what matters from it.",
+      "Several task calls in one reply run in parallel (explore ones at once; a general one runs alone).",
+    ].join("\n"),
+    parameters: {
+      type: "object",
+      properties: {
+        description: { type: "string", description: "A short label for the task (3-6 words)." },
+        prompt: { type: "string", description: "The complete task for the subagent, with all the context it needs." },
+        type: { type: "string", enum: [...TYPES], description: "explore (read-only) or general (can write and run commands)." },
+      },
+      required: ["description", "prompt", "type"],
+    },
+  },
+  kind: "read",
+  icon: "⑂",
+  summary: (a) => `${str(a, "type")} · ${str(a, "description")}`,
+  paths: () => [],
+  async run(a, ctx) {
+    const description = str(a, "description").trim()
+    const prompt = str(a, "prompt").trim()
+    const type = str(a, "type")
+    if (!description) throw new ToolError("description must be a short non-empty text")
+    if (description.length > DESCRIPTION_MAX) throw new ToolError(`description must be at most ${DESCRIPTION_MAX} characters`)
+    if (!prompt) throw new ToolError("prompt must not be empty: write the complete task for the subagent")
+    if (!(TYPES as readonly string[]).includes(type)) throw new ToolError(`type must be one of: ${TYPES.join(", ")}`)
+    if (!ctx.subagent) throw new ToolError("subagents are not available here (they need a cloud model)")
+    const req: SubagentRequest = { description, prompt, type: type as SubagentRequest["type"] }
+    const r = await ctx.subagent(req, { toolId: ctx.toolId ?? "", signal: ctx.signal })
+    const max = ctx.subagentLimits?.resultMaxChars ?? RESULT_MAX_CHARS
+    const text = r.text.length > max ? `${r.text.slice(0, max)}\n[cut at ${max} chars]` : r.text
+    const body = r.reason === "error" ? `The subagent failed: ${text}` : r.reason === "done" ? text : `${HEADS[r.reason]}\n${text}`
+    const line = `(subagent: ${r.steps} steps, ${r.model}, ${(r.ms / 1000).toFixed(1)} s)`
+    return { ok: r.reason !== "error", output: `${body}\n\n${line}` }
+  },
+}

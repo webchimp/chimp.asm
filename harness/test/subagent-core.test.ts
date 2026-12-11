@@ -45,6 +45,55 @@ describe("Agent as a child (subagent)", () => {
     await r.engine.quit()
   })
 
+  test("lastAnswer only looks at the last turn: a second turn that ends without text gives an empty text", async () => {
+    const r = await makeAgent({
+      responses: [reply({ text: "First answer." }), ...read(1)],
+      agentOptions: () => ({ maxSteps: 1 }),
+    })
+    expect(await r.agent.send("one")).toBe("done")
+    expect(r.agent.lastAnswer().text).toBe("First answer.")
+    expect(await r.agent.send("two")).toBe("limit")
+    expect(r.agent.lastAnswer()).toEqual({ text: "", steps: 1, reason: "limit" })
+    await r.engine.quit()
+  })
+
+  test("a child given the parent's snapshots joins its open checkpoint even without joinSnapshots", async () => {
+    let child: AgentRig | null = null
+    const spawn: Tool = {
+      spec: { name: "spawn", description: "Test: runs the child.", parameters: { type: "object", properties: {} } },
+      kind: "read",
+      icon: "s",
+      summary: () => "",
+      paths: () => [],
+      run: async () => ({ ok: true, output: await child!.agent.send("write b") }),
+    }
+    const parent = await makeAgent({
+      responses: [
+        reply({ calls: [{ name: "write_file", arguments: { path: "a.txt", content: "a\n" } }] }),
+        reply({ calls: [{ name: "spawn", arguments: {} }] }),
+        reply({ text: "Done." }),
+      ],
+      tools: [...ALL_TOOLS, spawn],
+      snapshots: true,
+    })
+    child = await makeAgent({
+      responses: [reply({ calls: [{ name: "write_file", arguments: { path: "b.txt", content: "b\n" } }] }), reply({ text: "Wrote b." })],
+      policy: () => parent.policy,
+      agentOptions: () => ({ cwd: parent.dir, snapshots: parent.snapshots!, child: true }),
+    })
+    expect(await parent.agent.send("make files")).toBe("done")
+    // el hijo no abrió un punto propio (que habría reemplazado el abierto del padre): todo quedó en el del padre
+    expect(child.agent.checkpoints).toEqual([])
+    expect(parent.agent.checkpoints.length).toBe(1)
+    expect(parent.agent.checkpoints[0]!.files.length).toBe(2)
+    const rep = (await parent.agent.undo(async () => true))!
+    expect(rep).toMatchObject({ created: 2, skipped: [], rewound: true })
+    expect(existsSync(join(parent.dir, "a.txt"))).toBe(false)
+    expect(existsSync(join(parent.dir, "b.txt"))).toBe(false)
+    await parent.engine.quit()
+    await child.engine.quit()
+  })
+
   test("a child with the joined snapshot guard writes into the parent's open checkpoint: the parent's /undo reverts both", async () => {
     let child: AgentRig | null = null
     const spawn: Tool = {

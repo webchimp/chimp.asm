@@ -29,7 +29,7 @@ import type { CallResult, RunCall } from "../providers/types"
 import { bash } from "../tools/bash"
 import { sessionSpec, type ToolRegistry } from "../tools/registry"
 import type { JobManager } from "../tools/jobs"
-import type { Args, Preview, Tool, ToolContext, ToolOutput } from "../tools/types"
+import type { Args, Preview, SubagentRun, Tool, ToolContext, ToolOutput } from "../tools/types"
 import { displayPath, truncateMiddle, validateArgs } from "../tools/util"
 
 /** Tope de la salida de cada comando `!` de una skill (va dentro del cuerpo de la skill). */
@@ -68,7 +68,13 @@ export interface ToolRunnerHost {
   confirmHeavy?: (skill: string, tokens: number, signal: AbortSignal) => Promise<"load" | "cloud" | "cancel">
   /** Los trabajos en segundo plano de la corrida (bash con run_in_background, job_output, job_kill). */
   readonly jobs?: JobManager
+  /** Lanza un subagente (la herramienta task, spec SP6 §4). Sin ella, task no corre. */
+  readonly subagent?: SubagentRun
 }
+
+/** Una llamada `task` de tipo explore: las consecutivas corren a la vez (spec SP6 §4.3). Una `general` corre sola (escribe
+ * en el punto de control abierto del padre, cuyo respaldo no es seguro con escritores en paralelo). */
+const isExploreTask = (c: RunCall | undefined): boolean => c?.ok === true && c.name === "task" && c.arguments.type === "explore"
 
 export interface GuardCall {
   /** El id de la tarjeta (tool-start). */
@@ -185,8 +191,11 @@ export class ToolRunner {
     }
   }
 
-  toolCtx(): ToolContext {
+  /** El contexto de las herramientas; `toolId`: el id de la tarjeta de la llamada que va a correr (la herramienta task). */
+  toolCtx(toolId?: string): ToolContext {
     const heavy = this.h.confirmHeavy
+    const sub = this.h.subagent
+    const limits = this.h.config.subagents
     return {
       cwd: this.h.cwd,
       signal: this.h.signal,
@@ -197,6 +206,8 @@ export class ToolRunner {
       exec: (cmd) => this.execBash(cmd),
       ...(this.h.jobs ? { jobs: this.h.jobs } : {}),
       ...(heavy ? { confirmHeavy: (skill: string, tokens: number) => this.confirmHeavy(heavy, skill, tokens) } : {}),
+      ...(toolId !== undefined ? { toolId } : {}),
+      ...(sub ? { subagent: sub, subagentLimits: { maxParallel: limits.maxParallel, resultMaxChars: limits.resultMaxChars } } : {}),
     }
   }
 
@@ -345,91 +356,44 @@ export class ToolRunner {
     })
   }
 
-  /** Las llamadas de una respuesta, en orden; cada resultado lleva además callId y name, y al final corren los afterBatch. */
+  /**
+   * Las llamadas de una respuesta, en orden; cada resultado lleva además callId y name, y al final corren los afterBatch.
+   * Las `task` explore consecutivas (spec SP6 §4.3) corren a la vez, hasta subagents.maxParallel en vuelo, cada una por
+   * su camino normal (guardias, permiso, eventos); sus resultados quedan en su lugar (results[index]). Una negación o un
+   * diálogo cancelado de una de ellas no omite las demás del grupo, sí las llamadas que vienen después.
+   */
   async run(calls: RunCall[]): Promise<CallResult[]> {
     const results: CallResult[] = []
     const ran: GuardCall[] = [] // guardias: las llamadas que llegaron a decide()
     /** Por qué las llamadas que quedan de esta respuesta no corren: el usuario negó una (pueden depender de
      * ella) o un diálogo se canceló sin respuesta (el motor se cayó o chimp sale; no es una negación). */
     let skipRest: string | null = null
-    for (let index = 0; index < calls.length; index++) {
-      const c = calls[index]!
-      const id = this.h.id("t")
-      let tRun: number | undefined
-      let waitMs: number | undefined
-      /** Cuándo terminó la herramienta (antes de los afterRun: el tiempo de los hooks va en su propia línea). */
-      let tEnd: number | undefined
-      let finished = false
-      const finish: Finish = (ok, output0, extra = {}) => {
-        if (finished) return
-        finished = true
-        const output = noNul(output0) // el resultado no trae 0x00 (sería un marcador falso)
-        this.h.safeEmit({
-          type: "tool-end",
-          id,
-          ok,
-          denied: extra.denied ?? false,
-          ...(extra.skipped ? { skipped: true } : {}),
-          output,
-          display: extra.display,
-          durationMs: tRun === undefined ? 0 : (tEnd ?? performance.now()) - tRun,
-          ...(waitMs !== undefined ? { waitMs } : {}),
-        })
-        // imágenes del resultado (Task 47): van por referencia al resultado y una línea ▣ por cada una en la tarjeta
-        const parts = extra.parts?.filter((p) => p.type === "text" || p.type === "image")
-        const images = parts?.filter((p) => p.type === "image") ?? []
-        for (const p of images) this.h.safeEmit({ type: "image", toolId: id, ref: p.ref, label: noNul(imageLabel(output, p)) })
-        results.push({
-          content: output,
-          status: ok ? "ok" : extra.skipped ? "skipped" : extra.denied ? "denied" : "error",
-          ran: tRun !== undefined,
-          ...(c.callId ? { callId: c.callId } : {}),
-          ...(c.ok ? { name: c.name } : {}),
-          ...(parts && images.length ? { parts } : {}),
-        })
-      }
-      if (this.h.interrupted) {
-        this.h.safeEmit({ type: "tool-start", id, name: c.ok ? c.name : "invalid", icon: "!", summary: "", args: c.ok ? c.arguments : {} })
-        finish(false, SKIPPED_NOTE, { skipped: true })
-        continue
-      }
-      if (skipRest !== null) {
-        const tool = c.ok ? this.h.tools.get(c.name) : undefined
-        let summary = ""
-        try {
-          summary = c.ok && tool ? tool.summary(c.arguments) : ""
-        } catch {
-          // un resumen roto no importa aquí
+    /** Una llamada; devuelve la nota con la que se omiten las que siguen (o null). */
+    const one = (index: number, skip: string | null) => this.runOne(calls[index]!, index, skip, results, ran)
+    for (let index = 0; index < calls.length; ) {
+      if (skipRest === null && !this.h.interrupted && isExploreTask(calls[index])) {
+        let end = index
+        while (isExploreTask(calls[end])) end++
+        const from = index
+        const outcomes: (string | null)[] = []
+        let next = from
+        const worker = async () => {
+          while (next < end) {
+            const i = next++
+            outcomes[i - from] = await one(i, null)
+          }
         }
-        this.h.safeEmit({ type: "tool-start", id, name: c.ok ? c.name : "invalid", icon: tool?.icon ?? "!", summary, args: c.ok ? c.arguments : {} })
-        finish(false, skipRest, { skipped: true })
+        await Promise.all(Array.from({ length: Math.min(Math.max(1, this.h.config.subagents.maxParallel), end - from) }, worker))
+        skipRest = outcomes.find((o) => o !== null) ?? null
+        index = end
         continue
       }
-      try {
-        const outcome = await this.runCall(
-          c,
-          id,
-          finish,
-          {
-            started: () => {
-              tRun = performance.now()
-            },
-            waited: (ms) => {
-              waitMs = ms
-            },
-            ended: () => {
-              tEnd = performance.now()
-            },
-          },
-          ran,
-          index,
-        )
-        if (outcome === "user-denied") skipRest = DENIED_SKIP_NOTE
-        else if (outcome === "cancelled") skipRest = CANCELLED_NOTE
-      } catch (e) {
-        finish(false, `Error: ${errMsg(e)}`)
-      }
+      skipRest = (await one(index, skipRest)) ?? skipRest
+      index++
     }
+    // guardias: todas las llamadas de la respuesta, en el orden de la respuesta (las de un grupo pudieron llegar a
+    // decide() en otro orden)
+    ran.sort((a, b) => a.index - b.index)
     // guardias: todas las llamadas de la respuesta. Solo cambian `content` (sin 0x00); los estados y el resto de cada
     // resultado son los reales. Una guardia que lanza no pierde resultados: se quedan como estaban antes de ella, con una
     // nota en los de las llamadas que recibió.
@@ -452,6 +416,88 @@ export class ToolRunner {
       if (failed !== null) for (const c of ran) if (results[c.index]) results[c.index]!.content += "\n\n" + noNul(failed)
     }
     return results
+  }
+
+  /** Una llamada de la respuesta (o su nota de omitida); su resultado queda en results[index]. Devuelve la nota con la que
+   * se omiten las llamadas que siguen (el usuario negó esta o su diálogo se canceló), o null. */
+  private async runOne(c: RunCall, index: number, skipRest: string | null, results: CallResult[], ran: GuardCall[]): Promise<string | null> {
+    const id = this.h.id("t")
+    let tRun: number | undefined
+    let waitMs: number | undefined
+    /** Cuándo terminó la herramienta (antes de los afterRun: el tiempo de los hooks va en su propia línea). */
+    let tEnd: number | undefined
+    let finished = false
+    const finish: Finish = (ok, output0, extra = {}) => {
+      if (finished) return
+      finished = true
+      const output = noNul(output0) // el resultado no trae 0x00 (sería un marcador falso)
+      this.h.safeEmit({
+        type: "tool-end",
+        id,
+        ok,
+        denied: extra.denied ?? false,
+        ...(extra.skipped ? { skipped: true } : {}),
+        output,
+        display: extra.display,
+        durationMs: tRun === undefined ? 0 : (tEnd ?? performance.now()) - tRun,
+        ...(waitMs !== undefined ? { waitMs } : {}),
+      })
+      // imágenes del resultado (Task 47): van por referencia al resultado y una línea ▣ por cada una en la tarjeta
+      const parts = extra.parts?.filter((p) => p.type === "text" || p.type === "image")
+      const images = parts?.filter((p) => p.type === "image") ?? []
+      for (const p of images) this.h.safeEmit({ type: "image", toolId: id, ref: p.ref, label: noNul(imageLabel(output, p)) })
+      // por índice: las de un grupo de task terminan en cualquier orden
+      results[index] = {
+        content: output,
+        status: ok ? "ok" : extra.skipped ? "skipped" : extra.denied ? "denied" : "error",
+        ran: tRun !== undefined,
+        ...(c.callId ? { callId: c.callId } : {}),
+        ...(c.ok ? { name: c.name } : {}),
+        ...(parts && images.length ? { parts } : {}),
+      }
+    }
+    if (this.h.interrupted) {
+      this.h.safeEmit({ type: "tool-start", id, name: c.ok ? c.name : "invalid", icon: "!", summary: "", args: c.ok ? c.arguments : {} })
+      finish(false, SKIPPED_NOTE, { skipped: true })
+      return null
+    }
+    if (skipRest !== null) {
+      const tool = c.ok ? this.h.tools.get(c.name) : undefined
+      let summary = ""
+      try {
+        summary = c.ok && tool ? tool.summary(c.arguments) : ""
+      } catch {
+        // un resumen roto no importa aquí
+      }
+      this.h.safeEmit({ type: "tool-start", id, name: c.ok ? c.name : "invalid", icon: tool?.icon ?? "!", summary, args: c.ok ? c.arguments : {} })
+      finish(false, skipRest, { skipped: true })
+      return null
+    }
+    try {
+      const outcome = await this.runCall(
+        c,
+        id,
+        finish,
+        {
+          started: () => {
+            tRun = performance.now()
+          },
+          waited: (ms) => {
+            waitMs = ms
+          },
+          ended: () => {
+            tEnd = performance.now()
+          },
+        },
+        ran,
+        index,
+      )
+      if (outcome === "user-denied") return DENIED_SKIP_NOTE
+      if (outcome === "cancelled") return CANCELLED_NOTE
+    } catch (e) {
+      finish(false, `Error: ${errMsg(e)}`)
+    }
+    return null
   }
 
   private async runCall(
@@ -607,7 +653,7 @@ export class ToolRunner {
       return
     }
     timing.started()
-    const rctx = this.toolCtx()
+    const rctx = this.toolCtx(id)
     for (const g of this.guards) Object.assign(rctx, g.runCtx?.(gc) ?? {})
     const r = await this.h.tools.run(c.name, args, rctx, {
       ...runOptionsFor(upgraded ?? d),

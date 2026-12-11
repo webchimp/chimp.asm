@@ -22,7 +22,7 @@ import type { AgentHost, CallResult, PrivacyLevel, ProviderSession, TaskClass, T
 import { classify } from "../router/classify"
 import type { Router } from "../router/router"
 import type { ToolRegistry } from "../tools/registry"
-import type { ToolContext } from "../tools/types"
+import type { SubagentRun, ToolContext } from "../tools/types"
 import { HooksGuard } from "../hooks/guard"
 import type { HookSpec } from "../hooks/runner"
 import { imagesDir, withImageMarkers } from "../images"
@@ -105,8 +105,11 @@ export interface AgentOptions {
   maxSteps?: number
   /** Con `snapshots` (los del padre): las escrituras van al punto de control ABIERTO del turno del padre
    * (control/checkpoints.ts JoinedSnapshotGuard) y este agente nunca abre, cierra ni guarda puntos de control propios (su
-   * /undo no tiene nada que deshacer). */
+   * /undo no tiene nada que deshacer). Un `child` con `snapshots` siempre se une (aunque no lo diga): nunca abre un punto
+   * de control propio que reemplace el abierto del padre. */
   joinSnapshots?: boolean
+  /** Lanza un subagente (la herramienta task, spec SP6 §4): llega a las herramientas como ToolContext.subagent. */
+  subagent?: SubagentRun
 }
 
 /** Opciones de un turno (send). */
@@ -207,6 +210,15 @@ export class Agent {
   /** Los pasos con herramientas del último turno (send) y cómo terminó (null: ninguno todavía); lastAnswer(). */
   private lastSteps = 0
   private lastReason: TurnEndReason | null = null
+  /** La pregunta del último turno (send): lastAnswer() solo mira los mensajes que la siguen. */
+  private lastQuestion: TurnQuestion | null = null
+
+  /** Este agente escribe en el punto de control abierto del padre (JoinedSnapshotGuard) y nunca abre, cierra ni guarda
+   * uno propio: con `joinSnapshots`, o siendo un hijo con los `snapshots` del padre (abrir uno propio reemplazaría el
+   * abierto del padre). */
+  private get joined(): boolean {
+    return this.o.snapshots !== undefined && (this.o.joinSnapshots === true || this.o.child === true)
+  }
 
   constructor(private o: AgentOptions) {
     this.think = o.config.think
@@ -238,11 +250,12 @@ export class Agent {
       },
       ...(o.confirmHeavy ? { confirmHeavy: o.confirmHeavy } : {}),
       ...(o.jobs ? { jobs: o.jobs } : {}),
+      ...(o.subagent ? { subagent: o.subagent } : {}),
     })
     for (const g of o.guards ?? []) this.runner.guards.push(g)
     if (o.snapshots) {
       const sn = o.snapshots
-      const Guard = o.joinSnapshots ? JoinedSnapshotGuard : SnapshotGuard
+      const Guard = this.joined ? JoinedSnapshotGuard : SnapshotGuard
       this.runner.guards.push(
         new Guard({
           recorder: sn.recorder,
@@ -563,7 +576,7 @@ export class Agent {
       r.removed = []
     }
     // un subagente unido: el punto abierto es del turno del padre (su índice es de la conversación del padre)
-    if (!this.o.joinSnapshots) this.o.snapshots?.recorder.invalidateIndex()
+    if (!this.joined) this.o.snapshots?.recorder.invalidateIndex()
   }
 
   /** Tras volver a cargar o reemplazar la conversación: el punto cuyo índice ya no cae en un mensaje del usuario (o
@@ -584,7 +597,7 @@ export class Agent {
     this.runner.turnEnd()
     const rec = this.o.snapshots?.recorder
     // un subagente unido nunca cierra el punto de control: lo cierra el padre al terminar su turno
-    if (!rec || this.o.joinSnapshots) return
+    if (!rec || this.joined) return
     let cp: Checkpoint | null = null
     try {
       cp = rec.end()
@@ -693,6 +706,7 @@ export class Agent {
     this.stopActive = false
     this.lastSteps = 0
     this.lastReason = null
+    this.lastQuestion = t
     try {
       let reason: TurnEndReason
       try {
@@ -734,19 +748,24 @@ export class Agent {
   }
 
   /**
-   * La respuesta final de un subagente (spec SP6 §4.2): el texto del último mensaje del asistente que tiene texto ("" si
-   * ninguno), los pasos con herramientas del último turno y cómo terminó (null si todavía no hubo ninguno).
+   * La respuesta final de un subagente (spec SP6 §4.2): el texto del último mensaje del asistente con texto DEL ÚLTIMO
+   * TURNO ("" si ninguno: nunca el de un turno anterior), los pasos con herramientas del último turno y cómo terminó (null
+   * si todavía no hubo ninguno).
    */
   lastAnswer(): { text: string; steps: number; reason: TurnEndReason | null } {
-    let text = ""
-    for (let i = this.messages.length - 1; i >= 0; i--) {
+    const empty = { text: "", steps: this.lastSteps, reason: this.lastReason }
+    const q = this.lastQuestion
+    // la pregunta del turno no quedó en la conversación (se devolvió a la entrada): ese turno no contestó nada
+    if (q && !q.added) return empty
+    // desde la pregunta del turno; si ya no está (una compactación la reescribió), desde el último mensaje del usuario
+    // que no es la nota de un hook (las notas de los hooks siguen el mismo turno)
+    let from = q?.msg !== undefined ? this.messages.lastIndexOf(q.msg) : -1
+    if (from < 0 && q) from = this.messages.findLastIndex((m) => m.role === "user" && !isHookNote(m))
+    for (let i = this.messages.length - 1; i > from; i--) {
       const m = this.messages[i]!
-      if (m.role === "assistant" && m.content.trim() !== "") {
-        text = m.content.trim()
-        break
-      }
+      if (m.role === "assistant" && m.content.trim() !== "") return { ...empty, text: m.content.trim() }
     }
-    return { text, steps: this.lastSteps, reason: this.lastReason }
+    return empty
   }
 
   /** Quita el pin que puso el modelo del modo para el turno (si nadie lo cambió mientras). */

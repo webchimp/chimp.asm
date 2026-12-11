@@ -20,7 +20,32 @@ export interface ToolContext {
   confirmHeavy?: (skill: string, tokens: number) => Promise<"load" | "cloud" | "cancel">
   /** Los trabajos en segundo plano de esta corrida (bash con run_in_background, job_output, job_kill). Sin él, no hay. */
   jobs?: JobManager
+  /** El id de la tarjeta de esta llamada (tool-start): el subagente de la herramienta task lo usa para sus eventos. */
+  toolId?: string
+  /** Lanza un subagente (spec SP6 §4); sin ella, la herramienta task no corre. */
+  subagent?: SubagentRun
+  /** subagents.maxParallel y resultMaxChars de la configuración. */
+  subagentLimits?: { maxParallel: number; resultMaxChars: number }
 }
+
+/** Lo que pide la herramienta task (spec SP6 §4.1). */
+export interface SubagentRequest {
+  description: string
+  prompt: string
+  type: "explore" | "general"
+}
+
+/** Cómo terminó un subagente: su último texto, sus pasos con herramientas, el modelo y el tiempo. */
+export interface SubagentResult {
+  text: string
+  steps: number
+  model: string
+  ms: number
+  reason: "done" | "limit" | "interrupted" | "error"
+}
+
+/** La capacidad de lanzar un subagente (la arma el controlador; `tools/` nunca importa `core/loop`). */
+export type SubagentRun = (req: SubagentRequest, o: { toolId: string; signal: AbortSignal }) => Promise<SubagentResult>
 
 /** Lo que se muestra en el diálogo de permisos y en la tarjeta de la herramienta. */
 export type Preview =
