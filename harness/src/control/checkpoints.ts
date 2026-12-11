@@ -329,7 +329,7 @@ export class SnapshotGuard implements ToolGuard {
     this.reset()
   }
 
-  private reset(): void {
+  protected reset(): void {
     this.readOnly.clear()
     this.trees.clear()
     this.asked.clear()
@@ -537,6 +537,23 @@ export class SnapshotGuard implements ToolGuard {
       return gap(`no backup: ${errMsg(e)}`)
     }
     rec.noteTreeChange(abs, { sha, mode: bashBeforeMode(abs, b.mode === 0o755) })
+  }
+}
+
+/**
+ * La guardia de respaldos de un subagente (spec SP6 §4.2): comparte el recorder del padre y sus escrituras se registran en
+ * el punto de control ABIERTO del turno del padre (un /undo del padre las revierte junto con las suyas). Sus `turnStart`
+ * y `turnIndex` no abren ni mueven nada (el turno del hijo no es un turno del usuario) y su `turnEnd` no cierra nada (eso
+ * lo hace el padre al terminar su turno); solo se limpia el estado de las llamadas del hijo. Sin un turno abierto en el
+ * recorder no se respalda nada (y no se pregunta: el recorder no lee ninguna ruta).
+ */
+export class JoinedSnapshotGuard extends SnapshotGuard {
+  override turnStart(_question: string, _msgIndex: number): void {
+    this.reset()
+  }
+
+  override turnIndex(_msgIndex: number): void {
+    // el índice del punto de control es el del mensaje del padre
   }
 }
 

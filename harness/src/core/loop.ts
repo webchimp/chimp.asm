@@ -11,7 +11,7 @@ import type { AgentEvent, AgentStatus, PermissionReply, PermissionRequest, TurnE
 import { joinEnvNote, planNote, stripEnvNote, withModeNote } from "../agent/prompt"
 import { noNul } from "../agent/template"
 import type { ChimpConfig } from "../config"
-import { appendIndex, applyCheckpoint, checkpointShas, SnapshotGuard, type ConfirmOverwrite, type Snapshots, type UndoReport } from "../control/checkpoints"
+import { appendIndex, applyCheckpoint, checkpointShas, JoinedSnapshotGuard, SnapshotGuard, type ConfirmOverwrite, type Snapshots, type UndoReport } from "../control/checkpoints"
 import { LoopDetector, REPEATED_CALL_RULE } from "../control/loop-detect"
 import { latestPlanFrom, PlanModeGuard, type Mode } from "../control/modes"
 import { CHECKPOINT_LIMITS, newestCheckpoints, type Checkpoint, type FileChange } from "../control/types"
@@ -98,6 +98,15 @@ export interface AgentOptions {
   vision?: VisionRun
   /** Los trabajos en segundo plano de la corrida (tools/jobs.ts): bash con run_in_background, job_output y job_kill. */
   jobs?: JobManager
+  /** Un subagente (spec SP6 §4.2) que comparte la política del padre: sus operaciones no borran las reglas del turno
+   * (las allowed-tools de las skills del turno del padre siguen valiendo mientras corre y después). */
+  child?: boolean
+  /** El tope de pasos con herramientas de cada turno (subagents.maxSteps); por omisión config.maxToolSteps. */
+  maxSteps?: number
+  /** Con `snapshots` (los del padre): las escrituras van al punto de control ABIERTO del turno del padre
+   * (control/checkpoints.ts JoinedSnapshotGuard) y este agente nunca abre, cierra ni guarda puntos de control propios (su
+   * /undo no tiene nada que deshacer). */
+  joinSnapshots?: boolean
 }
 
 /** Opciones de un turno (send). */
@@ -195,6 +204,9 @@ export class Agent {
   private readonly hooks: HooksGuard | null = null
   /** El turno ya siguió una vez por un hook Stop (stop_hook_active): no sigue otra vez. Se pone en false en cada send(). */
   private stopActive = false
+  /** Los pasos con herramientas del último turno (send) y cómo terminó (null: ninguno todavía); lastAnswer(). */
+  private lastSteps = 0
+  private lastReason: TurnEndReason | null = null
 
   constructor(private o: AgentOptions) {
     this.think = o.config.think
@@ -230,8 +242,9 @@ export class Agent {
     for (const g of o.guards ?? []) this.runner.guards.push(g)
     if (o.snapshots) {
       const sn = o.snapshots
+      const Guard = o.joinSnapshots ? JoinedSnapshotGuard : SnapshotGuard
       this.runner.guards.push(
-        new SnapshotGuard({
+        new Guard({
           recorder: sn.recorder,
           store: sn.store,
           tree: sn.tree,
@@ -549,7 +562,8 @@ export class Agent {
       r.cp.msgIndex = -1
       r.removed = []
     }
-    this.o.snapshots?.recorder.invalidateIndex()
+    // un subagente unido: el punto abierto es del turno del padre (su índice es de la conversación del padre)
+    if (!this.o.joinSnapshots) this.o.snapshots?.recorder.invalidateIndex()
   }
 
   /** Tras volver a cargar o reemplazar la conversación: el punto cuyo índice ya no cae en un mensaje del usuario (o
@@ -569,7 +583,8 @@ export class Agent {
   private closeCheckpoint(t: TurnQuestion) {
     this.runner.turnEnd()
     const rec = this.o.snapshots?.recorder
-    if (!rec) return
+    // un subagente unido nunca cierra el punto de control: lo cierra el padre al terminar su turno
+    if (!rec || this.o.joinSnapshots) return
     let cp: Checkpoint | null = null
     try {
       cp = rec.end()
@@ -617,8 +632,9 @@ export class Agent {
     this.abort = new AbortController()
     this.turn.pendingResults = undefined
     this.turn.compactReplaced = false
-    // las allowed-tools de una skill valen solo en su turno: ninguna operación empieza con las de otro
-    this.o.policy.clearTurnRules()
+    // las allowed-tools de una skill valen solo en su turno: ninguna operación empieza con las de otro (un subagente
+    // corre dentro del turno del padre: las suyas siguen)
+    if (!this.o.child) this.o.policy.clearTurnRules()
     this.cloudRequested = false
   }
 
@@ -675,6 +691,8 @@ export class Agent {
     this.turnMode = opts.mode ?? this.mode
     // un turno nuevo puede seguir una vez por un hook Stop
     this.stopActive = false
+    this.lastSteps = 0
+    this.lastReason = null
     try {
       let reason: TurnEndReason
       try {
@@ -700,17 +718,35 @@ export class Agent {
       }
       // el mensaje quedó en la conversación: su modo es el del último (uno devuelto a la entrada no cuenta)
       if (t.added) this.lastMode = this.turnMode
+      this.lastReason = reason
       this.safeEmit({ type: "turn-end", reason })
       return reason
     } finally {
       // fin del turno por cualquier camino (terminado, error, Esc, caída del motor): las allowed-tools de sus skills se van
-      this.o.policy.clearTurnRules()
+      // (las de un subagente son las del turno del padre: se van cuando termina el del padre)
+      if (!this.o.child) this.o.policy.clearTurnRules()
       this.cloudRequested = false
       this.releaseModePin()
       this.closeCheckpoint(t)
       this.turn.question = undefined
       this.finish()
     }
+  }
+
+  /**
+   * La respuesta final de un subagente (spec SP6 §4.2): el texto del último mensaje del asistente que tiene texto ("" si
+   * ninguno), los pasos con herramientas del último turno y cómo terminó (null si todavía no hubo ninguno).
+   */
+  lastAnswer(): { text: string; steps: number; reason: TurnEndReason | null } {
+    let text = ""
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      const m = this.messages[i]!
+      if (m.role === "assistant" && m.content.trim() !== "") {
+        text = m.content.trim()
+        break
+      }
+    }
+    return { text, steps: this.lastSteps, reason: this.lastReason }
   }
 
   /** Quita el pin que puso el modelo del modo para el turno (si nadie lo cambió mientras). */
@@ -798,7 +834,8 @@ export class Agent {
     else this.runner.turnStart(t.text, this.messages.lastIndexOf(msg))
     let toolSteps = 0
     let cuts = 0
-    for (let step = 0; step < this.o.config.maxToolSteps; step++) {
+    const maxSteps = this.o.maxSteps ?? this.o.config.maxToolSteps
+    for (let step = 0; step < maxSteps; step++) {
       this.checkInterrupt()
       // una skill pesada pidió pasar la tarea a la nube (Agent.requestCloud): el siguiente paso lo atiende la nube
       if (this.cloudRequested) {
@@ -836,6 +873,7 @@ export class Agent {
         return this.turn.interrupted ? "interrupted" : "done"
       }
       let results = await this.runner.run(g.calls)
+      this.lastSteps++
       this.turn.pendingResults = results
       // imágenes nuevas y un modelo que no las ve: la sub-llamada de visión (Task 50) las describe antes de agregarlas;
       // resultados nuevos, nunca cambiados en su lugar (Task 22). Un Esc a media sub-llamada deja la nota y sigue: los
@@ -862,7 +900,7 @@ export class Agent {
       // una tarea fast con varios pasos de herramientas ya no es una pregunta corta (spec §8.2)
       if (++toolSteps >= ESCALATE_AFTER_TOOL_STEPS && s !== this.local) this.o.router?.escalate(`${ESCALATE_AFTER_TOOL_STEPS} tool steps`)
     }
-    this.notice("warn", `Stopped after ${this.o.config.maxToolSteps} tool steps.`)
+    this.notice("warn", `Stopped after ${maxSteps} tool steps.`)
     return "limit"
   }
 
