@@ -7,28 +7,24 @@
 // el bus del sistema y el del usuario, docker, snapd…; con la red encendida vuelve, de solo lectura, el DNS:
 // /run/systemd/resolve y el destino real de /etc/resolv.conf, que en WSL está en /mnt/wsl; sin red, nada), y las llaves
 // (chimp, ssh, nubes, gestores de contraseñas, historiales…), con máscaras de solo lectura; un oculto que es un enlace se
-// tapa en su destino real (o nada, si el destino ya no se ve). Todo `.git` (el del proyecto, los anidados, los de
-// submódulos, la carpeta a la que lleva un archivo `.git`) es de solo lectura; un proyecto sin `.git` recibe una carpeta
-// vacía de solo lectura en su lugar (sin `git init` en la raíz); en el perfil "git" (`gitWritable`) el del proyecto se
-// puede escribir salvo `hooks`, `config`, `config.worktree`, `commondir` y `gitdir` (y git.ts revisa durante y
-// después que nada más cambió). La caché de chimp (`<cache>/chimp`) nunca se escribe. Sin nuevos espacios de usuario
-// (`--disable-userns`), espacio de procesos propio (`--unshare-pid`: ningún nieto con `setsid` sobrevive a la jaula; el
-// `setsid` de bash.ts queda por fuera y killGroup / sessionMembers / los puertos siguen funcionando desde el /proc de
-// fuera), sin vsock ni io_uring (filtro seccomp, seccomp.ts). Red opcional (`--unshare-net`).
+// tapa en su destino real (o nada, si el destino ya no se ve). La jaula protege lo de FUERA del proyecto: dentro, el
+// proyecto (con su `.git`) se escribe igual que con write_file / edit_file (SP8 §2.3); la red de seguridad de git va
+// después de cada comando (git.ts, RepoRegistry). La caché de chimp (`<cache>/chimp`) nunca se escribe. Sin nuevos
+// espacios de usuario (`--disable-userns`), espacio de procesos propio (`--unshare-pid`: ningún nieto con `setsid`
+// sobrevive a la jaula; el `setsid` de bash.ts queda por fuera y killGroup / sessionMembers / los puertos siguen
+// funcionando desde el /proc de fuera), sin vsock ni io_uring (filtro seccomp, seccomp.ts). Red opcional
+// (`--unshare-net`).
 //
 // Este módulo arma argumentos, prepara la carpeta /tmp de la sesión (con el archivo vacío de las máscaras y el filtro)
 // y prueba si bwrap sirve; quién lo usa y cuándo lo decide tools/bash.ts (que también quita del entorno lo de
-// SANDBOX_ENV_DENY, agrega jailCacheEnv, pasa el filtro en el descriptor SECCOMP_FD, ver openSeccomp, y alrededor de cada
-// comando toma gitSnapshot antes, corre gitWatch mientras vive y gitCheck + restore al terminar).
+// SANDBOX_ENV_DENY, agrega jailCacheEnv y pasa el filtro en el descriptor SECCOMP_FD, ver openSeccomp).
 import { createHash } from "node:crypto"
 import { chmodSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { isInside } from "../tools/util"
 import { xdgBase } from "../xdg"
-import { cachedGitEntries, commonDirOf, gitdirOfFile, readText, watchedGitDirs, type GitWalk } from "./git"
 import { SECCOMP_FD, seccompProgram } from "./seccomp"
 
-export { cachedGitEntries, gitCheck, gitSnapshot, gitSnapshotAsync, gitWatch, GIT_WALK_TTL_MS, invalidateGitWalks, type GitState, type GitWatch } from "./git"
 export { SECCOMP_FD } from "./seccomp"
 
 export interface SandboxSettings {
@@ -65,19 +61,8 @@ export interface SandboxPlan {
   realpath: (p: string) => string
   /** Más rutas que nunca se vuelven escribibles (p. ej. la carpeta de datos de chimp si XDG_DATA_HOME la mueve). */
   readonly?: string[]
-  /** El perfil "git": el `.git` del proyecto (y, en un worktree, su carpeta de git y la común; si es un enlace, su
-   * destino) se puede escribir salvo `hooks`, `config`, `config.worktree`, `commondir` y `gitdir` (los de cada worktree y
-   * submódulo también quedan de solo lectura). Al terminar, gitSnapshot/gitCheck. */
-  gitWritable?: boolean
-  /** Con gitWritable, el comando es `git init` / `git clone … .` en la raíz: un proyecto sin `.git` lo puede crear (sin
-   * esto, un proyecto sin `.git` recibe una carpeta vacía de solo lectura en su lugar). gitCheck lo neutraliza después. */
-  gitInit?: boolean
   /** Los nombres de una carpeta (para los `~/.*_history`). Por omisión, el sistema de archivos. */
   readdir?: (p: string) => string[]
-  /** Los `.git` de un árbol (por omisión findGitEntries, acotada). */
-  findGit?: (root: string) => GitWalk
-  /** El contenido de un archivo (el `.git` de un worktree). Por omisión, el sistema de archivos. */
-  readText?: (p: string) => string | null
   /** El filtro seccomp en el descriptor SECCOMP_FD (`--seccomp 3`; quien lanza pasa openSeccomp en stdio[3]). Por
    * omisión, sí. */
   seccomp?: boolean
@@ -327,12 +312,9 @@ export interface SandboxMounts {
   /** Lo que se monta escribible (`--bind X X`, rutas reales), sin repetidos ni rutas debajo de otra ya escribible. /tmp
    * no está: siempre es la carpeta de la sesión (`--bind tmpDir /tmp`). */
   writable: string[]
-  /**
-   * Lo que queda de solo lectura DENTRO de lo escribible: `pin` (`--bind X X`: se vuelve punto de montaje y ya no se
-   * puede renombrar ni borrar, p. ej. el `.git` del perfil git), `ro` (`--ro-bind X X`, p. ej. todo `.git` fuera del
-   * perfil git) y `empty` (no existe: una carpeta vacía de solo lectura, para que no se cree).
-   */
-  pinned: { path: string; how: "pin" | "ro" | "empty" }[]
+  /** Lo que queda de solo lectura DENTRO de lo escribible (`~/.npm/_npx` si el usuario agrega ~/.npm): `ro`
+   * (`--ro-bind X X`) o `empty` (no existe: una carpeta vacía de solo lectura, para que no se cree). */
+  pinned: { path: string; how: "ro" | "empty" }[]
   /** Lo que se tapa y que existe (en su ruta real): una carpeta con un tmpfs de solo lectura, un archivo con el vacío. */
   masks: { path: string; kind: "dir" | "file" }[]
   /** Carpetas del sistema tapadas enteras (tmpfs de solo lectura): /mnt, /run y la carpeta de runtime si está fuera. */
@@ -343,8 +325,6 @@ export interface SandboxMounts {
   sockets: string[]
   /** Lo descartado, con el motivo (en inglés: va al aviso de la configuración). */
   dropped: { path: string; why: string }[]
-  /** Avisos (en inglés): p. ej. la búsqueda de `.git` anidados se cortó en un árbol grande. */
-  warnings: string[]
 }
 
 /**
@@ -372,7 +352,6 @@ export function sandboxMounts(p: SandboxPlan): SandboxMounts {
     return k
   }
   const dropped: SandboxMounts["dropped"] = []
-  const warnings: string[] = []
   const hidden: string[] = []
   const config = resolve(p.configDir)
   const histories = (p.readdir ?? listNames)(home).filter((n) => HISTORY_FILE.test(n) && !DEFAULT_HIDDEN.includes(n))
@@ -406,28 +385,12 @@ export function sandboxMounts(p: SandboxPlan): SandboxMounts {
     if (r) return within(abs, r) ? `inside chimp's own files (${r}), which stay read-only` : `contains chimp's own files (${r}), which stay read-only`
     return null
   }
-  // el perfil git en un worktree: su carpeta de git y la común (fuera del proyecto) también se escriben
-  const read = p.readText ?? readText
-  const projectGit = join(resolve(p.project), ".git")
-  const gitDirs: string[] = []
-  if (p.gitWritable) {
-    const k = exists(projectGit)
-    if (k === "dir") gitDirs.push(real(projectGit))
-    else if (k === "file") {
-      const g = gitdirOfFile(projectGit, read)
-      if (g && exists(g) === "dir") {
-        const gd = real(g)
-        gitDirs.push(gd, real(commonDirOf(gd, read)))
-      }
-    }
-  }
-  // en orden: proyecto, carpeta de la sesión, caché de la jaula, git del perfil git, las del usuario. Las rutas reales:
-  // bwrap no monta sobre un enlace (y un enlace a /mnt ya no llevaría a nada)
+  // en orden: proyecto, carpeta de la sesión, caché de la jaula, las del usuario. Las rutas reales: bwrap no monta sobre
+  // un enlace (y un enlace a /mnt ya no llevaría a nada)
   const wanted: { raw: string; abs: string | null; top?: boolean; silent?: boolean }[] = [
     { raw: p.project, abs: resolve(p.project), top: true },
     { raw: p.sessionCwd, abs: resolve(p.sessionCwd), top: true },
     { raw: jailCache, abs: jailCache, silent: true },
-    ...gitDirs.map((g) => ({ raw: g, abs: g, top: true })),
     ...p.settings.writable.map((raw) => ({ raw, abs: expand(raw, home) })),
   ]
   const ok: string[] = []
@@ -447,61 +410,12 @@ export function sandboxMounts(p: SandboxPlan): SandboxMounts {
   const writable = ok.filter((a) => !ok.some((b) => b !== a && within(a, b)))
   const canWrite = (x: string) => writable.some((w) => within(x, w))
 
-  // lo que correría después FUERA de la jaula: todo `.git` (y en el perfil git, hooks y config), npx
+  // lo que correría después FUERA de la jaula desde algo escribible: los paquetes de npx (el `.git` del proyecto no: se
+  // escribe como con las herramientas de archivos; la red de seguridad de git.ts va después de cada comando)
   const pinned: SandboxMounts["pinned"] = []
-  const pin = (path: string, how: "pin" | "ro" | "empty") => {
-    if (!pinned.some((x) => x.path === path)) pinned.push({ path, how })
-  }
-  const roPinned = (x: string) => pinned.some((y) => y.how === "ro" && within(x, y.path))
-  // un `.git` (siguiendo un enlace: se monta su destino) y, si es un archivo `gitdir:`, la carpeta de git a la que lleva
-  // (no se llama `.git`: si queda en algo escribible, la jaula le cambiaría la config)
-  const roGit = (g: string) => {
-    const t = real(g)
-    const k = exists(t)
-    if (k && canWrite(t) && !roPinned(t)) pin(t, "ro")
-    if (k !== "file") return
-    const gd = gitdirOfFile(t, read)
-    if (!gd || exists(gd) !== "dir") return
-    // las del perfil git (el worktree del proyecto) son escribibles a propósito
-    for (const d of [real(gd), real(commonDirOf(real(gd), read))]) if (!gitDirs.includes(d) && exists(d) === "dir" && canWrite(d) && !roPinned(d)) pin(d, "ro")
-  }
-  // un `.git` escribible del perfil git: punto de montaje (no se cambia por otro); hooks, config, config.worktree,
-  // commondir y gitdir de solo lectura, y los de cada worktree y submódulo igual
-  const gitProfile = (gd: string) => {
-    if (gd !== jailCache && canWrite(gd) && !writable.includes(gd)) pin(gd, "pin")
-    // la carpeta de git de un worktree no tiene hooks (usa los de la común)
-    const common = real(commonDirOf(gd, read)) === gd
-    for (const d of exists(gd) === "dir" ? [gd, ...watchedGitDirs(gd).filter((x) => x !== gd && within(x, gd))] : []) {
-      const top = (d === gd && common) || within(d, join(gd, "modules"))
-      if (top) pin(join(d, "hooks"), exists(join(d, "hooks")) === "dir" ? "ro" : "empty")
-      for (const f of ["config", "config.worktree", "commondir", "gitdir"]) if (exists(join(d, f)) === "file") pin(join(d, f), "ro")
-    }
-  }
-  // fuera del perfil git, todo `.git` de lo escribible (el de cada raíz y los anidados, carpeta o archivo) es de solo
-  // lectura; en el perfil git, el `.git` carpeta del proyecto no (gitProfile), pero el archivo de un worktree sí
-  const findGit = p.findGit ?? ((root: string) => cachedGitEntries(root, !!p.gitWritable))
-  const profileGit = !!p.gitWritable && exists(projectGit) === "dir"
-  for (const root of writable) {
-    if (root === jailCache || gitDirs.includes(root)) continue
-    const walk = findGit(root)
-    for (const g of [join(root, ".git"), ...walk.found]) {
-      if (!exists(g) || (profileGit && real(g) === real(projectGit))) continue
-      roGit(g)
-    }
-    if (walk.capped) warnings.push(`the search for nested .git folders in ${root} stopped early (a big tree): deeper ones stay writable`)
-  }
-  // un proyecto sin `.git` (ni siquiera un enlace roto): una carpeta vacía de solo lectura en su lugar, para que no haya
-  // `git init` en la raíz (el `git status` de fuera lo leería mientras el comando corre). Salvo `git init` / `git clone .`
-  // en el perfil git. bwrap deja afuera esa carpeta vacía (su punto de montaje): gitCheck la quita al terminar
-  const projectReal = real(resolve(p.project))
-  if (writable.includes(projectReal) && !(p.gitWritable && p.gitInit)) {
-    const dotGit = join(projectReal, ".git")
-    if (!exists(dotGit) && !(p.readdir ?? listNames)(projectReal).includes(".git")) pin(dotGit, "empty")
-  }
-  for (const gd of gitDirs) gitProfile(gd)
   for (const r of READONLY_IN_CACHES) {
     const abs = join(home, r)
-    if (canWrite(abs)) pin(abs, exists(abs) === "dir" ? "ro" : "empty")
+    if (canWrite(abs) && !pinned.some((x) => x.path === abs)) pinned.push({ path: abs, how: exists(abs) === "dir" ? "ro" : "empty" })
   }
 
   // /mnt, /run y la carpeta de runtime (si está fuera de /run): tapadas enteras (lo escribible que viva ahí se vuelve a
@@ -537,7 +451,7 @@ export function sandboxMounts(p: SandboxPlan): SandboxMounts {
     if (writable.some((w) => within(w, t.path))) continue
     masks.push(t)
   }
-  return { writable, pinned, masks, system, keep, sockets, dropped, warnings }
+  return { writable, pinned, masks, system, keep, sockets, dropped }
 }
 
 /**
@@ -565,8 +479,7 @@ export function bwrapArgs(p: SandboxPlan): string[] {
   a.push("--bind", tmp, "/tmp")
   for (const w of m.writable) a.push("--bind", w, w)
   for (const x of m.pinned) {
-    if (x.how === "pin") a.push("--bind", x.path, x.path)
-    else if (x.how === "ro") a.push("--ro-bind", x.path, x.path)
+    if (x.how === "ro") a.push("--ro-bind", x.path, x.path)
     else emptyDir(x.path)
   }
   // las máscaras después de los binds: un oculto dentro de algo escribible sigue oculto
