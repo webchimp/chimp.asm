@@ -6,7 +6,7 @@ import { writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { AgentEvent, PermissionReply, PermissionRequest } from "../src/agent/events"
 import { defaultConfig } from "../src/config"
-import { DENIED_SKIP_NOTE, ToolRunner } from "../src/core/tool-runner"
+import { DENIED_SKIP_NOTE, SKIPPED_NOTE, ToolRunner } from "../src/core/tool-runner"
 import { PermissionPolicy } from "../src/permissions"
 import type { RunCall } from "../src/providers/types"
 import { ALL_TOOLS, ToolRegistry } from "../src/tools/registry"
@@ -72,6 +72,15 @@ describe("task tool", () => {
     expect(out.output).toBe(`${"a".repeat(1000)}\n[cut at 1000 chars]\n\n(subagent: 4 steps, nvidia/kimi, 2.5 s)`)
   })
 
+  test("an empty answer reads (no answer), also when it failed; one step is singular", async () => {
+    const empty = await task.run(args(), ctxWith(async () => result({ text: "", steps: 1 })))
+    expect(empty).toEqual({ ok: true, output: "(no answer)\n\n(subagent: 1 step, nvidia/kimi, 2.5 s)" })
+    const blank = await task.run(args(), ctxWith(async () => result({ reason: "limit", text: "" })))
+    expect(blank.output).toStartWith("The subagent stopped at its step limit; its last answer:\n(no answer)\n\n")
+    const err = await task.run(args(), ctxWith(async () => result({ reason: "error", text: "", steps: 0 })))
+    expect(err).toEqual({ ok: false, output: "The subagent failed: (no answer)\n\n(subagent: 0 steps, nvidia/kimi, 2.5 s)" })
+  })
+
   test("limit, interrupted and error say so in a first line; only error is not ok", async () => {
     const limit = await task.run(args(), ctxWith(async () => result({ reason: "limit", text: "Partial." })))
     expect(limit).toEqual({ ok: true, output: "The subagent stopped at its step limit; its last answer:\nPartial.\n\n(subagent: 4 steps, nvidia/kimi, 2.5 s)" })
@@ -84,7 +93,7 @@ describe("task tool", () => {
 
 // ---------- el ToolRunner ----------
 
-function rig(o: { answer?: (r: PermissionRequest) => PermissionReply; maxParallel: number; ms?: (req: SubagentRequest) => number }) {
+function rig(o: { answer?: (r: PermissionRequest) => PermissionReply; maxParallel: number; ms?: (req: SubagentRequest) => number; observeSignal?: boolean }) {
   const dir = tempDir()
   writeFileSync(join(dir, "a.txt"), "hello\n")
   const config = defaultConfig({ HOME: dir })
@@ -116,13 +125,20 @@ function rig(o: { answer?: (r: PermissionRequest) => PermissionReply; maxParalle
       inFlight++
       maxInFlight = Math.max(maxInFlight, inFlight)
       log.push(`start:${req.description}`)
-      await sleep(o.ms ? o.ms(req) : 20)
+      let reason: SubagentResult["reason"] = "done"
+      if (o.observeSignal) {
+        // espera hasta el final o hasta que se aborta la señal que recibió (un Esc)
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, o.ms ? o.ms(req) : 20)
+          x.signal.addEventListener("abort", () => (clearTimeout(t), (reason = "interrupted"), resolve()), { once: true })
+        })
+      } else await sleep(o.ms ? o.ms(req) : 20)
       log.push(`end:${req.description}`)
       inFlight--
-      return { text: `${req.description} answer (${x.toolId})`, steps: 1, model: "m", ms: 10, reason: "done" }
+      return { text: `${req.description} answer (${x.toolId})`, steps: 1, model: "m", ms: 10, reason }
     },
   }
-  return { dir, host, events, asks, log, maxInFlight: () => maxInFlight, runner: new ToolRunner(host) }
+  return { dir, host, abort, events, asks, log, maxInFlight: () => maxInFlight, runner: new ToolRunner(host) }
 }
 const tcall = (description: string, type: "explore" | "general" = "explore", callId?: string): RunCall => ({
   ok: true,
@@ -189,6 +205,40 @@ describe("ToolRunner with task calls", () => {
     expect(r.log.filter((x) => x.startsWith("start:"))).toEqual(["start:one", "start:three"])
   })
 
+  test("a guard that throws on one explore task of two: the other still completes and the batch settles", async () => {
+    const r = rig({ maxParallel: 2, ms: () => 30 })
+    r.runner.guards.push({
+      name: "boom",
+      check: async (c) => {
+        if (c.name === "task" && String(c.args.description) === "bad") throw new Error("guard exploded")
+        return undefined
+      },
+    })
+    const res = await r.runner.run([tcall("bad"), tcall("good"), call("read_file", { path: "a.txt" })])
+    expect(res).toHaveLength(3)
+    expect(res[1]!.status).toBe("ok")
+    expect(res[1]!.content).toStartWith("good answer (t")
+    expect(r.log).toContain("end:good")
+    expect(res[0]).toBeDefined()
+    expect(res[2]!.content).toContain("hello")
+  })
+
+  test("Esc with two explore tasks in flight and one queued: the in-flight ones end interrupted, the queued one and later calls are skipped", async () => {
+    const r = rig({ maxParallel: 2, ms: () => 5000, observeSignal: true })
+    const p = r.runner.run([tcall("one"), tcall("two"), tcall("three"), call("read_file", { path: "a.txt" })])
+    await sleep(40)
+    expect(r.log).toEqual(["start:one", "start:two"])
+    r.host.interrupted = true
+    r.abort.abort()
+    const res = await p
+    expect(res.map((x) => x.status)).toEqual(["ok", "ok", "skipped", "skipped"])
+    expect(res[0]!.content).toStartWith("The subagent was interrupted; its last answer:\none answer")
+    expect(res[1]!.content).toStartWith("The subagent was interrupted; its last answer:\ntwo answer")
+    expect(res[2]!.content).toBe(SKIPPED_NOTE)
+    expect(res[3]!.content).toBe(SKIPPED_NOTE)
+    expect(r.log).not.toContain("start:three")
+  })
+
   test("toolCtx carries the capability and the configured limits; without the capability, neither", () => {
     const r = rig({ maxParallel: 2 })
     r.host.config.subagents.resultMaxChars = 5000
@@ -220,7 +270,7 @@ describe("Agent threads the subagent capability to the task tool", () => {
     const start = r.events.find((e) => e.type === "tool-start" && e.name === "task") as Extract<AgentEvent, { type: "tool-start" }>
     expect(seen).toEqual([{ req: { description: "look around", prompt: "List the files.", type: "explore" }, toolId: start.id }])
     const end = r.events.find((e) => e.type === "tool-end" && e.id === start.id) as Extract<AgentEvent, { type: "tool-end" }>
-    expect(end.output).toBe("README.md only.\n\n(subagent: 1 steps, m, 1.0 s)")
+    expect(end.output).toBe("README.md only.\n\n(subagent: 1 step, m, 1.0 s)")
     await r.engine.quit()
   })
 })

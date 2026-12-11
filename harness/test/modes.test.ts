@@ -18,7 +18,8 @@ import { Router } from "../src/router/router"
 import { RouterState } from "../src/router/state"
 import { Secrets } from "../src/secrets"
 import { writeFile } from "../src/tools/fs"
-import { ToolRegistry } from "../src/tools/registry"
+import { ALL_TOOLS, ToolRegistry } from "../src/tools/registry"
+import { task } from "../src/tools/task"
 import { THEMES } from "../src/ui/theme"
 import { makeAgent, reply } from "./agent-helpers"
 import { chunk, DONE, startFakeOpenAI, type FakeServer, type FakeStep } from "./fixtures/fake-openai"
@@ -52,6 +53,29 @@ describe("plan and build modes", () => {
     expect(existsSync(join(r.dir, ".chimp", "plans", "fix.md"))).toBe(true)
     expect(r.agent.messages[1]!.content).toContain(planNote())
     expect(stripNotes(r.agent.messages[1]!.content)).toBe("plan the fix")
+    await r.engine.quit()
+  })
+
+  test("plan: a task of type explore (read-only subagent) passes, a general one is denied", async () => {
+    const r = await makeAgent({
+      responses: [
+        reply({
+          calls: [
+            { name: "task", arguments: { description: "look", prompt: "List the files.", type: "explore" } },
+            { name: "task", arguments: { description: "edit", prompt: "Fix it.", type: "general" } },
+          ],
+        }),
+        reply({ text: "Done." }),
+      ],
+      tools: [...ALL_TOOLS, task],
+      agentOptions: () => ({ subagent: async () => ({ text: "ok", steps: 1, model: "m", ms: 10, reason: "done" as const }) }),
+    })
+    r.agent.mode = "plan"
+    expect(await r.agent.send("plan it")).toBe("done")
+    const tools = r.agent.messages.filter((m) => m.role === "tool")
+    expect(tools[0]!.status).toBe("ok")
+    expect(tools[0]!.content).toStartWith("ok")
+    expect(tools[1]!.content).toBe(`Error: ${PLAN_DENIED}.`)
     await r.engine.quit()
   })
 

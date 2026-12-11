@@ -377,13 +377,21 @@ export class ToolRunner {
         const from = index
         const outcomes: (string | null)[] = []
         let next = from
+        // si una llamada rechaza, el trabajador anota el error y sigue con las demás: ninguna hermana queda sin observar
+        // y el grupo termina completo; el error se relanza al final
+        let failure: { e: unknown } | null = null
         const worker = async () => {
           while (next < end) {
             const i = next++
-            outcomes[i - from] = await one(i, null)
+            try {
+              outcomes[i - from] = await one(i, null)
+            } catch (e) {
+              failure ??= { e }
+            }
           }
         }
         await Promise.all(Array.from({ length: Math.min(Math.max(1, this.h.config.subagents.maxParallel), end - from) }, worker))
+        if (failure) throw (failure as { e: unknown }).e
         skipRest = outcomes.find((o) => o !== null) ?? null
         index = end
         continue

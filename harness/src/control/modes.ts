@@ -80,6 +80,8 @@ export class PlanModeGuard implements ToolGuard {
 
   async check(c: GuardCall, d: Decision): Promise<GuardCheck | void> {
     if (this.o.mode() !== "plan" || READ_TOOLS.has(c.name)) return
+    // un subagente explore es de solo lectura (sus herramientas son las de lectura); uno general puede escribir: se niega
+    if (c.name === "task" && c.args.type === "explore") return
     // un trabajo en segundo plano no es de solo lectura aunque el comando lo sea: en plan se niega
     if (c.name === "bash" && d.kind === "allow" && READ_ONLY_BASH.has(d.reason) && c.args.run_in_background !== true) return
     if (c.name === "write_file") {

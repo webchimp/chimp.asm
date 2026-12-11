@@ -54,9 +54,10 @@ export const task: Tool = {
     const req: SubagentRequest = { description, prompt, type: type as SubagentRequest["type"] }
     const r = await ctx.subagent(req, { toolId: ctx.toolId ?? "", signal: ctx.signal })
     const max = ctx.subagentLimits?.resultMaxChars ?? RESULT_MAX_CHARS
-    const text = r.text.length > max ? `${r.text.slice(0, max)}\n[cut at ${max} chars]` : r.text
+    const raw = r.text.length > max ? `${r.text.slice(0, max)}\n[cut at ${max} chars]` : r.text
+    const text = raw.trim() === "" ? "(no answer)" : raw
     const body = r.reason === "error" ? `The subagent failed: ${text}` : r.reason === "done" ? text : `${HEADS[r.reason]}\n${text}`
-    const line = `(subagent: ${r.steps} steps, ${r.model}, ${(r.ms / 1000).toFixed(1)} s)`
+    const line = `(subagent: ${r.steps} ${r.steps === 1 ? "step" : "steps"}, ${r.model}, ${(r.ms / 1000).toFixed(1)} s)`
     return { ok: r.reason !== "error", output: `${body}\n\n${line}` }
   },
 }
