@@ -6,14 +6,17 @@
 // - Misma PermissionPolicy (con `child: true`: no borra las reglas del turno del padre), el nivel de privacidad del padre,
 //   y guardias NUEVAS por hijo (archivos sensibles, formateador, link-check, impeccable, verificación) desde la fábrica del
 //   controlador (sus respuestas "a"/"n" de la sesión a un verificador o formateador son las del padre: se comparten). Sus
-//   diálogos de permiso llevan `⑂ <description>` delante del resumen. Un `general` corre los hooks del usuario
-//   (PostToolUse/Stop) como el padre; `explore`, ninguno. Piensa como el agente del padre ahora (/think), no config.think.
+//   diálogos de permiso llevan `⑂ <description>` delante del resumen. Un `general` corre los hooks PostToolUse del usuario
+//   como el padre (los Stop no: como en Claude Code, el fin de un hijo no es el fin del turno); `explore`, ninguno. Piensa
+//   como el agente del padre ahora (/think), no config.think.
 // - Herramientas: `explore` solo las de lectura (la protección real en el modo plan: nunca escribe ni corre comandos);
 //   `general` las base del padre menos task (sin recursión). Un `general` escribe en el punto de control ABIERTO del turno
 //   del padre (/undo del padre lo revierte); `explore` no respalda nada.
 // - TODO evento del hijo sale envuelto en `{ type: "subagent", toolId, event }`: nunca llega crudo al store (sus ids
 //   chocarían con los del padre y su turn-end, status, route o privacy pisarían los del padre).
 // - Esc del padre (la señal de la llamada) → interrupt() del hijo.
+// - Al terminar (como sea), sus mensajes se guardan junto a la sesión con el id de la llamada del proveedor (saveTranscript;
+//   /resume rehace la tarjeta con ellos). Una escritura que falla nunca cambia el resultado.
 import { Agent } from "../agent/agent"
 import type { AgentEvent, PermissionReply, PermissionRequest } from "../agent/events"
 import type { ChimpConfig } from "../config"
@@ -25,6 +28,7 @@ import type { HookSpec } from "../hooks/runner"
 import type { PermissionPolicy } from "../permissions"
 import { CloudSession } from "../providers/cloud"
 import type { PrivacyLevel } from "../providers/types"
+import type { SubagentTranscript } from "../sessions"
 import { label, Router, type RouteDeps } from "../router/router"
 import type { JobManager } from "../tools/jobs"
 import { ToolRegistry } from "../tools/registry"
@@ -62,7 +66,7 @@ export interface SubagentHost {
   mode: () => Mode
   /** El /think del agente del padre ahora (no config.think). */
   think: () => boolean
-  /** Los hooks del usuario que recibe el agente del padre (PostToolUse/Stop): solo los hijos `general`. */
+  /** Los hooks del usuario que recibe el agente del padre (PostToolUse/Stop): los hijos `general` corren solo los PostToolUse. */
   hooks?: () => HookSpec[]
   /** El id de la sesión del padre (session_id de la entrada de los hooks). */
   sessionId?: () => string
@@ -82,6 +86,8 @@ export interface SubagentHost {
   /** La nota de entorno del primer mensaje (la de la nube). */
   envNote: () => string
   jobs?: JobManager
+  /** Guarda la transcripción de un hijo que terminó (la llamada task `callId` del proveedor); avisa si no puede. */
+  saveTranscript?: (callId: string, t: SubagentTranscript) => void
 }
 
 /** Por qué no puede correr un subagente ahora, o null. */
@@ -98,8 +104,26 @@ function reasonOf(r: string | null): SubagentResult["reason"] {
   return r === "done" || r === "limit" || r === "interrupted" ? r : "error"
 }
 
+/** Los hooks de un hijo `general`: solo los PostToolUse del usuario (sin evento son PostToolUse). */
+function postToolUse(hooks: () => HookSpec[]): () => HookSpec[] {
+  return () => hooks().filter((x) => (x.event ?? "PostToolUse") === "PostToolUse")
+}
+
+/** La transcripción del hijo junto a la sesión (sin su prompt de sistema); nada si no hay id de llamada o mensajes. Nunca
+ * lanza: la herramienta task devuelve su resultado aunque no se pueda guardar. */
+function saveTranscript(h: SubagentHost, req: SubagentRequest, callId: string | undefined, child: Agent, model: string | null) {
+  if (!callId || !h.saveTranscript) return
+  try {
+    const messages = child.messages.filter((m) => m.role !== "system")
+    if (!messages.length) return
+    h.saveTranscript(callId, { type: req.type, description: req.description, ...(model !== null ? { model } : {}), toolUses: child.lastAnswer().toolUses, messages })
+  } catch {
+    // sin la transcripción: el controlador ya avisa de sus propios fallos
+  }
+}
+
 /** La función que la herramienta task recibe como ToolContext.subagent. */
-export function makeSubagentRunner(h: SubagentHost): (req: SubagentRequest, o: { toolId: string; signal: AbortSignal }) => Promise<SubagentResult> {
+export function makeSubagentRunner(h: SubagentHost): (req: SubagentRequest, o: { toolId: string; callId?: string; signal: AbortSignal }) => Promise<SubagentResult> {
   return async (req, o) => {
     const why = refusal(h, req)
     if (why) throw new ToolError(why)
@@ -139,7 +163,7 @@ export function makeSubagentRunner(h: SubagentHost): (req: SubagentRequest, o: {
       ...(req.type === "general" && h.snapshots ? { snapshots: h.snapshots, joinSnapshots: true } : {}),
       ...(h.jobs ? { jobs: h.jobs } : {}),
       // los hooks del usuario ven las escrituras y el bash de un `general` como los del padre; `explore` no corre ninguno
-      ...(req.type === "general" && h.hooks ? { hooks: h.hooks, ...(h.sessionId ? { sessionId: h.sessionId } : {}) } : {}),
+      ...(req.type === "general" && h.hooks ? { hooks: postToolUse(h.hooks), ...(h.sessionId ? { sessionId: h.sessionId } : {}) } : {}),
       vision: routerVision(router, () => child.signal),
       cloud: (host) => new CloudSession(host, { router, system: (c) => h.systemFor(c, names) + SUBAGENT_NOTE, maxTokens: h.config.maxTokensPerTurn }),
     })
@@ -163,6 +187,7 @@ export function makeSubagentRunner(h: SubagentHost): (req: SubagentRequest, o: {
       return result("error", e instanceof Error ? e.message : String(e))
     } finally {
       o.signal.removeEventListener("abort", onAbort)
+      saveTranscript(h, req, o.callId, child, model)
     }
   }
 }

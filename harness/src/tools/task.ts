@@ -1,8 +1,8 @@
 // La herramienta task (spec SP6 §4.1): pasa una tarea completa a un subagente y devuelve su respuesta final. Solo valida
 // y delega en la capacidad inyectada `ctx.subagent` (la arma el controlador con el Agent hijo: `tools/` nunca importa
 // `core/loop`); solo desde un turno en la nube (`ctx.cloud`). Es de lectura: lo que haga el hijo pasa por sus propios
-// permisos. Las llamadas `explore` consecutivas de
-// una respuesta corren a la vez en el ToolRunner; una `general` corre sola.
+// permisos. Las llamadas `explore` consecutivas de una respuesta corren a la vez en el ToolRunner; una `general` corre
+// sola.
 import { ToolError, type SubagentRequest, type Tool } from "./types"
 import { str } from "./util"
 
@@ -64,7 +64,7 @@ export const task: Tool = {
     // una tarea a la nube por medio de un hijo
     if (ctx.cloud !== true) throw new ToolError("subagents need a cloud model; this turn runs on the local engine")
     const req: SubagentRequest = { description, prompt, type: type as SubagentRequest["type"] }
-    const r = await ctx.subagent(req, { toolId: ctx.toolId ?? "", signal: ctx.signal })
+    const r = await ctx.subagent(req, { toolId: ctx.toolId ?? "", ...(ctx.callId ? { callId: ctx.callId } : {}), signal: ctx.signal })
     const max = ctx.subagentLimits?.resultMaxChars ?? RESULT_MAX_CHARS
     const raw = r.text.length > max ? `${r.text.slice(0, max)}\n[cut at ${max} chars]` : r.text
     const text = raw.trim() === "" ? "(no answer)" : raw

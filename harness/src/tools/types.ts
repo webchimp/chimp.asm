@@ -22,6 +22,8 @@ export interface ToolContext {
   jobs?: JobManager
   /** El id de la tarjeta de esta llamada (tool-start): el subagente de la herramienta task lo usa para sus eventos. */
   toolId?: string
+  /** El id de la llamada del proveedor (la nube): la transcripción del subagente se guarda con él (spec SP6 §4.5). */
+  callId?: string
   /** Lanza un subagente (spec SP6 §4); sin ella, la herramienta task no corre. */
   subagent?: SubagentRun
   /** subagents.maxParallel y resultMaxChars de la configuración. */
@@ -45,7 +47,7 @@ export interface SubagentResult {
 }
 
 /** La capacidad de lanzar un subagente (la arma el controlador; `tools/` nunca importa `core/loop`). */
-export type SubagentRun = (req: SubagentRequest, o: { toolId: string; signal: AbortSignal }) => Promise<SubagentResult>
+export type SubagentRun = (req: SubagentRequest, o: { toolId: string; callId?: string; signal: AbortSignal }) => Promise<SubagentResult>
 
 /** Lo que se muestra en el diálogo de permisos y en la tarjeta de la herramienta. */
 export type Preview =

@@ -68,7 +68,7 @@ import { expandChain } from "../router/select"
 import { RouterState, routerStatePath } from "../router/state"
 import { groupItems, LOCAL_ITEM_MODEL, pickerItems, quotaLine, usageText, type KeyInfo, type PickerItem, type SessionUsage } from "../router/usage"
 import { redactSecrets, type Secrets } from "../secrets"
-import { newSessionId, titleOf, type SessionStore } from "../sessions"
+import { newSessionId, titleOf, type SessionStore, type SubagentTranscript } from "../sessions"
 
 /** La fecha de HOY en el calendario local (AAAA-MM-DD), no la UTC: de noche en México ya sería "mañana". */
 export function localDate(d = new Date()): string {
@@ -96,7 +96,7 @@ import type { InputHistory } from "../ui/history-store"
 import type { ChoiceRequest, UiStore } from "../ui/state"
 import { CommandRegistry, invocationMessage, reattachSkills, skillBody, skillsReport, type PaletteItem } from "./command-registry"
 import { COMMANDS, helpText, parseCommand } from "./commands"
-import { itemsFromMessages } from "./history"
+import { itemsFromMessages, type SubagentLoader } from "./history"
 import { expandMentions, expandMentionsWithImages, FileIndex } from "./mentions"
 import { makeSubagentRunner, type ChildGuardOptions } from "./subagents"
 
@@ -949,7 +949,24 @@ export class Controller implements AppActions {
       // el hijo siempre es de la nube: la memoria con el tope de la nube
       envNote: () => envNote(env, this.cloudMemoryText()),
       jobs: this.jobs,
+      // junto a la sesión de ahora (spec SP6 §4.5): /resume y /undo rehacen la tarjeta con ella
+      saveTranscript: (callId, t) => this.saveSubagentTranscript(callId, t),
     })
+  }
+
+  /** Guarda la transcripción de un subagente junto a la sesión; si no se puede, solo avisa (el turno sigue). */
+  private saveSubagentTranscript(callId: string, t: SubagentTranscript): void {
+    try {
+      this.o.sessions.saveSubagent(this.sessionId, callId, t)
+    } catch (e) {
+      this.info(`Could not save the subagent transcript: ${errMsg(e)}`, "warn")
+    }
+  }
+
+  /** Las transcripciones guardadas de los subagentes de la sesión `id` (las tarjetas task de itemsFromMessages). */
+  private subagentLoader(id: string): SubagentLoader {
+    const dir = imagesDir()
+    return (callId) => this.o.sessions.loadSubagent(id, callId, dir)
   }
 
   /**
@@ -2982,7 +2999,7 @@ export class Controller implements AppActions {
         this.info(dir === "undo" ? "Nothing to undo in this session." : "Nothing to redo (a new message empties /redo).", "warn")
         return
       }
-      this.store.dispatch({ type: "set-items", items: itemsFromMessages(agent.messages) })
+      this.store.dispatch({ type: "set-items", items: itemsFromMessages(agent.messages, this.subagentLoader(this.sessionId)) })
       this.info(summarize(rep, dir, sn.project), rep.failed.length || rep.missing.length ? "warn" : "info")
       if (rep.rewound && pasted) this.info(IMAGES_NOT_RESTORED, "warn")
       this.files.invalidate()
@@ -3049,7 +3066,7 @@ export class Controller implements AppActions {
     // lo que había se guarda antes de reemplazarlo
     this.save()
     // la transcripción muestra la sesión tal como se guardó; los avisos del agente (p. ej. que la resumió) van después
-    this.store.dispatch({ type: "set-items", items: itemsFromMessages(s.messages) })
+    this.store.dispatch({ type: "set-items", items: itemsFromMessages(s.messages, this.subagentLoader(s.id)) })
     this.info(`Resuming "${s.title}" (reading the conversation again…)`)
     this.sawCompacted = false
     // otra conversación: las skills de la anterior ya no están en ella; vuelven las de la sesión que sigan existiendo

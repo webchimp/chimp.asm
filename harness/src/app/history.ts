@@ -1,12 +1,14 @@
-// Convertir una conversación guardada en elementos de la transcripción (para /resume).
+// Convertir una conversación guardada en elementos de la transcripción (para /resume), con la de cada subagente en la
+// tarjeta de su llamada task (spec SP6 §4.5).
 import { existsSync } from "node:fs"
 import { stripNotes } from "../agent/prompt"
 import { imageLabel } from "../images"
 import { isHookNote } from "../core/conversation"
 import type { Msg } from "../agent/template"
+import type { SubagentTranscript } from "../sessions"
 import { JOB_TOOLS } from "../tools/job-tools"
 import { ALL_TOOLS } from "../tools/registry"
-import type { Item, ToolStatus } from "../ui/state"
+import type { Item, SubagentView, ToolStatus } from "../ui/state"
 
 const byName = new Map([...ALL_TOOLS, ...JOB_TOOLS].map((t) => [t.spec.name, t]))
 
@@ -54,10 +56,31 @@ function shownUser(text: string): string {
   return text
 }
 
-export function itemsFromMessages(msgs: Msg[]): Item[] {
+/** La transcripción guardada de la llamada task con ese id del proveedor, o null (SessionStore.loadSubagent). */
+export type SubagentLoader = (callId: string) => SubagentTranscript | null
+
+/**
+ * El `sub` de una tarjeta task retomada: terminado, sin "lo que hace ahora", con la transcripción del hijo convertida como
+ * la del padre. Solo si la transcripción es de ESA llamada (mismo tipo y descripción: un proveedor que repite ids entre
+ * turnos no pone la de otra tarea); si no hay, o el cargador lanza, la tarjeta queda como una herramienta normal.
+ */
+function subOf(subs: SubagentLoader | undefined, callId: string | undefined, args: Record<string, unknown> | string): SubagentView | null {
+  // un archivo de sesión editado a mano puede traer cualquier cosa en los argumentos
+  if (!subs || !callId || !args || typeof args !== "object") return null
+  let t: SubagentTranscript | null
+  try {
+    t = subs(callId)
+  } catch {
+    return null
+  }
+  if (!t || t.type !== args.type || typeof args.description !== "string" || t.description !== args.description.trim()) return null
+  return { type: t.type, ...(t.model !== undefined ? { model: t.model } : {}), toolUses: t.toolUses, items: itemsFromMessages(t.messages), done: true }
+}
+
+export function itemsFromMessages(msgs: Msg[], subs?: SubagentLoader): Item[] {
   const items: Item[] = []
   let n = 0
-  let pending: { name: string; icon: string; summary: string }[] = []
+  let pending: { name: string; icon: string; summary: string; id?: string; args?: Record<string, unknown> | string }[] = []
   let seenUser = false
   for (const m of msgs) {
     if (m.role === "system") continue
@@ -87,10 +110,11 @@ export function itemsFromMessages(msgs: Msg[]): Item[] {
       })
       pending = (m.toolCalls ?? []).map((c) => {
         if (c.invalidRaw !== undefined) return { name: "invalid", icon: "·", summary: "" }
-        return { name: c.name, ...describeCall(c.name, c.arguments) }
+        return { name: c.name, ...describeCall(c.name, c.arguments), ...(c.id ? { id: c.id } : {}), args: c.arguments }
       })
     } else {
-      const call = pending.shift() ?? { name: m.name ?? "tool", icon: "·", summary: "" }
+      const call: (typeof pending)[number] = pending.shift() ?? { name: m.name ?? "tool", icon: "·", summary: "" }
+      const sub = call.name === "task" && call.args !== undefined ? subOf(subs, call.id ?? m.toolCallId, call.args) : null
       // las imágenes del resultado (Task 47): su línea ▣, marcada si el archivo ya no está (el archivo de sesión puede
       // venir editado a mano: solo partes bien formadas)
       const images = (Array.isArray(m.parts) ? m.parts : []).flatMap((p) =>
@@ -109,6 +133,7 @@ export function itemsFromMessages(msgs: Msg[]): Item[] {
         durationMs: 0,
         output: m.content,
         ...(images.length ? { images } : {}),
+        ...(sub ? { sub } : {}),
       })
     }
   }

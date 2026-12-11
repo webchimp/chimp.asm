@@ -1,10 +1,12 @@
-// Sesiones guardadas en ~/.local/share/chimp/sessions/<id>.json (spec §4.6) para /sessions y /resume.
+// Sesiones guardadas en ~/.local/share/chimp/sessions/<id>.json (spec §4.6) para /sessions y /resume. Las transcripciones
+// de los subagentes van al lado, en <id>.subagents/<callId>.json (spec SP6 §4.5).
+import { createHash } from "node:crypto"
 import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync, type Stats } from "node:fs"
 import { join } from "node:path"
 import { stripNotes } from "./agent/prompt"
 import type { Msg } from "./agent/template"
 import { parseCheckpoints, type Checkpoint } from "./control/types"
-import { isHookNote, migrateV1Messages } from "./core/conversation"
+import { isHookNote, migrateV1Messages, sanitizeMsg } from "./core/conversation"
 import type { PrivacyLevel } from "./providers/types"
 import { NAME_RE as SKILL_NAME_RE } from "./skills/discover"
 
@@ -189,6 +191,36 @@ function readHeader(path: string, expectedId: string): SessionInfo | null {
   return { id, title, cwd, updatedAt, turns }
 }
 
+/**
+ * La transcripción de un subagente (la llamada task, spec SP6 §4.5): su tipo y descripción (para comprobar que es la de
+ * esa llamada), el modelo que lo atendió al final ("proveedor · modelo"), sus llamadas a herramientas y sus mensajes (sin
+ * el prompt de sistema). Solo se muestra (la tarjeta de /resume): nunca vuelve a un modelo.
+ */
+export interface SubagentTranscript {
+  type: "explore" | "general"
+  description: string
+  model?: string
+  toolUses: number
+  messages: Msg[]
+}
+
+/** Un id de llamada que ya es un nombre de archivo seguro (sin ":" ni "." y sin nombres de dispositivo de Windows). */
+const SAFE_CALL_FILE = /^[A-Za-z0-9_-]{1,128}$/
+const WIN_DEVICE = /^(con|prn|aux|nul|com\d|lpt\d)$/i
+/** Temporales de saveSubagent() (`.<nombre>.json.<pid>.<azar>.tmp`). */
+const ORPHAN_SUB_TMP = /^\.~?[A-Za-z0-9_-]{1,128}\.json\.\d+\.[a-z0-9]{0,8}\.tmp$/
+
+/**
+ * El archivo de la transcripción de la llamada `callId` (el id del proveedor, el mismo que guarda el mensaje del asistente:
+ * estable entre corridas, a diferencia del id de la tarjeta). Un id que no sirve como nombre de archivo (":" o "." de
+ * algunos proveedores, un nombre de dispositivo de Windows) va como `~<sha256>` (el "~" no puede salir de un id seguro).
+ */
+export function subagentFileName(callId: string): string {
+  return SAFE_CALL_FILE.test(callId) && !WIN_DEVICE.test(callId) ? `${callId}.json` : `~${createHash("sha256").update(callId, "utf8").digest("hex")}.json`
+}
+
+const SUB_TYPES: readonly string[] = ["explore", "general"]
+
 export class SessionStore {
   /** Avisos de los archivos que se saltaron en el último list() (dañados, formato desconocido, demasiado grandes). */
   warnings: string[] = []
@@ -209,10 +241,11 @@ export class SessionStore {
   }
 
   /** Borra `f` (nombre dentro de la carpeta) si es un temporal huérfano: archivo regular con la forma de los de save()
-   * y más viejo que ORPHAN_TMP_AGE_MS. Los errores se ignoran (otro proceso pudo borrarlo ya). */
-  private sweepOrphan(f: string, now: number) {
-    if (!ORPHAN_TMP.test(f)) return
-    const p = join(this.dir, f)
+   * y más viejo que ORPHAN_TMP_AGE_MS. Los errores se ignoran (otro proceso pudo borrarlo ya). `dir`/`re`: los de la
+   * carpeta de transcripciones de una sesión. */
+  private sweepOrphan(f: string, now: number, dir = this.dir, re = ORPHAN_TMP) {
+    if (!re.test(f)) return
+    const p = join(dir, f)
     try {
       const st = lstatSync(p)
       if (st.isFile() && now - st.mtimeMs > ORPHAN_TMP_AGE_MS) unlinkSync(p)
@@ -355,6 +388,85 @@ export class SessionStore {
     if (!st) return false
     if (st.isFile()) return true
     throw new Error(`${backup} exists but is not a regular file, so the version 1 session cannot be backed up; move it away and save again`)
+  }
+
+  /** La carpeta de las transcripciones de los subagentes de una sesión (junto a su archivo). */
+  subagentsDir(id: string): string {
+    return join(this.dir, `${id}.subagents`)
+  }
+
+  /**
+   * Guarda la transcripción de un subagente de la sesión `id` (la llamada task `callId`) con la misma escritura atómica
+   * que save(): temporal 0600 en la misma carpeta (0700) + fsync + rename. Lanza si no se puede (el llamador avisa).
+   */
+  saveSubagent(id: string, callId: string, t: SubagentTranscript): void {
+    if (!isSafeSessionId(id)) throw new Error(`unsafe session id "${id}"`)
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 })
+    this.tightenDir()
+    const dir = this.subagentsDir(id)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    if (process.platform !== "win32" && statSync(dir).mode & 0o077) chmodSync(dir, 0o700)
+    // los temporales de un corte en esta carpeta
+    const now = Date.now()
+    for (const f of readdirSync(dir)) this.sweepOrphan(f, now, dir, ORPHAN_SUB_TMP)
+    const name = subagentFileName(callId)
+    const file = {
+      version: 1,
+      callId,
+      type: t.type,
+      description: t.description,
+      ...(t.model !== undefined ? { model: t.model } : {}),
+      toolUses: t.toolUses,
+      messages: t.messages,
+    }
+    const data = Buffer.from(JSON.stringify(file, null, 1) + "\n", "utf8")
+    const tmp = join(dir, `.${name}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`)
+    const fd = openSync(tmp, "wx", 0o600)
+    try {
+      try {
+        let off = 0
+        while (off < data.length) off += writeSync(fd, data, off, data.length - off)
+        fsyncSync(fd)
+      } finally {
+        closeSync(fd)
+      }
+      renameSync(tmp, join(dir, name))
+    } catch (e) {
+      try {
+        unlinkSync(tmp)
+      } catch {
+        // ya no existe
+      }
+      throw e
+    }
+  }
+
+  /**
+   * La transcripción de la llamada `callId` de la sesión `id`, o null si no hay, está dañada, es de otra llamada o
+   * supera el tope (nunca lanza: la tarjeta queda como una herramienta normal). Los mensajes se limpian como al retomar
+   * una sesión (sanitizeMsg): las imágenes solo si están en `imagesDir` (sin él, se descartan).
+   */
+  loadSubagent(id: string, callId: string, imagesDir?: string): SubagentTranscript | null {
+    if (!isSafeSessionId(id)) return null
+    try {
+      const path = join(this.subagentsDir(id), subagentFileName(callId))
+      const st = lstatOrNull(path)
+      if (!st || !st.isFile() || st.size > MAX_SESSION_BYTES) return null
+      const s = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown> | null
+      if (!s || typeof s !== "object" || s.version !== 1 || s.callId !== callId) return null
+      if (typeof s.type !== "string" || !SUB_TYPES.includes(s.type) || typeof s.description !== "string") return null
+      if (typeof s.toolUses !== "number" || !Number.isSafeInteger(s.toolUses) || s.toolUses < 0 || !Array.isArray(s.messages)) return null
+      const messages = s.messages.map((m) => sanitizeMsg(m, imagesDir !== undefined ? { imagesDir } : {})).filter((m): m is Msg => m !== null)
+      return {
+        type: s.type as SubagentTranscript["type"],
+        description: s.description,
+        ...(typeof s.model === "string" && s.model.length <= 200 ? { model: s.model } : {}),
+        toolUses: s.toolUses,
+        messages,
+      }
+    } catch {
+      return null
+    }
   }
 
   load(id: string): Session {

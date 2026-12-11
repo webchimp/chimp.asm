@@ -191,8 +191,9 @@ export class ToolRunner {
     }
   }
 
-  /** El contexto de las herramientas; `toolId`: el id de la tarjeta de la llamada que va a correr (la herramienta task). */
-  toolCtx(toolId?: string): ToolContext {
+  /** El contexto de las herramientas; `toolId`: el id de la tarjeta de la llamada que va a correr y `callId` el del
+   * proveedor (la herramienta task). */
+  toolCtx(toolId?: string, callId?: string): ToolContext {
     const heavy = this.h.confirmHeavy
     const sub = this.h.subagent
     const limits = this.h.config.subagents
@@ -207,6 +208,7 @@ export class ToolRunner {
       ...(this.h.jobs ? { jobs: this.h.jobs } : {}),
       ...(heavy ? { confirmHeavy: (skill: string, tokens: number) => this.confirmHeavy(heavy, skill, tokens) } : {}),
       ...(toolId !== undefined ? { toolId } : {}),
+      ...(callId !== undefined ? { callId } : {}),
       ...(sub ? { subagent: sub, subagentLimits: { maxParallel: limits.maxParallel, resultMaxChars: limits.resultMaxChars } } : {}),
     }
   }
@@ -661,7 +663,7 @@ export class ToolRunner {
       return
     }
     timing.started()
-    const rctx = this.toolCtx(id)
+    const rctx = this.toolCtx(id, c.callId)
     for (const g of this.guards) Object.assign(rctx, g.runCtx?.(gc) ?? {})
     const r = await this.h.tools.run(c.name, args, rctx, {
       ...runOptionsFor(upgraded ?? d),
