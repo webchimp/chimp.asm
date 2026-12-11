@@ -64,10 +64,14 @@ export interface Sections {
   subagents: { enabled: boolean; maxParallel: number; maxSteps: number; resultMaxChars: number }
   /** Avisos al terminar un turno largo o al esperar al usuario (app/notify.ts); solo de la configuración del usuario. */
   notify: { bell: boolean; desktop: boolean; minTurnSeconds: number; onWaiting: boolean }
+  /** La jaula de bubblewrap de bash (sandbox/, SP8): "auto" (si bwrap sirve), "on" (sin bwrap, bash falla) u "off"; la
+   * red y las rutas que también se escriben o se tapan (absolutas o `~/…`). Solo de la configuración del usuario: un
+   * <proyecto>/.chimp/config.json nunca la fija ni la afloja (de ese archivo solo se leen privacy y hooks). */
+  sandbox: { mode: "auto" | "on" | "off"; network: boolean; writable: string[]; hidden: string[] }
 }
 
 export const KNOWN_PROVIDERS = ["openrouter", "nvidia", "gemini", "groq", "cloudflare"] as const
-export const SECTION_NAMES = ["providers", "privacy", "routing", "engine", "skills", "hooks", "web", "browser", "modes", "memory", "snapshots", "loopDetect", "subagents", "notify"] as const
+export const SECTION_NAMES = ["providers", "privacy", "routing", "engine", "skills", "hooks", "web", "browser", "modes", "memory", "snapshots", "loopDetect", "subagents", "notify", "sandbox"] as const
 
 export function defaultSections(): Sections {
   return {
@@ -85,6 +89,7 @@ export function defaultSections(): Sections {
     loopDetect: { warnAt: 3, askAt: 5 },
     subagents: { enabled: true, maxParallel: 3, maxSteps: 200, resultMaxChars: 12000 },
     notify: { bell: true, desktop: true, minTurnSeconds: 20, onWaiting: true },
+    sandbox: { mode: "auto", network: true, writable: [], hidden: [] },
   }
 }
 
@@ -114,7 +119,8 @@ export function reservedKeyEnv(name: string): boolean {
 type S =
   | { k: "bool" }
   | { k: "int"; min: number; max: number }
-  | { k: "str"; one?: readonly string[]; abs?: boolean; re?: boolean; env?: boolean; emptyOk?: boolean }
+  // home: una ruta absoluta o que empieza con `~/` (se resuelve contra HOME al usarla)
+  | { k: "str"; one?: readonly string[]; abs?: boolean; home?: boolean; re?: boolean; env?: boolean; emptyOk?: boolean }
   | { k: "list"; of: S }
   // req: campos obligatorios (un objeto de una lista o una alternativa no tiene valores por omisión que lo completen)
   | { k: "obj"; f: Record<string, S>; req?: readonly string[]; no?: Record<string, string> }
@@ -128,6 +134,7 @@ const int = (min: number, max: number): S => ({ k: "int", min, max })
 const one = (...v: string[]): S => ({ k: "str", one: v })
 const strs: S = { k: "list", of: { k: "str" } }
 const absStrs: S = { k: "list", of: { k: "str", abs: true } }
+const homeStrs: S = { k: "list", of: { k: "str", home: true } }
 const level = one("local", "no-train", "any")
 const extCmds: S = { k: "list", of: { k: "obj", f: { ext: strs, command: { k: "str" } }, req: ["ext", "command"] } }
 const NOTIFICATION_NO_PATHS = "Notification hooks have no paths; use matcher on done|error|limit|waiting"
@@ -203,6 +210,7 @@ const SPECS: Record<(typeof SECTION_NAMES)[number], S> = {
   loopDetect: { k: "obj", f: { warnAt: int(2, 100), askAt: int(3, 1000) } },
   subagents: { k: "obj", f: { enabled: bool, maxParallel: int(1, 8), maxSteps: int(1, 100000), resultMaxChars: int(1000, 200000) } },
   notify: { k: "obj", f: { bell: bool, desktop: bool, minTurnSeconds: int(0, 86400), onWaiting: bool } },
+  sandbox: { k: "obj", f: { mode: one("auto", "on", "off"), network: bool, writable: homeStrs, hidden: homeStrs } },
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
@@ -228,6 +236,7 @@ function check(s: S, v: unknown, at: string, file: string): unknown {
       if (typeof v !== "string" || (v === "" && !s.emptyOk)) throw bad(s.one ? `one of ${s.one.join(", ")}` : s.emptyOk ? "a string" : "a non-empty string")
       if (s.one && !s.one.includes(v)) throw bad(`one of ${s.one.join(", ")}`)
       if (s.abs && !isAbsolute(v)) throw bad("an absolute path")
+      if (s.home && !isAbsolute(v) && !v.startsWith("~/")) throw bad("an absolute path or one that starts with ~/")
       if (s.env && (!/^[A-Z_][A-Z0-9_]*$/.test(v) || reservedKeyEnv(v)))
         throw bad(
           "the name of an environment variable that is not a system or chimp variable (PATH, HOME, USER, SHELL, TERM, LANG, LC_*, PWD, TMPDIR, BASH_ENV, ENV, PROMPT_COMMAND, *_PROXY, XDG_*, LD_*, DYLD_*, BUN_*, NODE_*, GIT_*, SSH_*, CHIMP_* other than CHIMP_<NAME>_API_KEY of a custom provider) nor a built-in provider's key variable (OPENROUTER_API_KEY, GROQ_API_KEY…) nor CLOUDFLARE_API_TOKEN, which chimp never reads",

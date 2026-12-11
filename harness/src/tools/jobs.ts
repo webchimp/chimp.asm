@@ -12,6 +12,10 @@
 //   manejador de "exit" del proceso mata lo que quede. Matar = SIGTERM (luego SIGKILL) al grupo y a cada miembro de la
 //   sesión: también los nietos.
 // - Un trabajo que ya se vio terminado no se vuelve a señalar (su número de grupo podría ser ya de otro).
+// - En la jaula de bash (SP8) el argv es `setsid bwrap … -- bash -c -- <comando>`: el líder de la sesión es bwrap, así que
+//   job_output, job_kill, Esc y los puertos funcionan igual (desde el /proc de fuera). Con `--unshare-pid` ningún nieto
+//   sobrevive a su bwrap, y con `--die-with-parent` el trabajo muere con chimp también si chimp muere de golpe (kill -9),
+//   cuando ni dispose() ni el manejador de "exit" alcanzan a correr.
 import { closeSync, ftruncateSync, mkdtempSync, openSync, readSync, rmSync, statSync, writeSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -69,7 +73,8 @@ function hookExit() {
 }
 
 export interface StartOptions {
-  /** [setsid, bash, "-c", "--", comando] con rutas absolutas (bash.ts las fija). */
+  /** [setsid, bash, "-c", "--", comando] con rutas absolutas (bash.ts las fija); en la jaula, con bwrap y sus opciones
+   * entre setsid y bash. */
   argv: string[]
   command: string
   cwd: string
@@ -77,6 +82,10 @@ export interface StartOptions {
   env: Record<string, string>
   /** Tope de vida (ms): el trabajo se mata al cumplirlo (un comando auto-permitido trae el tope de la política). */
   lifetimeMs?: number
+  /** Descriptores extra para el hijo, desde stdio[3] (el filtro seccomp de la jaula); quien llama los cierra después. */
+  fds?: number[]
+  /** Al terminar el proceso principal (la red de seguridad de git de la jaula). Nunca detiene al administrador. */
+  onExit?: () => void
 }
 
 export class JobManager {
@@ -144,7 +153,8 @@ export class JobManager {
     const fd = openSync(logPath, "wx+", 0o600)
     let proc
     try {
-      proc = Bun.spawn(o.argv, { cwd: o.cwd, env: o.env, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
+      const stdio = ["ignore", "pipe", "pipe", ...(o.fds ?? [])] as ["ignore", "pipe", "pipe"]
+      proc = Bun.spawn(o.argv, { cwd: o.cwd, env: o.env, stdio })
     } catch (e) {
       closeSync(fd)
       throw new ToolError(`could not start the job: ${e instanceof Error ? e.message : String(e)}`)
@@ -168,6 +178,11 @@ export class JobManager {
       job.exitCode = proc.signalCode ? null : code
       job.signal = proc.signalCode === null ? null : String(proc.signalCode)
       this.changed()
+      try {
+        o.onExit?.()
+      } catch {
+        // solo informa
+      }
     })
     if (o.lifetimeMs && o.lifetimeMs > 0) {
       live.timer = setTimeout(() => void this.kill(id), o.lifetimeMs)

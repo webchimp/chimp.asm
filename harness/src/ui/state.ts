@@ -60,6 +60,8 @@ export type Item =
       images?: { label: string; ref: ImageRef; missing?: boolean }[]
       /** La llamada task: el avance del subagente y su transcripción (spec SP6 §4.5). */
       sub?: SubagentView
+      /** bash: corrió en la jaula ("jailed") o fuera de ella estando activa ("outside"); sin jaula, nada. */
+      sandbox?: "jailed" | "outside"
     }
   | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string }
   | { kind: "compacted"; id: string; before: number; after: number; summary: string }
@@ -394,7 +396,15 @@ export function reduceItems(items: Item[], a: UiAction): Item[] {
       const status: ToolStatus = a.skipped || (a as { status?: string }).status === "skipped" ? "skipped" : a.denied ? "denied" : a.ok ? "ok" : "error"
       return updateItem(items, a.id, (it) =>
         it.kind === "tool"
-          ? { ...it, status, output: a.output, display: a.display, durationMs: a.durationMs, ...(typeof a.waitMs === "number" ? { waitMs: a.waitMs } : {}) }
+          ? {
+              ...it,
+              status,
+              output: a.output,
+              display: a.display,
+              durationMs: a.durationMs,
+              ...(typeof a.waitMs === "number" ? { waitMs: a.waitMs } : {}),
+              ...(a.sandbox ? { sandbox: a.sandbox } : {}),
+            }
           : it,
       )
     }

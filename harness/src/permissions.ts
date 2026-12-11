@@ -1490,12 +1490,21 @@ export interface PolicyOptions {
    * cuentan como "dentro del proyecto".
    */
   projectRoot?: () => string | null
+  /**
+   * La jaula de bash está configurada (activa, o con `sandbox.mode` "on" sin servir): entonces `sandbox: false` siempre
+   * pregunta (OUTSIDE_SANDBOX_NOTE). Sin jaula, ese parámetro no cambia nada (como antes).
+   */
+  sandboxed?: () => boolean
 }
+
+/** La nota (y el porqué de la pregunta fija) de un bash con `sandbox: false`. */
+export const OUTSIDE_SANDBOX_NOTE = "⚠ outside the sandbox: this command runs outside chimp's sandbox (keys and ~/.ssh visible, can write anywhere)"
 
 /** Resultado intermedio: un git de solo lectura que falta verificar (gitRepoTrusted). */
 type Pending = { kind: "git"; dir: string; rule: string; env: GitEnv }
-/** Una pregunta que ningún modo de permiso afloja (`sticky`: el porqué, para la nota del diálogo). */
-type Sticky = { kind: "ask"; rule: string; sticky: string }
+/** Una pregunta que ningún modo de permiso afloja (`sticky`: el porqué, para la nota del diálogo; `note`: la nota que
+ * lleva también en el modo ask). */
+type Sticky = { kind: "ask"; rule: string; sticky: string; note?: string }
 
 /** Herramientas que una regla de skill puede nombrar sola (allowed-tools traducidas o skills.allow). */
 const SKILL_TOOL_RULES = new Set(["read_file", "write_file", "edit_file", "glob", "grep", "list_dir"])
@@ -1520,6 +1529,7 @@ export class PermissionPolicy {
   private protectedDirs: string[]
   private readRoots: () => string[]
   private projectRoot: () => string | null
+  private sandboxed: () => boolean
   /**
    * El modo de permiso de esta sesión (control/permission-modes.ts): empieza en `permissions.mode` de la configuración del
    * usuario ("ask" si falta o no es válido) y lo cambian Shift+Tab y /permissions. Nunca se guarda en la sesión.
@@ -1533,6 +1543,7 @@ export class PermissionPolicy {
     this.protectedDirs = opts.protectedDirs ?? [dirname(configPath())]
     this.readRoots = opts.readRoots ?? (() => [])
     this.projectRoot = opts.projectRoot ?? (() => null)
+    this.sandboxed = opts.sandboxed ?? (() => false)
     this.mode = isPermissionMode(cfg.mode) ? cfg.mode : "ask"
   }
 
@@ -1562,7 +1573,7 @@ export class PermissionPolicy {
   private applyMode(tool: Tool, args: Args, r: AskDecision | Sticky): Decision {
     const m = this.mode
     const covers = m === "auto" || (m === "edits" && tool.kind === "write")
-    if ("sticky" in r) return covers ? { kind: "ask", rule: r.rule, note: stillAsksNote(m, r.sticky) } : { kind: "ask", rule: r.rule }
+    if ("sticky" in r) return covers ? { kind: "ask", rule: r.rule, note: stillAsksNote(m, r.sticky) } : { kind: "ask", rule: r.rule, ...(r.note ? { note: r.note } : {}) }
     if (!covers) return r
     const roots = this.projectRoots()
     const allow: Decision = { kind: "allow", reason: MODE_ALLOW_REASON[m as "edits" | "auto"] }
@@ -1632,6 +1643,9 @@ export class PermissionPolicy {
       const cmd = String(args.command ?? "")
       const d = bashDeny(this.cfg.deny, cmd)
       if (d.kind === "deny") return { kind: "deny", reason: `denied by rule "${d.rule}" in config.json` }
+      // fuera de la jaula: siempre pregunta (ni las reglas allow, ni los comandos de solo lectura, ni edits/auto la aflojan;
+      // en bypass el controlador contesta como a todo lo demás)
+      if (args.sandbox === false && this.sandboxed()) return { kind: "ask", rule: "bash=" + cmd.trim(), sticky: OUTSIDE_SANDBOX_NOTE, note: OUTSIDE_SANDBOX_NOTE }
       if (d.kind === "uncertain") {
         // Solo una regla exacta aprobada por el usuario permite un comando que podría esquivar una regla deny.
         if (inCwd) for (const [r, src] of rules) if (r.startsWith("bash=") && matchesBashRule(r, args)) return { kind: "allow", reason: `rule "${r}" (${src})` }
@@ -1762,6 +1776,8 @@ export class PermissionPolicy {
       "commands allowed by a rule or approved by you keep your full environment",
       `read-only git (${Object.keys(GIT_READ_ONLY).join("/")}) only when the repository's top level is the working directory itself (not a parent), with a plain .git directory (no symlinks, FIFOs or devices inside, no worktree/submodules/alternates) and a trusted local config; otherwise it asks`,
       "always asked: writes inside .git directories, to hard-linked files and to the chimp configuration",
+      // solo con la jaula (así no cambia la lista de siempre)
+      ...(this.sandboxed() ? ["always asked: bash with sandbox: false (outside the sandbox), in every mode and over any allow rule"] : []),
       'web_fetch: asks per domain (rules "web_fetch" or "web_fetch:<host>"); localhost only with its own rule or your explicit approval',
       'web_search: asks (rule "web_search"); only the query leaves the machine',
       "bash with run_in_background follows the decision of the command itself; job_output (read) and job_kill (only jobs chimp started) do not ask",

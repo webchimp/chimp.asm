@@ -16,9 +16,9 @@
 // ni colas de System V de fuera), sin vsock ni io_uring (filtro seccomp, seccomp.ts). Red opcional (`--unshare-net`).
 //
 // Este módulo arma argumentos, prepara la carpeta /tmp de la sesión (con el archivo vacío de las máscaras y el filtro)
-// y prueba si bwrap sirve. Todavía nadie lo usa para los comandos: conectarlo a tools/bash.ts es la tarea siguiente
-// (quien lo use debe correr prepareSandbox antes de bwrapArgs, quitar del entorno lo de SANDBOX_ENV_DENY, agregar
-// jailCacheEnv y pasar el filtro en el descriptor SECCOMP_FD, ver openSeccomp).
+// y prueba si bwrap sirve. Lo usa launch() de tools/bash.ts (corre prepareSandbox antes de bwrapArgs, quita del entorno
+// lo de SANDBOX_ENV_DENY, agrega jailCacheEnv y pasa el filtro en el descriptor SECCOMP_FD, ver openSeccomp); el arranque
+// (el modo, la prueba de la jaula entera y la red de seguridad de git) vive en runtime.ts.
 import { createHash } from "node:crypto"
 import { chmodSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"

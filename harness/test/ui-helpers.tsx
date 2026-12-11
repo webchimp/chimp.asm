@@ -3,7 +3,7 @@ import { testRender } from "@opentui/react/test-utils"
 import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { join } from "node:path"
 import { act } from "react"
-import { Controller } from "../src/app/controller"
+import { Controller, type ControllerOptions } from "../src/app/controller"
 import type { Clipboard } from "../src/clipboard"
 import { defaultConfig, saveConfigPatch, type ChimpConfig } from "../src/config"
 import type { PathEnv } from "../src/input/image-paths"
@@ -162,6 +162,8 @@ export async function startUi(o: {
   terminalProgress?: boolean
   /** ControllerOptions.now (el reloj de los avisos). */
   now?: () => number
+  /** ControllerOptions.sandbox (la jaula de bash); por omisión ninguna (bash sin jaula, como antes). */
+  sandbox?: ControllerOptions["sandbox"]
 }): Promise<UiRig> {
   const clipboard = o.clipboard ?? fakeClipboard()
   const dir = o.dir ?? tempDir()
@@ -200,6 +202,7 @@ export async function startUi(o: {
     ...(o.terminalWrite ? { terminalWrite: o.terminalWrite } : {}),
     ...(o.terminalProgress ? { terminalProgress: true } : {}),
     ...(o.now ? { now: o.now } : {}),
+    ...(o.sandbox ? { sandbox: o.sandbox } : {}),
     onExit: (code, error) => {
       exits.push(error === undefined ? { code } : { code, error })
     },

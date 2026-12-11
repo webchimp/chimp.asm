@@ -22,7 +22,7 @@ import type { AgentHost, CallResult, PrivacyLevel, ProviderSession, TaskClass, T
 import { classify } from "../router/classify"
 import type { Router } from "../router/router"
 import type { ToolRegistry } from "../tools/registry"
-import type { SubagentRun, ToolContext } from "../tools/types"
+import type { BashSandbox, SubagentRun, ToolContext } from "../tools/types"
 import { HooksGuard } from "../hooks/guard"
 import type { HookSpec } from "../hooks/runner"
 import { imagesDir, withImageMarkers } from "../images"
@@ -98,6 +98,8 @@ export interface AgentOptions {
   vision?: VisionRun
   /** Los trabajos en segundo plano de la corrida (tools/jobs.ts): bash con run_in_background, job_output y job_kill. */
   jobs?: JobManager
+  /** La jaula de bash de la corrida (sandbox/runtime.ts); sin ella, bash corre sin jaula. */
+  sandbox?: BashSandbox
   /** Un subagente (spec SP6 §4.2) que comparte la política del padre: sus operaciones no borran las reglas del turno
    * (las allowed-tools de las skills del turno del padre siguen valiendo mientras corre y después). */
   child?: boolean
@@ -261,6 +263,7 @@ export class Agent {
       },
       ...(o.confirmHeavy ? { confirmHeavy: o.confirmHeavy } : {}),
       ...(o.jobs ? { jobs: o.jobs } : {}),
+      ...(o.sandbox ? { sandbox: o.sandbox } : {}),
       ...(o.subagent ? { subagent: o.subagent } : {}),
     })
     for (const g of o.guards ?? []) this.runner.guards.push(g)

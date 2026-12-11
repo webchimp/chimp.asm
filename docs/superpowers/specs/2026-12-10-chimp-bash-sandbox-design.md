@@ -68,9 +68,12 @@ La revisión de la red de seguridad mostró que desactivar repos "nuevos" rompe 
 archivos abre carreras y casos raros. Decisión del controlador (Rodrigo puede revertirla): **la red de seguridad nunca
 modifica nada**. Tras cada comando detecta repos nuevos (por `dev:ino`, nombres sin distinguir mayúsculas), punteros
 `.git` nuevos, `commondir` nuevos y llaves o hooks peligrosos nuevos o cambiados, y AVISA con el detalle (nombres de llaves
-y rutas, sin valores): un aviso en la transcripción de nivel "warn" — "error" si hay llaves que ejecutan código
-(fsmonitor, hooksPath, sshCommand, filtros, textconv, include, `commondir` hacia fuera) — y el hook `Notification` (kind
-nuevo `"git"`). El usuario decide.
+y rutas, sin valores): un aviso en la transcripción con su nivel — "info" para un repo nuevo sin nada de riesgo (lo normal
+de `git clone`, `git init` o un submódulo) y para un `.git` nuevo que lleva a un repo conocido; "warn" para otras llaves de
+riesgo; "error" si hay llaves que ejecutan código (fsmonitor, hooksPath, sshCommand, filtros, textconv, include,
+`commondir` hacia fuera) — y, con "warn" o "error", el hook `Notification` (kind nuevo `"git"`). El usuario decide. De las
+llaves cuya subsección puede llevar un secreto (`url`, `credential`, `includeIf`, `remote`, `submodule`) el aviso solo da
+la sección y el nombre (`url.<…>.insteadof`), y todo nombre lleva tope (~120 caracteres).
 
 ### 2.3 Decisión final sobre git (11 dic, Rodrigo: "Simplificar") — REEMPLAZA lo de git de §2.1 y §2.2
 

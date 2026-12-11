@@ -1,0 +1,335 @@
+// La jaula de bash de una corrida de chimp (SP8 §3): la arma el controlador al arrancar y las herramientas la reciben en
+// ctx.sandbox (tools/types.ts BashSandbox).
+//
+// - Al arrancar (start): con `sandbox.mode` "auto" u "on" se busca bwrap (probeBwrap), se prepara la carpeta /tmp de la
+//   sesión (`<tmp>/chimp-sbx-<pid>-<azar>`, con el archivo vacío de las máscaras y el filtro seccomp) y se prueba UNA vez la
+//   jaula de verdad con el plan real (probeSandbox: los montajes del usuario). "auto" que falla: un aviso y bash sigue sin
+//   jaula; "on" que falla: cada comando de bash falla con el motivo; "off": como siempre. También se siembra el registro
+//   de repos de git (RepoRegistry.seed, en segundo plano): el primer comando en la jaula lo espera (ready).
+// - Después de cada comando en la jaula (afterCommand; también los trabajos en segundo plano al terminar): la red de
+//   seguridad de git (sandbox/git.ts), asíncrona y con presupuesto (~300 ms), que solo avisa: cada aviso va a la
+//   transcripción con su nivel y, si el más alto es "warn" o "error", también al hook Notification (kind "git").
+// - Al salir (dispose): se borra la carpeta /tmp de la sesión (y sus dos archivos). Los trabajos en segundo plano mueren
+//   antes (JobManager.dispose): con `--die-with-parent` y `--unshare-pid` nada de la jaula sobrevive a su bwrap.
+import { randomBytes } from "node:crypto"
+import { chmodSync, lstatSync, readdirSync, rmSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import type { BashSandbox, JailInfo, SandboxStatus } from "../tools/types"
+import { chimpConfigDir, chimpDataDir } from "../xdg"
+import {
+  prepareSandbox,
+  probeBwrap,
+  probeSandbox,
+  realPath,
+  sandboxCacheHome,
+  sandboxEmptyFile,
+  sandboxMounts,
+  sandboxRuntimeDir,
+  sandboxSeccompFile,
+  statKind,
+  jailCacheDir,
+  type ProbeOptions,
+  type SandboxPlan,
+  type SandboxProbe,
+  type SandboxSettings,
+} from "./bwrap"
+import { GIT_NOTIFY_KIND, RepoRegistry } from "./git"
+
+export { GIT_NOTIFY_KIND }
+
+/** Presupuesto de la siembra del registro de git al arrancar (en segundo plano; el primer comando la espera). */
+export const SEED_BUDGET_MS = 1500
+/** Presupuesto de la red de seguridad después de cada comando. */
+export const AFTER_BUDGET_MS = 300
+
+/** El aviso de "auto" sin jaula (una vez al arrancar). */
+export function noJailNotice(why: string): string {
+  return `bash runs without a sandbox: ${why}; install bubblewrap: sudo apt install bubblewrap`
+}
+
+/** El error de cada comando de bash con `sandbox.mode` "on" y la jaula sin servir. */
+export function brokenJailError(why: string): string {
+  return `the sandbox is required (sandbox.mode "on" in config.json) but it does not work: ${why}. Install bubblewrap (sudo apt install bubblewrap) or set sandbox.mode to "auto"; bash commands fail until then`
+}
+
+export interface JailOptions {
+  settings: SandboxSettings
+  /** La raíz del proyecto (escribible; el registro de git la recorre). */
+  project: string
+  /** La carpeta de trabajo de la sesión (escribible). */
+  cwd: string
+  home: string
+  /** Solo XDG_CACHE_HOME y XDG_RUNTIME_DIR (valen si son absolutas). */
+  env: Record<string, string | undefined>
+  uid: number
+  /** Donde va la carpeta /tmp de la sesión (os.tmpdir()). */
+  tmpBase: string
+  /** La carpeta REAL de configuración de chimp (chimpConfigDir()). */
+  configDir: string
+  /** Más rutas de solo lectura (la carpeta de datos de chimp si XDG_DATA_HOME la mueve). */
+  readonly?: string[]
+  /** Pruebas: la búsqueda de bwrap, la prueba de la jaula entera y la versión. */
+  probe?: (o: ProbeOptions) => SandboxProbe
+  probePlan?: (plan: SandboxPlan, bin: string) => SandboxProbe
+  version?: (bin: string) => string | null
+  registry?: RepoRegistry
+  /** Un aviso para la transcripción. */
+  notice: (level: "info" | "warn" | "error", text: string) => void
+  /** El hook Notification con kind GIT_NOTIFY_KIND (avisos de git de nivel "warn" o "error"). */
+  notify?: (text: string) => void
+  /** ¿El modo de permiso es bypass? (un comando fuera de la jaula se aprueba solo: se avisa en la transcripción). */
+  bypass?: () => boolean
+  seedMs?: number
+  afterMs?: number
+  /** Sin la siembra del registro de git (--doctor solo prueba la jaula). */
+  noSeed?: boolean
+}
+
+/** Lo del sistema que necesita la jaula (main.tsx y --doctor): HOME, el entorno, el uid, la carpeta temporal, la de
+ * configuración REAL de chimp y la de datos (de solo lectura, también si XDG_DATA_HOME la mueve). */
+export function jailSystem(env: Record<string, string | undefined> = process.env): Pick<JailOptions, "home" | "env" | "uid" | "tmpBase" | "configDir" | "readonly"> {
+  return { home: env.HOME || homedir(), env: { XDG_CACHE_HOME: env.XDG_CACHE_HOME, XDG_RUNTIME_DIR: env.XDG_RUNTIME_DIR }, uid: process.getuid?.() ?? -1, tmpBase: tmpdir(), configDir: chimpConfigDir(env), readonly: [chimpDataDir(env)] }
+}
+
+/** La línea de la jaula de `chimp --doctor`: la prueba de verdad (bwrap y el plan real del proyecto), sin sembrar nada. */
+export function doctorSandbox(settings: SandboxSettings, project: string, cwd: string, env: Record<string, string | undefined> = process.env): string {
+  const jail = new BashJail({ ...jailSystem(env), settings, project, cwd, notice: () => {}, noSeed: true })
+  try {
+    return sandboxDoctorLine(jail.start(), settings)
+  } finally {
+    jail.dispose()
+  }
+}
+
+/** "bubblewrap 0.9.0" (bwrap --version), o null. */
+export function bwrapVersion(bin: string): string | null {
+  try {
+    const r = Bun.spawnSync([bin, "--version"], { env: { PATH: "/usr/bin:/bin" }, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: 3000 })
+    const line = r.stdout?.toString().split("\n")[0]?.trim()
+    return r.exitCode === 0 && line ? line : null
+  } catch {
+    return null
+  }
+}
+
+/** Borra un árbol aunque traiga carpetas sin permiso de escritura (las cachés de Go dejan 0555): sin seguir enlaces. */
+export function removeTree(dir: string): void {
+  try {
+    rmSync(dir, { recursive: true, force: true })
+    return
+  } catch {
+    // una carpeta de solo lectura dentro: se le devuelve la escritura y se intenta otra vez
+  }
+  const open = (d: string) => {
+    let st
+    try {
+      st = lstatSync(d)
+    } catch {
+      return
+    }
+    if (!st.isDirectory()) return
+    try {
+      chmodSync(d, 0o700)
+    } catch {
+      // sigue
+    }
+    let names: string[] = []
+    try {
+      names = readdirSync(d)
+    } catch {
+      return
+    }
+    for (const n of names) open(join(d, n))
+  }
+  open(dir)
+  try {
+    rmSync(dir, { recursive: true, force: true })
+  } catch {
+    // se queda en /tmp
+  }
+}
+
+export class BashJail implements BashSandbox {
+  private st: SandboxStatus = { kind: "off", why: null }
+  private bin: string | null = null
+  private readonly tmpDir: string
+  private readonly registry: RepoRegistry
+  private seeding: Promise<void> = Promise.resolve()
+  private started = false
+  private disposed = false
+  /** Los avisos de git que todavía corren (pruebas: settle()). */
+  private pending = new Set<Promise<void>>()
+
+  constructor(private o: JailOptions) {
+    this.tmpDir = join(resolve(o.tmpBase), `chimp-sbx-${process.pid}-${randomBytes(6).toString("hex")}`)
+    this.registry = o.registry ?? new RepoRegistry()
+  }
+
+  /** El plan de un comando (sin la carpeta de `--chdir`, que pone launch()). */
+  private info(bin: string): JailInfo {
+    return {
+      bin,
+      project: resolve(this.o.project),
+      home: resolve(this.o.home),
+      settings: this.o.settings,
+      tmpDir: this.tmpDir,
+      configDir: this.o.configDir,
+      runtimeDir: sandboxRuntimeDir(this.o.env, this.o.uid),
+      cacheHome: sandboxCacheHome(this.o.env, this.o.home),
+      uid: this.o.uid,
+      readonly: this.o.readonly ?? [],
+    }
+  }
+
+  /**
+   * Resuelve el modo y prueba la jaula (una vez; síncrono: unos milisegundos con bwrap). Con la jaula lista, siembra el
+   * registro de git en segundo plano. Devuelve el estado.
+   */
+  start(): SandboxStatus {
+    if (this.started) return this.st
+    this.started = true
+    const s = this.o.settings
+    if (s.mode === "off") return (this.st = { kind: "off", why: null })
+    const fail = (why: string): SandboxStatus => {
+      if (s.mode === "on") {
+        this.st = { kind: "broken", why }
+        this.o.notice("error", brokenJailError(why))
+      } else {
+        this.st = { kind: "off", why }
+        this.o.notice("warn", noJailNotice(why))
+      }
+      return this.st
+    }
+    const p = (this.o.probe ?? probeBwrap)({ network: s.network, avoid: [this.o.project, this.o.cwd] })
+    if (!p.ok || !p.bin) return fail(p.why ?? "bubblewrap is not available")
+    const info = this.info(p.bin)
+    const plan = planFor(info, this.o.cwd, this.o.cwd)
+    try {
+      prepareSandbox({ tmpDir: info.tmpDir, uid: info.uid, writable: sandboxMounts(plan).writable, jailCache: jailCacheDir(info.cacheHome, info.project) })
+    } catch (e) {
+      return fail((e as Error).message)
+    }
+    const full = this.o.probePlan ? this.o.probePlan(plan, p.bin) : probeSandbox(plan, { bin: p.bin })
+    if (!full.ok) {
+      this.cleanup()
+      return fail(full.why ?? "the sandbox does not start")
+    }
+    this.bin = p.bin
+    this.st = { kind: "jailed", version: (this.o.version ?? bwrapVersion)(p.bin) }
+    const project = info.project
+    if (this.o.noSeed) return this.st
+    this.seeding = this.registry.seed(project, this.o.seedMs ?? SEED_BUDGET_MS).then(
+      () => {},
+      () => this.registry.markCapped(project),
+    )
+    return this.st
+  }
+
+  status(): SandboxStatus {
+    return this.st
+  }
+
+  jail(): JailInfo {
+    if (this.st.kind !== "jailed" || !this.bin) throw new Error("the sandbox is not active")
+    return this.info(this.bin)
+  }
+
+  ready(): Promise<void> {
+    return this.seeding
+  }
+
+  /** Las líneas de /permissions y del aviso de bypass. */
+  describe(): string {
+    const st = this.st
+    const s = this.o.settings
+    if (st.kind === "jailed") {
+      const extra = [...(s.writable.length ? [`also writable: ${s.writable.join(", ")}`] : []), ...(s.hidden.length ? [`also hidden: ${s.hidden.join(", ")}`] : [])]
+      return `sandbox: active (${st.version ?? "bubblewrap"} · ${s.mode} · network ${s.network ? "on" : "off"}): bash runs read-only outside the project, its working folder, a private /tmp and the jail's caches; keys, ~/.ssh and /mnt are hidden; sandbox: false asks every time${extra.length ? `; ${extra.join("; ")}` : ""}`
+    }
+    if (st.kind === "broken") return `sandbox: required (sandbox.mode "on") but not working: ${st.why}; bash commands fail`
+    return st.why ? `sandbox: not active (${st.why}); bash runs without it` : `sandbox: off (sandbox.mode "off" in config.json)`
+  }
+
+  afterCommand(since: number): void {
+    if (this.st.kind !== "jailed" || this.disposed) return
+    const p = this.check(since)
+    this.pending.add(p)
+    void p.finally(() => this.pending.delete(p))
+  }
+
+  private async check(since: number): Promise<void> {
+    try {
+      await this.seeding
+      const r = await this.registry.afterCommand(resolve(this.o.project), this.o.afterMs ?? AFTER_BUDGET_MS, since)
+      if (this.disposed) return
+      for (const n of r.notices) this.o.notice(n.level, `git safety net: ${n.text}`)
+      if (r.level === "warn" || r.level === "error") {
+        const top = r.notices.find((n) => n.level === r.level) ?? r.notices[0]
+        if (top) this.o.notify?.(`git safety net: ${top.text}`)
+      }
+    } catch {
+      // la red de seguridad solo informa: su fallo no detiene nada
+    }
+  }
+
+  /** Espera los avisos de git en curso (pruebas). */
+  async settle(): Promise<void> {
+    while (this.pending.size > 0) await Promise.all([...this.pending])
+  }
+
+  ranOutside(command: string): void {
+    if (this.st.kind !== "jailed" || !this.o.bypass?.()) return
+    const line = command.split("\n")[0]!.slice(0, 200)
+    this.o.notice("warn", `ran outside the sandbox: ${line}`)
+  }
+
+  private cleanup(): void {
+    removeTree(this.tmpDir)
+    for (const f of [sandboxEmptyFile(this.tmpDir), sandboxSeccompFile(this.tmpDir)]) rmSync(f, { force: true })
+  }
+
+  /** Al salir: borra la carpeta /tmp de la sesión y sus dos archivos. Idempotente. */
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    if (!this.started) return
+    try {
+      this.cleanup()
+    } catch {
+      // se queda en /tmp
+    }
+  }
+
+  /** La carpeta /tmp de la sesión (pruebas). */
+  get sessionTmp(): string {
+    return this.tmpDir
+  }
+}
+
+/** El plan de un comando: `sessionCwd` escribible y `chdir` donde arranca (nunca agrega escritura). */
+export function planFor(j: JailInfo, sessionCwd: string, chdir: string): SandboxPlan {
+  return {
+    project: j.project,
+    sessionCwd: resolve(sessionCwd),
+    chdir: resolve(chdir),
+    home: j.home,
+    settings: j.settings,
+    tmpDir: j.tmpDir,
+    configDir: j.configDir,
+    runtimeDir: j.runtimeDir,
+    cacheHome: j.cacheHome,
+    uid: j.uid,
+    exists: statKind,
+    realpath: realPath,
+    readonly: j.readonly,
+  }
+}
+
+/** La línea de `chimp --doctor`: "  sandbox   bubblewrap 0.9.0 · auto · network on" (o por qué no hay jaula). */
+export function sandboxDoctorLine(st: SandboxStatus, s: SandboxSettings): string {
+  const net = `network ${s.network ? "on" : "off"}`
+  if (st.kind === "jailed") return `  sandbox   ${st.version ?? "bubblewrap"} · ${s.mode} · ${net}`
+  if (st.kind === "broken") return `  sandbox   NOT WORKING · on: ${st.why} (bash commands fail)`
+  return st.why ? `  sandbox   not available · ${s.mode}: ${st.why} (bash runs without it)` : "  sandbox   off (sandbox.mode)"
+}

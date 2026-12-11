@@ -5,12 +5,19 @@
 // PRINCIPIO, con los puertos que dejaron de escuchar, para que el modelo no diga que algo sigue corriendo. Para dejar un
 // servidor vivo está run_in_background: el comando pasa a ser un trabajo (tools/jobs.ts) con el mismo permiso y el mismo
 // entorno, y la herramienta vuelve en ~1,5 s con su id, pid, registro, si sigue vivo y los puertos en los que escucha.
-import { statSync } from "node:fs"
-import { trustedBinary } from "../sandbox/bwrap"
+//
+// La jaula (SP8, sandbox/): con ctx.sandbox activo todo comando (normal, trabajo en segundo plano y las líneas `!` de
+// skills y comandos) corre como `setsid bwrap <opciones> -- bash -c -- <comando>`: el setsid queda por fuera, así que el
+// grupo, la sesión, los puertos y Esc funcionan igual. `sandbox: false` corre fuera de la jaula (la política siempre
+// pregunta). Un comando en la jaula que falla con señales de ella (EROFS, una llave oculta…) recibe la línea de ayuda, y
+// al terminar corre la red de seguridad de git (BashSandbox.afterCommand, en segundo plano).
+import { closeSync, statSync } from "node:fs"
+import { bwrapArgs, jailCacheDir, jailCacheEnv, openSeccomp, prepareSandbox, sandboxEnvDenied, sandboxHint, sandboxMounts, SECCOMP_FD, trustedBinary, wrapArgv } from "../sandbox/bwrap"
+import { brokenJailError, planFor } from "../sandbox/runtime"
 import { childScrubNames, inheritEnv } from "../secrets"
 import { jobStatusLine, portsPhrase } from "./jobs"
 import { groupAlive, hasProc, sessionMembers, sessionPorts, signalSession } from "./procs"
-import { ToolError, type RunOptions, type Tool, type ToolContext, type ToolOutput } from "./types"
+import { ToolError, type JailInfo, type RunOptions, type Tool, type ToolContext, type ToolOutput } from "./types"
 import { bool, int, resolvePath, str, userPath } from "./util"
 
 const MAX_TIMEOUT = 600_000
@@ -92,6 +99,10 @@ export const bash: Tool = {
           description:
             "Keep the command running as a background job (a server, a watcher) and return after ~1.5 s with its id, pid, log file, whether it is still alive and the TCP ports it listens on. Read it with job_output, stop it with job_kill.",
         },
+        sandbox: {
+          type: "boolean",
+          description: "false runs outside chimp's sandbox (keys and ~/.ssh visible, can write anywhere); always asks the user.",
+        },
       },
       required: ["command"],
     },
@@ -100,7 +111,7 @@ export const bash: Tool = {
     // corta (preámbulo local de 1,500 tokens): "no interactivos" y run_in_background los explica la regla de bash del prompt
     // (el parámetro va sin descripción); el tope de timeout_ms lo aplica la herramienta
     description: "Run a command with bash -c; returns stdout, stderr and exit code.",
-    params: { command: "Command line.", timeout_ms: "Timeout ms.", cwd: "Directory.", run_in_background: "" },
+    params: { command: "Command line.", timeout_ms: "Timeout ms.", cwd: "Directory.", run_in_background: "", sandbox: "" },
   },
   kind: "exec",
   icon: "❯",
@@ -118,21 +129,28 @@ export const bash: Tool = {
       throw new ToolError(`directory not found: ${cwd}`)
     }
     if (!cst.isDirectory()) throw new ToolError(`${cwd} is not a directory`)
-    if (bool(a, "run_in_background")) return runBackground(a, ctx, opts, cwd)
+    const jail = await jailFor(a, ctx)
+    if (bool(a, "run_in_background")) return runBackground(a, ctx, opts, cwd, jail)
     // opts.timeoutMs (la política, para comandos auto-permitidos) es un tope que timeout_ms no puede subir.
     const asked = Math.min(MAX_TIMEOUT, Math.max(1000, int(a, "timeout_ms", ctx.bashTimeoutMs)))
     const cap = opts?.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : MAX_TIMEOUT
     const timeout = Math.min(asked, cap)
     /** El tiempo lo fijó el tope de la política (menor que lo pedido), no el modelo. */
     const capped = cap < asked
-    const { env, argv } = launch(str(a, "command"), ctx, opts, cwd)
-    const proc = Bun.spawn(argv, {
-      cwd,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-      env: env,
-    })
+    const command = str(a, "command")
+    const l = launch(command, ctx, opts, cwd, jail)
+    const since = Date.now()
+    let proc
+    try {
+      proc = Bun.spawn(l.argv, {
+        cwd,
+        env: l.env,
+        stdio: jailStdio(l.fd),
+      })
+    } finally {
+      if (l.fd !== undefined) closeSync(l.fd)
+    }
+    if (!jail && outside(a, ctx)) ctx.sandbox!.ranOutside(command)
     const st = { why: "" as "" | "timeout" | "interrupted" }
     let killTimer: ReturnType<typeof setTimeout> | undefined
     const stop = (reason: "timeout" | "interrupted") => {
@@ -183,8 +201,40 @@ export const bash: Tool = {
     else if (st.why === "interrupted") s += "\n[interrupted by the user]"
     else if (proc.signalCode) s += `\n[killed by signal ${proc.signalCode}]`
     else if (code !== 0) s += `\n[exit code ${code}]`
-    return { ok: code === 0 && !proc.signalCode && !st.why, output: s }
+    const ok = code === 0 && !proc.signalCode && !st.why
+    if (jail) {
+      // falló con señales de la jaula: la línea de ayuda (con lo que de verdad se escribe aquí)
+      const hint = ok ? null : sandboxHint(s, { writable: [...l.writable, "/tmp"], hidden: jail.settings.hidden, home: jail.home, network: jail.settings.network })
+      if (hint) s += `\n${hint}`
+      ctx.sandbox!.afterCommand(since)
+    }
+    return { ok, output: s, ...sandboxMark(ctx, jail) }
   },
+}
+
+/** ¿El comando pidió correr fuera de la jaula (`sandbox: false`) con una jaula configurada (activa o rota)? */
+function outside(a: Record<string, unknown>, ctx: ToolContext): boolean {
+  return a.sandbox === false && !!ctx.sandbox && ctx.sandbox.status().kind !== "off"
+}
+
+/** La marca de la tarjeta: en la jaula, o fuera de ella estando configurada. Sin jaula, nada (como antes). */
+function sandboxMark(ctx: ToolContext, jail: JailInfo | null): { sandbox?: "jailed" | "outside" } {
+  if (jail) return { sandbox: "jailed" }
+  return ctx.sandbox && ctx.sandbox.status().kind !== "off" ? { sandbox: "outside" } : {}
+}
+
+/**
+ * La jaula de este comando, o null (sin jaula configurada, apagada, o `sandbox: false`). Con `sandbox.mode` "on" y la
+ * jaula sin servir, falla con el motivo. Espera la siembra del registro de git (solo la primera vez tarda).
+ */
+async function jailFor(a: Record<string, unknown>, ctx: ToolContext): Promise<JailInfo | null> {
+  const sb = ctx.sandbox
+  if (!sb || a.sandbox === false) return null
+  const st = sb.status()
+  if (st.kind === "off") return null
+  if (st.kind === "broken") throw new ToolError(brokenJailError(st.why))
+  await sb.ready()
+  return sb.jail()
 }
 
 /**
@@ -195,8 +245,21 @@ export const bash: Tool = {
  * fijo de abajo y opts.env (una clave en undefined se quita); al final se vuelven a quitar las prohibidas.
  * El comando va como un único argumento de `bash -c`; nada del modelo se interpola en otra cadena de shell.
  * Los lanzadores (setsid, bash) se fijan a rutas absolutas fuera del proyecto; el comando sí usa el PATH del usuario.
+ *
+ * En la jaula (`jail`): primero prepareSandbox (la carpeta /tmp de la sesión, el archivo vacío de las máscaras, el filtro
+ * seccomp y la caché de la jaula de este proyecto; revisa que nada de eso quede escribible) y después bwrapArgs con
+ * `sessionCwd` = la carpeta de trabajo de la sesión (escribible) y `chdir` = el `cwd` de la herramienta (nunca agrega
+ * escritura). El entorno pierde lo que lleva a sockets de fuera (sandboxEnvDenied), gana las cachés de la jaula
+ * (jailCacheEnv) y TMPDIR=/tmp (la carpeta privada). `fd`: el filtro (stdio[SECCOMP_FD]); quien lanza lo cierra.
+ * `writable`: lo que de verdad se escribe (para la línea de ayuda).
  */
-function launch(command: string, ctx: ToolContext, opts: RunOptions | undefined, cwd: string): { env: Record<string, string>; argv: string[] } {
+export function launch(
+  command: string,
+  ctx: ToolContext,
+  opts: RunOptions | undefined,
+  cwd: string,
+  jail: JailInfo | null = null,
+): { env: Record<string, string>; argv: string[]; fd?: number; writable: string[] } {
   const deny = [...childScrubNames({}), ...(ctx.childEnvDeny ?? [])]
   const merged: Record<string, string | undefined> = { ...inheritEnv(deny), TERM: "dumb", NO_COLOR: "1", PAGER: "cat", GIT_PAGER: "cat", ...opts?.env }
   for (const n of deny) delete merged[n]
@@ -207,20 +270,65 @@ function launch(command: string, ctx: ToolContext, opts: RunOptions | undefined,
   const bashBin = trustedBinary("bash", avoid, env.PATH)
   if (!setsid) throw new ToolError("cannot find a trusted setsid (looked in /usr/bin, /bin and the absolute PATH entries outside the project)")
   if (!bashBin) throw new ToolError("cannot find a trusted bash (looked in /usr/bin, /bin and the absolute PATH entries outside the project)")
-  return { env, argv: [setsid, bashBin, "-c", "--", command] }
+  const inner = [bashBin, "-c", "--", command]
+  if (!jail) return { env, argv: [setsid, ...inner], writable: [] }
+  const plan = planFor(jail, ctx.cwd, cwd)
+  const writable = sandboxMounts(plan).writable
+  const cache = jailCacheDir(jail.cacheHome, jail.project)
+  let args: string[]
+  try {
+    prepareSandbox({ tmpDir: jail.tmpDir, uid: jail.uid, writable, jailCache: cache })
+    args = bwrapArgs(plan)
+  } catch (e) {
+    throw new ToolError(`the sandbox could not be prepared: ${(e as Error).message}`)
+  }
+  for (const k of Object.keys(env)) if (sandboxEnvDenied(k)) delete env[k]
+  Object.assign(env, jailCacheEnv(cache), { TMPDIR: "/tmp" })
+  let fd: number
+  try {
+    fd = openSeccomp(jail.tmpDir)
+  } catch (e) {
+    throw new ToolError(`the sandbox's seccomp filter can not be opened: ${(e as Error).message}`)
+  }
+  return { env, argv: [setsid, ...wrapArgv(jail.bin, args, inner)], fd, writable }
+}
+
+/** El stdio de un comando: con el filtro de la jaula, en stdio[SECCOMP_FD] (3: justo después de stdin, stdout y stderr). */
+export function jailStdio(fd: number | undefined): ["ignore", "pipe", "pipe"] {
+  const stdio: ("ignore" | "pipe" | number)[] = ["ignore", "pipe", "pipe"]
+  if (fd !== undefined) stdio[SECCOMP_FD] = fd
+  return stdio as ["ignore", "pipe", "pipe"]
 }
 
 /**
  * run_in_background: el comando pasa a ser un trabajo (tools/jobs.ts) con el mismo entorno y la herramienta vuelve en
  * ~1,5 s (antes si termina o con Esc) con su estado, las primeras líneas de su salida y los puertos en los que escucha.
- * El tope de tiempo de la política (un comando auto-permitido) es el tope de vida del trabajo.
+ * El tope de tiempo de la política (un comando auto-permitido) es el tope de vida del trabajo. En la jaula, el trabajo
+ * corre igual que un comando normal (con `--unshare-pid` y `--die-with-parent` nada suyo sobrevive a su bwrap) y la red
+ * de seguridad de git corre cuando termina.
  */
-async function runBackground(a: Record<string, unknown>, ctx: ToolContext, opts: RunOptions | undefined, cwd: string): Promise<ToolOutput> {
+async function runBackground(a: Record<string, unknown>, ctx: ToolContext, opts: RunOptions | undefined, cwd: string, jail: JailInfo | null): Promise<ToolOutput> {
   const jobs = ctx.jobs
   if (!jobs) throw new ToolError("background jobs are not available here; run the command without run_in_background")
   const command = str(a, "command")
-  const { env, argv } = launch(command, ctx, opts, cwd)
-  const job = jobs.start({ argv, command, cwd, env, ...(opts?.timeoutMs && opts.timeoutMs > 0 ? { lifetimeMs: opts.timeoutMs } : {}) })
+  const l = launch(command, ctx, opts, cwd, jail)
+  const since = Date.now()
+  const sb = ctx.sandbox
+  let job
+  try {
+    job = jobs.start({
+      argv: l.argv,
+      command,
+      cwd,
+      env: l.env,
+      ...(l.fd !== undefined ? { fds: [l.fd] } : {}),
+      ...(jail && sb ? { onExit: () => sb.afterCommand(since) } : {}),
+      ...(opts?.timeoutMs && opts.timeoutMs > 0 ? { lifetimeMs: opts.timeoutMs } : {}),
+    })
+  } finally {
+    if (l.fd !== undefined) closeSync(l.fd)
+  }
+  if (!jail && outside(a, ctx)) sb!.ranOutside(command)
   const until = Date.now() + BACKGROUND_WAIT_MS
   while (Date.now() < until && !ctx.signal.aborted && !job.mainDone) await Bun.sleep(50)
   // el proceso principal terminó: un momento para que su salida llegue al registro
@@ -235,5 +343,9 @@ async function runBackground(a: Record<string, unknown>, ctx: ToolContext, opts:
   }
   if (opts?.timeoutMs && alive) lines.push(`It will be stopped after ${Math.round(opts.timeoutMs / 1000)} s (auto-approved read-only command).`)
   const ok = alive || (job.exitCode === 0 && !job.signal)
-  return { ok, output: lines.join("\n") }
+  if (jail && !ok) {
+    const hint = sandboxHint(head, { writable: [...l.writable, "/tmp"], hidden: jail.settings.hidden, home: jail.home, network: jail.settings.network })
+    if (hint) lines.push(hint)
+  }
+  return { ok, output: lines.join("\n"), ...sandboxMark(ctx, jail) }
 }

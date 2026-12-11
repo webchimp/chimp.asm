@@ -20,7 +20,9 @@
 // - Repo EXISTENTE cuya huella ganó algo de riesgo: se avisa con el mismo criterio de niveles.
 // - Lo que la búsqueda no alcanzó (se cortó) se registra tal cual cuando aparezca, y el corte se avisa.
 //
-// Los avisos llevan nombres de llaves, hooks y rutas (sin caracteres de control), nunca valores (pueden ser secretos).
+// Los avisos llevan nombres de llaves, hooks y rutas (sin caracteres de control), nunca valores (pueden ser secretos);
+// de las llaves cuya subsección puede llevar uno (url, credential, includeIf, remote, submodule) solo la sección y el
+// nombre (`url.<…>.insteadof`), y todas con tope (shownGitKey).
 // Quien use el registro pone cada aviso en la transcripción con su nivel y, si el más alto es "warn" o "error", dispara
 // el hook Notification con kind GIT_NOTIFY_KIND. Las configs las lee el git del sistema (`git config -f <archivo>
 // --list --no-includes`, entorno mínimo, desde `/`); nada del repo se ejecuta. Los nombres se comparan sin distinguir
@@ -49,6 +51,26 @@ function within(p: string, root: string): boolean {
 /** Una ruta para un aviso: sin caracteres de control (saltos de línea, ESC…), que van a la terminal y al hook. */
 function clean(p: string): string {
   return p.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?")
+}
+
+/** Las secciones cuya subsección puede llevar un secreto en el NOMBRE de la llave: `url.https://user:token@host/.insteadof`,
+ * `credential.<url>.helper`, `remote.<nombre>.vcs`, `includeif.gitdir:<ruta>.path`, `submodule.<nombre>.update`. */
+const REDACTED_SUBSECTIONS = new Set(["url", "credential", "includeif", "remote", "submodule"])
+/** Tope de un nombre de llave en un aviso. */
+export const GIT_KEY_SHOWN_MAX = 120
+
+/**
+ * El nombre de una llave para un aviso: sin caracteres de control; de las familias de REDACTED_SUBSECTIONS, sin su
+ * subsección (`url.<…>.insteadof`); y con tope (GIT_KEY_SHOWN_MAX, con "…"). La sección es lo de antes del primer punto y
+ * el nombre lo de después del último (la subsección puede llevar puntos).
+ */
+export function shownGitKey(key: string): string {
+  const first = key.indexOf(".")
+  const last = key.lastIndexOf(".")
+  let k = key
+  if (first > 0 && last > first && REDACTED_SUBSECTIONS.has(key.slice(0, first).toLowerCase())) k = `${key.slice(0, first)}.<…>${key.slice(last)}`
+  k = clean(k)
+  return k.length > GIT_KEY_SHOWN_MAX ? `${k.slice(0, GIT_KEY_SHOWN_MAX - 1)}…` : k
 }
 
 // --- la búsqueda ---
@@ -512,7 +534,7 @@ function diffPrint(a: RepoPrint, b: RepoPrint, skip: string[] = []): PrintDiff {
       if ((!runs && !riskyGitKey(k)) || skip.includes(k)) continue
       const old = was.keys?.get(k)
       if (old === v) continue
-      ;(runs ? d.runs : d.settings).push(`${clean(k)}${where} (${old === undefined ? "new" : "changed"})`)
+      ;(runs ? d.runs : d.settings).push(`${shownGitKey(k)}${where} (${old === undefined ? "new" : "changed"})`)
       bump(runs ? "error" : "warn")
     }
   }

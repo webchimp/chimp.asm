@@ -47,6 +47,8 @@ export type AgentEvent =
       display?: Preview
       durationMs: number
       waitMs?: number
+      /** bash: corrió en la jaula o fuera de ella estando activa (ToolOutput.sandbox); la tarjeta lo marca. */
+      sandbox?: "jailed" | "outside"
     }
   | { type: "context"; pos: number; ctx: number }
   /**

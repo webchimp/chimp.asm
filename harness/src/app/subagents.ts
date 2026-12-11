@@ -31,6 +31,7 @@ import type { PrivacyLevel } from "../providers/types"
 import type { SubagentTranscript } from "../sessions"
 import { label, Router, type RouteDeps } from "../router/router"
 import type { JobManager } from "../tools/jobs"
+import type { BashSandbox } from "../tools/types"
 import { ToolRegistry } from "../tools/registry"
 import { ToolError, type SubagentRequest, type SubagentResult, type Tool } from "../tools/types"
 
@@ -86,6 +87,8 @@ export interface SubagentHost {
   /** La nota de entorno del primer mensaje (la de la nube). */
   envNote: () => string
   jobs?: JobManager
+  /** La jaula de bash del padre (los `general` corren bash en la misma). */
+  sandbox?: BashSandbox
   /** Guarda la transcripción de un hijo que terminó (la llamada task `callId` del proveedor); avisa si no puede. */
   saveTranscript?: (callId: string, t: SubagentTranscript) => void
 }
@@ -162,6 +165,7 @@ export function makeSubagentRunner(h: SubagentHost): (req: SubagentRequest, o: {
       maxSteps: h.config.subagents.maxSteps,
       ...(req.type === "general" && h.snapshots ? { snapshots: h.snapshots, joinSnapshots: true } : {}),
       ...(h.jobs ? { jobs: h.jobs } : {}),
+      ...(h.sandbox ? { sandbox: h.sandbox } : {}),
       // los hooks del usuario ven las escrituras y el bash de un `general` como los del padre; `explore` no corre ninguno
       ...(req.type === "general" && h.hooks ? { hooks: postToolUse(h.hooks), ...(h.sessionId ? { sessionId: h.sessionId } : {}) } : {}),
       vision: routerVision(router, () => child.signal),

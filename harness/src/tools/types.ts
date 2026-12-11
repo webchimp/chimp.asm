@@ -1,5 +1,6 @@
 import type { ToolSpec } from "../agent/template"
 import type { ContentPart } from "../core/conversation"
+import type { SandboxSettings } from "../sandbox/bwrap"
 import type { JobManager } from "./jobs"
 
 export interface ToolContext {
@@ -28,6 +29,41 @@ export interface ToolContext {
   subagent?: SubagentRun
   /** subagents.resultMaxChars de la configuración (subagents.maxParallel lo lee el ToolRunner). */
   subagentLimits?: { resultMaxChars: number }
+  /** La jaula de bash de esta corrida (sandbox/runtime.ts, la arma el controlador). Sin ella, bash corre sin jaula. */
+  sandbox?: BashSandbox
+}
+
+/** El estado de la jaula: "jailed" (bash corre en ella), "off" (sin jaula: `sandbox.mode` off, o auto sin bwrap: `why`)
+ * o "broken" (`mode` on y la jaula no sirve: cada comando de bash falla con `why`). */
+export type SandboxStatus = { kind: "jailed"; version: string | null } | { kind: "off"; why: string | null } | { kind: "broken"; why: string }
+
+/** Lo que launch() (tools/bash.ts) necesita para armar el plan de un comando en la jaula (ver SandboxPlan). */
+export interface JailInfo {
+  /** bwrap (ruta absoluta, fuera del proyecto). */
+  bin: string
+  project: string
+  home: string
+  settings: SandboxSettings
+  tmpDir: string
+  configDir: string
+  runtimeDir: string
+  cacheHome: string
+  uid: number
+  readonly: string[]
+}
+
+/** La jaula de bash de una corrida, vista desde las herramientas (sandbox/runtime.ts BashJail). */
+export interface BashSandbox {
+  status(): SandboxStatus
+  /** Solo con status "jailed". */
+  jail(): JailInfo
+  /** Espera la siembra del registro de git (el primer comando en la jaula la espera). Nunca falla. */
+  ready(): Promise<void>
+  /** Terminó un comando en la jaula (también un trabajo en segundo plano): la red de seguridad de git, en segundo plano y
+   * con presupuesto. `since`: Date.now() cuando empezó. Nunca lanza. */
+  afterCommand(since: number): void
+  /** Corrió un comando FUERA de la jaula (sandbox: false) estando la jaula activa (el aviso de bypass). */
+  ranOutside(command: string): void
 }
 
 /** Lo que pide la herramienta task (spec SP6 §4.1). */
@@ -64,6 +100,9 @@ export interface ToolOutput {
   /** Imágenes del resultado (screenshot, view_image; images.ts): van por referencia, nunca en base64. La herramienta escribe
    * además su marcador (imageMarker) en `output`, que es lo que lee un modelo que no ve. */
   parts?: ContentPart[]
+  /** bash: corrió en la jaula ("jailed") o fuera de ella estando activa ("outside", con sandbox: false). La tarjeta lo
+   * marca; sin jaula activa no viene. */
+  sandbox?: "jailed" | "outside"
 }
 
 export type Args = Record<string, unknown>

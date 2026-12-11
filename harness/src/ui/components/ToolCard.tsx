@@ -82,6 +82,14 @@ function statusText(item: ToolItem, spin: string): { mark: string; text: string 
   }
 }
 
+/** La marca de la jaula de bash junto al estado (SP8 §5): discreta si corrió en la jaula; un aviso si corrió fuera de
+ * ella estando activa (`sandbox: false`). Sin jaula, nada. */
+export function sandboxTag(item: ToolItem): { text: string; warn: boolean } | null {
+  if (item.sandbox === "jailed") return { text: " ⛉", warn: false }
+  if (item.sandbox === "outside") return { text: " · ⚠ outside the sandbox", warn: true }
+  return null
+}
+
 /** Una lectura que va (o fue) bien se dibuja en una línea; con Ctrl+O, como tarjeta. Con hooks, siempre tarjeta (sus
  * líneas van debajo del resumen). */
 export function isOneLine(item: ToolItem, expanded: boolean): boolean {
@@ -296,6 +304,7 @@ function Card({ item, expanded, marginTop }: { item: ToolItem; expanded: boolean
   const showText = !diff && out !== "" && item.status !== "asking" && !active && (expanded || !quiet)
   const body = showText ? preview(out, expanded, cardCols(width)) : null
   const sub = item.sub ? subLine(item, active) : null
+  const tag = sandboxTag(item)
   return (
     <box
       marginTop={marginTop}
@@ -325,7 +334,10 @@ function Card({ item, expanded, marginTop }: { item: ToolItem; expanded: boolean
             {item.summary || " "}
           </text>
         )}
-        <text fg={color} flexShrink={0} wrapMode="none">{`${st.mark} ${st.text}`}</text>
+        <text flexShrink={0} wrapMode="none">
+          <span fg={color}>{`${st.mark} ${st.text}`}</span>
+          {tag ? <span fg={tag.warn ? t.warn : t.muted}>{tag.text}</span> : null}
+        </text>
       </box>
       {item.images?.length ? (
         <box flexDirection="column">

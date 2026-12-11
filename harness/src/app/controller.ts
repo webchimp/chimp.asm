@@ -68,6 +68,7 @@ import { abortableSleep, Router, type RouteDeps } from "../router/router"
 import { expandChain } from "../router/select"
 import { RouterState, routerStatePath } from "../router/state"
 import { groupItems, LOCAL_ITEM_MODEL, pickerItems, quotaLine, usageText, type KeyInfo, type PickerItem, type SessionUsage } from "../router/usage"
+import { BashJail, type JailOptions } from "../sandbox/runtime"
 import { redactSecrets, type Secrets } from "../secrets"
 import { newSessionId, titleOf, type SessionStore, type SubagentTranscript } from "../sessions"
 
@@ -181,6 +182,10 @@ export interface ControllerOptions {
   /** Reloj en ms (monótono; por omisión performance.now()) del límite de frecuencia del guardado a media vuelta
    * (STEP_SAVE_MS) y de los avisos (`notify.minTurnSeconds`); las pruebas pasan uno falso. */
   now?: () => number
+  /** La jaula de bash (SP8, sandbox/runtime.ts): lo del sistema que necesita (HOME, entorno, uid, carpeta temporal, la de
+   * configuración de chimp); el modo y la red salen de `config.sandbox`. Sin ella (pruebas), bash corre sin jaula como
+   * antes; main.tsx pasa la real. `probe`, `probePlan`, `version` y `registry`: para pruebas. */
+  sandbox?: Omit<JailOptions, "settings" | "project" | "cwd" | "notice" | "notify" | "bypass">
   /** Al terminar: código 0 en una salida normal; 1 y el error tras un error fatal (fatal()). */
   onExit: (code: number, error?: unknown) => void
 }
@@ -463,6 +468,8 @@ export class Controller implements AppActions {
   readonly jobs: JobManager
   /** Los avisos al terminar un turno largo o al esperar al usuario (app/notify.ts). */
   private notifier: Notifier
+  /** La jaula de bash (SP8): se resuelve en start() con la raíz del proyecto; null sin ControllerOptions.sandbox. */
+  jail: BashJail | null = null
 
   constructor(private o: ControllerOptions) {
     this.now = o.now ?? (() => performance.now())
@@ -528,6 +535,8 @@ export class Controller implements AppActions {
       ...(o.protectedDirs ? { protectedDirs: o.protectedDirs } : {}),
       readRoots: () => this.skillReadRoots,
       projectRoot: () => this.memoryRoot,
+      // con la jaula configurada (activa, o "on" sin servir), `sandbox: false` siempre pregunta
+      sandboxed: () => (this.jail?.status().kind ?? "off") !== "off",
     })
     if (o.skipPermissions) this.policy.mode = "bypass"
     if (this.policy.mode !== "ask") o.store.dispatch({ type: "permission-mode", mode: this.policy.mode })
@@ -698,6 +707,35 @@ export class Controller implements AppActions {
   }
 
   /**
+   * La jaula de bash (SP8 §3), una vez, con la raíz del proyecto: `sandbox.mode` (solo de la configuración del usuario),
+   * la prueba de bwrap con el plan real y la siembra del registro de git. "auto" sin jaula avisa una vez; "on" sin jaula
+   * avisa y cada bash falla con el motivo. En bypass, una línea dice si la jaula está activa.
+   */
+  private startJail(): void {
+    const s = this.o.sandbox
+    if (!s || this.jail) return
+    this.jail = new BashJail({
+      ...s,
+      settings: this.o.config.sandbox,
+      project: this.memoryRoot ?? this.o.cwd,
+      cwd: this.o.cwd,
+      notice: (level, text) => this.info(text, level),
+      notify: (text) => this.notifier.git(text),
+      bypass: () => this.policy.mode === "bypass",
+    })
+    this.jail.start()
+    if (this.policy.mode === "bypass") this.info(this.bypassJailLine(), "warn")
+  }
+
+  /** La línea del modo bypass sobre la jaula (al arrancar en bypass y al pasar a bypass). */
+  private bypassJailLine(): string {
+    const st = this.jail?.status()
+    if (st?.kind === "jailed") return "Bypass with the sandbox active: bash still runs read-only outside the project with keys and ~/.ssh hidden; sandbox: false runs outside it without asking."
+    if (st?.kind === "broken") return `Bypass with sandbox.mode "on" and no working sandbox: bash commands fail (${st.why}); sandbox: false runs outside it without asking.`
+    return `Bypass without a sandbox: bash can write anywhere and read your keys${st?.kind === "off" && st.why ? ` (${st.why})` : ""}.`
+  }
+
+  /**
    * Arranque. Con el motor al inicio (shouldLoadAtStart, o sin ningún modelo de la nube que pueda contestar), en dos fases
    * que muestra el splash: la precarga del modelo hasta READY ("loaded") y la lectura del prompt de sistema
    * (agent.init(), con prefill-progress); la app queda lista ("ready") con el prompt de sistema en la caché, salvo que el
@@ -766,6 +804,8 @@ export class Controller implements AppActions {
     const gitRepo = existsSync(`${this.o.cwd}/.git`)
     const snapshots = await this.makeSnapshots()
     await this.loadProjectMemory(snapshots?.project)
+    // la jaula de bash, con la raíz del proyecto ya resuelta (una prueba de bwrap; la siembra de git va en segundo plano)
+    this.startJail()
     // los comandos propios y las skills (con la raíz del proyecto ya resuelta): la herramienta skill y las listas de los
     // prompts de sistema; los comandos antes, para que el aviso de choques de nombres de las skills ya los vea
     const cmds = this.discoverCommandsAll()
@@ -797,6 +837,7 @@ export class Controller implements AppActions {
       // la sesión se guarda también entre los pasos de un turno largo (SP7 Task 3)
       onStep: () => this.stepSave(),
       jobs: this.jobs,
+      ...(this.jail ? { sandbox: this.jail } : {}),
       // tras compactar con el motor local: los nombres de las skills activas al final del resumen (Task 38)
       skillsNote: () => reattachSkills(this.activeSkillList(), true).note,
       // hooks PostToolUse y Stop (Task 41): solo los que corren (hookSpecs se rehace con /hooks y /hooks trust)
@@ -997,6 +1038,7 @@ export class Controller implements AppActions {
       // el hijo siempre es de la nube: la memoria con el tope de la nube
       envNote: () => envNote(env, this.cloudMemoryText()),
       jobs: this.jobs,
+      ...(this.jail ? { sandbox: this.jail } : {}),
       // junto a la sesión de ahora (spec SP6 §4.5): /resume y /undo rehacen la tarjeta con ella
       saveTranscript: (callId, t) => this.saveSubagentTranscript(callId, t),
     })
@@ -2713,7 +2755,15 @@ export class Controller implements AppActions {
           this.setPermissionMode(want as PermissionMode)
           return
         }
-        this.info(["Permissions", ...permissionModeLines(this.policy.mode).map((l) => "  " + l), ...this.policy.describe().map((l) => "  " + l)].join("\n"))
+        this.info(
+          [
+            "Permissions",
+            ...permissionModeLines(this.policy.mode).map((l) => "  " + l),
+            // la jaula de bash (solo si está configurada: sin ella la lista es la de siempre)
+            ...(this.jail ? [`  ${this.jail.describe()}`] : []),
+            ...this.policy.describe().map((l) => "  " + l),
+          ].join("\n"),
+        )
         return
       }
       case "clear":
@@ -2840,6 +2890,7 @@ export class Controller implements AppActions {
     this.policy.mode = mode
     this.store.dispatch({ type: "permission-mode", mode })
     this.info(permissionModeNotice(mode), mode === "auto" || mode === "bypass" ? "warn" : "info")
+    if (mode === "bypass" && this.jail) this.info(this.bypassJailLine(), "warn")
   }
 
   // ---------- modos build / plan (spec §14.2) ----------
@@ -3401,6 +3452,12 @@ export class Controller implements AppActions {
         } catch {
           // salir siempre
         }
+        // la carpeta /tmp de la sesión de la jaula (después de los trabajos, que la usaban)
+        try {
+          this.jail?.dispose()
+        } catch {
+          // salir siempre
+        }
         if (!this.fatalDone) this.o.onExit(0)
       }
     })()
@@ -3456,6 +3513,11 @@ export class Controller implements AppActions {
     }
     try {
       this.jobs.dispose()
+    } catch {
+      // seguir
+    }
+    try {
+      this.jail?.dispose()
     } catch {
       // seguir
     }

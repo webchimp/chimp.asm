@@ -5,7 +5,8 @@
 //
 // Cuándo: al terminar un turno (done, error o límite de pasos; Esc no) o, con `onWaiting`, al abrirse un diálogo
 // (permiso, opciones, llamadas repetidas) a mitad de un turno, si el usuario lleva al menos `minTurnSeconds` sin
-// intervenir: la cuenta empieza con el turno y vuelve a empezar cada vez que contesta un diálogo (si acaba de contestar,
+// intervenir (y, sin esperar, los avisos "warn" o "error" de la red de seguridad de git de la jaula de bash: kind "git"):
+// la cuenta empieza con el turno y vuelve a empezar cada vez que contesta un diálogo (si acaba de contestar,
 // está viendo la pantalla). Un aviso de espera también reinicia la cuenta: uno por tramo. Los subagentes no avisan (sus
 // eventos llegan envueltos y el controlador no los cuenta como turno); sus diálogos sí, porque esperan al usuario en la
 // interfaz del padre.
@@ -37,7 +38,8 @@ export interface NotifySettings {
   minTurnSeconds: number
   onWaiting: boolean
 }
-export type NotifyKind = "done" | "error" | "limit" | "waiting"
+/** `git`: un aviso de la red de seguridad de git de la jaula de bash (sandbox/git.ts GIT_NOTIFY_KIND), nivel warn o error. */
+export type NotifyKind = "done" | "error" | "limit" | "waiting" | "git"
 
 export const NOTIFY_DEFAULTS: NotifySettings = { bell: true, desktop: true, minTurnSeconds: 20, onWaiting: true }
 
@@ -186,6 +188,13 @@ export class Notifier {
     // uno por tramo: el siguiente aviso de espera necesita otros minTurnSeconds sin el usuario
     this.since = now
     this.alert("waiting", `Waiting for you: ${what}`)
+  }
+
+  /** Un aviso de la red de seguridad de git (nivel warn o error) después de un comando en la jaula: siempre (no depende
+   * de cuánto lleve el turno), con el kind "git" para los hooks Notification. */
+  git(message: string): void {
+    if (this.closed) return
+    this.alert("git", message)
   }
 
   /** chimp sale: se quita el progreso y ya no hay avisos. */

@@ -29,7 +29,7 @@ import type { CallResult, RunCall } from "../providers/types"
 import { bash } from "../tools/bash"
 import { sessionSpec, type ToolRegistry } from "../tools/registry"
 import type { JobManager } from "../tools/jobs"
-import type { Args, Preview, SubagentRun, Tool, ToolContext, ToolOutput } from "../tools/types"
+import type { Args, BashSandbox, Preview, SubagentRun, Tool, ToolContext, ToolOutput } from "../tools/types"
 import { displayPath, truncateMiddle, validateArgs } from "../tools/util"
 
 /** Tope de la salida de cada comando `!` de una skill (va dentro del cuerpo de la skill). */
@@ -70,6 +70,8 @@ export interface ToolRunnerHost {
   readonly jobs?: JobManager
   /** Lanza un subagente (la herramienta task, spec SP6 §4). Sin ella, task no corre. */
   readonly subagent?: SubagentRun
+  /** La jaula de bash de la corrida (también para los `!` de skills y comandos). Sin ella, bash corre sin jaula. */
+  readonly sandbox?: BashSandbox
 }
 
 /** Una llamada `task` de tipo explore: las consecutivas corren a la vez (spec SP6 §4.3). Una `general` corre sola (escribe
@@ -124,7 +126,7 @@ export interface ToolGuard {
   stopPass?(): Promise<string | null>
 }
 
-type Finish = (ok: boolean, output: string, extra?: { denied?: boolean; skipped?: boolean; display?: Preview; parts?: ContentPart[] }) => void
+type Finish = (ok: boolean, output: string, extra?: { denied?: boolean; skipped?: boolean; display?: Preview; parts?: ContentPart[]; sandbox?: ToolOutput["sandbox"] }) => void
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
@@ -206,6 +208,7 @@ export class ToolRunner {
       childEnvDeny: childScrubNames(this.h.config.providers ?? {}),
       exec: (cmd) => this.execBash(cmd),
       ...(this.h.jobs ? { jobs: this.h.jobs } : {}),
+      ...(this.h.sandbox ? { sandbox: this.h.sandbox } : {}),
       ...(heavy ? { confirmHeavy: (skill: string, tokens: number) => this.confirmHeavy(heavy, skill, tokens) } : {}),
       ...(toolId !== undefined ? { toolId } : {}),
       ...(callId !== undefined ? { callId } : {}),
@@ -305,7 +308,15 @@ export class ToolRunner {
       return { kind: "denied", reason: v.output.replace(/^Error:\s*/, "").replace(/\.$/, "") }
     }
     if (this.h.interrupted) return { kind: "denied", reason: "interrupted by the user" }
-    const ctx: ToolContext = { cwd: this.h.cwd, signal: this.h.signal, maxOutputChars: Math.min(BANG_OUTPUT_CHARS, this.h.maxOutputChars()), bashTimeoutMs: this.h.config.bashTimeoutMs, childEnvDeny: childScrubNames(this.h.config.providers ?? {}) }
+    const ctx: ToolContext = {
+      cwd: this.h.cwd,
+      signal: this.h.signal,
+      maxOutputChars: Math.min(BANG_OUTPUT_CHARS, this.h.maxOutputChars()),
+      bashTimeoutMs: this.h.config.bashTimeoutMs,
+      childEnvDeny: childScrubNames(this.h.config.providers ?? {}),
+      // en la jaula como un bash del modelo
+      ...(this.h.sandbox ? { sandbox: this.h.sandbox } : {}),
+    }
     let r: ToolOutput
     try {
       r = await tool.run(args, ctx, runOptionsFor(upgraded ?? d))
@@ -450,6 +461,7 @@ export class ToolRunner {
         display: extra.display,
         durationMs: tRun === undefined ? 0 : (tEnd ?? performance.now()) - tRun,
         ...(waitMs !== undefined ? { waitMs } : {}),
+        ...(extra.sandbox ? { sandbox: extra.sandbox } : {}),
       })
       // imágenes del resultado (Task 47): van por referencia al resultado y una línea ▣ por cada una en la tarjeta
       const parts = extra.parts?.filter((p) => p.type === "text" || p.type === "image")
@@ -671,7 +683,7 @@ export class ToolRunner {
     // guardias: corrió, bien o mal (cada guardia decide con `out.ok`); su texto se agrega al resultado. Una guardia que
     // lanza no cambia el resultado real (salida, ok, display): solo agrega una nota.
     timing.ended()
-    const { ok, display, parts } = r
+    const { ok, display, parts, sandbox } = r
     let output = r.output
     for (const g of this.guards) {
       if (!g.afterRun) continue
@@ -683,6 +695,6 @@ export class ToolRunner {
       }
       if (typeof extra === "string" && extra) output += "\n\n" + extra
     }
-    finish(ok, output, { display, ...(parts ? { parts } : {}) })
+    finish(ok, output, { display, ...(parts ? { parts } : {}), ...(sandbox ? { sandbox } : {}) })
   }
 }

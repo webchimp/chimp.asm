@@ -444,6 +444,40 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   <id>` detiene uno y la fila de estado muestra `⚙ 1 job`. En un comando normal, lo que quedó
   corriendo con `&` se detiene al terminar y el resultado empieza con un aviso (`WARNING: … nothing
   started here is still running`, con los puertos que dejaron de escuchar).
+- **La jaula de bash:** con bubblewrap instalado (`sudo apt install bubblewrap`), todo comando de `bash`
+  (normal, trabajo en segundo plano y las líneas `!` de skills y comandos) corre en una jaula. Protege lo
+  de FUERA del proyecto, también en bypass y sin nadie mirando: todo el sistema es de solo lectura
+  (`EROFS`) salvo el proyecto, la carpeta de trabajo de la sesión, un `/tmp` privado de la sesión y las
+  cachés de paquetes propias de la jaula (una por proyecto; las tuyas quedan de solo lectura); las llaves
+  quedan ocultas (configuración de chimp, `~/.ssh`, `~/.aws`, `~/.gnupg`, `gh`, `docker`, `kube`,
+  credenciales de git y de registros, gestores de contraseñas, otros agentes, historiales), igual que
+  `/mnt` (las unidades de Windows), `/run` (interop de WSL, bus de sesión, socket de docker) y vsock.
+  Dentro del proyecto permite lo mismo que `write_file`/`edit_file`. Un comando que choca con la jaula
+  recibe una línea de ayuda; la tarjeta marca `⛉`; `/permissions`, el aviso de bypass y `chimp --doctor`
+  (`sandbox   bubblewrap 0.9.0 · auto · network on`) dicen si está activa. Cuesta unos 10 ms por
+  comando. Lo que necesita lo escondido (`git push` por SSH, `gh`, `docker`, `sudo`, escribir fuera)
+  va con `sandbox: false`: siempre pregunta (ni `auto` ni una regla `allow` lo aflojan), con
+  `⚠ outside the sandbox` en el diálogo y la tarjeta; en bypass se contesta solo y la transcripción
+  anota `ran outside the sandbox: <comando>`. Los trabajos en segundo plano corren en la jaula igual
+  (`job_output`, `job_kill`, Esc y los puertos funcionan como antes) y, con su propio espacio de
+  procesos y `--die-with-parent`, nada de ellos sobrevive a chimp, ni con un `kill -9`.
+  **Red de seguridad de git:** tras cada comando en la jaula (y al terminar un trabajo), en segundo
+  plano y con ~300 ms de presupuesto, chimp busca repos nuevos, `.git` nuevos y llaves o hooks de
+  riesgo nuevos; solo avisa, nunca modifica: `info` para un repo nuevo limpio (`git clone`, `git init`,
+  un submódulo), `warn` para otras llaves de riesgo, `error` para las que corren comandos
+  (`core.fsmonitor`, `core.hooksPath`, `core.sshCommand`, filtros, `textconv`, `include`, un
+  `commondir` hacia fuera), con nombres y nunca valores (de `url`, `credential`, `includeIf`, `remote`
+  y `submodule` sin su subsección); `warn` y `error` disparan además el hook `Notification` con el tipo
+  `git`. Configuración (solo la tuya; el `.chimp/config.json` de un proyecto no la apaga ni la amplía):
+  `sandbox.mode` (`"auto"`: la jaula si bwrap sirve, si no un aviso y `bash` sigue como antes; `"on"`:
+  sin jaula que sirva, todo `bash` falla con el motivo; `"off"`), `sandbox.network` (`true`; `false`
+  corta también el DNS y los servicios de localhost), `sandbox.writable` y `sandbox.hidden` (rutas
+  absolutas o `~/…`). Riesgos que quedan: un git de fuera (VS Code, Git for Windows en `/mnt`) puede
+  hacer caso de lo que un comando plantó antes de que chimp avise; los archivos del proyecto que tú
+  corres después (`package.json`, `Makefile`, `.envrc`, `node_modules`) no se revisan; un repo "bare"
+  abierto a mano usa su config (ayuda `safe.bareRepository = explicit`); con la red encendida la jaula
+  alcanza lo que escucha en localhost y en la red local. Los proyectos en el disco de WSL (`~/…`, ext4)
+  son más rápidos que los de `/mnt` y distinguen mayúsculas.
 - **Teclas:** Enter envía, Shift+Enter o Ctrl+J agregan una línea, Esc interrumpe (y devuelve a la
   entrada una pregunta que el modelo aún no empezaba a contestar), Ctrl+O expande el pensamiento, los resultados y la
   transcripción de los subagentes, PgUp/PgDn desplazan, ↑/↓ recorren el historial (que se guarda entre sesiones),
@@ -500,8 +534,8 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   esté dentro de la carpeta. Todo el tráfico de chimp sale por un solo punto que revisa nivel y
   consentimiento antes de cada petición y redacta las llaves conocidas del cuerpo; las llaves nunca
   llegan al modelo, a las herramientas (`bash`, hooks y scripts corren sin ellas), a las sesiones ni
-  a los logs. Límite: `bash` no está en una caja de arena, así que un comando aprobado sí puede usar
-  la red.
+  a los logs. Límite: la jaula de bash deja la red encendida salvo con `sandbox.network: false`, así
+  que un comando aprobado sí puede usarla.
 - **Modelos y ruteo:** cada mensaje se clasifica sin gastar peticiones: `fast` si tiene a lo más 300
   caracteres, sin `@adjuntos` ni skill, no pide trabajo ("haz", "crea", "make", "build"…) y la
   petición cabe en 7,000 tokens; si no, `heavy` (`aux` resume al compactar y `vision` revisa
@@ -554,7 +588,8 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   en el perfil; también kitty, Ghostty, WezTerm y foot); en Windows Terminal además va el anillo de
   progreso (OSC 9;4) en la pestaña mientras corre el turno. El hook `hooks.Notification` (mismas
   fuentes y confianza que los demás; `matcher` contra el tipo) recibe por stdin
-  `{ "kind": "done" | "error" | "limit" | "waiting", "message", "sessionId", "cwd" }` y corre en
+  `{ "kind": "done" | "error" | "limit" | "waiting" | "git", "message", "sessionId", "cwd" }` (`git`:
+  un aviso de la red de seguridad de git de la jaula de bash) y corre en
   segundo plano, sin frenar el turno, p. ej. `jq -r .message | curl -d @- ntfy.sh/mi-tema`. Solo el fin
   de turno de un subagente nunca avisa (sus diálogos de permiso sí disparan el aviso de espera). Los hooks
   `Notification` importados de Claude Code (`importClaude`) corren con los tipos de chimp
