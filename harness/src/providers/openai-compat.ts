@@ -318,22 +318,28 @@ export class OpenAICompatProvider implements ModelProvider {
         throw new ProviderError(this.o.profile.parseError(res.status, res.headers, parsed, this.now()), `${this.id} ${req.model}: HTTP ${res.status}${refusalNote(res.status, parsed)}`, res.status)
       }
       if (!res.body) throw new ProviderError({ kind: "transient" }, `${this.id} ${req.model}: empty response`)
-      for await (const data of sseData(res.body, () => arm(to.idleMs), sse)) {
+      // los relojes solo se reinician con un chunk que trae algo de la respuesta: los comentarios de keep-alive
+      // (": OPENROUTER PROCESSING") y los chunks vacíos no, o un modelo trabado espera hasta el 504 de la pasarela (SP7)
+      for await (const data of sseData(res.body, undefined, sse)) {
         let json: unknown
         try {
           json = JSON.parse(data)
         } catch {
           continue
         }
+        const seen = asm.progress
         for (const e of asm.push(json)) {
           if (!ttft && (e.type === "content" || e.type === "reasoning" || e.type === "call-delta")) ttft = this.now() - t0
           onEvent(e)
         }
+        if (asm.progress !== seen) arm(to.idleMs)
       }
     } catch (e) {
       if (signal.aborted && !timedOut) interrupted = true
       else if (e instanceof ProviderError) throw e
-      else throw new ProviderError({ kind: "transient" }, timedOut ? `${this.id} ${req.model}: no response within the time limit` : `${this.id} ${req.model}: the connection failed`, undefined, asm.visible)
+      // venció un reloj: el modelo no contesta (stalled: el ruteo no lo reintenta, pasa al siguiente)
+      else if (timedOut) throw new ProviderError({ kind: "transient", stalled: true }, `${this.id} ${req.model}: no response within the time limit`, undefined, asm.visible)
+      else throw new ProviderError({ kind: "transient" }, `${this.id} ${req.model}: the connection failed`, undefined, asm.visible)
     } finally {
       clearTimeout(timer)
       signal.removeEventListener("abort", onAbort)

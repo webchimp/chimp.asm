@@ -13,6 +13,7 @@ import type { Chains } from "../src/config-sections"
 import { Interrupted } from "../src/core/errors"
 import { CLOUD_OUTPUT_DEFAULT, CloudSession } from "../src/providers/cloud"
 import { localView } from "../src/providers/local"
+import { OpenAICompatProvider } from "../src/providers/openai-compat"
 import { groqProfile } from "../src/providers/profiles/groq"
 import { nvidiaProfile } from "../src/providers/profiles/nvidia"
 import { ProviderSet } from "../src/providers/registry"
@@ -114,7 +115,8 @@ describe("routing with fallback (spec §8.5, §8.6)", () => {
     let r = rig([{ kind: "json", status: 413, body: { error: { message: "Request too large" } } }], [ok("B")])
     expect(await r.run()).toMatchObject({ cand: { ref: "groq:b" } })
     expect(r.state.windowCap("nvidia:a")).toBeDefined()
-    r = rig([{ kind: "json", status: 503, body: "x" }, { kind: "json", status: 503, body: "x" }, { kind: "json", status: 503, body: "x" }], [ok("B")])
+    // 500: un 502/503/504 de pasarela no se reintenta (SP7, abajo)
+    r = rig([{ kind: "json", status: 500, body: "x" }, { kind: "json", status: 500, body: "x" }, { kind: "json", status: 500, body: "x" }], [ok("B")])
     expect(await r.run()).toMatchObject({ cand: { ref: "groq:b" } })
     expect(r.slept).toEqual([backoffMs(0, () => 0.5), backoffMs(1, () => 0.5)])
   })
@@ -338,7 +340,7 @@ describe("automatic routing with only an OpenRouter key (default chains, level a
     expect(r.events[wait]).toMatchObject({ type: "provider-wait", provider: "openrouter", model: EMBER })
     expect(r.notices().some((n) => /waiting|Pacing/.test(n))).toBe(false)
     await r.engine.quit()
-    r = await onlyOpenRouter([{ kind: "json", status: 503, body: "x" }, ok("A.")])
+    r = await onlyOpenRouter([{ kind: "json", status: 500, body: "x" }, ok("A.")])
     expect(await r.agent.send("hi")).toBe("done")
     expect(r.events.filter((e) => e.type === "assistant-start").length).toBe(1)
     expect(r.events.some((e) => e.type === "assistant-discard")).toBe(false)
@@ -587,7 +589,8 @@ describe("routing: waits, notices and retries (review probes of Task 29)", () =>
       "p:a": [
         async () => {
           r.advance(61_000)
-          throw new ProviderError(T, "p a: no response within the time limit", undefined, false)
+          // la conexión (un reloj vencido es stalled y no se reintenta: SP7, abajo)
+          throw new ProviderError(T, "p a: the connection failed", undefined, false)
         },
       ],
       "q:b": [said("B")],
@@ -787,5 +790,74 @@ describe("routing: compacting versus quota, and 404 (spec §8.2, §8.6)", () => 
     expect(s.get("p:a").kind).toBe("unknown")
     expect(s.get("q:c")).toEqual({ kind: "disabled", reason: "auth" })
     expect(s.get("q:d")).toEqual({ kind: "disabled", reason: "catalog" })
+  })
+})
+
+// SP7: un stream que solo manda keep-alive vence con el reloj y un 5xx de pasarela cae al siguiente modelo sin reintentar el
+// mismo (antes: hasta 3 esperas de ~300 s por el 504 de la pasarela antes de cambiar)
+describe("stalled models fall back to the next one at once (SP7)", () => {
+  function stallRig(nv: FakeStep[], gq: FakeStep[]) {
+    const a = startFakeOpenAI(nv)
+    const b = startFakeOpenAI(gq)
+    servers.push(a, b)
+    const egress = createEgress({ level: () => "any", consent: async () => true, secretValues: () => [], webInLocal: false })
+    const timeouts = { firstEventMs: 300, idleMs: 300 }
+    const provs: Record<string, ModelProvider> = {
+      nvidia: new OpenAICompatProvider({ profile: { ...nvidiaProfile, baseUrl: a.url }, key: "n".repeat(20), egress, level: () => "any", timeouts }),
+      groq: new OpenAICompatProvider({ profile: { ...groqProfile, baseUrl: b.url }, key: "g".repeat(20), egress, level: () => "any", timeouts }),
+    }
+    const slept: number[] = []
+    const events: AgentEvent[] = []
+    const state = new RouterState({ path: null, now: () => Date.now() })
+    const router = new Router({
+      set: { get: (p: string) => provs[p] ?? null } as never,
+      state,
+      limiter: new Limiter(() => Date.now()),
+      level: () => "any",
+      chains: () => ({ heavy: { any: ["nvidia:a", "groq:b"] }, fast: {}, aux: {}, vision: {} }),
+      consent: () => true,
+      localReady: () => false,
+      now: () => Date.now(),
+      sleep: async (ms) => {
+        slept.push(ms)
+      },
+      random: () => 0.5,
+      maxAttempts: 6,
+      maxWaitMs: 60000,
+      emit: (e) => events.push(e),
+    })
+    router.startTask("heavy")
+    const build = (c: { model: string }): GenRequest => ({ conv: { messages: [{ role: "system", content: "" }, { role: "user", content: "q" }] }, model: c.model, tools: [], maxTokens: 1000, think: false, class: "heavy", system: "S" })
+    const run = () => router.run(build, 100, () => {}, new AbortController().signal)
+    const notices = () => events.flatMap((e) => (e.type === "notice" ? [e.text] : []))
+    const posts = () => a.requests.filter((q) => q.method === "POST").length
+    return { run, state, slept, notices, posts }
+  }
+
+  test("a stream that only sends keep-alive comments times out and the next model answers", async () => {
+    const r = stallRig([{ kind: "sse", events: [": OPENROUTER PROCESSING\n\n"], keepAliveMs: 50 }], [ok("B")])
+    const t0 = Date.now()
+    expect(await r.run()).toMatchObject({ kind: "ok", cand: { ref: "groq:b" } })
+    expect(Date.now() - t0).toBeLessThan(2000)
+    expect(r.posts()).toBe(1)
+    expect(r.slept).toEqual([])
+    expect(r.state.telemetry("nvidia:a")?.fail).toBe(1)
+    expect(r.notices()).toEqual(["nvidia · a not responding → trying groq · b."])
+  }, 10_000)
+
+  test("a gateway 504 (and 502/503) falls back to the next model without retrying the same one", async () => {
+    for (const status of [504, 502, 503]) {
+      const r = stallRig([{ kind: "json", status, body: { error: { message: "Gateway Timeout" } } }, ok("A")], [ok("B")])
+      expect(await r.run()).toMatchObject({ kind: "ok", cand: { ref: "groq:b" } })
+      expect(r.posts()).toBe(1)
+      expect(r.slept).toEqual([])
+      expect(r.state.telemetry("nvidia:a")?.fail).toBe(1)
+    }
+  })
+
+  test("a plain 500 still gets the two retries with the same model", async () => {
+    const r = stallRig([{ kind: "json", status: 500, body: "x" }, { kind: "json", status: 500, body: "x" }, ok("A")], [ok("B")])
+    expect(await r.run()).toMatchObject({ kind: "ok", cand: { ref: "nvidia:a" } })
+    expect(r.slept).toEqual([backoffMs(0, () => 0.5), backoffMs(1, () => 0.5)])
   })
 })

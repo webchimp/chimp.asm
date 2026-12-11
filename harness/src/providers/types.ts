@@ -89,7 +89,9 @@ export type ErrorClass =
   | { kind: "catalog" }
   | { kind: "tool-call" }
   | { kind: "history" }
-  | { kind: "transient" }
+  /** `stalled`: el modelo no contestó (502/503/504 de pasarela o venció el reloj del stream); reintentarlo sería volver a
+   * esperar, así que el ruteo pasa directo al siguiente modelo (SP7). */
+  | { kind: "transient"; stalled?: true }
   /** `consent`: el usuario negó (o cerró con Esc) el consentimiento del proveedor: fuera del turno, no un fallo del modelo. */
   | { kind: "privacy"; consent?: true }
 

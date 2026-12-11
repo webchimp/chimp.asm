@@ -10,7 +10,9 @@ export const MAX_SSE_EVENT = 8 * 1024 * 1024
 
 /**
  * Los datos de cada evento SSE, hasta `[DONE]` o el fin del stream. `state.done` queda en true si llegó `[DONE]`: así
- * quien lee distingue un stream completo de uno que el servidor (o un proxy) cerró a medias.
+ * quien lee distingue un stream completo de uno que el servidor (o un proxy) cerró a medias. `onActivity` avisa de cada
+ * evento con datos (y de `[DONE]`), no de los comentarios de keep-alive (": OPENROUTER PROCESSING") ni de las líneas
+ * vacías: un stream que solo manda eso no está contestando (SP7).
  */
 export async function* sseData(body: ReadableStream<Uint8Array>, onActivity: () => void = () => {}, state?: { done: boolean }): AsyncGenerator<string> {
   const dec = new TextDecoder()
@@ -44,7 +46,6 @@ export async function* sseData(body: ReadableStream<Uint8Array>, onActivity: () 
     for (;;) {
       const { value, done } = await reader.read()
       if (done) break
-      onActivity()
       buf = norm(buf + dec.decode(value, { stream: true }), false)
       let i = buf.indexOf("\n\n", from)
       while (i >= 0) {
@@ -52,6 +53,7 @@ export async function* sseData(body: ReadableStream<Uint8Array>, onActivity: () 
         const d = block(buf.slice(0, i))
         buf = buf.slice(i + 2)
         if (d !== null) {
+          onActivity()
           if (d === "[DONE]") {
             if (state) state.done = true
             return
@@ -68,6 +70,7 @@ export async function* sseData(body: ReadableStream<Uint8Array>, onActivity: () 
     const rest = norm(buf + dec.decode(), true)
     if (rest.length > MAX_SSE_EVENT) throw tooBig()
     const d = block(rest)
+    if (d !== null) onActivity()
     if (d === "[DONE]") {
       if (state) state.done = true
     } else if (d !== null) yield d
@@ -117,11 +120,17 @@ export class StreamAssembler {
   private trimLead = false
   /** Índice con el que el proveedor mandó cada llamada (el de AssembledCall.index es único aunque el proxy repita 0). */
   private wire = new Map<AssembledCall, number>()
+  private seenProgress = 0
 
   constructor(private o: { extrasFields: string[]; onError: (body: unknown) => ProviderError }) {}
 
   get visible(): boolean {
     return this.seenVisible
+  }
+  /** Cuántos chunks trajeron algo de la respuesta (texto, razonamiento, llamadas, uso o el fin): los relojes del stream
+   * solo se reinician con eso, no con chunks vacíos (SP7). */
+  get progress(): number {
+    return this.seenProgress
   }
 
   private markVisible(ev: StreamEvent[]) {
@@ -229,13 +238,18 @@ export class StreamAssembler {
     if (isObj(chunk.usage)) {
       const u = chunk.usage
       const cached = isObj(u.prompt_tokens_details) && typeof u.prompt_tokens_details.cached_tokens === "number" ? u.prompt_tokens_details.cached_tokens : undefined
-      if (typeof u.prompt_tokens === "number" && typeof u.completion_tokens === "number")
+      if (typeof u.prompt_tokens === "number" && typeof u.completion_tokens === "number") {
         this.usage = { prompt: u.prompt_tokens, completion: u.completion_tokens, ...(cached !== undefined ? { cached } : {}) }
+        this.seenProgress++
+      }
     }
     const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined
     if (!isObj(choice)) return ev
     if (choice.finish_reason === "error") throw this.o.onError(chunk)
-    if (typeof choice.finish_reason === "string") this.finish = choice.finish_reason
+    if (typeof choice.finish_reason === "string") {
+      this.finish = choice.finish_reason
+      this.seenProgress++
+    }
     const d = isObj(choice.delta) ? choice.delta : isObj(choice.message) ? choice.message : {}
     // un solo canal por delta: algunos proveedores mandan reasoning_content y reasoning con el mismo texto
     if (typeof d.reasoning_content === "string") this.addReasoning(d.reasoning_content, ev)
@@ -249,6 +263,7 @@ export class StreamAssembler {
     }
     if (typeof d.content === "string" && d.content) this.splitThink(d.content, ev)
     if (Array.isArray(d.tool_calls)) for (const tc of d.tool_calls) if (isObj(tc)) this.addCall(tc, ev)
+    if (ev.length) this.seenProgress++
     return ev
   }
 

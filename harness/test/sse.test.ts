@@ -49,11 +49,13 @@ describe("SSE framing", () => {
     const one = "data: " + "y".repeat(9 * 1024 * 1024) + "\n\n"
     await expect(collect([one])).rejects.toBeInstanceOf(ProviderError)
   })
-  test("onActivity fires per chunk and an early [DONE] cancels the source", async () => {
+  test("onActivity fires per data event (not for keep-alive comments) and an early [DONE] cancels the source", async () => {
     let n = 0
     let cancelled = false
     const src = new ReadableStream<Uint8Array>({
       start(c) {
+        c.enqueue(enc.encode(": OPENROUTER PROCESSING\n\n"))
+        c.enqueue(enc.encode(": keepalive\n\n\n\n"))
         c.enqueue(enc.encode("data: a\n\n"))
         c.enqueue(enc.encode(DONE))
       },
@@ -64,7 +66,8 @@ describe("SSE framing", () => {
     const out: string[] = []
     for await (const d of sseData(src, () => n++)) out.push(d)
     expect(out).toEqual(["a"])
-    expect(n).toBeGreaterThanOrEqual(1)
+    // "a" y [DONE]; los comentarios y las líneas vacías no cuentan (SP7)
+    expect(n).toBe(2)
     expect(cancelled).toBe(true)
   })
   test("state.done says whether [DONE] arrived (in the middle, as the unterminated last event, or never)", async () => {

@@ -1,9 +1,10 @@
 // Servidor compatible con OpenAI para las pruebas (spec SP5 §17): Bun.serve en 127.0.0.1, un guion por petición POST de
 // chat/completions; GET /models y /key devuelven lo que se le pase. Reproduce los quirks de la investigación: comentarios
 // ":", usage en el último chunk, llamadas con y sin index, UTF-8 partido, errores como evento SSE, 429/413/400/401/402/404/5xx,
-// cortes de conexión y cuelgues.
+// cortes de conexión y cuelgues. `keepAliveMs`: tras los eventos no cierra; manda `: keepalive` cada tantos ms (un modelo que
+// se quedó pensando detrás de una pasarela, SP7) hasta que el cliente cierra.
 export type FakeStep =
-  | { kind: "sse"; events?: (string | object)[]; raw?: Uint8Array[]; status?: number; headers?: Record<string, string>; delayMs?: number; cutAfter?: number; hangAfter?: boolean }
+  | { kind: "sse"; events?: (string | object)[]; raw?: Uint8Array[]; status?: number; headers?: Record<string, string>; delayMs?: number; cutAfter?: number; hangAfter?: boolean; keepAliveMs?: number }
   | { kind: "json"; status: number; body: unknown; headers?: Record<string, string> }
   | { kind: "hang" }
 
@@ -52,6 +53,18 @@ export function startFakeOpenAI(steps: FakeStep[] | ((n: number, body: any) => F
               return // el cliente cerró la conexión
             }
             if (step.delayMs) await Bun.sleep(step.delayMs)
+          }
+          if (step.keepAliveMs !== undefined) {
+            while (!cancelled) {
+              await Bun.sleep(step.keepAliveMs)
+              if (cancelled) return
+              try {
+                ctrl.enqueue(enc.encode(": keepalive\n\n"))
+              } catch {
+                return // el cliente cerró la conexión
+              }
+            }
+            return
           }
           if (step.hangAfter || cancelled) return
           try {

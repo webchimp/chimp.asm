@@ -82,5 +82,7 @@ export function genericParseError(status: number, headers: Headers, body: unknow
   if (status === 400 && SIZE_RE.test(e.message)) return { kind: "size" }
   if (status === 400 && /tool_use_failed|failed to call a function|invalid tool call/i.test(`${e.message} ${String(e.code)}`)) return { kind: "tool-call" }
   if (status === 400 && /thought_signature|tool_call_id|reasoning_details|reasoning_content|messages\.\d+/i.test(e.message)) return { kind: "history" }
+  // pasarela: el modelo de atrás no contestó (un 504 de OpenRouter llega tras ~300 s); otro intento igual sería otra espera
+  if (status === 502 || status === 503 || status === 504) return { kind: "transient", stalled: true }
   return { kind: "transient" }
 }

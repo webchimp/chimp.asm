@@ -28,6 +28,14 @@ async function errorOf(p: Promise<unknown>): Promise<ProviderError> {
   }
   throw new Error("expected a ProviderError")
 }
+/** `p`, o un error si sigue esperando a los `ms` (una prueba de relojes que falla no se cuelga hasta el tope de bun). */
+function within<T>(p: Promise<T>, ms: number): Promise<T> {
+  let t: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<never>((_, rej) => {
+    t = setTimeout(() => rej(new Error(`still waiting after ${ms} ms`)), ms)
+  })
+  return Promise.race([p, late]).finally(() => clearTimeout(t))
+}
 const writeTool = [{ name: "write_file", description: "w", parameters: { type: "object" as const, properties: {} } }]
 const conv = (msgs: Msg[]) => ({ messages: [{ role: "system" as const, content: "s" }, ...msgs] })
 const req = (o: Partial<GenRequest> = {}): GenRequest => ({ conv: conv([{ role: "user", content: "hi" }]), model: "m:free", tools: [], maxTokens: 8192, think: true, class: "heavy", system: "SYS", ...o })
@@ -114,6 +122,41 @@ describe("openai-compatible client (OpenRouter profile)", () => {
     // delayMs: sin la pausa, Bun corta la conexión antes de mandar el primer trozo y no hay nada visible que cortar
     p = provider([{ kind: "sse", events: [chunk({ content: "partial" }), chunk({ content: "more" })], cutAfter: 1, delayMs: 20 }])
     await expect(p.generate(req(), () => {}, new AbortController().signal)).rejects.toMatchObject({ visible: true, cls: { kind: "transient" } })
+  })
+
+  // SP7: OpenRouter manda ": OPENROUTER PROCESSING" mientras el modelo no contesta; si eso cuenta como actividad, un stream
+  // trabado espera hasta el 504 de la pasarela (~300 s) en vez de vencer a los 120 s / 90 s
+  test("keep-alive comments do not reset the timers: a stream of only comments fails at the first-event limit", async () => {
+    const p = provider([{ kind: "sse", events: [], keepAliveMs: 50 }], { timeouts: { firstEventMs: 300, idleMs: 300 } })
+    const t0 = Date.now()
+    const err = await errorOf(within(p.generate(req(), () => {}, new AbortController().signal), 3000))
+    expect(err.cls).toEqual({ kind: "transient", stalled: true })
+    expect(err.message).toContain("no response within the time limit")
+    expect(Date.now() - t0).toBeLessThan(2000)
+  })
+
+  test("keep-alive comments after some reasoning do not reset the idle timer", async () => {
+    const p = provider([{ kind: "sse", events: [": OPENROUTER PROCESSING\n\n", chunk({ reasoning: "hmm" })], keepAliveMs: 50 }], { timeouts: { firstEventMs: 300, idleMs: 300 } })
+    const err = await errorOf(within(p.generate(req(), () => {}, new AbortController().signal), 3000))
+    expect(err).toMatchObject({ visible: false, cls: { kind: "transient", stalled: true } })
+  })
+
+  test("keep-alive comments between useful data: no timeout while the data keeps coming", async () => {
+    const events: (string | object)[] = []
+    for (let i = 0; i < 6; i++) events.push(": keepalive\n\n", chunk({ content: `${i}` }))
+    events.push(chunk({}, "stop"), DONE)
+    // un dato cada 100 ms con relojes de 250 ms: el stream entero (~650 ms) dura más que los dos relojes
+    const p = provider([{ kind: "sse", events, delayMs: 50 }], { timeouts: { firstEventMs: 250, idleMs: 250 } })
+    const r = await p.generate(req(), () => {}, new AbortController().signal)
+    expect(r.finish).toBe("stop")
+    expect(r.msg.content).toBe("012345")
+  })
+
+  test("gateway 502/503/504 (HTTP or in the stream) are a stalled transient; a plain 500 is not", async () => {
+    for (const status of [502, 503, 504]) expect(genericParseError(status, new Headers(), "x", 0)).toEqual({ kind: "transient", stalled: true })
+    expect(genericParseError(500, new Headers(), "x", 0)).toEqual({ kind: "transient" })
+    const p = provider([{ kind: "json", status: 504, body: { error: { message: "Gateway Timeout" } } }])
+    expect((await errorOf(p.generate(req(), () => {}, new AbortController().signal))).cls).toEqual({ kind: "transient", stalled: true })
   })
 
   test("Esc: the partial answer is kept, unfinished calls are dropped", async () => {
@@ -241,7 +284,8 @@ describe("openai-compatible client (OpenRouter profile)", () => {
       [{ error: { code: 429, message: "Rate limit exceeded: free-models-per-day" } }, "daily"],
       [{ error: { code: 429, message: "Rate limit exceeded: free-models-per-min." } }, { kind: "minute" }],
       [{ error: { code: 400, message: "This endpoint's maximum context length is 131072 tokens" } }, { kind: "size" }],
-      [{ error: { message: "upstream" } }, { kind: "transient" }],
+      // sin código cuenta como 502: la pasarela dice que el modelo de atrás falló (stalled, SP7)
+      [{ error: { message: "upstream" } }, { kind: "transient", stalled: true }],
     ]
     for (const [err, want] of cases) {
       const p = provider([{ kind: "sse", events: [chunk({}, "error", err)] }])

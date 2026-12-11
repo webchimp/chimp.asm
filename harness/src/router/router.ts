@@ -506,8 +506,9 @@ export class Router {
             continue
           }
         }
-        // transitorio (5xx, red, y el primer evento o el silencio que se pasan del tiempo sin nada visible): 2 reintentos
-        if (cls.kind === "transient" && n < 2) {
+        // transitorio (500, red, stream cortado sin nada visible): 2 reintentos. Uno trabado (502/503/504 de pasarela o el
+        // primer evento o el silencio que se pasan del tiempo) no: reintentarlo es volver a esperar; sigue el siguiente (SP7)
+        if (cls.kind === "transient" && !cls.stalled && n < 2) {
           const ms = backoffMs(n, this.d.random)
           if (ms <= budget()) {
             R.retried.set(key, n + 1)
