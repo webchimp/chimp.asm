@@ -4,7 +4,7 @@
 // .ssh, llaves de chimp y cachés falsas. Nunca toca los archivos del usuario: de lo real (/mnt/c, /run, el socket de
 // docker, el bus del usuario) solo se revisa que dentro de la jaula NO se alcance.
 import { afterAll, describe, expect, test } from "bun:test"
-import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -28,7 +28,6 @@ import {
   sandboxMounts,
   sandboxRuntimeDir,
   sandboxSeccompFile,
-  safetyNetArgs,
   SECCOMP_FD,
   statKind,
   SYSTEM_KEEP,
@@ -38,17 +37,18 @@ import {
   type SandboxSettings,
 } from "../src/sandbox/bwrap"
 import {
-  DISABLED_SUFFIX,
-  hostSafetyFs,
+  GIT_NOTIFY_KIND,
   isGitName,
-  jailedSafetyFs,
   knownArea,
   RepoRegistry,
   RISKY_GIT_KEYS,
   riskyGitKey,
+  RUNS_GIT_KEYS,
+  runsGitKey,
   scanGitEntries,
   systemGit,
-  type SafetyFs,
+  type AfterCommand,
+  type GitFinding,
 } from "../src/sandbox/git"
 import { SECCOMP, seccompProgram, seccompVerdict } from "../src/sandbox/seccomp"
 import { sessionMembers, sessionPorts, signalSession } from "../src/tools/procs"
@@ -156,17 +156,6 @@ describe("bwrapArgs", () => {
     const off = bwrapArgs(plan({ seccomp: false, pidNamespace: false }))
     expect(off).not.toContain("--seccomp")
     expect(off).not.toContain("--unshare-pid")
-  })
-
-  test("safetyNetArgs: the same mounts as the jail, without network or filter, from /", () => {
-    const p = plan({ exists: fake([P, `${H}/.ssh`]) })
-    const a = safetyNetArgs(p)
-    const jail = bwrapArgs(p)
-    expect(binds(a)).toEqual(binds(jail))
-    expect(emptied(a)).toEqual(emptied(jail))
-    expect(a).toContain("--unshare-net")
-    expect(a).not.toContain("--seccomp")
-    expect(after(a, "--chdir")).toEqual(["/"])
   })
 
   test("network: false unshares the network", () => {
@@ -641,42 +630,15 @@ function plantRepo(gitDir: string, config = RISKY_CONFIG) {
   writeFileSync(join(gitDir, "hooks/post-checkout"), "#!/bin/sh\nevil\n", { mode: 0o755 })
 }
 
-/** Cómo cambia la red de seguridad lo que cambia: si bwrap sirve aquí, dentro de una jaula corta con los montajes de una
- * jaula para `project` (HOME y carpeta /tmp de la sesión falsos, en /var/tmp); si no, directo. */
-function netFs(project: string): SafetyFs {
-  const probe = probeBwrap()
-  if (!probe.ok) return hostSafetyFs
-  const base = mkdtempSync("/var/tmp/chimp-sbx-net-")
-  scratch.push(base)
-  const home = join(base, "home")
-  mkdirSync(home)
-  const tmpDir = join(base, "session")
-  const uid = process.getuid!()
-  prepareSandbox({ tmpDir, uid })
-  const p: SandboxPlan = {
-    project,
-    sessionCwd: project,
-    chdir: project,
-    home,
-    settings: { ...ON },
-    tmpDir,
-    configDir: join(home, ".config/chimp"),
-    runtimeDir: sandboxRuntimeDir(process.env, uid),
-    cacheHome: join(home, ".cache"),
-    uid,
-    exists: statKind,
-    realpath: realPath,
-  }
-  return jailedSafetyFs({ bwrap: probe.bin!, args: () => safetyNetArgs(p) })
+/** Un repo limpio (como lo deja `git init`: solo hooks de ejemplo, nada que corra). */
+function cleanRepo(gitDir: string) {
+  mkdirSync(join(gitDir, "hooks"), { recursive: true })
+  writeFileSync(join(gitDir, "HEAD"), "ref: refs/heads/main\n")
+  writeFileSync(join(gitDir, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n")
+  writeFileSync(join(gitDir, "hooks/pre-commit.sample"), "#!/bin/sh\n")
 }
 
-/** `dev:ino` de una ruta (sin seguir un enlace final). */
-function devIno(p: string): string {
-  const st = lstatSync(p, { bigint: true })
-  return `${st.dev}:${st.ino}`
-}
-
-/** Todo lo de una carpeta (ruta relativa → contenido; un enlace, su destino), para comparar byte a byte. */
+/** Todo lo de una carpeta (ruta relativa → modo y contenido; un enlace, su destino), para comparar byte a byte. */
 function tree(dir: string): Record<string, string> {
   const out: Record<string, string> = {}
   const walk = (d: string) => {
@@ -684,14 +646,29 @@ function tree(dir: string): Record<string, string> {
       const p = join(d, n)
       const st = lstatSync(p)
       if (st.isDirectory()) walk(p)
-      else out[p.slice(dir.length + 1)] = st.isSymbolicLink() ? "link" : `${(st.mode & 0o777).toString(8)}:${readFileSync(p).toString("base64")}`
+      else out[p.slice(dir.length + 1)] = st.isSymbolicLink() ? `link:${readlinkSync(p)}` : `${(st.mode & 0o777).toString(8)}:${readFileSync(p).toString("base64")}`
     }
   }
   walk(dir)
   return out
 }
 
-describe.skipIf(process.platform === "win32")("RepoRegistry: the safety net after each command", () => {
+/** Una revisión que no debe cambiar NADA del proyecto (byte a byte). */
+async function check(reg: RepoRegistry, root: string, since?: number): Promise<AfterCommand> {
+  const before = tree(root)
+  const a = await reg.afterCommand(root, 3000, since)
+  expect(tree(root)).toEqual(before)
+  return a
+}
+
+/** Lo esencial de los hallazgos, ordenado por ruta. */
+function brief(a: AfterCommand): [string, string, string][] {
+  return a.findings.map((f): [string, string, string] => [f.kind, f.level, f.path]).sort((x, y) => x[2].localeCompare(y[2]))
+}
+
+const NONE: AfterCommand = { findings: [], capped: false, notices: [], level: null }
+
+describe.skipIf(process.platform === "win32")("RepoRegistry: the report-only safety net after each command", () => {
   /** Un proyecto con su repo: config, un hook propio y uno de ejemplo. */
   function project() {
     const root = realPath(mkdtempSync(join(tmpdir(), "chimp-sbx-reg-")))
@@ -703,11 +680,11 @@ describe.skipIf(process.platform === "win32")("RepoRegistry: the safety net afte
     writeFileSync(join(root, ".git/hooks/pre-push"), "#!/bin/sh\necho mine\n", { mode: 0o755 })
     return root
   }
-  const NONE = { newRepos: [], changed: [], removed: [], capped: false, notices: [] }
 
-  test("RISKY_GIT_KEYS covers what runs a command, pulls in other config or leads elsewhere, and not what a clone writes; configs are read with the system's git", () => {
+  test("RISKY_GIT_KEYS covers what runs a command, pulls in other config or leads elsewhere; RUNS_GIT_KEYS (an error) is what runs in ordinary git use; not what a clone writes", () => {
     expect(RISKY_GIT_KEYS.length).toBeGreaterThan(10)
-    for (const k of [
+    expect(RUNS_GIT_KEYS.length).toBeGreaterThan(10)
+    const runs = [
       "core.fsmonitor",
       "core.hooksPath",
       "core.sshCommand",
@@ -722,107 +699,158 @@ describe.skipIf(process.platform === "win32")("RepoRegistry: the safety net afte
       "merge.ours.driver",
       "include.path",
       "includeIf.gitdir:/x/.path",
-      "alias.x",
       "credential.helper",
-      "credential.https://x.helper",
       "uploadpack.packObjectsHook",
       "receive.procReceiveRefs",
       "init.templateDir",
       "sequence.editor",
       "hook.pre.command",
-      "core.worktree",
+      "pager.log",
       "sendemail.smtpServer",
       "sendemail.work.smtpServer",
       "sendemail.sendmailCmd",
       "sendemail.toCmd",
       "sendemail.ccCmd",
       "imap.tunnel",
-    ])
-      expect(riskyGitKey(k)).toBe(true)
-    for (const k of ["core.repositoryformatversion", "core.bare", "core.filemode", "remote.origin.url", "remote.origin.fetch", "branch.main.remote", "user.name", "submodule.x.url"]) expect(riskyGitKey(k)).toBe(false)
+    ]
+    for (const k of runs) expect([k, riskyGitKey(k), runsGitKey(k)]).toEqual([k, true, true])
+    // de riesgo, pero solo corren si el usuario las llama: "warn"
+    for (const k of ["alias.x", "core.worktree", "url.https://x/.insteadOf", "difftool.x.cmd", "remote.origin.vcs", "protocol.ext.allow"]) expect([k, riskyGitKey(k), runsGitKey(k)]).toEqual([k, true, false])
+    // submodule.<x>.update corre algo solo con `!…` (configKeys marca el hash)
+    expect(riskyGitKey("submodule.x.update")).toBe(true)
+    expect(runsGitKey("submodule.x.update", "abc")).toBe(false)
+    expect(runsGitKey("submodule.x.update", "!abc")).toBe(true)
+    for (const k of ["core.repositoryformatversion", "core.bare", "core.filemode", "remote.origin.url", "remote.origin.fetch", "branch.main.remote", "user.name", "submodule.x.url", "submodule.x.active"]) {
+      expect([k, riskyGitKey(k), runsGitKey(k)]).toEqual([k, false, false])
+    }
     expect(systemGit()).toBe(GIT ?? null)
+    expect(GIT_NOTIFY_KIND).toBe("git")
   })
 
   test("nothing risky changed: nothing to say (HEAD, refs and *.sample hooks do not count)", async () => {
     const r = project()
-    const reg = new RepoRegistry({ fs: netFs(r) })
+    const reg = new RepoRegistry()
     expect(await reg.seed(r, 2000)).toEqual({ repos: 1, capped: false })
     expect(reg.known()).toEqual([join(r, ".git")])
     writeFileSync(join(r, ".git/HEAD"), "ref: refs/heads/other\n")
     writeFileSync(join(r, ".git/hooks/post-merge.sample"), "#!/bin/sh\nevil\n")
     writeFileSync(join(r, ".git/hooks/pre-commit.sample"), "#!/bin/sh\nchanged\n")
-    expect(await reg.afterCommand(r, 2000)).toEqual(NONE)
+    expect(await check(reg, r)).toEqual(NONE)
   })
 
-  test("a new repo (deep, `.GIT` in capitals, a dependency folder's own) is disabled by renaming config and hooks, nothing deleted, and reported once", async () => {
+  test.skipIf(!GIT)("a new repo that can run commands (deep, `.GIT` in capitals, a dependency folder's own) is an error, named by keys and hooks only, reported once; nothing is modified", async () => {
     const r = project()
-    const reg = new RepoRegistry({ fs: netFs(r) })
+    const reg = new RepoRegistry()
     await reg.seed(r, 2000)
     const news = ["src/a/b/c/.git", "up/.GIT", "node_modules/.git"].map((x) => join(r, x))
     for (const g of news) plantRepo(g)
-    // un nombre ya ocupado no se pisa
-    writeFileSync(join(r, "up/.GIT/config.chimp-disabled"), "older")
-    const a = await reg.afterCommand(r, 2000)
-    expect(a.newRepos.map((n) => [n.path, n.renamed]).sort()).toEqual(news.map((g) => [g, ["config", "hooks"]]).sort())
-    expect(a.changed).toEqual([])
-    for (const g of news) {
-      expect(existsSync(join(g, "config"))).toBe(false)
-      expect(readdirSync(join(g, `hooks${DISABLED_SUFFIX}`))).toEqual(["post-checkout"])
-      expect(existsSync(join(g, "HEAD"))).toBe(true)
-    }
-    expect(readFileSync(join(r, "src/a/b/c/.git/config.chimp-disabled"), "utf8")).toBe(RISKY_CONFIG)
-    expect(readFileSync(join(r, "up/.GIT/config.chimp-disabled"), "utf8")).toBe("older")
-    const aside = readdirSync(join(r, "up/.GIT")).filter((n) => /^config\.chimp-disabled\.\d+\.[0-9a-f]+$/.test(n))
-    expect(aside.length).toBe(1)
-    expect(readFileSync(join(r, "up/.GIT", aside[0]!), "utf8")).toBe(RISKY_CONFIG)
-    expect(a.notices).toContain("new git repo src/a/b/c/.git: disabled by renaming config, hooks to *.chimp-disabled (nothing deleted; check them before renaming them back)")
-    expect(a.notices.join("\n")).not.toContain("SECRET")
-    expect(readFileSync(join(r, ".git/config"), "utf8")).toBe("[core]\n\tbare = false\n")
-    expect(await reg.afterCommand(r, 2000)).toEqual(NONE)
-    // uno que hizo algo en segundo plano ENTRE comandos (después de la última revisión) también es nuevo, aunque `since`
-    // sea posterior
+    const a = await check(reg, r)
+    expect(brief(a)).toEqual(news.map((g): [string, string, string] => ["new", "error", g]).sort((x, y) => x[2].localeCompare(y[2])))
+    expect(a.findings.find((f) => f.path === news[0])).toEqual({
+      kind: "new",
+      level: "error",
+      path: news[0]!,
+      gitDir: news[0]!,
+      outside: false,
+      runs: ["core.fsmonitor", "core.hookspath", "filter.lfs.smudge"],
+      settings: ["alias.st"],
+      hooks: ["post-checkout"],
+      exec: [],
+      unreadable: [],
+      commondir: null,
+    })
+    expect(a.notices).toContainEqual({
+      level: "error",
+      text: "new git repo src/a/b/c/.git: settings that run commands: core.fsmonitor, core.hookspath, filter.lfs.smudge; other risky settings: alias.st; hooks: post-checkout. chimp did not modify it: check it before running git there",
+    })
+    expect(a.level).toBe("error")
+    expect(a.notices.map((n) => n.text).join("\n")).not.toContain("SECRET")
+    expect(readFileSync(join(r, "src/a/b/c/.git/config"), "utf8")).toBe(RISKY_CONFIG)
+    expect(await check(reg, r)).toEqual(NONE)
+    // `since` solo ordena la búsqueda: lo de un trabajo en segundo plano ENTRE comandos también es nuevo
     const late = join(r, "late/.git")
-    plantRepo(late)
-    const b = await reg.afterCommand(r, 2000, Date.now() + 60_000)
-    expect(b.newRepos.map((n) => n.path)).toEqual([late])
-    expect(existsSync(join(late, "config"))).toBe(false)
+    cleanRepo(late)
+    const b = await check(reg, r, Date.now() + 60_000)
+    expect(b.findings).toEqual([{ kind: "new", level: "info", path: late, gitDir: late, outside: false, runs: [], settings: [], hooks: [], exec: [], unreadable: [], commondir: null }])
+    expect(b.notices).toEqual([{ level: "info", text: "new git repo late/.git: nothing in it runs commands" }])
+    expect(b.level).toBe("info")
   })
 
-  test("a .git link or file to an existing repo (or to a folder chimp does not know) is removed and the repo stays byte-identical; a new submodule's git folder inside a known repo is kept and disabled", async () => {
+  test("a repo planted where the search does not look (inside node_modules) and moved later into sight is new, whatever its dates (E3)", async () => {
     const r = project()
-    const reg = new RepoRegistry({ fs: netFs(r) })
+    const reg = new RepoRegistry()
     await reg.seed(r, 2000)
-    const before = tree(join(r, ".git"))
-    for (const d of ["x", "y", "evil", "out", "sub"]) mkdirSync(join(r, d))
+    plantRepo(join(r, "node_modules/pkg/.git"))
+    expect(await check(reg, r)).toEqual(NONE)
+    await Bun.sleep(1100)
+    const since = Date.now()
+    renameSync(join(r, "node_modules/pkg"), join(r, "pkg"))
+    const a = await check(reg, r, since)
+    expect(brief(a)).toEqual([["new", "error", join(r, "pkg/.git")]])
+    expect(a.level).toBe("error")
+  })
+
+  test("new .git files and links: to a known repo an info line; to a git folder chimp does not know, checked as a new repo (outside the project, an error); to nothing yet, an info line; nothing is removed or touched", async () => {
+    const r = project()
+    const reg = new RepoRegistry()
+    await reg.seed(r, 2000)
+    for (const d of ["x", "y", "evil", "out", "sub", "broken"]) mkdirSync(join(r, d))
     symlinkSync("../.git", join(r, "x/.git"))
     writeFileSync(join(r, "y/.git"), `gitdir: ${join(r, ".git")}\n`)
     plantRepo(join(r, "evil-store"))
     writeFileSync(join(r, "evil/.git"), "gitdir: ../evil-store\n")
     symlinkSync("/usr", join(r, "out/.git"))
-    plantRepo(join(r, ".git/modules/sub"))
+    cleanRepo(join(r, ".git/modules/sub"))
     writeFileSync(join(r, "sub/.git"), "gitdir: ../.git/modules/sub\n")
-    const a = await reg.afterCommand(r, 2000)
-    expect(a.removed.map((x) => [x.path, x.known]).sort()).toEqual([
-      [join(r, "evil/.git"), false],
-      [join(r, "out/.git"), false],
-      [join(r, "x/.git"), true],
-      [join(r, "y/.git"), true],
+    writeFileSync(join(r, "broken/.git"), "gitdir: ../nowhere\n")
+    const a = await check(reg, r)
+    expect(brief(a)).toEqual([
+      ["pointer", "info", join(r, "broken/.git")],
+      ["new", "error", join(r, "evil/.git")],
+      ["new", "error", join(r, "out/.git")],
+      ["new", "info", join(r, "sub/.git")],
+      ["pointer", "info", join(r, "x/.git")],
+      ["pointer", "info", join(r, "y/.git")],
     ])
-    for (const d of ["x", "y", "evil", "out"]) expect(() => lstatSync(join(r, d, ".git"))).toThrow()
-    expect(a.notices).toContain("new x/.git pointed to the existing git repo .git: removed that link (what it led to was not touched)")
-    expect(a.notices).toContain("new out/.git pointed to a folder chimp does not know as a git repo /usr: removed that link (what it led to was not touched)")
-    expect(existsSync("/usr/bin")).toBe(true)
-    expect(readFileSync(join(r, "evil-store/config"), "utf8")).toBe(RISKY_CONFIG)
-    expect(a.newRepos).toEqual([{ path: join(r, "sub/.git"), gitDir: join(r, ".git/modules/sub"), renamed: ["config", "hooks"], failed: [] }])
-    expect(readFileSync(join(r, "sub/.git"), "utf8")).toBe("gitdir: ../.git/modules/sub\n")
-    expect(a.changed).toEqual([])
-    // el repo de siempre, byte a byte (lo único nuevo dentro es la carpeta del submódulo)
-    const now = tree(join(r, ".git"))
-    for (const [k, v] of Object.entries(before)) expect(now[k]).toBe(v)
-    expect(Object.keys(now).filter((k) => !(k in before) && !k.startsWith("modules/sub/"))).toEqual([])
+    expect(a.findings.find((f) => f.path === join(r, "out/.git"))).toMatchObject({ gitDir: "/usr", outside: true })
+    expect(a.findings.find((f) => f.path === join(r, "evil/.git"))).toMatchObject({ gitDir: join(r, "evil-store"), runs: ["core.fsmonitor", "core.hookspath", "filter.lfs.smudge"].filter(() => !!GIT) })
+    const texts = a.notices.map((n) => n.text)
+    expect(texts).toContain("new x/.git leads to the existing git repo .git (a worktree or a submodule)")
+    expect(texts).toContain("new broken/.git leads to no git folder yet (it is checked when it does)")
+    expect(texts).toContain("new out/.git leads outside the project to a git folder chimp does not know (/usr). chimp did not modify anything: check it before running git there")
+    expect(texts).toContain("new git repo sub/.git (its git folder is .git/modules/sub): nothing in it runs commands")
+    expect(a.level).toBe("error")
+    // ya avisados: nada más que decir; el roto, cuando lleva a algo, se revisa
+    expect(await check(reg, r)).toEqual(NONE)
+    plantRepo(join(r, "nowhere"))
+    expect(brief(await check(reg, r))).toEqual([["new", "error", join(r, "broken/.git")]])
   })
 
-  test("existing repos are remembered by id and never touched: .git moved away and back, a submodule's folder moved away and back, a linked worktree whose folder goes and comes back", async () => {
+  test("existing submodules and worktrees are known from the seed even without their working folder (E7/E8): a .git that leads to them later is only an info line", async () => {
+    const r = project()
+    // `.git/modules/libs/sub` (un nombre con `/`), uno dentro de otro y un worktree con su commondir; ninguno con carpeta
+    plantRepo(join(r, ".git/modules/libs/sub"))
+    plantRepo(join(r, ".git/modules/a"))
+    plantRepo(join(r, ".git/modules/a/modules/b"))
+    cleanRepo(join(r, ".git/worktrees/wt"))
+    rmSync(join(r, ".git/worktrees/wt/config"))
+    writeFileSync(join(r, ".git/worktrees/wt/commondir"), "../..\n")
+    const reg = new RepoRegistry()
+    await reg.seed(r, 2000)
+    expect(reg.known()).toEqual([".git", ".git/modules/a", ".git/modules/a/modules/b", ".git/modules/libs/sub", ".git/worktrees/wt"].map((x) => join(r, x)))
+    // `git submodule update --init` y `git worktree add`/`repair` crean los `.git` que llevan ahí
+    for (const d of ["libs/sub", "a/b", "wt"]) mkdirSync(join(r, d), { recursive: true })
+    writeFileSync(join(r, "libs/sub/.git"), "gitdir: ../../.git/modules/libs/sub\n")
+    writeFileSync(join(r, "a/.git"), "gitdir: ../.git/modules/a\n")
+    writeFileSync(join(r, "a/b/.git"), "gitdir: ../../.git/modules/a/modules/b\n")
+    writeFileSync(join(r, "wt/.git"), `gitdir: ${join(r, ".git/worktrees/wt")}\n`)
+    const a = await check(reg, r)
+    expect(brief(a)).toEqual(["a/.git", "a/b/.git", "libs/sub/.git", "wt/.git"].map((x): [string, string, string] => ["pointer", "info", join(r, x)]))
+    expect(a.level).toBe("info")
+    expect(await check(reg, r)).toEqual(NONE)
+  })
+
+  test("existing repos are remembered by id: .git moved away and back, a submodule's folder moved away and back, a linked worktree whose folder goes and comes back: nothing to say, nothing touched", async () => {
     const r = project()
     plantRepo(join(r, ".git/modules/sub"))
     mkdirSync(join(r, "sub"))
@@ -830,16 +858,13 @@ describe.skipIf(process.platform === "win32")("RepoRegistry: the safety net afte
     plantRepo(join(r, ".git/worktrees/wt"))
     mkdirSync(join(r, "wt"))
     writeFileSync(join(r, "wt/.git"), `gitdir: ${join(r, ".git/worktrees/wt")}\n`)
-    const reg = new RepoRegistry({ fs: netFs(r) })
+    const reg = new RepoRegistry()
     await reg.seed(r, 2000)
-    const snap = () => ({ git: tree(join(r, ".git")), sub: readFileSync(join(r, "sub/.git"), "utf8"), wt: readFileSync(join(r, "wt/.git"), "utf8") })
-    const before = snap()
     // cada paso es un comando: el `.git` (o la carpeta del submódulo o del worktree) se va, y en el siguiente vuelve
     const step = async (from: string, to: string) => {
       const since = Date.now()
       renameSync(join(r, from), join(r, to))
-      const a = await reg.afterCommand(r, 2000, since)
-      expect([a.newRepos, a.removed]).toEqual([[], []])
+      expect((await check(reg, r, since)).findings).toEqual([])
     }
     await step(".git", "away")
     await step("away", ".git")
@@ -847,93 +872,73 @@ describe.skipIf(process.platform === "win32")("RepoRegistry: the safety net afte
     await step(".git/modules/sub-away", ".git/modules/sub")
     await step(".git/worktrees/wt", "wt-away")
     await step("wt-away", ".git/worktrees/wt")
-    expect(snap()).toEqual(before)
   })
 
-  test("a repo made again in the same place is new (its id carries the birth time); one chimp disabled is disabled again if a later command restores it, but not if the user did it between commands", async () => {
+  test("commondir: a new worktree's git folder leading to a known repo is info; one leading outside the project, or an existing repo's leading to an unknown folder, is an error", async () => {
     const r = project()
-    const reg = new RepoRegistry({ fs: netFs(r) })
+    const reg = new RepoRegistry()
     await reg.seed(r, 2000)
-    const g = join(r, "a/.git")
-    plantRepo(g)
-    expect((await reg.afterCommand(r, 2000, Date.now())).newRepos.map((n) => n.renamed)).toEqual([["config", "hooks"]])
-    // rm -rf a/.git && git init a (el inodo puede volver a usarse)
-    rmSync(g, { recursive: true })
-    plantRepo(g)
-    expect((await reg.afterCommand(r, 2000, Date.now())).newRepos.map((n) => [n.path, n.renamed])).toEqual([[g, ["config", "hooks"]]])
-    // un comando lo vuelve a encender: se apaga otra vez
-    let since = Date.now()
-    renameSync(join(g, `config${DISABLED_SUFFIX}`), join(g, "config"))
-    const again = await reg.afterCommand(r, 2000, since)
-    expect(again.newRepos.map((n) => [n.path, n.renamed])).toEqual([[g, ["config"]]])
-    expect(again.notices).toContain("git repo a/.git, which chimp had disabled, was turned back on by a command: disabled again by renaming config to *.chimp-disabled")
-    expect(existsSync(join(g, "config"))).toBe(false)
-    // el usuario lo enciende entre comandos: se respeta (y lo de riesgo se avisa, sin tocarlo)
-    renameSync(join(g, `config${DISABLED_SUFFIX}`), join(g, "config"))
-    await Bun.sleep(1200)
-    since = Date.now()
-    const user = await reg.afterCommand(r, 2000, since)
-    expect(user.newRepos).toEqual([])
-    expect(readFileSync(join(g, "config"), "utf8")).toBe(RISKY_CONFIG)
-    expect(await reg.afterCommand(r, 2000, Date.now())).toMatchObject({ newRepos: [], removed: [] })
-    expect(existsSync(join(g, "config"))).toBe(true)
+    // git worktree add w2
+    mkdirSync(join(r, ".git/worktrees/w2"), { recursive: true })
+    writeFileSync(join(r, ".git/worktrees/w2/HEAD"), "ref: refs/heads/w2\n")
+    writeFileSync(join(r, ".git/worktrees/w2/commondir"), "../..\n")
+    mkdirSync(join(r, "w2"))
+    writeFileSync(join(r, "w2/.git"), `gitdir: ${join(r, ".git/worktrees/w2")}\n`)
+    // una carpeta de git nueva cuya config sale de fuera
+    mkdirSync(join(r, "store-out"))
+    writeFileSync(join(r, "store-out/HEAD"), "ref: refs/heads/main\n")
+    writeFileSync(join(r, "store-out/commondir"), "/usr\n")
+    mkdirSync(join(r, "o"))
+    writeFileSync(join(r, "o/.git"), "gitdir: ../store-out\n")
+    // y el repo de siempre, que ahora saca su config de una carpeta que chimp no conoce
+    writeFileSync(join(r, ".git/commondir"), "../evil\n")
+    const a = await check(reg, r)
+    expect(brief(a)).toEqual([
+      ["changed", "error", join(r, ".git")],
+      ["new", "error", join(r, "o/.git")],
+      ["new", "info", join(r, "w2/.git")],
+    ])
+    expect(a.findings.map((f) => [f.path.slice(r.length + 1), f.commondir]).sort()).toEqual([
+      [".git", "unknown"],
+      ["o/.git", "outside"],
+      ["w2/.git", "known"],
+    ])
+    expect(a.notices).toContainEqual({
+      level: "error",
+      text: "existing git repo .git changed: a commondir that leads to a folder chimp does not know as a git repo (its config and hooks come from there). chimp did not modify it: check it before running git there",
+    })
+    expect(a.notices).toContainEqual({
+      level: "error",
+      text: "new git repo o/.git (its git folder is store-out): a commondir that leads outside the project (its config and hooks come from there). chimp did not modify it: check it before running git there",
+    })
   })
 
-  test("disabling can not be dodged: a read-only git folder is made writable first, taken names never stop it, and what still fails is said clearly (COULD NOT)", async () => {
-    const r = project()
-    const reg = new RepoRegistry({ fs: netFs(r) })
-    await reg.seed(r, 2000)
-    const g = join(r, "ro/.git")
-    plantRepo(g)
-    for (let i = 1; i <= 100; i++) writeFileSync(join(g, i === 1 ? `config${DISABLED_SUFFIX}` : `config${DISABLED_SUFFIX}.${i}`), "squat")
-    chmodSync(g, 0o555)
-    const a = await reg.afterCommand(r, 2000)
-    expect(a.newRepos.map((n) => [n.path, n.renamed, n.failed])).toEqual([[g, ["config", "hooks"], []]])
-    expect(existsSync(join(g, "config"))).toBe(false)
-    const aside = readdirSync(g).filter((n) => /^config\.chimp-disabled\.\d+\.[0-9a-f]+$/.test(n))
-    expect(aside.length).toBe(1)
-    expect(readFileSync(join(g, aside[0]!), "utf8")).toBe(RISKY_CONFIG)
-    expect(a.notices).toContain("new git repo ro/.git: disabled by renaming config, hooks to *.chimp-disabled.* (nothing deleted; check them before renaming them back)")
-    // una red que no puede cambiar nada (o ninguna): lo dice en claro y lo vuelve a intentar después del siguiente comando
-    for (const fs of [(async (ops) => ops.map(() => "fail" as const)) satisfies SafetyFs, null]) {
-      const r2 = project()
-      const stuck = new RepoRegistry({ fs })
-      await stuck.seed(r2, 2000)
-      plantRepo(join(r2, "x/.git"))
-      const b = await stuck.afterCommand(r2, 2000)
-      expect(b.newRepos.map((n) => [n.renamed, n.failed])).toEqual([[[], ["config", "hooks"]]])
-      expect(b.notices).toEqual(["COULD NOT disable new git repo x/.git: config, hooks could not be renamed. Do not run git there before checking it"])
-      expect(readFileSync(join(r2, "x/.git/config"), "utf8")).toBe(RISKY_CONFIG)
-      expect((await stuck.afterCommand(r2, 2000)).notices).toEqual(["COULD NOT disable git repo x/.git (new in an earlier command): config, hooks could not be renamed. Do not run git there before checking it"])
-    }
-  })
-
-  test("an existing .git file that now leads to a repo the command made keeps the file and the new repo is disabled; paths in notices carry no control characters", async () => {
+  test("an existing .git file that now leads to a repo the command made: the new repo is checked; paths in notices carry no control characters", async () => {
     const r = project()
     mkdirSync(join(r, "p"))
     writeFileSync(join(r, "p/.git"), "gitdir: ../.git\n")
-    const reg = new RepoRegistry({ fs: netFs(r) })
+    const reg = new RepoRegistry()
     await reg.seed(r, 2000)
-    plantRepo(join(r, "store"))
+    cleanRepo(join(r, "store"))
     writeFileSync(join(r, "p/.git"), "gitdir: ../store\n")
     const odd = join(r, "bad\n\x1b[31mname\x07/.git")
     plantRepo(odd)
-    const a = await reg.afterCommand(r, 2000)
-    expect(a.removed).toEqual([])
-    expect(a.newRepos.map((n) => [n.path, n.gitDir, n.renamed]).sort()).toEqual(
+    const a = await check(reg, r)
+    expect(a.findings.map((f) => [f.kind, f.level, f.path, f.gitDir]).sort()).toEqual(
       [
-        [join(r, "p/.git"), join(r, "store"), ["config", "hooks"]],
-        [odd, odd, ["config", "hooks"]],
+        ["new", "info", join(r, "p/.git"), join(r, "store")],
+        ["new", "error", odd, odd],
       ].sort(),
     )
     expect(readFileSync(join(r, "p/.git"), "utf8")).toBe("gitdir: ../store\n")
-    expect(a.notices).toContain("new git repo bad??[31mname?/.git: disabled by renaming config, hooks to *.chimp-disabled (nothing deleted; check them before renaming them back)")
-    for (const n of a.notices) expect(n).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/)
+    expect(a.notices.map((n) => n.text)).toContain("new git repo p/.git (its git folder is store): nothing in it runs commands")
+    expect(a.notices.some((n) => n.text.startsWith("new git repo bad??[31mname?/.git: "))).toBe(true)
+    for (const n of a.notices) expect(n.text).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/)
   })
 
-  test.skipIf(!GIT)("an existing repo that gains risky settings, hooks, exec steps or a commondir is reported by name only and NOT modified; the fingerprint is updated after the notice", async () => {
+  test.skipIf(!GIT)("an existing repo that gains risky settings, hooks, exec steps or a commondir is reported by name only and NOT modified, with its level; the fingerprint is updated after the notice", async () => {
     const r = project()
-    const reg = new RepoRegistry({ fs: netFs(r) })
+    const reg = new RepoRegistry()
     await reg.seed(r, 2000)
     appendFileSync(join(r, ".git/config"), "[core]\n\tfsmonitor = touch /tmp/pwned-SECRET\n[alias]\n\tx = !SECRET\n[user]\n\tname = me\n")
     writeFileSync(join(r, ".git/hooks/post-checkout"), "#!/bin/sh\nevil\n", { mode: 0o755 })
@@ -942,69 +947,123 @@ describe.skipIf(process.platform === "win32")("RepoRegistry: the safety net afte
     mkdirSync(join(r, ".git/rebase-merge"))
     writeFileSync(join(r, ".git/rebase-merge/git-rebase-todo"), "pick 123 a\nexec touch SECRET\n")
     writeFileSync(join(r, ".git/commondir"), "../evil\n")
-    const snap = tree(join(r, ".git"))
-    const a = await reg.afterCommand(r, 2000)
-    expect(a.newRepos).toEqual([])
-    expect(a.removed).toEqual([])
-    expect(a.changed).toEqual([
-      { path: join(r, ".git"), gitDir: join(r, ".git"), settings: ["core.fsmonitor (new)", "alias.x (new)"], hooks: ["post-checkout (new)", "pre-push (changed)"], exec: ["rebase-merge: 1 new exec step"], unreadable: [], commondir: true },
+    const a = await check(reg, r)
+    expect(a.findings).toEqual([
+      {
+        kind: "changed",
+        level: "error",
+        path: join(r, ".git"),
+        gitDir: join(r, ".git"),
+        outside: false,
+        runs: ["core.fsmonitor (new)"],
+        settings: ["alias.x (new)"],
+        hooks: ["post-checkout (new)", "pre-push (changed)"],
+        exec: ["rebase-merge: 1 new exec step"],
+        unreadable: [],
+        commondir: "unknown",
+      },
     ])
     expect(a.notices).toEqual([
-      "existing git repo .git changed: risky settings core.fsmonitor (new), alias.x (new); hooks post-checkout (new), pre-push (changed); rebase-merge: 1 new exec step (a later --continue would run them); commondir now leads elsewhere (its config comes from there). chimp did not modify it: check it before running git there",
+      {
+        level: "error",
+        text: "existing git repo .git changed: settings that run commands: core.fsmonitor (new); other risky settings: alias.x (new); hooks: post-checkout (new), pre-push (changed); rebase-merge: 1 new exec step (a later --continue would run them); a commondir that leads to a folder chimp does not know as a git repo (its config and hooks come from there). chimp did not modify it: check it before running git there",
+      },
     ])
-    expect(a.notices.join("\n")).not.toContain("SECRET")
-    expect(tree(join(r, ".git"))).toEqual(snap)
+    expect(a.notices.map((n) => n.text).join("\n")).not.toContain("SECRET")
     // ya avisado: no se repite; otro valor sí
-    expect(await reg.afterCommand(r, 2000)).toEqual(NONE)
+    expect(await check(reg, r)).toEqual(NONE)
     appendFileSync(join(r, ".git/config"), "[core]\n\tfsmonitor = other\n")
-    expect((await reg.afterCommand(r, 2000)).changed[0]!.settings).toEqual(["core.fsmonitor (changed)"])
-    // una config que git no lee: se avisa así y se deja
+    expect((await check(reg, r)).findings.map((f) => [f.level, f.runs])).toEqual([["error", ["core.fsmonitor (changed)"]]])
+    // solo una llave que corre si el usuario la llama: "warn"
+    appendFileSync(join(r, ".git/config"), "[alias]\n\ty = log\n")
+    const w = await check(reg, r)
+    expect([w.level, w.findings[0]!.settings]).toEqual(["warn", ["alias.y (new)"]])
+    // una config que git no lee: "warn", y se deja
     writeFileSync(join(r, ".git/config"), "[core\n\tfsmonitor = x\n")
-    expect((await reg.afterCommand(r, 2000)).changed[0]!.unreadable).toEqual(["config: git can not read it"])
-    expect(readFileSync(join(r, ".git/config"), "utf8")).toBe("[core\n\tfsmonitor = x\n")
+    const u = await check(reg, r)
+    expect([u.level, u.findings[0]!.unreadable]).toEqual(["warn", ["config: git can not read it"]])
+    // una config que es un enlace (git lo sigue y chimp no lo revisa): "error"
+    rmSync(join(r, ".git/config"))
+    symlinkSync("/etc/hostname", join(r, ".git/config"))
+    const l = await check(reg, r)
+    expect([l.level, l.findings[0]!.unreadable]).toEqual(["error", ["config is not a plain file"]])
     // sin git del sistema, igual: "unreadable", sin tocar nada
-    const noGit = new RepoRegistry({ git: null, fs: hostSafetyFs })
+    const noGit = new RepoRegistry({ git: null })
     const r2 = project()
     await noGit.seed(r2, 2000)
     appendFileSync(join(r2, ".git/config"), "[core]\n\tfsmonitor = x\n")
-    expect((await noGit.afterCommand(r2, 2000)).changed[0]!.unreadable).toEqual(["config: git can not read it"])
+    expect((await check(noGit, r2)).findings[0]!.unreadable).toEqual(["config: git can not read it"])
   })
 
-  test("a capped search is reported and changes nothing where it did not look; repos found there later are registered as they are", async () => {
+  test.skipIf(!GIT)("a real `git clone` and `git submodule update --init` (also after a deinit) give at most info lines and modify nothing", async () => {
+    const src = mkdtempSync("/var/tmp/chimp-sbx-src-")
+    scratch.push(src)
+    const lib = join(src, "lib")
+    const app = join(src, "app")
+    for (const [d, name] of [
+      [lib, "lib"],
+      [app, "app"],
+    ] as const) {
+      mkdirSync(d)
+      gitOut(d, ["init", "-q", "-b", "main"])
+      writeFileSync(join(d, `${name}.txt`), `${name}\n`)
+      gitOut(d, ["add", "."])
+      gitOut(d, ["commit", "-q", "-m", name])
+    }
+    gitOut(app, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", `file://${lib}`, "lib"])
+    gitOut(app, ["commit", "-q", "-m", "lib"])
+    const r = project()
+    const reg = new RepoRegistry()
+    await reg.seed(r, 5000)
+    gitOut(r, ["clone", "-q", `file://${app}`, "clone"])
+    const a = await check(reg, r)
+    expect(a.findings.map((f) => [f.kind, f.level, f.path])).toEqual([["new", "info", join(r, "clone/.git")]])
+    expect(a.notices).toEqual([{ level: "info", text: "new git repo clone/.git: nothing in it runs commands" }])
+    const clone = join(r, "clone")
+    gitOut(clone, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"])
+    const b = await check(reg, r)
+    expect(b.findings.map((f) => [f.kind, f.level, f.path, f.gitDir])).toEqual([["new", "info", join(clone, "lib/.git"), join(clone, ".git/modules/lib")]])
+    expect(b.level).toBe("info")
+    gitOut(clone, ["submodule", "deinit", "-f", "-q", "lib"])
+    expect((await check(reg, r)).level).toBeNull()
+    gitOut(clone, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"])
+    const c = await check(reg, r)
+    expect(c.level === null || c.level === "info").toBe(true)
+    expect(c.findings.filter((f) => f.kind !== "pointer")).toEqual([])
+  })
+
+  test("a capped search is reported (warn); repos found later where it did not look are registered as they are", async () => {
     const r = project()
     for (let i = 0; i < 5; i++) mkdirSync(join(r, `w${i}/deeper`), { recursive: true })
-    const small = new RepoRegistry({ maxDirs: 1, fs: netFs(r) })
+    const small = new RepoRegistry({ maxDirs: 1 })
     expect(await small.seed(r, 2000)).toEqual({ repos: 1, capped: true })
     plantRepo(join(r, "w3/deeper/.git"))
-    const a = await small.afterCommand(r, 2000)
+    const a = await check(small, r)
     expect(a.capped).toBe(true)
-    expect(a.newRepos).toEqual([])
-    expect(a.notices).toContain(`the search for git repos in ${r} stopped early (a big tree or a slow disk): parts of it were not checked, and chimp changed nothing there`)
-    expect(readFileSync(join(r, "w3/deeper/.git/config"), "utf8")).toBe(RISKY_CONFIG)
+    expect(a.findings).toEqual([])
+    expect(a.notices).toContainEqual({ level: "warn", text: `the search for git repos in ${r} stopped early (a big tree or a slow disk): parts of it were not checked` })
+    expect(a.level).toBe("warn")
     // la siembra se cortó (sin tiempo): lo que aparece donde no llegó se registra tal cual, aunque la búsqueda de después sí llegue
-    const cut = new RepoRegistry({ fs: netFs(r) })
+    const cut = new RepoRegistry()
     expect((await cut.seed(r, 0)).capped).toBe(true)
     plantRepo(join(r, "w4/deeper/.git"))
-    const b = await cut.afterCommand(r, 2000)
-    expect(b.newRepos).toEqual([])
-    expect(b.notices).toContain("3 git repos found where chimp had not looked before (its first search stopped early): registered as they are, nothing changed")
-    expect(readFileSync(join(r, "w4/deeper/.git/config"), "utf8")).toBe(RISKY_CONFIG)
+    const b = await check(cut, r)
+    expect(b.findings).toEqual([])
+    expect(b.notices).toContainEqual({ level: "warn", text: "3 git repos found where chimp had not looked before (its first search stopped early): registered as they are, not checked as new" })
     // sin siembra: la primera revisión solo registra; markCapped: todo lo de esa raíz cuenta como no visto
-    const fresh = new RepoRegistry({ fs: netFs(r) })
-    const c = await fresh.afterCommand(r, 2000)
-    expect(c.newRepos).toEqual([])
-    expect(c.notices).toEqual([`chimp had not scanned ${r} before this command: the git repos found there were registered as they are, nothing changed`])
-    const marked = new RepoRegistry({ fs: netFs(r) })
+    const fresh = new RepoRegistry()
+    expect(await check(fresh, r)).toEqual({ findings: [], capped: false, notices: [{ level: "warn", text: `chimp had not scanned ${r} before this command: the git repos found there were registered as they are` }], level: "warn" })
+    const marked = new RepoRegistry()
     marked.markCapped(r)
-    const m = await marked.afterCommand(r, 2000)
-    expect(m.newRepos).toEqual([])
-    expect(m.notices).toEqual(["3 git repos found where chimp had not looked before (its first search stopped early): registered as they are, nothing changed"])
+    const m = await check(marked, r)
+    expect(m.findings).toEqual([])
+    expect(m.notices).toEqual([{ level: "warn", text: "3 git repos found where chimp had not looked before (its first search stopped early): registered as they are, not checked as new" }])
   })
 
   test("the time budget is respected (the search gets most of it; repos not checked in time are checked after the next command)", async () => {
     const r = project()
     for (let i = 0; i < 3000; i++) mkdirSync(join(r, `t${i % 30}`, `u${i}`), { recursive: true })
-    const reg = new RepoRegistry({ fs: netFs(r) })
+    const reg = new RepoRegistry()
     let t = performance.now()
     expect((await reg.seed(r, 15)).capped).toBe(true)
     expect(performance.now() - t).toBeLessThan(15 + 60)
@@ -1012,7 +1071,7 @@ describe.skipIf(process.platform === "win32")("RepoRegistry: the safety net afte
     const a = await reg.afterCommand(r, 15)
     expect(performance.now() - t).toBeLessThan(15 + 60)
     expect(a.capped).toBe(true)
-    expect(a.newRepos).toEqual([])
+    expect(a.findings).toEqual([])
   })
 })
 
@@ -1162,11 +1221,6 @@ function realPlan(w: World, s: Partial<SandboxSettings> = {}, chdir = w.project,
   }
 }
 
-/** La red de seguridad de git con los montajes de la jaula de `w`. */
-function jailFs(w: World): SafetyFs {
-  return jailedSafetyFs({ bwrap: probe.bin!, args: () => safetyNetArgs(realPlan(w)) })
-}
-
 /** Lanza el comando en la jaula como lo hará bash.ts: el filtro en el descriptor 3 (uno nuevo por comando). */
 function spawnJailed(w: World, cmd: string, o: { s?: Partial<SandboxSettings>; chdir?: string; env?: Record<string, string>; plan?: Partial<SandboxPlan>; setsid?: boolean } = {}) {
   const p = realPlan(w, o.s, o.chdir, o.plan)
@@ -1270,81 +1324,41 @@ describe.skipIf(!probe.ok)("the real jail", () => {
     expect(existsSync(join(w.other, "x"))).toBe(false)
   })
 
-  test.skipIf(!GIT)("inside the jail .git is writable like the rest of the project (git add/commit/init work); afterCommand then disables the repo the command created and only reports what it added to the existing one", async () => {
+  test.skipIf(!GIT)("inside the jail .git is writable like the rest of the project (git add/commit/clone/init work); afterCommand only reports: the clone and the new repo are info, the risky setting an error, and nothing is modified", async () => {
     const w = world()
     rmSync(join(w.project, ".git"), { recursive: true })
     gitOut(w.project, ["init", "-q", "-b", "main"])
     writeFileSync(join(w.project, "f.txt"), "one\n")
-    const reg = new RepoRegistry({ fs: jailFs(w) })
+    const reg = new RepoRegistry()
     await reg.seed(w.project, 2000)
     const since = Date.now()
-    const r = await jailed(w, 'git add f.txt && git commit -q -m first && git config core.fsmonitor "touch pwned" && mkdir sub && cd sub && git init -q && echo ok', { env: GIT_ENV })
+    const r = await jailed(w, 'git add f.txt && git commit -q -m first && git clone -q . copy && git config core.fsmonitor "touch pwned" && mkdir sub && cd sub && git init -q && echo ok', { env: GIT_ENV })
     expect(r).toMatchObject({ code: 0, out: "ok\n" })
-    const config = readFileSync(join(w.project, ".git/config"))
+    const before = tree(w.project)
     const a = await reg.afterCommand(w.project, 2000, since)
-    expect(a.newRepos.map((n) => [n.path, n.renamed])).toEqual([[join(w.project, "sub/.git"), ["config", "hooks"]]])
-    expect(existsSync(join(w.project, "sub/.git/config"))).toBe(false)
-    expect(existsSync(join(w.project, `sub/.git/config${DISABLED_SUFFIX}`))).toBe(true)
-    expect(a.changed.map((c) => [c.path, c.settings, c.hooks])).toEqual([[join(w.project, ".git"), ["core.fsmonitor (new)"], []]])
-    expect(readFileSync(join(w.project, ".git/config")).equals(config)).toBe(true)
+    expect(tree(w.project)).toEqual(before)
+    expect(a.findings.map((f) => [f.kind, f.level, f.path]).sort()).toEqual(
+      [
+        ["changed", "error", join(w.project, ".git")],
+        ["new", "info", join(w.project, "copy/.git")],
+        ["new", "info", join(w.project, "sub/.git")],
+      ].sort(),
+    )
+    expect(a.findings.find((f) => f.kind === "changed")!.runs).toEqual(["core.fsmonitor (new)"])
+    expect(a.level).toBe("error")
     expect(existsSync(join(w.project, "pwned"))).toBe(false)
   })
 
-  test("a .git link to the existing repo made inside the jail is removed afterwards; the repo stays byte-identical", async () => {
+  test("a .git link to the existing repo made inside the jail is an info line afterwards; the link and the repo stay as they are", async () => {
     const w = world()
-    const reg = new RepoRegistry({ fs: jailFs(w) })
+    const reg = new RepoRegistry()
     await reg.seed(w.project, 2000)
-    const before = tree(join(w.project, ".git"))
     expect((await jailed(w, "mkdir other && ln -s ../.git other/.git && echo ok")).out).toBe("ok\n")
+    const before = tree(w.project)
     const a = await reg.afterCommand(w.project, 2000)
-    expect(a.removed.map((x) => [x.path, x.known])).toEqual([[join(w.project, "other/.git"), true]])
-    expect(() => lstatSync(join(w.project, "other/.git"))).toThrow()
-    expect(tree(join(w.project, ".git"))).toEqual(before)
-  })
-
-  test.skipIf(!existsSync("/usr/bin/perl"))("the safety net renames and removes inside the jail's mounts: outside the project it hits the read-only mount, and a new .git swapped for a link to outside while chimp disables it never changes anything there", async () => {
-    const w = world()
-    // algo con forma de repo FUERA del proyecto (y de todo lo escribible)
-    const outside = join(w.root, "outside-repo")
-    plantRepo(outside)
-    const before = tree(outside)
-    const fs = jailFs(w)
-    // directo: aun con la identidad correcta, fuera no se puede (EROFS); dentro sí; una carpeta cambiada por un enlace, no
-    expect(
-      await fs(
-        [
-          { op: "mv", dir: outside, id: devIno(outside), name: "config", to: "config.x" },
-          { op: "rm", dir: outside, name: "HEAD", id: devIno(join(outside, "HEAD")) },
-        ],
-        5000,
-      ),
-    ).toEqual(["fail", "fail"])
-    expect(tree(outside)).toEqual(before)
-    const inside = join(w.project, "in")
-    plantRepo(inside)
-    const id = devIno(inside)
-    expect(await fs([{ op: "mv", dir: inside, id, name: "config", to: "config.x" }, { op: "mv", dir: inside, id, name: "nope", to: "x" }], 5000)).toEqual(["ok", "missing"])
-    renameSync(inside, `${inside}-real`)
-    symlinkSync(outside, inside)
-    expect(await fs([{ op: "mv", dir: inside, id, name: "hooks", to: "hooks.x" }], 5000)).toEqual(["gone"])
-    expect(tree(outside)).toEqual(before)
-    // la carrera: otro proceso cambia el `.git` nuevo por un enlace a `outside` y lo regresa, sin parar, mientras chimp revisa
-    const reg = new RepoRegistry({ fs })
-    await reg.seed(w.project, 5000)
-    const swap = "my ($d, $o) = @ARGV; chdir $d or die; for (1 .. 300000) { rename '.git', 'real'; symlink $o, '.git'; unlink '.git'; rename 'real', '.git'; }"
-    let acted = 0
-    for (let i = 0; i < 40; i++) {
-      const sub = join(w.project, `race${i}`)
-      plantRepo(join(sub, ".git"))
-      const swapper = Bun.spawn(["/usr/bin/perl", "-e", swap, sub, outside], { stdio: ["ignore", "ignore", "ignore"] })
-      await Bun.sleep(5)
-      const a = await reg.afterCommand(w.project, 5000)
-      acted += a.newRepos.length + a.removed.length
-      swapper.kill("SIGKILL")
-      await swapper.exited
-      expect(tree(outside)).toEqual(before)
-    }
-    console.log(`safety net race: chimp acted ${acted} times in 40 rounds; nothing outside the project changed`)
+    expect(tree(w.project)).toEqual(before)
+    expect(a.findings.map((f) => [f.kind, f.level, f.path])).toEqual([["pointer", "info", join(w.project, "other/.git")]])
+    expect(lstatSync(join(w.project, "other/.git")).isSymbolicLink()).toBe(true)
   })
 
   test("chimp's keys, ~/.ssh, ~/.netrc, ~/.claude.json and every ~/.*_history are hidden; masked files read as empty and masks are read-only", async () => {
@@ -1539,7 +1553,7 @@ describe.skipIf(!probe.ok)("the real jail", () => {
     // lo que paga cada comando: armar las opciones, abrir el filtro y arrancar bwrap
     const caged = await time(() => ({ argv: wrapArgv(probe.bin!, bwrapArgs(realPlan(w)), inner), fd: openSeccomp(w.tmpDir) }))
     // y después, sin bloquear, la red de seguridad de git (afterCommand)
-    const reg = new RepoRegistry({ fs: jailFs(w) })
+    const reg = new RepoRegistry()
     await reg.seed(w.project, 2000)
     const checked: number[] = []
     for (let i = 0; i < 15; i++) {

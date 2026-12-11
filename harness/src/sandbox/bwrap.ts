@@ -9,12 +9,11 @@
 // (chimp, ssh, nubes, gestores de contraseñas, historiales…), con máscaras de solo lectura; un oculto que es un enlace se
 // tapa en su destino real (o nada, si el destino ya no se ve). La jaula protege lo de FUERA del proyecto: dentro, el
 // proyecto (con su `.git`) se escribe igual que con write_file / edit_file (SP8 §2.3); la red de seguridad de git va
-// después de cada comando (git.ts, RepoRegistry; lo que cambia lo cambia dentro de una jaula corta con los mismos
-// montajes, safetyNetArgs). La caché de chimp (`<cache>/chimp`) nunca se escribe. Sin nuevos espacios de usuario
-// (`--disable-userns`), espacios de procesos y de IPC propios (`--unshare-pid`: ningún nieto con `setsid` sobrevive a la
-// jaula, y quien la lance con `setsid` por fuera sigue viendo la sesión, sus puertos y la puede matar desde el /proc de
-// fuera; `--unshare-ipc`: sin memoria compartida ni colas de System V de fuera), sin vsock ni io_uring (filtro seccomp,
-// seccomp.ts). Red opcional (`--unshare-net`).
+// después de cada comando y solo avisa, nunca modifica nada (git.ts, RepoRegistry; SP8 §2.4). La caché de chimp
+// (`<cache>/chimp`) nunca se escribe. Sin nuevos espacios de usuario (`--disable-userns`), espacios de procesos y de
+// IPC propios (`--unshare-pid`: ningún nieto con `setsid` sobrevive a la jaula, y quien la lance con `setsid` por fuera
+// sigue viendo la sesión, sus puertos y la puede matar desde el /proc de fuera; `--unshare-ipc`: sin memoria compartida
+// ni colas de System V de fuera), sin vsock ni io_uring (filtro seccomp, seccomp.ts). Red opcional (`--unshare-net`).
 //
 // Este módulo arma argumentos, prepara la carpeta /tmp de la sesión (con el archivo vacío de las máscaras y el filtro)
 // y prueba si bwrap sirve. Todavía nadie lo usa para los comandos: conectarlo a tools/bash.ts es la tarea siguiente
@@ -499,16 +498,6 @@ export function bwrapArgs(p: SandboxPlan): string[] {
   if (p.seccomp !== false) a.push("--seccomp", String(SECCOMP_FD))
   a.push("--die-with-parent", "--chdir", resolve(p.chdir))
   return a
-}
-
-/**
- * Las opciones de la jaula corta en la que la red de seguridad de git renombra y quita (git.ts, jailedSafetyFs): los
- * mismos montajes que la jaula del comando (lo único escribible es lo que el comando también podía escribir; lo de
- * fuera, de solo lectura o tapado), sin red, sin filtro (solo corre el sh y coreutils del sistema) y desde `/`. Como
- * bwrapArgs, necesita prepareSandbox antes.
- */
-export function safetyNetArgs(p: SandboxPlan): string[] {
-  return bwrapArgs({ ...p, chdir: "/", seccomp: false, settings: { ...p.settings, network: false } })
 }
 
 /** [bwrap, ...opciones, "--", ...comando]. */
