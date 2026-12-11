@@ -9,15 +9,17 @@
 // (chimp, ssh, nubes, gestores de contraseñas, historiales…), con máscaras de solo lectura; un oculto que es un enlace se
 // tapa en su destino real (o nada, si el destino ya no se ve). La jaula protege lo de FUERA del proyecto: dentro, el
 // proyecto (con su `.git`) se escribe igual que con write_file / edit_file (SP8 §2.3); la red de seguridad de git va
-// después de cada comando (git.ts, RepoRegistry). La caché de chimp (`<cache>/chimp`) nunca se escribe. Sin nuevos
-// espacios de usuario (`--disable-userns`), espacio de procesos propio (`--unshare-pid`: ningún nieto con `setsid`
-// sobrevive a la jaula; el `setsid` de bash.ts queda por fuera y killGroup / sessionMembers / los puertos siguen
-// funcionando desde el /proc de fuera), sin vsock ni io_uring (filtro seccomp, seccomp.ts). Red opcional
-// (`--unshare-net`).
+// después de cada comando (git.ts, RepoRegistry; lo que cambia lo cambia dentro de una jaula corta con los mismos
+// montajes, safetyNetArgs). La caché de chimp (`<cache>/chimp`) nunca se escribe. Sin nuevos espacios de usuario
+// (`--disable-userns`), espacios de procesos y de IPC propios (`--unshare-pid`: ningún nieto con `setsid` sobrevive a la
+// jaula, y quien la lance con `setsid` por fuera sigue viendo la sesión, sus puertos y la puede matar desde el /proc de
+// fuera; `--unshare-ipc`: sin memoria compartida ni colas de System V de fuera), sin vsock ni io_uring (filtro seccomp,
+// seccomp.ts). Red opcional (`--unshare-net`).
 //
 // Este módulo arma argumentos, prepara la carpeta /tmp de la sesión (con el archivo vacío de las máscaras y el filtro)
-// y prueba si bwrap sirve; quién lo usa y cuándo lo decide tools/bash.ts (que también quita del entorno lo de
-// SANDBOX_ENV_DENY, agrega jailCacheEnv y pasa el filtro en el descriptor SECCOMP_FD, ver openSeccomp).
+// y prueba si bwrap sirve. Todavía nadie lo usa para los comandos: conectarlo a tools/bash.ts es la tarea siguiente
+// (quien lo use debe correr prepareSandbox antes de bwrapArgs, quitar del entorno lo de SANDBOX_ENV_DENY, agregar
+// jailCacheEnv y pasar el filtro en el descriptor SECCOMP_FD, ver openSeccomp).
 import { createHash } from "node:crypto"
 import { chmodSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
@@ -459,7 +461,8 @@ export function sandboxMounts(p: SandboxPlan): SandboxMounts {
  * importa: primero lo que se tapa entero (/mnt, /run…) y lo que vuelve de ahí (el DNS), después /tmp y lo escribible
  * (que puede volver a montarse dentro de /mnt), luego lo de solo lectura dentro de lo escribible y las máscaras, y al
  * final se vuelven de solo lectura los tmpfs (no antes: bwrap crea ahí los puntos de montaje). El archivo vacío y el
- * filtro son los de prepareSandbox. Falla si la carpeta /tmp de la sesión queda dentro de algo escribible.
+ * filtro son los de prepareSandbox, que debe correr ANTES: también crea la caché de la jaula, y una que no existe se
+ * deja fuera de lo escribible sin avisar. Falla si la carpeta /tmp de la sesión queda dentro de algo escribible.
  */
 export function bwrapArgs(p: SandboxPlan): string[] {
   const m = sandboxMounts(p)
@@ -491,10 +494,21 @@ export function bwrapArgs(p: SandboxPlan): string[] {
   // sin espacios de usuario nuevos dentro (bwrap pide --unshare-user para --disable-userns)
   a.push("--unshare-user", "--disable-userns")
   if (p.pidNamespace !== false) a.push("--unshare-pid")
+  a.push("--unshare-ipc")
   if (!p.settings.network) a.push("--unshare-net")
   if (p.seccomp !== false) a.push("--seccomp", String(SECCOMP_FD))
   a.push("--die-with-parent", "--chdir", resolve(p.chdir))
   return a
+}
+
+/**
+ * Las opciones de la jaula corta en la que la red de seguridad de git renombra y quita (git.ts, jailedSafetyFs): los
+ * mismos montajes que la jaula del comando (lo único escribible es lo que el comando también podía escribir; lo de
+ * fuera, de solo lectura o tapado), sin red, sin filtro (solo corre el sh y coreutils del sistema) y desde `/`. Como
+ * bwrapArgs, necesita prepareSandbox antes.
+ */
+export function safetyNetArgs(p: SandboxPlan): string[] {
+  return bwrapArgs({ ...p, chdir: "/", seccomp: false, settings: { ...p.settings, network: false } })
 }
 
 /** [bwrap, ...opciones, "--", ...comando]. */
@@ -562,7 +576,7 @@ const cached = new Map<string, SandboxProbe>()
 
 /**
  * ¿Sirve bwrap aquí? Lo busca y corre una jaula mínima con las opciones que no dependen de rutas (`--ro-bind / /`,
- * /dev, /proc, `--unshare-user --disable-userns --unshare-pid` y, sin red, `--unshare-net`; env mínimo, tope de 3 s).
+ * /dev, /proc, `--unshare-user --disable-userns --unshare-pid --unshare-ipc` y, sin red, `--unshare-net`; env mínimo, tope de 3 s).
  * La jaula entera (máscaras, filtro) se prueba aparte con probeSandbox. Sin `which`/`run`
  * el resultado se cachea (una vez por proceso para cada red y carpetas `avoid`); con ellos inyectados (pruebas) se
  * calcula siempre y no toca la caché.
@@ -582,7 +596,7 @@ function probeOnce(o?: ProbeOptions): SandboxProbe {
   const bin = o?.which ? o.which("bwrap") : (trustedBinary("bwrap", o?.avoid ?? [process.cwd()], process.env.PATH) ?? null)
   if (!bin) return { ok: false, bin: null, why: "bubblewrap is not installed (sudo apt install bubblewrap)" }
   const net = o?.network === false ? ["--unshare-net"] : []
-  const r = (o?.run ?? runProbe)([bin, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-user", "--disable-userns", "--unshare-pid", ...net, "--die-with-parent", "true"])
+  const r = (o?.run ?? runProbe)([bin, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-user", "--disable-userns", "--unshare-pid", "--unshare-ipc", ...net, "--die-with-parent", "true"])
   if (r.code === 0) return { ok: true, bin }
   const line = r.stderr.split("\n").map((s) => s.trim()).find(Boolean) ?? `exit code ${r.code}`
   return { ok: false, bin, why: `bwrap does not work here: ${line}` }

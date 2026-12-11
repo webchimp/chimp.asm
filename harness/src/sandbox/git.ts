@@ -1,11 +1,14 @@
 // Git y la jaula (SP8 §2.3). La jaula protege lo de FUERA del proyecto; dentro, el proyecto (con su `.git`) se escribe
 // igual que con write_file / edit_file. Después de cada comando corre una red de seguridad ligera, asíncrona y con
-// presupuesto de tiempo (RepoRegistry): un registro por sesión de los repos conocidos (por el `dev:ino` de la carpeta de
-// git resuelta) con una huella de lo que podría correr algo (las llaves de riesgo de su config, sus hooks y las líneas
-// `exec` de un rebase a medias).
+// presupuesto de tiempo (RepoRegistry): un registro por sesión de los repos conocidos (por el id de la carpeta de git
+// resuelta: `dev:ino` y su fecha de nacimiento) con una huella de lo que podría correr algo (las llaves de riesgo de su
+// config, sus hooks y las líneas `exec` de un rebase a medias). Un repo registrado no se olvida en toda la sesión (aunque
+// su `.git` se mueva y vuelva), y tampoco un archivo o enlace `.git` que ya estaba.
 //
 // - Repo NUEVO (un `.git` que no estaba y que el comando creó): se desactiva RENOMBRANDO `config`, `config.worktree` y
-//   `hooks` a `*.chimp-disabled` (y su `commondir`, si no lleva a un repo conocido); nunca se borra nada. Se avisa.
+//   `hooks` a `*.chimp-disabled` (y su `commondir`, si no lleva a un repo conocido); nunca se borra nada. Se avisa; si
+//   algo no se pudo renombrar, el aviso dice COULD NOT y se reintenta después del siguiente comando. Si un comando
+//   después lo vuelve a encender, se apaga otra vez.
 // - Un archivo o enlace `.git` nuevo que lleva a un repo conocido (o a algo que chimp no conoce como repo, p. ej. fuera
 //   del proyecto): se quita SOLO ese archivo o enlace; el repo no se toca. Uno que lleva a una carpeta de git nueva dentro
 //   de la de un repo conocido (un worktree o un submódulo recién creados) se queda: la carpeta nueva se desactiva.
@@ -13,13 +16,17 @@
 //   secretos); chimp nunca modifica un repo que ya existía. La huella se actualiza después de avisar.
 // - Lo que la búsqueda no alcanzó (se cortó) nunca se toca: lo que aparece ahí se registra tal cual y el corte se avisa.
 //
+// Todo lo que la red cambia (renombrar, quitar un `.git`) pasa por un SafetyFs: con la jaula, jailedSafetyFs, que lo
+// hace con coreutils del sistema DENTRO de una jaula corta con los mismos montajes que la del comando (safetyNetArgs en
+// bwrap.ts) y comprobando la identidad de la carpeta: si el comando cambia una carpeta por un enlace a algo de fuera
+// mientras chimp la revisa, el cambio choca con el montaje de solo lectura (o no ve nada) en vez de salir del proyecto.
 // Las configs las lee el git del sistema (`git config -f <archivo> --list --no-includes`, entorno mínimo, desde `/`);
 // nada del repo se ejecuta. Los nombres se comparan sin distinguir mayúsculas (`.GIT` en /mnt es `.git` para git).
 // Riesgo residual: lo que un git de fuera (VS Code, el de Windows sobre /mnt) lea mientras el comando corre.
-import { createHash } from "node:crypto"
-import { statSync, type Dirent, type Stats } from "node:fs"
-import { lstat, readdir, readFile, readlink, realpath, rename, stat, unlink } from "node:fs/promises"
-import { dirname, isAbsolute, join, relative, resolve } from "node:path"
+import { createHash, randomBytes } from "node:crypto"
+import { constants, statSync, type BigIntStats, type Dirent, type Stats } from "node:fs"
+import { chmod, lstat, open, readdir, readlink, realpath, rename, stat, unlink } from "node:fs/promises"
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 
 /** Carpetas que la búsqueda no recorre: dependencias y salidas generadas (grandes y sin repos propios). De ellas solo se
  * mira si tienen un `.git` propio: lo que hay más adentro es código que se corre igual. */
@@ -37,6 +44,11 @@ export function isGitName(name: string): boolean {
 function within(p: string, root: string): boolean {
   const r = relative(root, p)
   return r === "" || (r !== ".." && !r.startsWith("../") && !isAbsolute(r))
+}
+
+/** Una ruta para un aviso: sin caracteres de control (saltos de línea, ESC…), que van a la terminal y al hook. */
+function clean(p: string): string {
+  return p.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?")
 }
 
 // --- la búsqueda ---
@@ -63,23 +75,40 @@ export interface ScanOptions {
   maxDepth?: number
   /** Lecturas a la vez (en /mnt de WSL cada carpeta cuesta ~3 ms; en paralelo rinde ~7 veces más). */
   concurrency?: number
+  /** Si viene (ms, como Date.now()): las carpetas cambiadas desde entonces (mtime) se leen antes que las demás, así una
+   * búsqueda que se corta igual llega a lo que el comando tocó. Cuesta un stat más por carpeta. */
+  hotSince?: number
+}
+
+interface ScanItem {
+  dir: string
+  depth: number
 }
 
 /**
  * Los `.git` de un árbol: a lo ancho, solo con los NOMBRES de las carpetas (readdir con tipos: ni un stat por archivo ni
  * lecturas; sin seguir enlaces ni entrar en `.git`), en paralelo y sin bloquear. De las carpetas de GIT_WALK_SKIP y las
- * del nivel `maxDepth` solo se mira (un lstat) si tienen su propio `.git`; pasar de `maxDepth` cuenta como corte.
+ * del nivel `maxDepth` solo se mira (un lstat) si tienen su propio `.git`; pasar de `maxDepth` cuenta como corte. Con
+ * `hotSince`, primero las carpetas cambiadas desde entonces.
  */
 export async function scanGitEntries(root: string, o: ScanOptions = {}): Promise<GitScan> {
   const deadline = o.deadline ?? performance.now() + (o.budgetMs ?? 300)
   const maxDirs = o.maxDirs ?? 100_000
   const maxDepth = o.maxDepth ?? 64
   const conc = o.concurrency ?? 16
+  const hotSince = o.hotSince
   const found: string[] = []
-  const queue: { dir: string; depth: number }[] = [{ dir: resolve(root), depth: 0 }]
+  // por leer: las cambiadas (`hot`), las demás (`cold`) y, con hotSince, las que aún no se sabe (falta su stat)
+  const hot: ScanItem[] = [{ dir: resolve(root), depth: 0 }]
+  const cold: ScanItem[] = []
+  const unsorted: ScanItem[] = []
+  let hi = 0
+  let ci = 0
+  let ui = 0
   const peeks: string[] = []
   const read = new Set<string>()
-  let next = 0
+  let reads = 0
+  let statting = 0
   let capped = false
   const visit = (dir: string, depth: number, entries: Dirent[]) => {
     read.add(dir)
@@ -94,19 +123,45 @@ export async function scanGitEntries(root: string, o: ScanOptions = {}): Promise
       else if (depth + 1 > maxDepth) {
         peeks.push(p)
         capped = true
-      } else queue.push({ dir: p, depth: depth + 1 })
+      } else (hotSince === undefined ? cold : unsorted).push({ dir: p, depth: depth + 1 })
     }
   }
   let active = 0
   let stop = false
   await new Promise<void>((done) => {
     const pump = () => {
-      while (!stop && active < conc && next < queue.length) {
-        if (next >= maxDirs || performance.now() > deadline) {
+      while (!stop && active < conc) {
+        const toSort = ui < unsorted.length
+        const toRead = hi < hot.length || ci < cold.length
+        if (!toSort && !toRead) break
+        if (performance.now() > deadline) {
           capped = stop = true
           break
         }
-        const { dir, depth } = queue[next++]!
+        if (toSort) {
+          const it = unsorted[ui++]!
+          active++
+          statting++
+          stat(it.dir)
+            .then(
+              (st) => (st.mtimeMs >= hotSince! ? hot : cold).push(it),
+              () => cold.push(it),
+            )
+            .finally(() => {
+              active--
+              statting--
+              pump()
+            })
+          continue
+        }
+        // las de siempre esperan a que se sepa cuáles cambiaron
+        if (hi >= hot.length && statting > 0) break
+        if (reads >= maxDirs) {
+          capped = stop = true
+          break
+        }
+        const { dir, depth } = hi < hot.length ? hot[hi++]! : cold[ci++]!
+        reads++
         active++
         readdir(dir, { withFileTypes: true })
           .then(
@@ -134,7 +189,7 @@ export async function scanGitEntries(root: string, o: ScanOptions = {}): Promise
     ),
   )
   const covered = new Map<string, Cover>()
-  for (const q of queue.slice(next)) covered.set(q.dir, "pending")
+  for (const q of [...hot.slice(hi), ...cold.slice(ci), ...unsorted.slice(ui)]) covered.set(q.dir, "pending")
   for (const p of peeks) covered.set(p, peeked.includes(p) ? "peeked" : "pending")
   for (const d of read) covered.set(d, "read")
   return { found: [...new Set(found)].sort(), capped, covered }
@@ -217,7 +272,9 @@ async function configKeys(git: string, file: string, timeoutMs: number): Promise
  * config o llevan a otro lado. Una nueva (o con otro valor) en un repo que ya existía se avisa.
  */
 export const RISKY_GIT_KEYS: RegExp[] = [
-  /^core\.(fsmonitor|hookspath|sshcommand|pager|editor|askpass|gitproxy|alternaterefscommand)$/,
+  /^core\.(fsmonitor|hookspath|sshcommand|pager|editor|askpass|gitproxy|alternaterefscommand|worktree)$/,
+  /^sendemail\.(.+\.)?(smtpserver|sendmailcmd|tocmd|cccmd)$/,
+  /^imap\.tunnel$/,
   /^(alias|filter|include|includeif|hook|pager|difftool|mergetool|guitool|uploadpack|receive|protocol|url)\./,
   /^diff\.external$/,
   /^diff\..+\.(textconv|command)$/,
@@ -283,13 +340,27 @@ async function lstatOr(p: string): Promise<Stats | null> {
   }
 }
 
+/** Un archivo normal de hasta `max` bytes, o null. Sin seguir un enlace final ni esperar a una FIFO (O_NOFOLLOW,
+ * O_NONBLOCK): lo que se revisa (fstat) es lo mismo que se lee. */
 async function readSmall(p: string, max = MAX_FILE): Promise<Buffer | null> {
-  const st = await lstatOr(p)
-  if (!st?.isFile() || st.size > max) return null
+  let fh: Awaited<ReturnType<typeof open>> | undefined
   try {
-    return await readFile(p)
+    fh = await open(p, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const st = await fh.stat()
+    if (!st.isFile() || st.size > max) return null
+    const buf = Buffer.alloc(st.size + 1)
+    let n = 0
+    for (;;) {
+      const { bytesRead } = await fh.read(buf, n, buf.length - n, n)
+      if (bytesRead === 0) break
+      n += bytesRead
+      if (n === buf.length) return null
+    }
+    return buf.subarray(0, n)
   } catch {
     return null
+  } finally {
+    await fh?.close().catch(() => {})
   }
 }
 
@@ -384,7 +455,150 @@ function diffPrint(a: RepoPrint, b: RepoPrint): PrintDiff {
   return d
 }
 
+// --- cambiar lo nuevo sin salir del proyecto ---
+
+/**
+ * Lo único que la red de seguridad cambia. `mv`: dentro de la carpeta `dir` (si sigue siendo la carpeta `id`,
+ * `dev:ino`), renombra `name` a `to` sin pisar nada; si los permisos no dejan, le da `u+w` a esa carpeta (la del repo
+ * nuevo) y lo intenta otra vez. `rm`: quita el archivo o enlace `name` de `dir` si sigue siendo `id` (nunca una carpeta).
+ */
+export type SafetyOp = { op: "mv"; dir: string; id: string; name: string; to: string } | { op: "rm"; dir: string; name: string; id: string }
+
+/** `ok`; `missing`: no había nada que renombrar; `taken`: el nombre nuevo ya existe; `gone`: ya no es lo mismo (se cambió
+ * mientras chimp revisaba; no se tocó); `fail`: no se pudo (un montaje de solo lectura, permisos, sin jaula, tiempo). */
+export type SafetyResult = "ok" | "missing" | "taken" | "gone" | "fail"
+
+/** Hace las operaciones en orden, con un tope de tiempo (ms); un resultado por operación. */
+export type SafetyFs = (ops: SafetyOp[], timeoutMs: number) => Promise<SafetyResult[]>
+
+const SAFETY_RESULTS: string[] = ["ok", "missing", "taken", "gone", "fail"]
+
+/**
+ * El guion de jailedSafetyFs (el sh del sistema; las rutas llegan como argumentos, nunca dentro del guion). Cada
+ * operación entra a su carpeta con `cd -P` y comprueba que es la misma (`stat -c %d:%i`); desde ahí usa solo nombres
+ * sueltos, así que cambiar después el camino por un enlace ya no la mueve de carpeta.
+ */
+const SAFETY_SCRIPT = `
+there() { [ -e "$1" ] || [ -L "$1" ]; }
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+  mv)
+    d=$2 id=$3 n=$4 t=$5
+    shift 5
+    if ! cd -P -- "$d" 2>/dev/null || [ "$(stat -c %d:%i . 2>/dev/null)" != "$id" ]; then echo gone; continue; fi
+    if ! there "$n"; then echo missing; continue; fi
+    mv -n -T -- "$n" "$t" 2>/dev/null
+    if there "$n" && ! there "$t"; then chmod u+w . 2>/dev/null; mv -n -T -- "$n" "$t" 2>/dev/null; fi
+    if ! there "$n"; then echo ok; elif there "$t"; then echo taken; else echo fail; fi
+    ;;
+  rm)
+    d=$2 n=$3 id=$4
+    shift 4
+    if ! cd -P -- "$d" 2>/dev/null || [ "$(stat -c %d:%i -- "$n" 2>/dev/null)" != "$id" ] || { [ -d "$n" ] && [ ! -L "$n" ]; }; then echo gone; continue; fi
+    rm -f -- "$n" 2>/dev/null
+    if there "$n"; then echo fail; else echo ok; fi
+    ;;
+  *) exit 2 ;;
+  esac
+done
+`
+
+/** El entorno de la jaula corta: solo el PATH del sistema (de solo lectura ahí dentro) y el idioma. */
+const SAFETY_ENV = { PATH: "/usr/bin:/bin", LC_ALL: "C" }
+
+/**
+ * Un SafetyFs que corre cada tanda en una jaula corta: `bwrap <args()> -- /bin/sh -c SAFETY_SCRIPT …`, con `args` =
+ * safetyNetArgs(plan) de bwrap.ts (los mismos montajes que la jaula del comando, ya preparada con prepareSandbox) y
+ * `bwrap` el de probeBwrap. Ahí dentro lo de fuera del proyecto es de solo lectura (o no se ve): un enlace que lleve
+ * afuera hace fallar el cambio (EROFS) en vez de cumplirlo. Si la jaula no arranca, nada cambia (todo `fail`).
+ */
+export function jailedSafetyFs(o: { bwrap: string; args: () => string[] }): SafetyFs {
+  return async (ops, timeoutMs) => {
+    const out: SafetyResult[] = ops.map(() => "fail")
+    if (!ops.length) return out
+    try {
+      const flat = ops.flatMap((x) => (x.op === "mv" ? ["mv", x.dir, x.id, x.name, x.to] : ["rm", x.dir, x.name, x.id]))
+      const p = Bun.spawn([o.bwrap, ...o.args(), "--", "/bin/sh", "-c", SAFETY_SCRIPT, "chimp-safety-net", ...flat], {
+        cwd: "/",
+        env: SAFETY_ENV,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "ignore",
+        timeout: Math.max(100, Math.ceil(timeoutMs)),
+        killSignal: "SIGKILL",
+      })
+      const [text] = await Promise.all([new Response(p.stdout).text(), p.exited])
+      text
+        .split("\n")
+        .slice(0, ops.length)
+        .forEach((l, i) => {
+          if (SAFETY_RESULTS.includes(l)) out[i] = l as SafetyResult
+        })
+    } catch {
+      // sin jaula no se cambia nada: todo queda en `fail` (y el aviso lo dice)
+    }
+    return out
+  }
+}
+
+/**
+ * Un SafetyFs SIN jaula (en este proceso, con las mismas comprobaciones): solo para cuando no hay jaula (sandbox apagado:
+ * ahí el comando ya pudo escribir donde quisiera) o donde bwrap no sirve. Entre comprobar y renombrar, un enlace cambiado
+ * a tiempo lo llevaría afuera: con la jaula, siempre jailedSafetyFs.
+ */
+export const hostSafetyFs: SafetyFs = async (ops) => {
+  const out: SafetyResult[] = []
+  for (const x of ops) out.push(await hostOp(x).catch((): SafetyResult => "fail"))
+  return out
+}
+
+async function hostOp(x: SafetyOp): Promise<SafetyResult> {
+  const dir = await realpath(x.dir).catch(() => null)
+  if (!dir) return "gone"
+  const p = join(dir, x.name)
+  if (x.op === "rm") {
+    const st = await lstat(p, { bigint: true }).catch(() => null)
+    if (!st || devIno(st) !== x.id || st.isDirectory()) return "gone"
+    await unlink(p)
+    return "ok"
+  }
+  const d = await stat(dir, { bigint: true }).catch(() => null)
+  if (!d || devIno(d) !== x.id) return "gone"
+  if (!(await lstatOr(p))) return "missing"
+  const to = join(dir, x.to)
+  if (await lstatOr(to)) return "taken"
+  try {
+    await rename(p, to)
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code
+    if (code !== "EACCES" && code !== "EPERM") return "fail"
+    await chmod(dir, Number(d.mode & 0o7777n) | 0o200)
+    if (await lstatOr(to)) return "taken"
+    await rename(p, to)
+  }
+  return "ok"
+}
+
 // --- el registro ---
+
+/** Lo que se renombra para desactivar un repo nuevo (más `commondir` si no lleva a un repo conocido). */
+const DISABLE_NAMES = ["config", "config.worktree", "hooks"]
+
+/** Una carpeta, o un archivo o enlace `.git`, tal como se vio. */
+interface Ident {
+  /** `dev:ino:nacimiento (ns)`: el nacimiento distingue un inodo reusado (`rm -rf a/.git && git init a`); 0 donde el
+   * sistema de archivos no lo sabe (drvfs). */
+  id: string
+  devIno: string
+  /** Cuándo nació o cambió por última vez (ms): lo más nuevo de nacimiento y ctime (en drvfs no hay nacimiento, y mover
+   * algo le cambia el ctime: lo que un comando trae de otro lado cuenta como suyo). */
+  born: number
+}
+
+interface Target extends Ident {
+  /** La carpeta de git real. */
+  gitDir: string
+}
 
 interface Repo {
   id: string
@@ -393,23 +607,32 @@ interface Repo {
   paths: Set<string>
   /** null: todavía sin huella (se toma como base en la próxima revisión, sin avisar). */
   print: RepoPrint | null
+  /** Si chimp lo desactivó (null: no, o el usuario lo volvió a encender); `owed`: algo no se pudo renombrar. */
+  disabled: { owed: boolean } | null
 }
 
 interface Resolved {
   kind: "dir" | "file" | "link" | "other"
-  /** La carpeta de git real a la que lleva (null: a nada) y su `dev:ino`. */
-  gitDir: string | null
-  id: string | null
-  /** Cuándo nació la entrada (ms; 0 si el sistema de archivos no lo sabe, como drvfs). */
-  born: number
-  ino: number
+  /** El `.git` mismo (sin seguir enlaces). */
+  self: Ident
+  /** La carpeta de git real a la que lleva (null: a nada). */
+  target: Target | null
 }
 
-async function idOf(dir: string): Promise<{ gitDir: string; id: string } | null> {
+function devIno(st: { dev: bigint | number; ino: bigint | number }): string {
+  return `${st.dev}:${st.ino}`
+}
+
+function ident(st: BigIntStats): Ident {
+  const di = devIno(st)
+  return { id: `${di}:${st.birthtimeNs}`, devIno: di, born: Math.max(Number(st.birthtimeMs), Number(st.ctimeMs)) }
+}
+
+async function idOf(dir: string): Promise<Target | null> {
   try {
-    const st = await stat(dir)
+    const st = await stat(dir, { bigint: true })
     if (!st.isDirectory()) return null
-    return { gitDir: await realpath(dir), id: `${st.dev}:${st.ino}` }
+    return { gitDir: await realpath(dir), ...ident(st) }
   } catch {
     return null
   }
@@ -417,24 +640,21 @@ async function idOf(dir: string): Promise<{ gitDir: string; id: string } | null>
 
 /** Qué es un `.git` y a qué carpeta de git lleva (siguiendo un enlace o el `gitdir:` de un archivo). */
 async function resolveEntry(p: string): Promise<Resolved | null> {
-  const st = await lstatOr(p)
+  const st = await lstat(p, { bigint: true }).catch(() => null)
   if (!st) return null
-  const base = { born: st.birthtimeMs || 0, ino: st.ino }
-  if (st.isDirectory()) return { kind: "dir", ...base, ...((await idOf(p)) ?? { gitDir: null, id: null }) }
-  if (st.isSymbolicLink()) return { kind: "link", ...base, ...((await idOf(p)) ?? { gitDir: null, id: null }) }
-  if (!st.isFile()) return { kind: "other", ...base, gitDir: null, id: null }
+  const self = ident(st)
+  if (st.isDirectory()) return { kind: "dir", self, target: await idOf(p) }
+  if (st.isSymbolicLink()) return { kind: "link", self, target: await idOf(p) }
+  if (!st.isFile()) return { kind: "other", self, target: null }
   const m = /^gitdir:\s*(.+?)\s*$/m.exec((await readSmall(p, 4096))?.toString("utf8") ?? "")
   const target = m ? (isAbsolute(m[1]!) ? resolve(m[1]!) : resolve(dirname(p), m[1]!)) : null
-  return { kind: "file", ...base, ...((target && (await idOf(target))) || { gitDir: null, id: null }) }
+  return { kind: "file", self, target: target ? await idOf(target) : null }
 }
 
-/** Un nombre libre para apartar `p`: `p.chimp-disabled`, o `.2`, `.3`… (nunca se pisa nada). */
-async function freeName(p: string): Promise<string | null> {
-  for (let i = 1; i <= 100; i++) {
-    const n = i === 1 ? `${p}${DISABLED_SUFFIX}` : `${p}${DISABLED_SUFFIX}.${i}`
-    if (!(await lstatOr(n))) return n
-  }
-  return null
+/** El nombre al que se aparta `name`: `name.chimp-disabled` o, si ya existe (o alguien lo ocupó), uno único
+ * (`name.chimp-disabled.<ms>.<hex>`): sin tope, nadie lo puede agotar. */
+function asideName(name: string, unique: boolean): string {
+  return unique ? `${name}${DISABLED_SUFFIX}.${Date.now()}.${randomBytes(4).toString("hex")}` : `${name}${DISABLED_SUFFIX}`
 }
 
 export interface NewRepo {
@@ -443,6 +663,8 @@ export interface NewRepo {
   gitDir: string
   /** Lo que se renombró a `*.chimp-disabled` (nombres dentro de gitDir). */
   renamed: string[]
+  /** Lo que existía y NO se pudo renombrar: el aviso dice COULD NOT y se reintenta después del siguiente comando. */
+  failed: string[]
 }
 
 export interface ChangedRepo {
@@ -469,16 +691,20 @@ export interface RemovedPointer {
 }
 
 export interface AfterCommand {
+  /** Los repos desactivados (o que se intentó: ver `failed`), también los que se volvieron a desactivar. */
   newRepos: NewRepo[]
   changed: ChangedRepo[]
   removed: RemovedPointer[]
   /** La búsqueda o la revisión se cortó (lo no visto no se tocó). */
   capped: boolean
-  /** Los avisos, en inglés (van a la transcripción y al hook Notification). */
+  /** Los avisos, en inglés (van a la transcripción y al hook Notification); las rutas, sin caracteres de control. */
   notices: string[]
 }
 
 export interface RegistryOptions {
+  /** Con qué se renombra y se quita: con la jaula, jailedSafetyFs (safetyNetArgs del plan de la jaula); sin jaula,
+   * hostSafetyFs; null: nada se cambia (solo se avisa, con COULD NOT). */
+  fs: SafetyFs | null
   /** El git con el que se leen las configs (por omisión systemGit(); null: ninguna se puede leer). */
   git?: string | null
   maxDirs?: number
@@ -486,27 +712,45 @@ export interface RegistryOptions {
   concurrency?: number
 }
 
-/** Holgura para comparar fechas de nacimiento (granularidad del sistema de archivos). */
+/** Holgura para comparar fechas de nacimiento (granularidad del sistema de archivos y el reloj de Windows en drvfs). */
 const BORN_SLACK_MS = 1000
 
+/** Lo que una revisión va juntando. */
+interface Ctx {
+  root: string
+  rel: (p: string) => string
+  out: AfterCommand
+  deadline: number
+  touched: Repo[]
+  fresh: Set<Repo>
+  asIs: number
+}
+
 /**
- * Los repos conocidos de una sesión. `seed` (al arrancar, sin bloquear) los registra tal cual; `afterCommand` (después de
- * cada comando) desactiva los repos nuevos, quita los `.git` nuevos que llevan a otro lado y avisa de lo de riesgo en los
- * que ya existían. Las llamadas se encadenan (nunca dos a la vez).
+ * Los repos conocidos de una sesión. `seed` (al arrancar, sin bloquear la interfaz) los registra tal cual; `afterCommand`
+ * (después de cada comando) desactiva los repos nuevos, quita los `.git` nuevos que llevan a otro lado y avisa de lo de
+ * riesgo en los que ya existían. Las llamadas se encadenan (nunca dos a la vez). Quien la usa debe ESPERAR a `seed` antes
+ * del primer comando: lo que un comando crea antes de la siembra se registraría tal cual.
  */
 export class RepoRegistry {
   private readonly git: string | null
+  /** Por id; nunca se olvidan (un `.git` que se va y vuelve sigue siendo el mismo repo, con su huella). */
   private readonly repos = new Map<string, Repo>()
-  /** Cada `.git` visto → qué era (tipo, destino e id). */
-  private readonly entries = new Map<string, string>()
+  /** Los archivos y enlaces `.git` que ya estaban (por id): nunca se quitan. */
+  private readonly pointers = new Set<string>()
+  /** Archivos y enlaces `.git` nuevos que aún no se resolvieron (sin destino, o no se pudieron quitar): siguen siendo
+   * nuevos aunque pase el tiempo. */
+  private readonly unsettled = new Set<string>()
   /** Lo que las búsquedas ya leyeron (se acumula: una carpeta leída una vez es conocida). */
   private readonly covered = new Map<string, Cover>()
   /** Las raíces sembradas → si su base quedó incompleta (markCapped o búsqueda cortada). */
   private readonly roots = new Map<string, boolean>()
+  /** Los `.git` encontrados que no alcanzó el tiempo: se deciden después, con lo que se sabía cuando aparecieron. */
+  private readonly carry = new Map<string, { floor: number; known: boolean }>()
   private lastScan = 0
   private chain: Promise<unknown> = Promise.resolve()
 
-  constructor(private readonly o: RegistryOptions = {}) {
+  constructor(private readonly o: RegistryOptions) {
     this.git = o.git === undefined ? systemGit() : o.git
   }
 
@@ -521,7 +765,8 @@ export class RepoRegistry {
     this.roots.set(resolve(project), true)
   }
 
-  /** La primera búsqueda (acotada, `budgetMs`): registra todo lo que encuentra sin cambiar nada. */
+  /** La primera búsqueda (acotada, `budgetMs`): registra todo lo que encuentra sin cambiar nada. Esperarla antes del
+   * primer comando. */
   seed(project: string, budgetMs: number): Promise<{ repos: number; capped: boolean }> {
     return this.serial(async () => {
       const r = await this.run(project, budgetMs, true)
@@ -530,8 +775,9 @@ export class RepoRegistry {
   }
 
   /**
-   * La revisión después de un comando (acotada, `budgetMs`). `since` (ms, opcional): cuándo empezó el comando; un `.git`
-   * que nació antes (si el sistema de archivos lo sabe) no es del comando. Sin siembra previa de `project`, siembra.
+   * La revisión después de un comando (acotada, `budgetMs`: la búsqueda, las decisiones, los cambios y las huellas). Es
+   * nuevo lo que nació (o se movió ahí) desde `since` (ms: cuándo empezó el comando) o desde la revisión anterior, lo que
+   * sea antes. Sin siembra previa de `project`, siembra.
    */
   afterCommand(project: string, budgetMs: number, since?: number): Promise<AfterCommand> {
     return this.serial(() => this.run(project, budgetMs, false, since))
@@ -547,155 +793,265 @@ export class RepoRegistry {
     const out: AfterCommand = { newRepos: [], changed: [], removed: [], capped: false, notices: [] }
     const start = performance.now()
     const deadline = start + Math.max(0, budgetMs)
+    const left = () => performance.now() <= deadline
     const startedAt = Date.now()
     const root = await realpath(resolve(project)).catch(() => resolve(project))
     const rootKey = resolve(project)
     const firstTime = !this.roots.has(rootKey)
     const unseeded = firstTime && !seeding
     seeding ||= firstTime
-    const rel = (p: string) => (within(p, root) && p !== root ? relative(root, p) : p)
-    // la búsqueda se lleva hasta el 60 % del presupuesto; el resto, las huellas
-    const scan = await scanGitEntries(root, { deadline: start + Math.max(0, budgetMs) * 0.6, maxDirs: this.o.maxDirs, maxDepth: this.o.maxDepth, concurrency: this.o.concurrency })
+    const rel = (p: string) => clean(within(p, root) && p !== root ? relative(root, p) : p)
+    // nuevo: desde que empezó el comando o desde la revisión anterior, lo que sea antes (lo que un trabajo en segundo
+    // plano hizo entre comandos también cuenta)
+    const earliest = Math.min(since ?? Infinity, this.lastScan || Infinity)
+    const floor = Number.isFinite(earliest) ? earliest : startedAt
+    // la búsqueda se lleva hasta el 60 % del presupuesto (primero lo cambiado desde entonces); el resto, lo demás
+    const scan = await scanGitEntries(root, {
+      deadline: start + Math.max(0, budgetMs) * 0.6,
+      hotSince: seeding ? undefined : floor - BORN_SLACK_MS,
+      maxDirs: this.o.maxDirs,
+      maxDepth: this.o.maxDepth,
+      concurrency: this.o.concurrency,
+    })
     const before = new Map(this.covered)
-    const bornFloor = (since ?? this.lastScan) - BORN_SLACK_MS
-    const resolved = await Promise.all(scan.found.map(async (p) => ({ p, r: await resolveEntry(p) })))
-    // primero las carpetas (un archivo o enlace nuevo puede llevar a una carpeta nueva de esta misma búsqueda)
-    resolved.sort((a, b) => Number(a.r?.kind !== "dir") - Number(b.r?.kind !== "dir"))
-    const touched: Repo[] = []
-    const fresh = new Set<Repo>()
-    let asIs = 0
-    for (const { p, r } of resolved) {
-      if (!r) {
-        this.entries.delete(p)
-        continue
+    const c: Ctx = { root, rel, out, deadline, touched: [], fresh: new Set(), asIs: 0 }
+    const cut: string[] = []
+    const resolved: { p: string; r: Resolved }[] = []
+    for (const p of scan.found) {
+      if (!left()) cut.push(p)
+      else {
+        const r = await resolveEntry(p)
+        if (r) resolved.push({ p, r })
       }
-      // uno que no lleva a nada también se recuerda: si después lleva a algo, cuenta como cambiado
-      const sig = `${r.kind}:${r.id ?? "-"}:${r.gitDir ?? "-"}`
-      const prev = this.entries.get(p)
-      this.entries.set(p, sig)
-      if (!r.id || !r.gitDir) continue
-      const repo = this.repos.get(r.id)
-      if (prev === sig || seeding) {
-        touched.push(this.register(r.id, r.gitDir, p))
-        continue
-      }
-      // nuevo solo si la búsqueda anterior lo habría visto y (si se sabe) nació después de ella
-      const isNew = prev !== undefined || (knownArea(before, p) && (!r.born || r.born >= bornFloor))
-      if (!isNew) {
-        if (!repo) asIs++
-        touched.push(this.register(r.id, r.gitDir, p))
-        continue
-      }
-      if (r.kind === "dir") {
-        if (repo) touched.push(this.register(r.id, r.gitDir, p))
-        else fresh.add(await this.disable(p, r.gitDir, r.id, root, rel, out))
-        continue
-      }
-      // un archivo o enlace `.git` nuevo
-      if (repo?.paths.has(p)) {
-        touched.push(repo)
-        continue
-      }
-      const inside = !repo && within(r.gitDir, root) && [...this.repos.values()].some((x) => r.gitDir !== x.gitDir && within(r.gitDir!, x.gitDir))
-      if (inside) fresh.add(await this.disable(p, r.gitDir, r.id, root, rel, out))
-      else await this.removePointer(p, r, !!repo, rel, out)
     }
+    // primero las carpetas (un archivo o enlace nuevo puede llevar a una carpeta nueva de esta misma búsqueda)
+    resolved.sort((a, b) => Number(a.r.kind !== "dir") - Number(b.r.kind !== "dir"))
+    for (const { p, r } of resolved) {
+      if (!left()) {
+        cut.push(p)
+        continue
+      }
+      const was = this.carry.get(p)
+      this.carry.delete(p)
+      const at = { floor: Math.min(floor, was?.floor ?? Infinity) - BORN_SLACK_MS, known: was ? was.known : knownArea(before, p) }
+      await this.decide(p, r, seeding, at, c)
+    }
+    // lo que no alcanzó el tiempo se decide después del siguiente comando, como si fuera ahora
+    for (const p of cut) if (!this.carry.has(p)) this.carry.set(p, { floor, known: !seeding && knownArea(before, p) })
+    // los que chimp desactivó: si un comando los volvió a encender (o algo quedó sin renombrar), otra vez
+    if (!seeding) await this.redisable((since ?? this.lastScan) - BORN_SLACK_MS, left, c)
     // las huellas: las nuevas como base; las de siempre se comparan (las que la búsqueda tocó primero)
-    const order = [...new Set([...fresh, ...touched, ...this.repos.values()])]
+    const order = [...new Set([...c.fresh, ...c.touched, ...this.repos.values()])]
     let unchecked = 0
     for (const repo of order) {
-      if (performance.now() > deadline) {
+      if (!left()) {
         unchecked++
         continue
       }
       const now = await idOf(repo.gitDir)
-      if (!now || now.id !== repo.id) {
-        this.repos.delete(repo.id)
-        continue
-      }
+      // se movió o ya no está: se recuerda igual (si vuelve, es el mismo repo, con su huella)
+      if (!now || now.id !== repo.id) continue
       const print = await fingerprint(repo.gitDir, this.git, deadline, repo.print)
       if (!print) {
         unchecked++
         continue
       }
-      if (repo.print && !fresh.has(repo) && !seeding) this.report(repo, diffPrint(repo.print, print), rel, out)
+      if (repo.print && !c.fresh.has(repo) && !seeding) this.report(repo, diffPrint(repo.print, print), rel, out)
       repo.print = print
     }
-    // lo visto: los `.git` que ya no están en carpetas leídas ahora se olvidan
+    // lo pendiente de `.git` que ya no están (en carpetas leídas ahora) se olvida
     const found = new Set(scan.found)
-    for (const p of [...this.entries.keys()]) if (scan.covered.get(dirname(p)) === "read" && !found.has(p)) this.entries.delete(p)
+    for (const p of [...this.carry.keys()]) if (scan.covered.get(dirname(p)) === "read" && !found.has(p)) this.carry.delete(p)
     const rank = { pending: 1, peeked: 2, read: 3 }
     for (const [d, k] of scan.covered) if (rank[k] > rank[this.covered.get(d) ?? "pending"] || !this.covered.has(d)) this.covered.set(d, k)
     this.lastScan = startedAt
     const baseCapped = this.roots.get(rootKey) ?? false
-    this.roots.set(rootKey, baseCapped || (seeding && scan.capped))
-    out.capped = scan.capped || unchecked > 0
-    if (scan.capped) out.notices.push(`the search for git repos in ${root} stopped early (a big tree or a slow disk): parts of it were not checked, and chimp changed nothing there`)
+    this.roots.set(rootKey, baseCapped || (seeding && (scan.capped || cut.length > 0)))
+    out.capped = scan.capped || unchecked > 0 || cut.length > 0
+    if (scan.capped) out.notices.push(`the search for git repos in ${clean(root)} stopped early (a big tree or a slow disk): parts of it were not checked, and chimp changed nothing there`)
+    if (cut.length > 0 && !seeding) out.notices.push(`chimp ran out of time deciding about ${cut.length} .git entr${cut.length === 1 ? "y" : "ies"}; they are checked after the next command`)
     if (unchecked > 0) out.notices.push(`chimp ran out of time checking ${unchecked} known git repo${unchecked === 1 ? "" : "s"}; they are checked again after the next command`)
-    if (!seeding && asIs > 0) out.notices.push(`${asIs} git repo${asIs === 1 ? "" : "s"} found where chimp had not looked before${baseCapped ? " (its first search stopped early)" : ""}: registered as they are, nothing changed`)
-    if (unseeded) out.notices.push(`chimp had not scanned ${root} before this command: the git repos found there were registered as they are, nothing changed`)
+    if (!seeding && c.asIs > 0) out.notices.push(`${c.asIs} git repo${c.asIs === 1 ? "" : "s"} found where chimp had not looked before${baseCapped ? " (its first search stopped early)" : ""}: registered as they are, nothing changed`)
+    if (unseeded) out.notices.push(`chimp had not scanned ${clean(root)} before this command: the git repos found there were registered as they are, nothing changed`)
     return out
   }
 
-  private register(id: string, gitDir: string, path: string): Repo {
-    let repo = this.repos.get(id)
-    if (!repo) this.repos.set(id, (repo = { id, gitDir, paths: new Set(), print: null }))
-    repo.gitDir = gitDir
+  /** Qué hacer con un `.git` encontrado. `at.floor`: lo nacido antes no es del comando; `at.known`: la búsqueda anterior
+   * lo habría visto si ya estaba. */
+  private async decide(p: string, r: Resolved, seeding: boolean, at: { floor: number; known: boolean }, c: Ctx): Promise<void> {
+    const t = r.target
+    if (r.kind === "other") return
+    const pointer = r.kind !== "dir"
+    const repo = t ? this.repos.get(t.id) : undefined
+    // al sembrar, o donde la búsqueda anterior no llegó: se registra tal cual
+    if (seeding || !at.known) {
+      if (pointer) this.pointers.add(r.self.id)
+      if (!t) return
+      if (!repo && !seeding) c.asIs++
+      c.touched.push(this.register(t, p))
+      return
+    }
+    if (!pointer) {
+      if (!t) return
+      if (repo) c.touched.push(this.register(t, p))
+      else if (t.born < at.floor) {
+        c.asIs++
+        c.touched.push(this.register(t, p))
+      } else c.fresh.add(await this.disable(p, t, c))
+      return
+    }
+    // un archivo o enlace `.git` que ya estaba nunca se quita; si ahora lleva a una carpeta de git nueva, esa se desactiva
+    const old = this.pointers.has(r.self.id) || (!this.unsettled.has(r.self.id) && r.self.born < at.floor)
+    if (old) {
+      this.pointers.add(r.self.id)
+      if (!t) return
+      if (repo) c.touched.push(this.register(t, p))
+      else if (t.born < at.floor) {
+        c.asIs++
+        c.touched.push(this.register(t, p))
+      } else c.fresh.add(await this.disable(p, t, c))
+      return
+    }
+    // uno nuevo sin destino: se decide cuando lleve a algo
+    if (!t) {
+      this.unsettled.add(r.self.id)
+      return
+    }
+    if (repo) {
+      if (repo.paths.has(p)) {
+        this.pointers.add(r.self.id)
+        c.touched.push(repo)
+      } else await this.removePointer(p, r, t, true, c)
+      return
+    }
+    // uno que lleva a una carpeta de git nueva dentro de la de un repo conocido (worktree o submódulo nuevos) se queda
+    const inside = within(t.gitDir, c.root) && t.born >= at.floor && [...this.repos.values()].some((x) => t.gitDir !== x.gitDir && within(t.gitDir, x.gitDir))
+    if (inside) {
+      this.pointers.add(r.self.id)
+      c.fresh.add(await this.disable(p, t, c))
+    } else await this.removePointer(p, r, t, false, c)
+  }
+
+  private register(t: Target, path: string): Repo {
+    let repo = this.repos.get(t.id)
+    if (!repo) this.repos.set(t.id, (repo = { id: t.id, gitDir: t.gitDir, paths: new Set(), print: null, disabled: null }))
+    repo.gitDir = t.gitDir
     repo.paths.add(path)
     return repo
   }
 
-  /** Un repo nuevo: renombra `config`, `config.worktree` y `hooks` (y `commondir` si no lleva a un repo conocido); lo
-   * registra y avisa. Nada fuera de la raíz. */
-  private async disable(path: string, gitDir: string, id: string, root: string, rel: (p: string) => string, out: AfterCommand): Promise<Repo> {
+  private what(path: string, gitDir: string, rel: (p: string) => string): string {
+    return rel(path) === rel(gitDir) ? rel(path) : `${rel(path)} (its git folder is ${rel(gitDir)})`
+  }
+
+  /** Aparta `names` de la carpeta de git `t` con el SafetyFs (los nombres ocupados no lo frenan: se usa uno único). */
+  private async setAside(t: Target, names: string[], deadline: number): Promise<{ renamed: string[]; failed: string[]; glob: string }> {
     const renamed: string[] = []
-    const real = await realpath(gitDir).catch(() => null)
-    if (real && within(real, root)) {
-      const names = ["config", "config.worktree", "hooks"]
-      const cd = await readSmall(join(real, "commondir"), 4096)
-      if (cd) {
-        const c = cd.toString("utf8").trim()
-        const target = await idOf(isAbsolute(c) ? c : resolve(real, c))
-        if (!target || !this.repos.has(target.id)) names.push("commondir")
-      }
-      for (const n of names) {
-        const p = join(real, n)
-        if (!(await lstatOr(p))) continue
-        const to = await freeName(p)
-        if (!to) continue
-        try {
-          await rename(p, to)
-          renamed.push(n)
-        } catch {
-          // de mejor esfuerzo: el aviso lo dice
-        }
-      }
+    const failed: string[] = []
+    let unique = false
+    if (!this.o.fs) return { renamed, failed: names, glob: "" }
+    let todo = await Promise.all(names.map(async (n) => ({ n, to: asideName(n, !!(await lstatOr(join(t.gitDir, asideName(n, false))))) })))
+    for (let round = 0; round < 3 && todo.length > 0; round++) {
+      const res = await this.o.fs(
+        todo.map((x) => ({ op: "mv" as const, dir: t.gitDir, id: t.devIno, name: x.n, to: x.to })),
+        deadline - performance.now(),
+      )
+      const again: typeof todo = []
+      todo.forEach((x, i) => {
+        const r = res[i]
+        if (r === "ok") {
+          renamed.push(x.n)
+          unique ||= x.to !== asideName(x.n, false)
+        } else if (r === "taken") again.push({ n: x.n, to: asideName(x.n, true) })
+        else if (r !== "missing") failed.push(x.n)
+      })
+      todo = again
     }
-    const repo = this.register(id, gitDir, path)
-    const what = rel(path) === rel(gitDir) ? rel(path) : `${rel(path)} (its git folder is ${rel(gitDir)})`
-    out.newRepos.push({ path, gitDir, renamed })
-    out.notices.push(
-      renamed.length
-        ? `new git repo ${what}: disabled by renaming ${renamed.join(", ")} to *${DISABLED_SUFFIX} (nothing deleted; check them before renaming them back)`
-        : `new git repo ${what}: registered (nothing to disable${real && within(real, root) ? "" : ": it is outside the project"})`,
-    )
+    failed.push(...todo.map((x) => x.n))
+    const order = (a: string, b: string) => names.indexOf(a) - names.indexOf(b)
+    return { renamed: renamed.sort(order), failed: failed.sort(order), glob: unique ? `*${DISABLED_SUFFIX}.*` : `*${DISABLED_SUFFIX}` }
+  }
+
+  /** Un repo nuevo: renombra `config`, `config.worktree` y `hooks` (y `commondir` si no lleva a un repo conocido); lo
+   * registra y avisa. Nada fuera de la raíz (y, con la jaula, nada fuera de lo que el comando podía escribir). */
+  private async disable(path: string, t: Target, c: Ctx): Promise<Repo> {
+    const repo = this.register(t, path)
+    const what = this.what(path, t.gitDir, c.rel)
+    const names: string[] = []
+    for (const n of DISABLE_NAMES) if (await lstatOr(join(t.gitDir, n))) names.push(n)
+    const cd = await readSmall(join(t.gitDir, "commondir"), 4096)
+    if (cd) {
+      const s = cd.toString("utf8").trim()
+      const to = await idOf(isAbsolute(s) ? s : resolve(t.gitDir, s))
+      if (!to || !this.repos.has(to.id)) names.push("commondir")
+    }
+    const outside = !within(t.gitDir, c.root)
+    const { renamed, failed, glob } = outside ? { renamed: [], failed: names, glob: "" } : await this.setAside(t, names, c.deadline)
+    // fuera del proyecto nunca se va a poder: se avisa una vez
+    repo.disabled = outside ? null : { owed: failed.length > 0 }
+    c.out.newRepos.push({ path, gitDir: t.gitDir, renamed, failed })
+    if (failed.length)
+      c.out.notices.push(
+        `COULD NOT disable new git repo ${what}: ${failed.join(", ")} could not be renamed${outside ? " (it is outside the project)" : ""}${renamed.length ? ` (${renamed.join(", ")} renamed to ${glob})` : ""}. Do not run git there before checking it`,
+      )
+    else if (renamed.length) c.out.notices.push(`new git repo ${what}: disabled by renaming ${renamed.join(", ")} to ${glob} (nothing deleted; check them before renaming them back)`)
+    else c.out.notices.push(`new git repo ${what}: registered (nothing to disable)`)
     return repo
   }
 
-  /** Quita un archivo o enlace `.git` nuevo (si sigue siendo el mismo); el repo al que lleva no se toca. */
-  private async removePointer(path: string, r: Resolved, known: boolean, rel: (p: string) => string, out: AfterCommand): Promise<void> {
-    const st = await lstatOr(path)
-    if (!st || st.ino !== r.ino || st.isDirectory()) return
-    try {
-      await unlink(path)
-    } catch {
+  /** Los repos que chimp desactivó y que tienen otra vez `config`, `config.worktree` o `hooks`: si fue un comando (ctime
+   * desde `cmdStart`) o algo había quedado sin renombrar, se apartan otra vez; si fue el usuario entre comandos, se dejan
+   * (desde ahí es un repo más: lo de riesgo se avisa sin tocarlo). */
+  private async redisable(cmdStart: number, left: () => boolean, c: Ctx): Promise<void> {
+    for (const repo of this.repos.values()) {
+      if (!repo.disabled || c.fresh.has(repo) || !left()) continue
+      const now = await idOf(repo.gitDir)
+      if (!now || now.id !== repo.id) continue
+      const owed = repo.disabled.owed
+      const back: string[] = []
+      let byCommand = owed
+      for (const n of DISABLE_NAMES) {
+        const st = await lstatOr(join(now.gitDir, n))
+        if (!st) continue
+        back.push(n)
+        if (Math.max(st.birthtimeMs, st.ctimeMs) >= cmdStart) byCommand = true
+      }
+      if (!back.length) {
+        repo.disabled.owed = false
+        continue
+      }
+      if (!byCommand) {
+        repo.disabled = null
+        continue
+      }
+      const { renamed, failed, glob } = await this.setAside(now, back, c.deadline)
+      repo.disabled.owed = failed.length > 0
+      const path = [...repo.paths].at(-1) ?? repo.gitDir
+      const what = this.what(path, now.gitDir, c.rel)
+      c.fresh.add(repo)
+      c.out.newRepos.push({ path, gitDir: now.gitDir, renamed, failed })
+      if (failed.length)
+        c.out.notices.push(
+          `COULD NOT disable git repo ${what} (${owed ? "new in an earlier command" : "turned back on by a command"}): ${failed.join(", ")} could not be renamed${renamed.length ? ` (${renamed.join(", ")} renamed to ${glob})` : ""}. Do not run git there before checking it`,
+        )
+      else if (owed) c.out.notices.push(`new git repo ${what} (from an earlier command): disabled now by renaming ${renamed.join(", ")} to ${glob} (nothing deleted; check them before renaming them back)`)
+      else c.out.notices.push(`git repo ${what}, which chimp had disabled, was turned back on by a command: disabled again by renaming ${renamed.join(", ")} to ${glob}`)
+    }
+  }
+
+  /** Quita un archivo o enlace `.git` nuevo (si sigue siendo el mismo, con el SafetyFs); el repo al que lleva no se toca. */
+  private async removePointer(path: string, r: Resolved, t: Target, known: boolean, c: Ctx): Promise<void> {
+    const res = this.o.fs ? (await this.o.fs([{ op: "rm", dir: dirname(path), name: basename(path), id: r.self.devIno }], c.deadline - performance.now()))[0] : "fail"
+    const where = `${known ? "the existing git repo" : "a folder chimp does not know as a git repo"} ${c.rel(t.gitDir)}`
+    if (res !== "ok") {
+      // sigue siendo nuevo: se vuelve a intentar después del siguiente comando
+      this.unsettled.add(r.self.id)
+      if (res !== "gone") c.out.notices.push(`COULD NOT remove the new ${c.rel(path)}, which points to ${where}. Do not run git there before checking it`)
       return
     }
-    this.entries.delete(path)
-    out.removed.push({ path, target: r.gitDir!, known })
-    out.notices.push(
-      `new ${rel(path)} pointed to ${known ? "the existing git repo" : "a folder chimp does not know as a git repo"} ${rel(r.gitDir!)}: removed that ${r.kind === "link" ? "link" : "file"} (what it led to was not touched)`,
-    )
+    this.unsettled.delete(r.self.id)
+    c.out.removed.push({ path, target: t.gitDir, known })
+    c.out.notices.push(`new ${c.rel(path)} pointed to ${where}: removed that ${r.kind === "link" ? "link" : "file"} (what it led to was not touched)`)
   }
 
   private report(repo: Repo, d: PrintDiff, rel: (p: string) => string, out: AfterCommand): void {
