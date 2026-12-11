@@ -73,13 +73,20 @@ export function App({
 
   const clip = useMemo(() => clipboard ?? systemClipboard((t) => renderer.copyToClipboardOSC52(t)), [clipboard, renderer])
   const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const alive = useRef(true)
   /** Copia y lo dice en el pie unos 2 s. */
+  const tell = (text: string) => {
+    // una copia/lectura que termina después de desmontar no despacha ni arma el temporizador
+    if (!alive.current) return
+    store.dispatch({ type: "flash", text })
+    if (flashTimer.current) clearTimeout(flashTimer.current)
+    flashTimer.current = setTimeout(() => store.dispatch({ type: "flash", text: null }), 2000)
+  }
   const copyAndTell = (text: string) => {
-    void clip.copy(text).then((ok) => {
-      store.dispatch({ type: "flash", text: ok ? `copied ${text.length} chars` : "could not copy to the clipboard" })
-      if (flashTimer.current) clearTimeout(flashTimer.current)
-      flashTimer.current = setTimeout(() => store.dispatch({ type: "flash", text: null }), 2000)
-    })
+    clip.copy(text).then(
+      (ok) => tell(ok ? `copied ${text.length} chars` : "could not copy to the clipboard"),
+      () => tell("could not copy to the clipboard"),
+    )
   }
   const selectedText = () => (renderer.hasSelection ? (renderer.getSelection()?.getSelectedText() ?? "") : "")
 
@@ -109,18 +116,22 @@ export function App({
       renderer.clearSelection()
       return
     }
-    void clip.readText().then((t) => {
-      if (t) input.paste?.(t)
-    })
+    // nada que pegar (diálogo abierto, entrada sin montar): ni se lee el portapapeles
+    if (!input.paste) return
+    clip.readText().then(
+      (t) => (t ? input.paste?.(t) : tell("nothing to paste")),
+      () => tell("nothing to paste"),
+    )
   }
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
       if (exitTimer.current) clearTimeout(exitTimer.current)
       if (flashTimer.current) clearTimeout(flashTimer.current)
-    },
-    [],
-  )
+    }
+  }, [])
 
   useKeyboard((k) => {
     const st = store.getState()

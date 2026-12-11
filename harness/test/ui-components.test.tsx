@@ -24,6 +24,7 @@ import { ARM_MS, dialogCols, previewLines } from "../src/ui/components/Permissio
 import { showControls, wrapSegments } from "../src/ui/text"
 import { join } from "node:path"
 import { tempDir as sharedTempDir } from "./helpers"
+import { fakeClipboard } from "./ui-helpers"
 import { ChoiceDialog } from "../src/ui/components/ChoiceDialog"
 import type { ArmClock } from "../src/ui/components/PermissionDialog"
 import { UiContext } from "../src/ui/context"
@@ -77,7 +78,7 @@ async function mount(width = 100, height = 36, o: MountOpts = {}) {
   if (o.readyFirst !== false) store.dispatch({ type: "ready", ctx: 32768 })
   const { actions, log } = fakeActions(o)
   const t = await testRender(
-    <App store={store} actions={actions} animate={o.animate ?? false} permissionArmMs={o.armMs ?? 0} armClock={o.clock} {...(o.windowItems ? { windowItems: o.windowItems } : {})} />,
+    <App clipboard={fakeClipboard()} store={store} actions={actions} animate={o.animate ?? false} permissionArmMs={o.armMs ?? 0} armClock={o.clock} {...(o.windowItems ? { windowItems: o.windowItems } : {})} />,
     { width, height, exitOnCtrlC: false },
   )
   open.push(t)
@@ -248,7 +249,7 @@ describe("shared animation clock", () => {
     store.dispatch({ type: "ready", ctx: 1000 })
     store.dispatch({ type: "tool-start", id: "t1", name: "bash", icon: "❯", summary: "sleep 1", args: {} })
     store.dispatch({ type: "tool-status", id: "t1", status: "running" })
-    const t = await testRender(<App store={store} actions={fakeActions().actions} />, { width: 80, height: 20, exitOnCtrlC: false })
+    const t = await testRender(<App clipboard={fakeClipboard()} store={store} actions={fakeActions().actions} />, { width: 80, height: 20, exitOnCtrlC: false })
     open.push(t)
     const seen = new Set<string>()
     for (let i = 0; i < 40 && seen.size < 3; i++) {
@@ -281,7 +282,7 @@ describe("splash", () => {
       initialState({ cwd: "/p", model: "qwen3-30b-a3b-q4km", theme: "tokyo-night", think: true, expectedLoadMs: 40000, engine: "engine 34 KB · 8 threads · ctx 32,768", now: Date.now() }),
     )
     store.dispatch({ type: "loading-line", line: "precarga 25%" })
-    const t = await testRender(<App store={store} actions={fakeActions().actions} animate={false} />, { width: 100, height: 30, exitOnCtrlC: false })
+    const t = await testRender(<App clipboard={fakeClipboard()} store={store} actions={fakeActions().actions} animate={false} />, { width: 100, height: 30, exitOnCtrlC: false })
     open.push(t)
     await t.renderOnce()
     const f = t.captureCharFrame()
@@ -304,7 +305,7 @@ describe("splash", () => {
       initialState({ cwd: "/p", model: "qwen3-30b-a3b-q4km", theme: "tokyo-night", think: true, expectedLoadMs: 40000, engine: "engine 34 KB · 8 threads · ctx 32,768", now: Date.now() }),
     )
     const { actions, log } = fakeActions()
-    const t = await testRender(<App store={store} actions={actions} animate={false} />, { width: 120, height: 40, exitOnCtrlC: false })
+    const t = await testRender(<App clipboard={fakeClipboard()} store={store} actions={actions} animate={false} />, { width: 120, height: 40, exitOnCtrlC: false })
     open.push(t)
     const draw = async (...as: UiAction[]) => {
       await act(async () => {
@@ -385,7 +386,7 @@ describe("splash", () => {
 
   test("a narrow terminal gets a smaller logo instead of a cut one", async () => {
     const store = new UiStore(initialState({ cwd: "/p", model: "m", theme: "dracula", think: true, expectedLoadMs: 0, now: Date.now() }))
-    const t = await testRender(<App store={store} actions={fakeActions().actions} animate={false} />, { width: 50, height: 20, exitOnCtrlC: false })
+    const t = await testRender(<App clipboard={fakeClipboard()} store={store} actions={fakeActions().actions} animate={false} />, { width: 50, height: 20, exitOnCtrlC: false })
     open.push(t)
     await t.renderOnce()
     const f = t.captureCharFrame()
@@ -852,7 +853,7 @@ describe("contrast", () => {
     // el arranque: la línea de carga va en muted
     const store = new UiStore(initialState({ cwd: "/p", model: "m", theme: "tokyo-night", think: true, expectedLoadMs: 40000, modelBytes: 18.6e9, now: Date.now() }))
     store.dispatch({ type: "loading-line", line: "prefetch 3.1 GB" })
-    const t = await testRender(<App store={store} actions={fakeActions().actions} animate={false} />, { width: 100, height: 30, exitOnCtrlC: false })
+    const t = await testRender(<App clipboard={fakeClipboard()} store={store} actions={fakeActions().actions} animate={false} />, { width: 100, height: 30, exitOnCtrlC: false })
     open.push(t)
     await t.renderOnce()
     const sp = t.captureSpans().lines.flatMap((l) => l.spans)
@@ -1389,7 +1390,7 @@ describe("choice dialog over the splash and its arm delay", () => {
     const store = new UiStore(
       initialState({ cwd: "/p", model: "m", theme: "tokyo-night", think: true, expectedLoadMs: 42000, now: Date.now() - 17000, engine: "engine 38 KB · 8 threads", modelBytes: 18.6e9 }),
     )
-    const t = await testRender(<App store={store} actions={fakeActions().actions} animate={false} />, { width, height, exitOnCtrlC: false })
+    const t = await testRender(<App clipboard={fakeClipboard()} store={store} actions={fakeActions().actions} animate={false} />, { width, height, exitOnCtrlC: false })
     open.push(t)
     await act(async () => {
       if (withChoice) store.dispatch({ type: "choice", request: PRIVACY_CHOICE })

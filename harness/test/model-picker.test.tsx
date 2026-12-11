@@ -16,7 +16,7 @@ import { initialState, UiStore } from "../src/ui/state"
 import { chunk, DONE, startFakeOpenAI, usageChunk, type FakeServer } from "./fixtures/fake-openai"
 import { pickerScene } from "./fixtures/picker-scene"
 import { tempDir } from "./helpers"
-import { startUi } from "./ui-helpers"
+import { fakeClipboard, startUi } from "./ui-helpers"
 
 test("picker states", () => {
   const dir = tempDir()
@@ -205,7 +205,7 @@ describe("model picker, /usage and the status row (Task 32)", () => {
     ] as const) {
       const s0 = initialState({ cwd: "/home/chimp/proj", model: "qwen3-30b-a3b-q4km", theme: "tokyo-night", think: true, expectedLoadMs: 1000 })
       const store = new UiStore({ ...s0, phase: "ready", picker: pickerScene(), privacy: { level: "any", seenBy: "nvidia" } })
-      const t = await testRender(<App store={store} actions={noop} animate={false} permissionArmMs={0} />, { width, height, exitOnCtrlC: false })
+      const t = await testRender(<App clipboard={fakeClipboard()} store={store} actions={noop} animate={false} permissionArmMs={0} />, { width, height, exitOnCtrlC: false })
       await act(async () => {
         await t.renderOnce()
       })

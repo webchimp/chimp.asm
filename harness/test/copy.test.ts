@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { act } from "react"
 import { helpText } from "../src/app/commands"
-import { startUi } from "./ui-helpers"
+import { fakeClipboard, startUi } from "./ui-helpers"
 
 /** Alto de la terminal de prueba: la salida de /help entera cabe (con 40 filas "Commands" queda arriba, fuera de la vista). */
 const TALL = 100
@@ -24,8 +24,13 @@ describe("copy from the TUI", () => {
       await act(async () => {
         await u.t.mockMouse.drag(col, row, col + 7, row)
       })
-      await u.until((x) => x.includes("copied"), "copied notice")
+      const items = u.store.getState().items
+      await u.until((x) => x.includes("copied 8 chars"), "copied notice")
       expect(u.clipboard.copied.at(-1)).toBe("Commands")
+      // el aviso vive en el pie (flash), no en la transcripción
+      expect(u.store.getState().flash?.text).toContain("copied 8 chars")
+      expect(u.store.getState().items).toBe(items)
+      expect(JSON.stringify(u.store.getState().items)).not.toContain("copied 8")
     } finally {
       await u.close()
     }
@@ -54,6 +59,71 @@ describe("copy from the TUI", () => {
         await u.t.mockMouse.click(col + 2, row, 2)
       })
       await u.until((x) => x.includes("pasted words"), "pasted into the input")
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("right-click paste is sanitized like a normal paste", async () => {
+    const u = await startUi({ responses: [], height: TALL })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      const raw = "a\x1b[31mred\x1b[0m\x07b"
+      u.clipboard.text = raw
+      await act(async () => {
+        await u.t.mockMouse.click(5, 5, 2)
+      })
+      await u.until((x) => x.includes("aredb"), "right-click paste")
+      expect(u.frame()).not.toContain("[31m")
+      // la vía normal da lo mismo con los mismos bytes
+      await act(async () => {
+        await u.t.mockInput.pasteBracketedText(raw)
+      })
+      await u.until((x) => x.includes("aredbaredb"), "normal paste gives the same text")
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("right-click without a selection says 'nothing to paste' when the clipboard has no text", async () => {
+    const u = await startUi({ responses: [], height: TALL })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      u.clipboard.text = null
+      await act(async () => {
+        await u.t.mockMouse.click(5, 5, 2)
+      })
+      await u.until((x) => x.includes("nothing to paste"), "nothing to paste notice")
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("a clipboard that throws never breaks the TUI", async () => {
+    const clipboard = fakeClipboard()
+    clipboard.readText = async () => {
+      throw new Error("boom")
+    }
+    clipboard.copy = async () => {
+      throw new Error("boom")
+    }
+    const u = await startUi({ responses: [], height: TALL, clipboard })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      await act(async () => {
+        await u.t.mockMouse.click(5, 5, 2)
+      })
+      await u.until((x) => x.includes("nothing to paste"), "read failure notice")
+      u.controller.submit("/help")
+      const f = await u.until((x) => x.includes("Commands"), "help")
+      const [col, row] = at(f, "Commands")
+      await act(async () => {
+        await u.t.mockMouse.drag(col, row, col + 7, row)
+      })
+      await u.until((x) => x.includes("could not copy"), "copy failure notice")
     } finally {
       await u.close()
     }

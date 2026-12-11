@@ -2,7 +2,7 @@
 // Los manejadores de useKeyboard corren antes que la textarea enfocada y preventDefault() le quita la tecla:
 // así ↑/↓/Tab/Enter/Esc sirven a la lista y al historial sin llegar al editor. Sin lista abierta, Tab alterna build / plan
 // y Shift+Tab recorre los modos de permiso.
-import type { TextareaRenderable } from "@opentui/core"
+import { stripAnsiSequences, type TextareaRenderable } from "@opentui/core"
 import { useKeyboard } from "@opentui/react"
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { PaletteItem } from "../../app/command-registry"
@@ -65,6 +65,8 @@ export function suggestionsFor(text: string, ranked: string[], palette?: (prefix
   return { kind: null, items: [] }
 }
 
+/** Los caracteres de control que OpenTUI quita al pegar (pastedControlCharacters en @opentui/core). */
+const PASTED_CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g
 const MAX_ROWS = 8
 const MAX_LIST = 10
 /** Celdas máximas de la columna de comandos de la paleta "/". */
@@ -159,7 +161,9 @@ export const InputBar = memo(function InputBar({
     shared.paste = (text: string) => {
       const ta = ref.current
       if (!ta || disabled) return
-      ta.insertText(text)
+      // igual que el pegado normal de la textarea de OpenTUI (handlePaste): sin secuencias ANSI ni caracteres de control
+      // (salvo tab, salto de línea y retorno); su regex no se exporta, esta es la misma
+      ta.insertText(stripAnsiSequences(text).replace(PASTED_CONTROL, ""))
     }
     return () => {
       shared.paste = undefined
