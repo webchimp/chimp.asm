@@ -402,7 +402,7 @@ describe("skills: security of ! commands and skill rules", () => {
     c.answerChoice(choice.id, "l")
     const perm = await waitFor(() => store.getState().permission)
     expect([perm.tool, perm.summary]).toEqual(["bash", "git add x"])
-    c.answerPermission("deny", perm.id)
+    c.answerPermission("deny", perm.dialogId!)
     await waitFor(() => !c.busy && c.agent!.messages.at(-1)?.content === "one")
     expect(c.agent!.messages.find((m) => m.role === "tool")!.content).toStartWith("Base directory for this skill:")
     const policy = (c as unknown as { policy: PermissionPolicy }).policy

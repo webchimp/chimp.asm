@@ -75,6 +75,12 @@ export interface Prefill {
   cachedTokens?: number
 }
 
+/** La petición de permiso del diálogo. `dialogId`: la clave de ESTE diálogo, única en el controlador (el `id` es el de la
+ * llamada, enlaza la tarjeta y puede repetirse entre agentes): la interfaz monta el diálogo con ella y contesta con
+ * ella, así una tecla en búfer del diálogo contestado nunca contesta la petición siguiente. Sin ella (pruebas que
+ * despachan a mano) vale el `id`. */
+export type PermissionDialogRequest = PermissionRequest & { dialogId?: string }
+
 /** Un diálogo de opciones (nivel de privacidad, consentimiento, aflojar el nivel): cada opción se contesta con su tecla. */
 export interface ChoiceRequest {
   id: string
@@ -134,7 +140,7 @@ export interface UiState {
   permissionMode: PermissionMode
   theme: ThemeName
   /** La petición abierta (con su `note`, p. ej. "(line endings CRLF→LF)"), o null. */
-  permission: PermissionRequest | null
+  permission: PermissionDialogRequest | null
   /** El diálogo de opciones abierto, o null (el de permisos tiene prioridad si están los dos). */
   choice: ChoiceRequest | null
   /** El selector de modelo abierto, o null (los diálogos de permiso y de opciones tienen prioridad). */
@@ -170,7 +176,7 @@ export type UiAction =
   | { type: "loaded"; ms: number }
   | { type: "ready"; ctx: number }
   | { type: "failed"; error: string }
-  | { type: "permission"; request: PermissionRequest | null }
+  | { type: "permission"; request: PermissionDialogRequest | null }
   | { type: "choice"; request: ChoiceRequest | null }
   | { type: "picker"; picker: PickerState | null }
   | { type: "set-theme"; theme: ThemeName }

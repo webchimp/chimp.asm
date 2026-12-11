@@ -24,7 +24,7 @@ import { ARM_MS, dialogCols, previewLines } from "../src/ui/components/Permissio
 import { showControls, wrapSegments } from "../src/ui/text"
 import { join } from "node:path"
 import { tempDir as sharedTempDir } from "./helpers"
-import { fakeClipboard } from "./ui-helpers"
+import { fakeClipboard, fakeClock } from "./ui-helpers"
 import { ChoiceDialog } from "../src/ui/components/ChoiceDialog"
 import type { ArmClock } from "../src/ui/components/PermissionDialog"
 import { UiContext } from "../src/ui/context"
@@ -121,34 +121,6 @@ async function mount(width = 100, height = 36, o: MountOpts = {}) {
     return t.captureSpans().lines.flatMap((l) => l.spans)
   }
   return { store, t, log, send, frame, keys, until, frameWith, spans, actions }
-}
-
-/**
- * Un reloj de armado que solo avanza con `advance` (dentro de act; la prueba dibuja después): el armado de 400 ms se
- * prueba sin depender del reloj real (en una máquina cargada, montar y teclear ya puede pasar de 400 ms).
- */
-function fakeClock(start = 1_000): ArmClock & { advance(ms: number): void } {
-  let now = start
-  const timers: { at: number; f: () => void; id: number }[] = []
-  let nextId = 0
-  return {
-    now: () => now,
-    setTimeout: (f, ms) => {
-      timers.push({ at: now + ms, f, id: ++nextId })
-      return nextId
-    },
-    clearTimeout: (id) => {
-      const i = timers.findIndex((x) => x.id === id)
-      if (i >= 0) timers.splice(i, 1)
-    },
-    advance: (ms) => {
-      now += ms
-      for (const x of timers.filter((x) => x.at <= now)) {
-        timers.splice(timers.indexOf(x), 1)
-        x.f()
-      }
-    },
-  }
 }
 
 const hex = (c: { toInts(): number[] }) => "#" + c.toInts().slice(0, 3).map((v) => v.toString(16).padStart(2, "0")).join("")

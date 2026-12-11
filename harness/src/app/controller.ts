@@ -195,10 +195,14 @@ interface PersistedState {
 /** Una petición de permiso en la cola del diálogo. */
 interface PendingPermission {
   req: PermissionRequest
+  /** La clave de su diálogo, única en el controlador (`req.id` puede repetirse entre agentes): la interfaz contesta con ella. */
+  dialogId: string
   /** Esc: un "no", o con escSkips (verificador, formateador) solo saltar esta vez (m4). */
   esc: PermissionReply
   /** La resuelve y la saca de la cola (una sola vez). */
   answer: (a: PermissionReply) => void
+  /** La resuelve "cancelled" cuando ya salió de la cola (cancelPermissions). */
+  cancel: () => void
 }
 
 export function readPersisted(path: string): PersistedState {
@@ -337,6 +341,8 @@ export class Controller implements AppActions {
   /** Las peticiones de permiso vivas, en orden de llegada (spec SP6 §4.4): el diálogo muestra la primera; contestarla
    * (una sola vez) la saca y muestra la siguiente. */
   private permissionQueue: PendingPermission[] = []
+  /** El contador de las claves de los diálogos de permiso (dialogId). */
+  private permissionSeq = 0
   /** Los mensajes en espera: un texto, un texto con imágenes pegadas, o una skill o un comando propio invocado con
    * `/nombre args` (`typed`: lo que escribió el usuario; `name`: el nombre como se escribió, p. ej. `cmd:review`). */
   private queue: (
@@ -1989,6 +1995,7 @@ export class Controller implements AppActions {
       }
       const entry: PendingPermission = {
         req: r,
+        dialogId: `perm-${++this.permissionSeq}`,
         esc: r.escSkips ? "cancelled" : "deny",
         answer: (a: PermissionReply) => {
           const i = this.permissionQueue.indexOf(entry)
@@ -1999,6 +2006,10 @@ export class Controller implements AppActions {
           if (i === 0) this.showPermission()
           resolve(a)
         },
+        cancel: () => {
+          signal.removeEventListener("abort", onAbort)
+          resolve("cancelled")
+        },
       }
       // Esc: el agente aborta la señal; esa petición sale de la cola (su respuesta ya no cuenta), las demás siguen
       const onAbort = () => entry.answer("cancelled")
@@ -2008,16 +2019,21 @@ export class Controller implements AppActions {
     })
   }
 
-  /** El diálogo muestra la primera petición de la cola (null: se cierra). */
+  /** El diálogo muestra la primera petición de la cola, con la clave de su diálogo (null: se cierra). */
   private showPermission(): void {
-    this.store.dispatch({ type: "permission", request: this.permissionQueue[0]?.req ?? null })
+    const p = this.permissionQueue[0]
+    this.store.dispatch({ type: "permission", request: p ? { ...p.req, dialogId: p.dialogId } : null })
   }
 
   /** Cierra sin respuesta todas las peticiones (la abierta y las en espera): chimp sale o el motor se cayó. */
   private cancelPermissions(): void {
-    // de la última a la primera: las que esperan salen sin tocar el diálogo y la visible, al final, lo cierra (sin
-    // mostrar de paso las demás)
-    for (const p of [...this.permissionQueue].reverse()) p.answer("cancelled")
+    // la cola se vacía primero y el diálogo se cierra una sola vez (sin mostrar de paso las que esperaban); después se
+    // resuelven en orden de llegada, cada una sin su escucha de abort (como cancelChoices)
+    const all = this.permissionQueue
+    if (!all.length) return
+    this.permissionQueue = []
+    this.store.dispatch({ type: "permission", request: null })
+    for (const p of all) p.cancel()
   }
 
   /**
@@ -2053,12 +2069,13 @@ export class Controller implements AppActions {
   }
 
   /** La respuesta del diálogo. Solo cuenta para la petición abierta: la primera de la cola, la que se muestra en la
-   * interfaz (y, si se da, con ese `id`); una respuesta para otra petición (vieja, tardía o en espera) se ignora. */
+   * interfaz (y, si se da, con la clave de SU diálogo, `dialogId`: la interfaz siempre la da); una respuesta para otro
+   * diálogo (una tecla en búfer del ya contestado, una respuesta tardía) se ignora. Sin `id`: la visible (uso programático). */
   answerPermission(a: DialogAnswer, id?: string): void {
     const p = this.permissionQueue[0]
     if (!p) return
-    if (this.store.getState().permission?.id !== p.req.id) return
-    if (id !== undefined && id !== p.req.id) return
+    if (this.store.getState().permission?.dialogId !== p.dialogId) return
+    if (id !== undefined && id !== p.dialogId) return
     p.answer(a === "esc" ? p.esc : a)
   }
 

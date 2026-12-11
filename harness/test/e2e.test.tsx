@@ -348,11 +348,11 @@ describe("full app with the fake engine", () => {
     r.controller.submit("make a file")
     await r.until((f) => f.includes("Allow bash?"), "dialog")
     const req = r.store.getState().permission!
-    r.controller.answerPermission("once", `${req.id}-old`)
+    r.controller.answerPermission("once", `${req.dialogId}-old`)
     await Bun.sleep(100)
     expect(r.store.getState().permission?.id).toBe(req.id)
     expect(existsSync(join(r.dir, "made.txt"))).toBe(false)
-    r.controller.answerPermission("deny", req.id)
+    r.controller.answerPermission("deny", req.dialogId!)
     await r.until((f) => f.includes("denied") && f.includes("Ok."), "denied")
     expect(existsSync(join(r.dir, "made.txt"))).toBe(false)
   })

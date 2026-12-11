@@ -21,8 +21,9 @@ import { syntaxStyleFor, THEMES } from "./theme"
 export interface AppActions extends InputActions {
   submit(text: string, images?: PastedImage[]): void
   interrupt(): void
-  /** "esc": Esc en el diálogo (un "no", o con escSkips solo saltar esta vez). */
-  answerPermission(a: DialogAnswer): void
+  /** "esc": Esc en el diálogo (un "no", o con escSkips solo saltar esta vez). `id`: la clave del diálogo que contesta
+   * (`dialogId`); una respuesta de otro diálogo (una tecla en búfer del ya contestado) se ignora. */
+  answerPermission(a: DialogAnswer, id?: string): void
   /** La tecla elegida en el diálogo de opciones `id` (null: Esc). */
   answerChoice(id: string, key: string | null): void
   /** Lo elegido en el selector de modelo: una referencia ("proveedor:modelo" o "local"), "auto", o null (Esc: cerrar). */
@@ -70,6 +71,9 @@ export function App({
   )
   const scrollRef = useRef<ScrollBoxRenderable>(null)
   const dialogRef = useRef<PermissionDialogApi>(null)
+  // la clave del diálogo de permiso abierto: lo monta de nuevo (y lo vuelve a armar) para cada petición de la cola,
+  // aunque dos traigan el mismo id, y su respuesta solo cuenta para él
+  const permissionKey = s.permission ? (s.permission.dialogId ?? s.permission.id) : undefined
   const exitTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const exiting = useRef(false)
   const win = useTranscriptWindow(s.items, scrollRef, windowItems)
@@ -225,7 +229,7 @@ export function App({
                 jobs={s.jobs}
               />
               {s.permission ? (
-                <PermissionDialog key={s.permission.id} req={s.permission} onAnswer={(a) => actions.answerPermission(a)} apiRef={dialogRef} armMs={permissionArmMs} clock={armClock} />
+                <PermissionDialog key={permissionKey} req={s.permission} onAnswer={(a) => actions.answerPermission(a, permissionKey)} apiRef={dialogRef} armMs={permissionArmMs} clock={armClock} />
               ) : s.choice ? (
                 <ChoiceDialog key={s.choice.id} req={s.choice} onAnswer={(k) => actions.answerChoice(s.choice!.id, k)} armMs={permissionArmMs} clock={armClock} />
               ) : s.picker ? (

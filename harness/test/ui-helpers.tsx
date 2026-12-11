@@ -12,8 +12,37 @@ import type { ProviderSet } from "../src/providers/registry"
 import { SessionStore } from "../src/sessions"
 import type { InputHistory } from "../src/ui/history-store"
 import { App } from "../src/ui/App"
+import type { ArmClock } from "../src/ui/components/PermissionDialog"
 import { initialState, UiStore } from "../src/ui/state"
 import { fakeCommand, tempDir, type ScriptItem } from "./helpers"
+
+/**
+ * Un reloj de armado que solo avanza con `advance` (dentro de act; la prueba dibuja después): el armado de 400 ms se
+ * prueba sin depender del reloj real (en una máquina cargada, montar y teclear ya puede pasar de 400 ms).
+ */
+export function fakeClock(start = 1_000): ArmClock & { advance(ms: number): void } {
+  let now = start
+  const timers: { at: number; f: () => void; id: number }[] = []
+  let nextId = 0
+  return {
+    now: () => now,
+    setTimeout: (f, ms) => {
+      timers.push({ at: now + ms, f, id: ++nextId })
+      return nextId
+    },
+    clearTimeout: (id) => {
+      const i = timers.findIndex((x) => x.id === id)
+      if (i >= 0) timers.splice(i, 1)
+    },
+    advance: (ms) => {
+      now += ms
+      for (const x of timers.filter((x) => x.at <= now)) {
+        timers.splice(timers.indexOf(x), 1)
+        x.f()
+      }
+    },
+  }
+}
 
 /** El archivo de estado del controlador (lastLoadMs), dentro de la carpeta de trabajo del rig. */
 export const STATE_FILE = ".state.json"
@@ -123,6 +152,10 @@ export async function startUi(o: {
   pathEnv?: PathEnv
   /** El historial de la entrada (ControllerOptions.history); por omisión ninguno (solo el de la sesión). */
   history?: InputHistory
+  /** El armado de los diálogos (0 por omisión en las pruebas; ARM_MS con `armClock` para probarlo). */
+  permissionArmMs?: number
+  /** El reloj de ese armado (fakeClock). */
+  armClock?: ArmClock
 }): Promise<UiRig> {
   const clipboard = o.clipboard ?? fakeClipboard()
   const dir = o.dir ?? tempDir()
@@ -162,7 +195,17 @@ export async function startUi(o: {
       exits.push(error === undefined ? { code } : { code, error })
     },
   })
-  const t = await testRender(<App store={store} actions={controller} animate={false} permissionArmMs={0} clipboard={clipboard} {...(o.pathEnv ? { pathEnv: o.pathEnv } : {})} />, {
+  const t = await testRender(
+    <App
+      store={store}
+      actions={controller}
+      animate={false}
+      permissionArmMs={o.permissionArmMs ?? 0}
+      {...(o.armClock ? { armClock: o.armClock } : {})}
+      clipboard={clipboard}
+      {...(o.pathEnv ? { pathEnv: o.pathEnv } : {})}
+    />,
+    {
     width: o.width ?? 100,
     height: o.height ?? 40,
     exitOnCtrlC: false,
