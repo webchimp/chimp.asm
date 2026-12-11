@@ -37,6 +37,30 @@ corre como `setsid bwrap <opciones> -- bash -c -- <comando>` (el `setsid` de hoy
   sigan funcionando como hoy).
 - El entorno es el de hoy (sin llaves; `launch()` ya lo limpia).
 
+### 2.1 Endurecimiento tras la revisión de seguridad (10 dic, salidas comprobadas en WSL)
+
+- **Interop de WSL:** `--tmpfs /run/WSL` y sin `WSL_INTEROP`/`WSLENV` en el entorno (dentro de la jaula `cmd.exe` corría sin
+  jaula). Los `.exe` de Windows no corren en la jaula; para eso, `sandbox: false`.
+- **Bus de sesión y runtime del usuario:** `--tmpfs` sobre `XDG_RUNTIME_DIR` (`/run/user/<uid>`) y sin
+  `DBUS_SESSION_BUS_ADDRESS`/`XDG_RUNTIME_DIR` (`systemd-run --user` salía de la jaula).
+- **Sockets:** `/var/run/docker.sock` y `/run/docker.sock` tapados; sin `DOCKER_HOST`, `SSH_AUTH_SOCK`, `TMUX`,
+  `VSCODE_IPC_HOOK*`, `DISPLAY`, `WAYLAND_DISPLAY` en el entorno.
+- **`/mnt` (Windows) oculto entero** con tmpfs, salvo el proyecto/la carpeta de trabajo si viven ahí (se montan encima).
+  Ahí están `C:\Users\<u>\.ssh` y otras llaves de Windows.
+- **`/tmp` privado por sesión:** una carpeta de chimp por sesión (`$TMPDIR/chimp-sbx-<sesión>`) se monta como `/tmp` (la
+  comparten los comandos y trabajos de la misma sesión); el `/tmp` real no se ve.
+- **Escribibles:** solo la raíz del proyecto y la carpeta de trabajo de la SESIÓN. El parámetro `cwd` de la herramienta
+  solo cambia el directorio (`--chdir`), nunca agrega escritura.
+- **Persistencia:** `<proyecto>/.git/hooks` y `<proyecto>/.git/config` de solo lectura; de `~/.gradle` solo `caches` y
+  `wrapper`; `~/.npm/_npx` fuera de los escribibles.
+- **Ocultos ampliados:** además de los de §2, `~/.claude`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.npmrc`,
+  `~/.yarnrc.yml`, `~/.pypirc`, `~/.cargo/credentials.toml`, `~/.config/gcloud`, `~/.azure`, `~/.vault-token`,
+  `~/.local/share/keyrings`, `~/.password-store`, `~/.config/op`, `~/.terraform.d`, `~/.bash_history`, y la carpeta REAL de
+  configuración de chimp (`chimpConfigDir()`, respeta `XDG_CONFIG_HOME`). Las máscaras son de solo lectura; los archivos
+  ocultos se tapan con un archivo vacío de solo lectura.
+- `--disable-userns`; la prueba de arranque también prueba `--unshare-net` cuando la red está apagada.
+- `sandboxHint` reconoce también "Host key verification failed", "Could not resolve host" y "Network is unreachable".
+
 ## 3. Configuración
 
 `sandbox: { mode: "auto" | "on" | "off", network: true, writable: [], hidden: [] }` (solo configuración del usuario; la
