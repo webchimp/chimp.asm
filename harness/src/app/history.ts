@@ -67,7 +67,8 @@ export function itemsFromMessages(msgs: Msg[]): Item[] {
       const why = (h?.[2] ?? m.content).replace(/\s+/g, " ")
       items.push({ kind: "notice", id: `h${++n}`, level: "info", text: `Hook ${h?.[1] ?? "Stop"} asked to continue: ${why.length > 200 ? `${why.slice(0, 200)}…` : why}` })
     } else if (m.role === "user") {
-      items.push({ kind: "user", id: `h${++n}`, text: shownUser(stripNotes(m.content, !seenUser)) })
+      const images = (m.parts ?? []).filter((p) => p.type === "image").length
+      items.push({ kind: "user", id: `h${++n}`, text: shownUser(stripNotes(m.content, !seenUser)), ...(images ? { images } : {}) })
       seenUser = true
     } else if (m.role === "assistant") {
       items.push({

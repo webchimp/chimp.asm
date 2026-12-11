@@ -15,7 +15,7 @@ import type { Preview } from "../tools/types"
 export type ToolStatus = "pending" | "asking" | "running" | "ok" | "error" | "denied" | "skipped"
 
 export type Item =
-  | { kind: "user"; id: string; text: string }
+  | { kind: "user"; id: string; text: string; images?: number }
   | {
       kind: "assistant"
       id: string
@@ -318,7 +318,7 @@ export function reduce(s: UiState, a: UiAction): UiState {
       return a.status === s.status && busySince === s.busySince && prefill === s.prefill ? s : { ...s, status: a.status, busySince, prefill }
     }
     case "user":
-      return { ...s, items: [...s.items, { kind: "user", id: a.id, text: a.text }] }
+      return { ...s, items: [...s.items, { kind: "user", id: a.id, text: a.text, ...(a.images ? { images: a.images } : {}) }] }
     case "user-returned": {
       // la pregunta no quedó en la conversación: se quita su burbuja (si se mostró) y el texto vuelve a la entrada
       const items = a.id === undefined ? s.items : s.items.filter((it) => !(it.kind === "user" && it.id === a.id))

@@ -26,6 +26,7 @@ export const UserMessage = memo(function UserMessage({ item }: { item: Of<"user"
         {shown}
       </text>
       {files > 0 ? <text fg={t.hl}>{`⎘ ${files} file${files === 1 ? "" : "s"} attached`}</text> : null}
+      {item.images ? <text fg={t.hl}>{`▣ ${item.images} image${item.images === 1 ? "" : "s"}`}</text> : null}
     </box>
   )
 })

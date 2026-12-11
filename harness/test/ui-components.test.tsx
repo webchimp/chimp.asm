@@ -1111,6 +1111,19 @@ describe("fix round 1", () => {
     expect(lines[u + 2]).toContain("─ ❯ bash ─")
   })
 
+  test("a user message with images shows '▣ n images' (singular with one, nothing without)", async () => {
+    const m = await mount(80, 24)
+    await m.send({ type: "user", id: "u1", text: "two pics", images: 2 }, { type: "user", id: "u2", text: "one pic", images: 1 }, { type: "user", id: "u3", text: "none" })
+    const lines = (await m.frame()).split("\n")
+    const two = lines.findIndex((l) => l.includes("┃ two pics"))
+    expect(lines[two + 1]).toContain("┃ ▣ 2 images")
+    const one = lines.findIndex((l) => l.includes("┃ one pic"))
+    expect(lines[one + 1]).toContain("┃ ▣ 1 image")
+    expect(lines[one + 1]).not.toContain("images")
+    const none = lines.findIndex((l) => l.includes("┃ none"))
+    expect(lines[none + 1]).not.toContain("▣")
+  })
+
   test("answer bullet, inline streaming cursor, prompt and user bubble colors", async () => {
     const m = await mount()
     await m.send({ type: "user", id: "u1", text: "hello there" }, { type: "assistant-start", id: "a1", think: false }, { type: "assistant-delta", id: "a1", raw: "Hello wor", tokens: 3, tokPerSec: 9 })

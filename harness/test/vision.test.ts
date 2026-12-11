@@ -9,7 +9,7 @@ import { Catalog } from "../src/catalog/models-dev"
 import { defaultConfig } from "../src/config"
 import type { ImageRef } from "../src/core/conversation"
 import { Agent } from "../src/core/loop"
-import { describeImages, routerVision, VISION_PROMPT } from "../src/core/vision"
+import { describeImages, routerVision, USER_IMAGE_PROMPT, VISION_PROMPT } from "../src/core/vision"
 import { imageMarker, storeImage } from "../src/images"
 import { createEgress } from "../src/net/egress"
 import { PermissionPolicy } from "../src/permissions"
@@ -284,11 +284,55 @@ describe("view_image, @image and the vision sub-call (Task 50)", () => {
     const u2 = blind.agent.messages[1]!
     expect(u2.content).toContain(marker)
     expect(u2.content).toContain("[vision openrouter · vl:free] A red square.")
-    expect(blind.reviews).toEqual([VISION_PROMPT(""), x.images[0]!.path])
+    expect(blind.reviews).toEqual([USER_IMAGE_PROMPT, x.images[0]!.path])
     const sent2 = blind.body.messages.find((m: { role: string }) => m.role === "user")
     expect(typeof sent2.content).toBe("string")
     expect(sent2.content).toContain(marker)
     expect(JSON.stringify(blind.body)).not.toContain("image_url")
+  })
+
+  test("describeImages: `prompt` replaces the web-page review prompt; without it, VISION_PROMPT(focus)", async () => {
+    const ref = storeImage(png(8, 8), tempDir())
+    const res: CallResult = { content: "c", status: "ok", ran: false, parts: [{ type: "image", ref }] }
+    const prompts: string[] = []
+    const run = async (prompt: string) => {
+      prompts.push(prompt)
+      return { text: "seen", by: "p · m" }
+    }
+    await describeImages({ results: [res], run, level: "any", focusOf: () => "hero", prompt: () => USER_IMAGE_PROMPT })
+    await describeImages({ results: [res], run, level: "any", focusOf: () => "hero" })
+    expect(prompts).toEqual([USER_IMAGE_PROMPT, VISION_PROMPT("hero")])
+    expect(USER_IMAGE_PROMPT).not.toContain("web page")
+  })
+
+  test("a user image to a model that cannot see: the user event counts it and the vision sub-call gets USER_IMAGE_PROMPT", async () => {
+    const imgs = tempDir()
+    const ref = storeImage(png(8, 8), imgs)
+    const prompts: string[] = []
+    const r = await makeAgent({
+      responses: [reply({ think: "ok", text: "A square." })],
+      agentOptions: () => ({
+        imagesDir: imgs,
+        level: () => "any",
+        vision: async (prompt: string) => {
+          prompts.push(prompt)
+          return { text: "A red square.", by: "p · m" }
+        },
+      }),
+    })
+    expect(r.agent.session.seesImages?.() ?? false).toBe(false)
+    expect(await r.agent.send("look", { parts: [{ type: "image", ref, alt: "a.png" }, { type: "text", text: "look" }] })).toBe("done")
+    expect(prompts).toEqual([USER_IMAGE_PROMPT])
+    expect(r.events.find((e) => e.type === "user")).toMatchObject({ type: "user", text: "look", images: 1 })
+    await r.engine.quit()
+  })
+
+  test("a message without images: the user event has no `images`", async () => {
+    const r = await makeAgent({ responses: [reply({ think: "ok", text: "Hi." })] })
+    expect(await r.agent.send("hello")).toBe("done")
+    const u = r.events.find((e) => e.type === "user")!
+    expect("images" in u).toBe(false)
+    await r.engine.quit()
   })
 
   test("no-train without any vision model: no request and the 'no visual review' note", async () => {

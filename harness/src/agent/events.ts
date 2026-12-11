@@ -11,7 +11,7 @@ export type TurnEndReason = "done" | "interrupted" | "error" | "limit"
 
 export type AgentEvent =
   | { type: "status"; status: AgentStatus }
-  | { type: "user"; id: string; text: string }
+  | { type: "user"; id: string; text: string; images?: number }
   /**
    * El send() terminó sin que su pregunta quedara contestada en la conversación (Esc o error antes de que el
    * modelo empezara a responder, mensaje demasiado largo, sin espacio para responder): la pregunta no está en

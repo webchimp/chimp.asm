@@ -29,7 +29,7 @@ import { imagesDir, withImageMarkers } from "../images"
 import { cutNote, hookNote, isCutNote, isHookNote, LOCAL_ORIGIN, sanitizeMsg, type ContentPart, type Conversation, type Msg, type ToolResultStatus } from "./conversation"
 import { EngineNotLoaded, errMsg, Interrupted, isInterrupt } from "./errors"
 import { SKIPPED_NOTE, ToolRunner, type ToolGuard } from "./tool-runner"
-import { describeImages, type VisionRun } from "./vision"
+import { describeImages, USER_IMAGE_PROMPT, type VisionRun } from "./vision"
 import type { JobManager } from "../tools/jobs"
 
 export interface AgentOptions {
@@ -781,7 +781,7 @@ export class Agent {
     if (imgs && !(s.seesImages?.() ?? false)) {
       body = withImageMarkers(body, imgs)
       if (this.o.vision) {
-        const [d] = await describeImages({ results: [{ content: body, status: "ok", ran: false, parts: imgs }], run: this.o.vision, level: this.o.level?.() ?? "local", focusOf: () => "" })
+        const [d] = await describeImages({ results: [{ content: body, status: "ok", ran: false, parts: imgs }], run: this.o.vision, level: this.o.level?.() ?? "local", focusOf: () => "", prompt: () => USER_IMAGE_PROMPT })
         body = noNul(d!.content)
       }
       this.checkInterrupt()
@@ -791,7 +791,7 @@ export class Agent {
     const msg: Msg = { role: "user", content, ...(imgs ? { parts: imgs } : {}) }
     t.uid = this.id("u")
     t.msg = msg
-    this.emit({ type: "user", id: t.uid, text: shown })
+    this.emit({ type: "user", id: t.uid, text: shown, ...(imgs ? { images: imgs.filter((p) => p.type === "image").length } : {}) })
     await s.appendUser(msg)
     t.added = true
     if (t.started) this.runner.turnIndex(this.messages.lastIndexOf(msg))

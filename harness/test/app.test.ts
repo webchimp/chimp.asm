@@ -99,6 +99,15 @@ describe("history", () => {
     const items = itemsFromMessages([{ role: "system", content: "s" }, { role: "user", content: n + "hola" }])
     expect(items).toMatchObject([{ kind: "user", text: "hola" }])
   })
+  test("itemsFromMessages counts the user message's images (none: no `images`)", () => {
+    const ref = { path: "/i/a.png", sha256: "0".repeat(64), mime: "image/png" as const, width: 8, height: 8, bytes: 64 }
+    const items = itemsFromMessages([
+      { role: "user", content: "x", parts: [{ type: "image", ref }, { type: "text", text: "x" }, { type: "image", ref }] },
+      { role: "user", content: "y" },
+    ])
+    expect(items[0]).toEqual({ kind: "user", id: items[0]!.id, text: "x", images: 2 })
+    expect("images" in items[1]!).toBe(false)
+  })
   test("tool statuses from error text, invalid calls and bash summaries", () => {
     const items = itemsFromMessages([
       {

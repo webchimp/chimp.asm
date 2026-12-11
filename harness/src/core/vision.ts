@@ -19,6 +19,10 @@ import { label, type Router } from "../router/router"
 export const VISION_PROMPT = (focus: string) =>
   `You are reviewing a rendered web page for a coding agent. Report concrete visual defects: broken or missing images, overlapping or clipped text, low contrast, layout broken at this width, empty areas, generic template look. Focus: ${focus || "overall"}. Be specific about positions. At most 200 words.`
 
+/** El prompt para las imágenes que adjunta el usuario (no son páginas web: capturas, diseños, errores). */
+export const USER_IMAGE_PROMPT =
+  "The user attached this image to a message for a coding agent that cannot see images. Describe everything relevant to the task: all visible text verbatim (code, errors, logs, UI labels), the layout and UI elements, diagrams and their relations; colors only when they matter. Be precise and complete. At most 400 words."
+
 /** El prompt de sistema de la sub-llamada (algunos proveedores rechazan uno vacío). */
 export const VISION_SYSTEM = "You review screenshots and images for a coding agent."
 
@@ -44,6 +48,8 @@ export async function describeImages(o: {
   run: VisionRun
   level: PrivacyLevel
   focusOf: (r: CallResult) => string
+  /** El prompt de la sub-llamada (por omisión, la revisión de página web: VISION_PROMPT con el foco). */
+  prompt?: (r: CallResult) => string
 }): Promise<CallResult[]> {
   const out: CallResult[] = []
   /** Un fallo de la sub-llamada en este paso: las demás imágenes ya no se piden. */
@@ -59,7 +65,7 @@ export async function describeImages(o: {
     else if (stopped !== null) note = noVisualReview(stopped)
     else {
       try {
-        const got = await o.run(VISION_PROMPT(o.focusOf(r)), imgs)
+        const got = await o.run(o.prompt ? o.prompt(r) : VISION_PROMPT(o.focusOf(r)), imgs)
         note = got ? `[vision ${got.by}] ${got.text.trim()}` : notAllowed(o.level)
       } catch (e) {
         stopped = isInterrupt(e) ? "interrupted by the user" : errMsg(e)
