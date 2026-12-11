@@ -168,5 +168,6 @@ describe("copy from the TUI", () => {
     }
     expect(helpText()).toContain("select with the mouse")
     expect(helpText()).toContain("Right-click")
+    expect(helpText()).toContain("copy the selection, or paste (an image or text) when nothing is selected")
   })
 })

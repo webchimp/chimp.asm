@@ -39,7 +39,7 @@ export const KEYS: [string, string][] = [
   ["Shift+Tab", "permissions: ask → edits → auto (when no list is open)"],
   ["Ctrl+C twice", "quit (with a selection, Ctrl+C copies it)"],
   ["Mouse", "select with the mouse to copy · Shift+drag uses the terminal's own selection"],
-  ["Right-click", "copy the selection, or paste when nothing is selected"],
+  ["Right-click", "copy the selection, or paste (an image or text) when nothing is selected"],
   ["Alt+V", "attach the image in the clipboard"],
   ["Drag a file", "drop an image (or paste its path) to attach it"],
   ["PgUp / PgDn", "scroll the conversation"],

@@ -126,16 +126,12 @@ export function App({
     }
     // nada que pegar (diálogo abierto, entrada sin montar): ni se lee el portapapeles
     if (!input.paste) return
-    void clip
-      .readImage()
-      .catch(() => null)
-      .then(async (bytes) => {
-        if (bytes) return input.attachImageBytes?.(bytes)
-        const t = await clip.readText()
-        if (t) input.paste?.(t)
-        else tell("nothing to paste")
-      })
-      .catch(() => tell("nothing to paste"))
+    // la imagen y el texto a la vez (cada lectura puede ser un proceso); la imagen manda
+    void Promise.all([clip.readImage().catch(() => null), clip.readText().catch(() => null)]).then(([bytes, t]) => {
+      if (bytes) input.attachImageBytes?.(bytes)
+      else if (t) input.paste?.(t)
+      else tell("nothing to paste")
+    })
   }
 
   useEffect(() => {

@@ -224,6 +224,21 @@ const paste = (u: UiRig, text: string) =>
   })
 const notices = (u: UiRig, prefix: string) => u.store.getState().items.filter((it) => it.kind === "notice" && it.text.startsWith(prefix))
 const altV = (u: UiRig) => u.key((m) => m.pressKey("v", { meta: true }))
+/** El texto del editor de la entrada (el enfocado), tal cual. */
+const inputText = (u: UiRig) => u.t.renderer.currentFocusedEditor?.plainText ?? ""
+const LATE_WARN = "The image arrived after the message was sent; paste it again."
+/** Cuenta las lecturas de la imagen del portapapeles y guarda la última promesa (para esperarla sin dormir). */
+function spyReadImage(u: UiRig) {
+  const orig = u.clipboard.readImage
+  let n = 0
+  let last: Promise<Uint8Array | null> = Promise.resolve(null)
+  u.clipboard.readImage = () => {
+    n++
+    last = orig()
+    return last
+  }
+  return { calls: () => n, last: () => last }
+}
 
 describe("pasted images (SP6 §3.1): the input", () => {
   test("a pasted image path becomes an [Image #1] chip and is sent as an image part", async () => {
@@ -245,8 +260,8 @@ describe("pasted images (SP6 §3.1): the input", () => {
     }
   })
 
-  test("two pasted paths (one quoted, with a space) become two chips", async () => {
-    const u = await startUi({ responses: [] })
+  test("two pasted paths (one quoted, with a space) become two chips, sent in order as Image #1 and Image #2", async () => {
+    const u = await startUi({ responses: [reply({ text: "two seen" })] })
     try {
       await u.ready()
       await u.until((x) => x.includes("Ask chimp"), "first frame")
@@ -256,6 +271,30 @@ describe("pasted images (SP6 §3.1): the input", () => {
       writeFileSync(b, PNG_2x1)
       await paste(u, `${a} "${b}"`)
       await u.until((x) => x.includes("[Image #1] [Image #2]"), "two chips")
+      expect(inputText(u)).toBe("[Image #1] [Image #2] ")
+      await u.key("return")
+      await u.until((x) => x.includes("two seen"), "answer")
+      const imgs = userImages(u)
+      expect(imgs.map((p) => p.type === "image" && p.alt)).toEqual(["Image #1", "Image #2"])
+      expect(imgs[0]!.type === "image" && imgs[1]!.type === "image" && imgs[0]!.ref.sha256 !== imgs[1]!.ref.sha256).toBe(true)
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("one good and one bad path in the same paste: the bad one goes in as pasted, the good one as a chip", async () => {
+    const u = await startUi({ responses: [] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      const bad = join(u.dir, "gone.png")
+      const good = join(u.dir, "a.png")
+      writeFileSync(good, PNG_1x1)
+      await u.type("see ")
+      await paste(u, `${bad} ${good}`)
+      await u.until((x) => x.includes("[Image #1]") && x.includes("Could not attach"), "chip and notice")
+      expect(inputText(u)).toBe(`see ${bad} [Image #1] `)
+      expect(notices(u, "Could not attach")).toHaveLength(1)
     } finally {
       await u.close()
     }
@@ -273,6 +312,8 @@ describe("pasted images (SP6 §3.1): the input", () => {
       await u.until((x) => x.includes("Could not attach") && x.includes("nope.png"), "notice and text")
       expect(notices(u, "Could not attach")).toHaveLength(1)
       expect(u.frame()).not.toContain("[Image #")
+      // exactamente lo pegado, sin un espacio de más
+      expect(inputText(u)).toBe(`see ${file}`)
       await u.key("return")
       await u.until((x) => x.includes("ok then"), "answer")
       const user = u.controller.agent!.messages.find((m) => m.role === "user")!
@@ -296,6 +337,26 @@ describe("pasted images (SP6 §3.1): the input", () => {
     }
   })
 
+  test("multi-line plain text and a mixed paste (an image path and a word) follow the normal paste", async () => {
+    const u = await startUi({ responses: [] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      const file = join(u.dir, "a.png")
+      writeFileSync(file, PNG_1x1)
+      await paste(u, "first line\nsecond line.png")
+      await u.until((x) => x.includes("second line.png"), "multi-line text")
+      expect(inputText(u)).toBe("first line\nsecond line.png")
+      await paste(u, ` ${file} word`)
+      await u.until((x) => x.includes("word"), "mixed text")
+      expect(inputText(u)).toBe(`first line\nsecond line.png ${file} word`)
+      expect(u.frame()).not.toContain("[Image #")
+      expect(notices(u, "Could not attach")).toHaveLength(0)
+    } finally {
+      await u.close()
+    }
+  })
+
   test("Alt+V attaches the clipboard image; without one it says so", async () => {
     const u = await startUi({ responses: [] })
     try {
@@ -305,11 +366,11 @@ describe("pasted images (SP6 §3.1): the input", () => {
       await altV(u)
       await u.until((x) => x.includes("[Image #1]"), "chip")
       // la tecla no llega al editor como una "v"
-      expect(u.frame()).not.toContain("[Image #1] v")
+      expect(inputText(u)).toBe("[Image #1] ")
       u.clipboard.image = null
       await altV(u)
       await u.until((x) => x.includes("no image in the clipboard"), "notice")
-      expect(u.frame()).not.toContain("[Image #2]")
+      expect(inputText(u)).toBe("[Image #1] ")
     } finally {
       await u.close()
     }
@@ -321,15 +382,115 @@ describe("pasted images (SP6 §3.1): the input", () => {
       await u.ready()
       await u.until((x) => x.includes("Ask chimp"), "first frame")
       u.clipboard.image = null
+      const probe = spyReadImage(u)
       await paste(u, "")
+      // la lectura del portapapeles termina (sin imagen): nada más queda pendiente
+      expect(probe.calls()).toBe(1)
       await act(async () => {
-        await Bun.sleep(50)
+        await probe.last()
       })
       expect(notices(u, "no image")).toHaveLength(0)
+      expect(inputText(u)).toBe("")
       u.clipboard.image = PNG_1x1
       await paste(u, "")
       await u.until((x) => x.includes("[Image #1]"), "chip")
       expect(notices(u, "no image")).toHaveLength(0)
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("a whitespace-only paste is a normal paste: the clipboard image is not read", async () => {
+    const u = await startUi({ responses: [] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      u.clipboard.image = PNG_1x1
+      const probe = spyReadImage(u)
+      await u.type("a")
+      await paste(u, "  \n")
+      await u.type("b")
+      await u.until((x) => x.includes("b"), "text after the paste")
+      expect(probe.calls()).toBe(0)
+      expect(inputText(u)).toBe("a  \nb")
+      expect(u.frame()).not.toContain("[Image #")
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("an image that arrives after Enter is dropped with a notice (no chip in the new input, not sent)", async () => {
+    const u = await startUi({ responses: [reply({ text: "text only" })] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      let release!: (b: Uint8Array | null) => void
+      const pending = new Promise<Uint8Array | null>((r) => {
+        release = r
+      })
+      u.clipboard.readImage = () => pending
+      await u.type("hello")
+      await altV(u)
+      await u.key("return")
+      await u.until((x) => x.includes("text only") && !u.controller.busy, "answer")
+      await act(async () => {
+        release(PNG_1x1)
+        await pending
+      })
+      await u.until((x) => x.includes(LATE_WARN), "late notice")
+      expect(notices(u, LATE_WARN)).toHaveLength(1)
+      expect(inputText(u)).toBe("")
+      expect(userImages(u)).toHaveLength(0)
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("a returned question with [Image #1] plus a new paste: the new chip is [Image #2], the only image sent; the dangling chip is noticed", async () => {
+    const u = await startUi({ responses: [reply({ text: "got it" })] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      await act(async () => {
+        u.store.dispatch({ type: "user-returned", text: "see [Image #1] and " })
+      })
+      await u.until((x) => x.includes("see [Image #1] and"), "returned question")
+      u.clipboard.image = PNG_1x1
+      await altV(u)
+      await u.until((x) => x.includes("[Image #2]"), "new chip")
+      expect(inputText(u)).toBe("see [Image #1] and [Image #2] ")
+      await u.key("return")
+      await u.until((x) => x.includes("got it"), "answer")
+      expect(userImages(u)).toEqual([expect.objectContaining({ type: "image", alt: "Image #2" })])
+      expect(notices(u, "Image #1 is not attached (paste it again).")).toHaveLength(1)
+    } finally {
+      await u.close()
+    }
+  })
+
+  test("a history entry with [Image #1] plus a new paste: the new chip is [Image #2], the only image sent", async () => {
+    const u = await startUi({ responses: [reply({ text: "first seen" }), reply({ text: "second seen" })] })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp"), "first frame")
+      u.clipboard.image = PNG_1x1
+      await u.type("look ")
+      await altV(u)
+      await u.until((x) => x.includes("[Image #1]"), "chip")
+      await u.key("return")
+      await u.until((x) => x.includes("first seen") && !u.controller.busy, "first answer")
+      await u.key("up")
+      await u.until(() => inputText(u) === "look [Image #1] ", "history entry")
+      u.clipboard.image = PNG_2x1
+      await altV(u)
+      await u.until((x) => x.includes("[Image #2]"), "new chip")
+      expect(inputText(u)).toBe("look [Image #1] [Image #2] ")
+      await u.key("return")
+      await u.until((x) => x.includes("second seen"), "second answer")
+      const second = u.controller.agent!.messages.filter((m) => m.role === "user")[1]!
+      const imgs = second.parts?.filter((p) => p.type === "image") ?? []
+      expect(imgs).toEqual([expect.objectContaining({ type: "image", alt: "Image #2" })])
+      expect(notices(u, "Image #1 is not attached")).toHaveLength(1)
     } finally {
       await u.close()
     }
@@ -376,13 +537,20 @@ describe("pasted images (SP6 §3.1): the input", () => {
     const dir = tempDir()
     const file = join(dir, "a.png")
     writeFileSync(file, PNG_1x1)
-    const u = await startUi({ responses: [], pathEnv: { wslpath: (w) => (w === "C:\\shots\\a.png" ? file : null) } })
+    const calls: string[] = []
+    const wslpath = (w: string) => {
+      calls.push(w)
+      return w === "C:\\shots\\a.png" ? file : null
+    }
+    const u = await startUi({ responses: [], pathEnv: { wslpath } })
     try {
       await u.ready()
       await u.until((x) => x.includes("Ask chimp"), "first frame")
       await paste(u, "C:\\shots\\a.png")
       await u.until((x) => x.includes("[Image #1]"), "chip")
       expect(u.frame()).not.toContain("shots")
+      // una sola conversión por ruta pegada (wslpath es un proceso)
+      expect(calls).toEqual(["C:\\shots\\a.png"])
       // una que no se puede adjuntar entra como se pegó (la ruta de Windows, no la convertida)
       await paste(u, "C:\\gone\\b.png")
       await u.until((x) => x.includes("Could not attach") && x.includes("[Image #1] C:\\gone\\b.png"), "original text and notice")

@@ -86,6 +86,13 @@ const PASTED_CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g
 const cleanPaste = (text: string) => stripAnsiSequences(text).replace(PASTED_CONTROL, "")
 /** Las fichas crudas de lo pegado, con sus comillas (las mismas y en el mismo orden que splitPasted). */
 const rawTokens = (text: string) => text.trim().match(/"[^"]*"|'[^']*'|\S+/g) ?? []
+/** Una ficha de imagen en el texto de la entrada. */
+const CHIP = /\[Image #(\d+)\]/g
+/** El número más alto de las fichas [Image #n] del texto (0 sin fichas). */
+const maxChip = (text: string) => Math.max(0, ...Array.from(text.matchAll(CHIP), (m) => Number(m[1])))
+const LATE_IMAGE = "The image arrived after the message was sent; paste it again."
+/** Cómo terminó adjuntar una imagen: su ficha quedó en la entrada, no se pudo, o llegó después de un Enter (descartada). */
+type Attached = "ok" | "failed" | "late"
 const MAX_ROWS = 8
 const MAX_LIST = 10
 /** Celdas máximas de la columna de comandos de la paleta "/". */
@@ -145,6 +152,8 @@ export const InputBar = memo(function InputBar({
   /** Las imágenes del mensaje en curso: la ficha [Image #n] → su ImageRef (n desde 1; se vacía al enviar). */
   const atts = useRef(new Map<number, ImageRef>())
   const nextImg = useRef(1)
+  /** Cuántos mensajes se enviaron: una imagen que termina de guardarse después de un Enter ya no es de este mensaje. */
+  const submits = useRef(0)
   const env = useMemo(() => pathEnv ?? defaultPathEnv(), [pathEnv])
   const [text, setText] = useState("")
   /** Filas visuales según el propio editor (partición por palabras); se suma a la estimación por celdas. */
@@ -182,39 +191,57 @@ export const InputBar = memo(function InputBar({
     [shared],
   )
 
-  /** Una ficha [Image #n] en el cursor para una imagen ya guardada. */
-  const addChip = (img: ImageRef) => {
-    const n = nextImg.current++
+  /** Una ficha [Image #n] en el cursor para una imagen ya guardada; sin editor, ni ficha ni imagen (false). El número
+   * no repite uno que ya esté en el texto (una pregunta devuelta o una entrada del historial traen sus fichas) ni uno
+   * ya usado en este mensaje. */
+  const addChip = (img: ImageRef): boolean => {
+    const ta = ref.current
+    if (!ta) return false
+    const n = Math.max(nextImg.current, maxChip(ta.plainText) + 1)
+    nextImg.current = n + 1
     atts.current.set(n, img)
-    ref.current?.insertText(`[Image #${n}] `)
+    ta.insertText(`[Image #${n}] `)
+    return true
   }
-  /** Guarda la imagen (una ruta o bytes) y pone su ficha; si no se puede, lo dice y devuelve false. */
-  const attach = async (src: { path: string } | { bytes: Uint8Array }): Promise<boolean> => {
-    if (!actions.attachImage) return false
+  /** Guarda la imagen (una ruta o bytes) y pone su ficha; si no se puede, lo dice. `seq`: los envíos cuando empezó el
+   * pegado; si hubo un Enter mientras tanto, la imagen se descarta con un aviso (no cae en la entrada del mensaje siguiente). */
+  const attach = async (src: { path: string } | { bytes: Uint8Array }, seq = submits.current): Promise<Attached> => {
+    if (!actions.attachImage) return "failed"
     const r = await actions.attachImage(src).catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }))
     if ("ref" in r) {
-      addChip(r.ref)
-      return true
+      if (submits.current !== seq) {
+        actions.notice?.(LATE_IMAGE)
+        return "late"
+      }
+      return addChip(r.ref) ? "ok" : "failed"
     }
     actions.notice?.(`Could not attach ${"path" in src ? src.path : "the clipboard image"}: ${r.error}`)
-    return false
+    return submits.current !== seq ? "late" : "failed"
   }
-  /** Lo pegado (o el texto del clic derecho): si todo son rutas de imagen, fichas; si no, el texto tal cual. Una ruta
-   * que no se pudo adjuntar entra como se pegó (la ficha cruda, no la ruta convertida). */
-  const pasteText = async (raw: string) => {
+  /** Rutas de imagen pegadas (`paths`, ya convertidas de `text`: wslpath una sola vez) como fichas. Una ruta que no se
+   * pudo adjuntar entra como se pegó (la ficha cruda, no la ruta convertida; un espacio solo entre fichas). */
+  const pastePaths = async (text: string, paths: string[]) => {
+    const seq = submits.current
+    const toks = rawTokens(text)
+    for (let i = 0; i < paths.length; i++) {
+      const r = await attach({ path: paths[i]! }, seq)
+      // el mensaje ya salió: el resto de lo pegado tampoco es del siguiente
+      if (r === "late") return
+      if (r === "failed") ref.current?.insertText((toks[i] ?? paths[i]!) + (i < paths.length - 1 ? " " : ""))
+    }
+  }
+  /** El texto del clic derecho: si todo son rutas de imagen, fichas; si no, el texto tal cual. */
+  const pasteText = (raw: string) => {
     const text = cleanPaste(raw)
     const paths = actions.attachImage ? pastedImagePaths(text, env) : null
-    if (!paths) {
-      ref.current?.insertText(text)
-      return
-    }
-    const toks = rawTokens(text)
-    for (let i = 0; i < paths.length; i++) if (!(await attach({ path: paths[i]! }))) ref.current?.insertText((toks[i] ?? paths[i]!) + " ")
+    if (paths) void pastePaths(text, paths)
+    else ref.current?.insertText(text)
   }
   /** La imagen del portapapeles como ficha; `quiet`: sin aviso cuando no hay (el pegado vacío). */
   const clipboardImage = async (quiet: boolean) => {
+    const seq = submits.current
     const bytes = await clipboard.readImage().catch(() => null)
-    if (bytes) await attach({ bytes })
+    if (bytes) await attach({ bytes }, seq)
     else if (!quiet) actions.notice?.("no image in the clipboard")
   }
 
@@ -222,7 +249,7 @@ export const InputBar = memo(function InputBar({
   useEffect(() => {
     shared.paste = (text: string) => {
       if (!ref.current || disabled) return
-      void pasteText(text)
+      pasteText(text)
     }
     shared.attachImageBytes = (bytes: Uint8Array) => {
       if (!ref.current || disabled) return
@@ -342,14 +369,21 @@ export const InputBar = memo(function InputBar({
     // "/th" + Enter corre el comando elegido en la paleta
     if (open && sugg.kind === "command" && !items.some((x) => x.value === value.trim())) value = items[cur]!.value
     if (!value.trim()) return
-    // solo las fichas que siguen en el texto: cada imagen viaja con el número de su ficha (alt "Image #n" del modelo)
+    // solo las fichas que siguen en el texto: cada imagen viaja con el número de su ficha (alt "Image #n" del modelo);
+    // una ficha sin imagen (de una pregunta devuelta o del historial) se avisa en una sola línea, y el mensaje sale igual
     const images: PastedImage[] = []
-    for (const m of value.matchAll(/\[Image #(\d+)\]/g)) {
+    const missing: number[] = []
+    for (const m of value.matchAll(CHIP)) {
       const n = Number(m[1])
       const img = atts.current.get(n)
-      if (img && !images.some((x) => x.n === n)) images.push({ n, ref: img })
+      if (img) {
+        if (!images.some((x) => x.n === n)) images.push({ n, ref: img })
+      } else if (!missing.includes(n)) missing.push(n)
     }
+    submits.current++
     actions.submit(value, images.length ? images : undefined)
+    if (missing.length === 1) actions.notice?.(`Image #${missing[0]} is not attached (paste it again).`)
+    else if (missing.length > 1) actions.notice?.(`Images ${missing.map((n) => `#${n}`).join(", ")} are not attached (paste them again).`)
     atts.current.clear()
     nextImg.current = 1
     const hist = history.current!
@@ -456,17 +490,19 @@ export const InputBar = memo(function InputBar({
           }}
           onPaste={(e: PasteEvent) => {
             if (!actions.attachImage) return
-            const text = cleanPaste(decodePasteBytes(e.bytes))
-            // un pegado vacío (Windows Terminal con una imagen en el portapapeles): la imagen, sin aviso si no hay
-            if (!text.trim()) {
+            // un pegado vacío (Windows Terminal con una imagen en el portapapeles): la imagen, sin aviso si no hay; uno
+            // de solo espacios o saltos es un pegado normal
+            if (e.bytes.length === 0) {
               e.preventDefault()
               void clipboardImage(true)
               return
             }
+            const text = cleanPaste(decodePasteBytes(e.bytes))
             // solo si TODO son rutas de imagen (lo arrastrado desde el Explorador); lo demás, el pegado normal
-            if (pastedImagePaths(text, env)) {
+            const paths = pastedImagePaths(text, env)
+            if (paths) {
               e.preventDefault()
-              void pasteText(text)
+              void pastePaths(text, paths)
             }
           }}
           onSubmit={onSubmit}
