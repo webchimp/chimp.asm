@@ -1,10 +1,11 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { basename, join } from "node:path"
-import { appendIndex, HARD_LINK_WHY, pruneStore, readIndex, summarize, type StoreIndexEntry, type UndoReport } from "../src/control/checkpoints"
+import { appendIndex, CheckpointRecorder, HARD_LINK_WHY, pruneStore, readIndex, summarize, type StoreIndexEntry, type UndoReport } from "../src/control/checkpoints"
 import { SnapshotStore } from "../src/control/snapshots"
 import type { Checkpoint } from "../src/control/types"
-import { Controller } from "../src/app/controller"
+import { checkpointsFor, Controller } from "../src/app/controller"
+import type { AgentEvent } from "../src/agent/events"
 import { defaultConfig } from "../src/config"
 import { SessionStore } from "../src/sessions"
 import { initialState, UiStore } from "../src/ui/state"
@@ -839,6 +840,9 @@ describe("the session is saved during long turns (SP7 Task 3)", () => {
           expect(cp.files.map((f) => basename(f.path))).toEqual(["a.txt", "b.txt"])
           expect(cp.question).toBe("write them")
           expect(s.messages[cp.msgIndex]!.role).toBe("user")
+          // nunca se presenta como completo: el turno seguía
+          expect(cp.partial).toBe(true)
+          expect(cp.uncovered).toEqual([expect.stringMatching(/^the turn was still running when this was saved \(\d{4}-\d\d-\d\dT[\d:.]+Z\); changes after that are not covered$/)])
           crashed = readFileSync(file()!, "utf8")
           now = 15_000
         } else if (dialogs === 4) {
@@ -858,6 +862,9 @@ describe("the session is saved during long turns (SP7 Task 3)", () => {
     expect(results(end)).toBe(4)
     expect(end.checkpoints!.map((c) => c.id)).toEqual([JSON.parse(crashed).checkpoints[0].id])
     expect(end.checkpoints![0]!.files.map((f) => basename(f.path))).toEqual(["a.txt", "b.txt", "c.txt", "d.txt"])
+    // el guardado del final reemplaza al de a media vuelta: completo, sin la nota
+    expect(end.checkpoints![0]!.partial).toBeUndefined()
+    expect(end.checkpoints![0]!.uncovered).toEqual([])
     await a.c.exit()
 
     // el proceso murió en el tercer diálogo: en disco quedó el guardado de a media vuelta
@@ -879,6 +886,10 @@ describe("the session is saved during long turns (SP7 Task 3)", () => {
     expect(existsSync(join(dir, "b.txt"))).toBe(false)
     expect(readFileSync(join(dir, "c.txt"), "utf8")).toBe("c")
     expect(readFileSync(join(dir, "d.txt"), "utf8")).toBe("d")
+    // y lo dice: el punto se guardó con el turno a medias
+    expect(notices(b.store).at(-1)).toMatch(
+      /^Undid 2 files \(2 created\) and removed .*\nThis turn was only partially backed up; \/undo did not cover:\n {2}the turn was still running when this was saved \(\d{4}-[^)]+\); changes after that are not covered$/,
+    )
     expect(b.c.agent!.messages.map((m) => m.role)).toEqual(["system"])
     expect(b.store.getState().inputRestore?.text).toBe("write them")
     await b.c.exit()
@@ -909,4 +920,106 @@ describe("the session is saved during long turns (SP7 Task 3)", () => {
     expect(warned).toEqual(["Could not save the session during the turn: disk full", "Could not save the session: disk full"])
     await a.c.exit()
   }, 30000)
+
+  test("a checkpoint that cannot be read during the turn is the same one warning; the session is still saved", async () => {
+    const peek = spyOn(CheckpointRecorder.prototype, "peek").mockImplementation(() => {
+      throw new Error("cannot read")
+    })
+    try {
+      const dir = tempDir()
+      writeFileSync(join(dir, "README.md"), "# demo\n")
+      const sessions = new SessionStore(join(tempDir(), "sessions"))
+      let t = 0
+      const write = (n: string) => reply({ calls: [{ name: "write_file", arguments: { path: `${n}.txt`, content: n } }] })
+      const a = makeCtl({ dir, sessions, data: tempDir("chimp-data-"), now: () => (t += 20_000), responses: [write("a"), write("b"), write("c"), reply({ text: "Done." })] })
+      await a.c.start()
+      a.c.submit("write them")
+      let dialogs = 0
+      let midTurn: Checkpoint[] | undefined
+      const until = Date.now() + 20000
+      while (Date.now() < until) {
+        if (a.store.getState().permission) {
+          // el paso 1 ya se guardó: con sus resultados, sin el punto abierto
+          if (++dialogs === 2) midTurn = sessions.load(sessions.list(dir)[0]!.id).checkpoints
+          a.c.answerPermission("once")
+        }
+        if (dialogs >= 3 && !a.c.busy) break
+        await Bun.sleep(10)
+      }
+      expect(midTurn).toEqual([])
+      const warned = notices(a.store).filter((n) => n.startsWith("Could not save"))
+      expect(warned).toEqual(["Could not save the /undo checkpoint of the turn in progress: cannot read (the session was saved without it)"])
+      // el cierre del turno no usa peek: el punto queda entero
+      expect(a.c.agent!.checkpoints.at(-1)!.files.map((f) => basename(f.path))).toEqual(["a.txt", "b.txt", "c.txt"])
+      await a.c.exit()
+    } finally {
+      peek.mockRestore()
+    }
+  }, 30000)
+
+  test("openCheckpoint after a compaction during the turn: without a message index (/undo restores only the files)", async () => {
+    const seen: (Checkpoint | null)[] = []
+    let rig: AgentRig | undefined
+    const write = (n: string) => reply({ calls: [{ name: "write_file", arguments: { path: `${n}.txt`, content: n } }] })
+    const r = await makeAgent({
+      responses: [write("a"), write("b"), reply({ text: "Done." })],
+      snapshots: true,
+      agentOptions: () => ({
+        onStep: () => {
+          const a = rig!.agent
+          // lo que ve el agente cuando una compactación reescribe la conversación a media vuelta (Agent.observe)
+          if (seen.length === 0) (a as unknown as { emit(e: AgentEvent): void }).emit({ type: "compacted", before: 100, after: 10, summary: "s" })
+          seen.push(a.openCheckpoint())
+        },
+      }),
+    })
+    rig = r
+    expect(await r.agent.send("write them")).toBe("done")
+    expect(seen.map((c) => c?.msgIndex)).toEqual([-1, -1])
+    expect(seen.map((c) => c!.files.map((f) => basename(f.path)))).toEqual([["a.txt"], ["a.txt", "b.txt"]])
+    expect(seen.every((c) => c!.partial === true)).toBe(true)
+    // como se guardaría: el índice sigue en -1
+    expect(checkpointsFor([seen[1]!], r.agent.messages)[0]!.msgIndex).toBe(-1)
+    expect(r.agent.checkpoints.at(-1)!.msgIndex).toBe(-1)
+    const rep = (await r.agent.undo(yes))!
+    expect(rep.rewound).toBe(false)
+    expect(existsSync(join(r.dir, "a.txt"))).toBe(false)
+    expect(existsSync(join(r.dir, "b.txt"))).toBe(false)
+    await r.engine.quit()
+  })
+
+  test.skipIf(!hasGit)("openCheckpoint during a /skill turn: its ! commands are in it, without a message index until the message is in", async () => {
+    const win = tempDir()
+    makeSkill(win, "fix", { body: "Run: !`printf 'changed\\n' > README.md && printf n > made.txt`\n" })
+    const [skill] = discoverSkills([{ dir: win, scope: "personal", source: win }], { disabled: [] }).skills
+    const seen: { where: string; cp: Checkpoint | null; role?: string }[] = []
+    let rig: AgentRig | undefined
+    const r = await makeAgent({
+      responses: [reply({ calls: [{ name: "write_file", arguments: { path: "c.txt", content: "c" } }] }), reply({ text: "Ok." })],
+      snapshots: true,
+      agentOptions: () => ({
+        onStep: () => {
+          const cp = rig!.agent.openCheckpoint()
+          seen.push({ where: "step", cp, role: cp ? rig!.agent.messages[cp.msgIndex]?.role : undefined })
+        },
+      }),
+    })
+    rig = r
+    const prepare = skillPrepare({ policy: r.policy, localMaxTokens: 1e9, allow: {}, localActive: () => false, requestCloud: () => {}, active: new Set() })
+    const expand = async (ctx: ToolContext) => {
+      const p = await prepare(skill!, skillBody(skill!, "", { projectDir: r.dir, sessionId: "test-session" }), ctx)
+      // sus `!` ya corrieron y su mensaje todavía no está en la conversación
+      seen.push({ where: "expand", cp: r.agent.openCheckpoint() })
+      return p.ok ? { ok: true as const, text: p.body } : p
+    }
+    expect(await r.agent.send("/fix", { expand })).toBe("done")
+    const names = (cp: Checkpoint | null) => cp?.files.map((f) => basename(f.path)).sort()
+    expect(seen.map((s) => [s.where, s.cp?.msgIndex === -1, names(s.cp), s.cp?.question, s.cp?.partial])).toEqual([
+      ["expand", true, ["README.md", "made.txt"], "/fix", true],
+      ["step", false, ["README.md", "c.txt", "made.txt"], "/fix", true],
+    ])
+    expect(seen[1]!.role).toBe("user")
+    expect(seen[1]!.cp!.id).toBe(r.agent.checkpoints.at(-1)!.id)
+    await r.engine.quit()
+  })
 })

@@ -263,6 +263,8 @@ const RESTART_WINDOW_MS = 5 * 60_000
 const LINK_CHECK_MAX_BYTES = 2 << 20
 /** La señal de las guardias mientras no hay agente (nunca se aborta). */
 const NEVER_ABORTED = new AbortController().signal
+/** El aviso de un guardado con un turno en curso cuyo punto de control abierto no se pudo leer (Agent.openCheckpoint). */
+const CHECKPOINT_NOT_SAVED = "Could not save the /undo checkpoint of the turn in progress"
 /** Una pregunta con imágenes pegadas volvió a la entrada (interrumpida, con error o con /undo): el texto vuelve, ellas no. */
 const IMAGES_NOT_RESTORED = "The pasted images were not restored; paste them again."
 /** El mensaje del usuario llevaba imágenes pegadas (alt "Image #n"; las de @ llevan su ruta). */
@@ -2505,28 +2507,42 @@ export class Controller implements AppActions {
    * vuelta (en 4 MB de sesión un guardado cuesta ~22 ms). Si el proceso muere, el archivo tiene los pasos hasta ese
    * guardado y el punto de control abierto con los archivos que cambiaron hasta entonces (/undo los restaura tras
    * /resume); lo de después se pierde: los pasos siguientes y los archivos que tocaron (que /undo no restaura). Un fallo
-   * se avisa una sola vez por turno; el guardado del final del turno avisa como siempre.
+   * (del guardado o al leer el punto abierto, que entonces se guarda sin él) se avisa una sola vez por turno; el guardado
+   * del final del turno avisa como siempre.
+   *
+   * onStep es del agente del turno: los pasos de un subagente (la herramienta `task`) no lo llaman, así que una `task`
+   * larga se guarda solo cuando la herramienta vuelve (con lo que el subagente escribió ya en el punto abierto).
    */
   private stepSave(): void {
     const now = this.now()
     if (now - this.stepSavedAt < STEP_SAVE_MS) return
     this.stepSavedAt = now
-    this.save(false, (e) => {
+    const warn = (text: string) => {
       if (this.stepSaveWarned) return
       this.stepSaveWarned = true
-      this.info(`Could not save the session during the turn: ${errMsg(e)}`, "warn")
-    })
+      this.info(text, "warn")
+    }
+    this.save(
+      false,
+      (e) => warn(`Could not save the session during the turn: ${errMsg(e)}`),
+      (e) => warn(`${CHECKPOINT_NOT_SAVED}: ${errMsg(e)} (the session was saved without it)`),
+    )
   }
 
   /** Guarda la sesión. Sin mensajes del usuario no se guarda, salvo `evenIfEmpty` con un archivo ya guardado (/undo
    * del único turno: el archivo no debe quedarse con el turno deshecho). Con un turno en curso (stepSave, o salir o un
-   * error fatal a media vuelta) van también su punto de control abierto y el pin de fuera del turno (Agent.lastingPin). */
-  private save(evenIfEmpty = false, failed: (e: unknown) => void = (e) => this.info(`Could not save the session: ${errMsg(e)}`, "warn")): void {
+   * error fatal a media vuelta) van también su punto de control abierto y el pin de fuera del turno (Agent.lastingPin);
+   * si el punto abierto no se pudo leer, la sesión se guarda sin él y se avisa con `peekFailed`. */
+  private save(
+    evenIfEmpty = false,
+    failed: (e: unknown) => void = (e) => this.info(`Could not save the session: ${errMsg(e)}`, "warn"),
+    peekFailed: (e: unknown) => void = (e) => this.info(`${CHECKPOINT_NOT_SAVED}: ${errMsg(e)} (the session was saved without it)`, "warn"),
+  ): void {
     const agent = this.agent
     if (!agent) return
     if (!agent.messages.some((m) => m.role === "user") && !(evenIfEmpty && existsSync(join(this.o.sessions.dir, `${this.sessionId}.json`)))) return
     try {
-      const open = agent.openCheckpoint()
+      const open = agent.openCheckpoint(peekFailed)
       // /undo regresa a la entrada lo que escribió el usuario (como runTurn al cerrar el turno)
       if (open && this.turnText && open.question === this.turnText.sent) open.question = this.turnText.typed
       this.o.sessions.save({

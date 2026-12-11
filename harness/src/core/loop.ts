@@ -641,17 +641,20 @@ export class Agent {
   /**
    * El punto de control del turno en curso tal como quedaría si el turno terminara ahora (CheckpointRecorder.peek), con
    * el índice de su pregunta validado como al cerrarlo: lo guarda la sesión a media vuelta para que /undo lo tenga si el
-   * proceso muere. null sin turno abierto, sin cambios todavía, en un subagente unido (el punto es del padre) o si no se
-   * pudo leer.
+   * proceso muere. Nunca se presenta como completo: lleva `partial` y la nota "el turno seguía cuando se guardó (hora)"
+   * en `uncovered` (/undo lo dice; el guardado del final del turno lo reemplaza, así que solo se ve si el proceso murió).
+   * null sin turno abierto, sin cambios todavía, en un subagente unido (el punto es del padre) o si no se pudo leer (con
+   * `failed`, que recibe el error: el controlador lo cuenta en su aviso del guardado a media vuelta).
    */
-  openCheckpoint(): Checkpoint | null {
+  openCheckpoint(failed?: (e: unknown) => void): Checkpoint | null {
     const rec = this.o.snapshots?.recorder
     const t = this.turn.question
     if (!rec || this.joined || !this.busy || !t) return null
     let cp: Checkpoint | null
     try {
-      cp = rec.peek()
-    } catch {
+      cp = rec.peek({ unfinishedAt: new Date().toISOString() })
+    } catch (e) {
+      failed?.(e)
       return null
     }
     if (!cp) return null

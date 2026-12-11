@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs"
+import { describe, expect, spyOn, test } from "bun:test"
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { checkpointsFor, Controller } from "../src/app/controller"
 import { defaultConfig } from "../src/config"
@@ -70,6 +70,118 @@ describe("checkpoint recorder", () => {
     expect(cp.files[0]!.after).toBe(sha256Hex("3"))
     expect(cp.uncovered).toEqual(["rm -rf build (no git)"])
     expect(r.peek()).toBeNull()
+  })
+
+  test("peek during a turn: marked partial with the time of the save; nothing changed yet is still null", () => {
+    const store = new SnapshotStore(join(tempDir(), "s"), 1 << 20)
+    const dir = tempDir()
+    writeFileSync(join(dir, "a"), "1")
+    const r = new CheckpointRecorder(store)
+    r.begin("fix a", 1)
+    r.beforeWrite(join(dir, "a"))
+    expect(r.peek({ unfinishedAt: "2026-12-10T10:00:00.000Z" })).toBeNull()
+    writeFileSync(join(dir, "a"), "2")
+    r.noteUncovered("rm -rf build (no git)")
+    const p = r.peek({ unfinishedAt: "2026-12-10T10:00:00.000Z" })!
+    expect(p.partial).toBe(true)
+    expect(p.uncovered).toEqual(["the turn was still running when this was saved (2026-12-10T10:00:00.000Z); changes after that are not covered", "rm -rf build (no git)"])
+    expect(p.files).toHaveLength(1)
+    // el turno abierto no cambia: al cerrarlo no lleva la nota ni queda parcial
+    const cp = r.end()!
+    expect(cp.partial).toBeUndefined()
+    expect(cp.uncovered).toEqual(["rm -rf build (no git)"])
+    // con `uncovered` lleno la nota va primero y el tope se respeta
+    r.begin("many", 1)
+    for (let i = 0; i < CHECKPOINT_LIMITS.uncovered + 5; i++) r.noteUncovered(`cmd ${i}`)
+    const full = r.peek({ unfinishedAt: "2026-12-10T10:00:00.000Z" })!
+    expect(full.uncovered).toHaveLength(CHECKPOINT_LIMITS.uncovered)
+    expect(full.uncovered[0]).toStartWith("the turn was still running")
+    expect(full.uncovered.at(-1)).toBe("… and 7 more not covered")
+    expect(parseCheckpoints([full])).toHaveLength(1)
+  })
+
+  test("peek reads again only the files that changed since the last peek", () => {
+    const store = new SnapshotStore(join(tempDir(), "s"), 10 << 20)
+    const dir = tempDir()
+    const big = join(dir, "big")
+    const small = join(dir, "small")
+    writeFileSync(big, "x")
+    writeFileSync(small, "1")
+    const r = new CheckpointRecorder(store)
+    r.begin("change them", 1)
+    r.beforeWrite(big)
+    r.beforeWrite(small)
+    writeFileSync(big, "y".repeat(4 << 20))
+    writeFileSync(small, "2")
+    // escritos hace rato (un archivo escrito en este mismo instante se vuelve a leer: podría cambiar sin que cambie su fecha)
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(big, old, old)
+    utimesSync(small, old, old)
+    const reads: string[] = []
+    const capture = spyOn(store, "capture")
+    capture.mockImplementation(function (this: SnapshotStore, path: string, o?: { store?: boolean }) {
+      reads.push(path)
+      return SnapshotStore.prototype.capture.call(this, path, o)
+    })
+    const p1 = r.peek()!
+    expect(reads).toEqual([big, small])
+    expect(p1.files.map((f) => f.after)).toEqual([sha256Hex("y".repeat(4 << 20)), sha256Hex("2")])
+    reads.length = 0
+    // sin cambios: el segundo peek no lee nada y da lo mismo
+    expect(r.peek()).toEqual(p1)
+    expect(reads).toEqual([])
+    // solo el que cambió se lee otra vez
+    writeFileSync(small, "3")
+    utimesSync(small, old, new Date(Date.now() - 30_000))
+    const p2 = r.peek()!
+    expect(reads).toEqual([small])
+    expect(p2.files.map((f) => f.after)).toEqual([sha256Hex("y".repeat(4 << 20)), sha256Hex("3")])
+    // uno recién escrito (fecha de ahora) se lee en cada peek
+    reads.length = 0
+    writeFileSync(small, "4")
+    r.peek()
+    r.peek()
+    expect(reads).toEqual([small, small])
+    // end() siempre lee todo (es el punto que queda)
+    reads.length = 0
+    expect(r.end()!.files.map((f) => f.after)).toEqual([sha256Hex("y".repeat(4 << 20)), sha256Hex("4")])
+    expect(reads).toEqual([big, small])
+    // un turno nuevo empieza sin lo que vio el anterior
+    r.begin("again", 1)
+    r.beforeWrite(big)
+    writeFileSync(big, "z")
+    utimesSync(big, old, old)
+    reads.length = 0
+    r.peek()
+    expect(reads).toEqual([big])
+    capture.mockRestore()
+  })
+
+  test("peek reads at most its byte budget per save; the rest is not covered by that save", () => {
+    const store = new SnapshotStore(join(tempDir(), "s"), 1 << 20)
+    const dir = tempDir()
+    const [a, b] = [join(dir, "a"), join(dir, "b")]
+    writeFileSync(a, "0")
+    writeFileSync(b, "0")
+    const r = new CheckpointRecorder(store, { peekBytes: 10 })
+    r.begin("change them", 1)
+    r.beforeWrite(a)
+    r.beforeWrite(b)
+    writeFileSync(a, "a".repeat(8))
+    writeFileSync(b, "b".repeat(8))
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(a, old, old)
+    utimesSync(b, old, old)
+    const p1 = r.peek()!
+    expect(p1.files.map((f) => f.path)).toEqual([a])
+    expect(p1.uncovered).toEqual([`${b} (not read for this save during the turn: over the 10 bytes it reads per save; /undo will not restore it from this save)`])
+    expect(store.has(sha256Hex("b".repeat(8)))).toBe(false)
+    // `a` ya está leído y no cambió: no gasta del presupuesto, así que ahora cabe `b`
+    const p2 = r.peek()!
+    expect(p2.files.map((f) => f.path)).toEqual([a, b])
+    expect(p2.uncovered).toEqual([])
+    // el cierre del turno no tiene presupuesto
+    expect(r.end()!.files).toHaveLength(2)
   })
 
   test("a turn without changes leaves no checkpoint", () => {

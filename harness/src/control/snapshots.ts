@@ -93,7 +93,7 @@ const PUT_RETRIES = 3
 
 const errCode = (e: unknown): string => (e as NodeJS.ErrnoException | undefined)?.code ?? ""
 const why = (e: unknown): string => errCode(e) || (e instanceof Error ? e.message : String(e))
-const sizeText = (n: number): string => (n >= 1048576 ? `${Math.round((n / 1048576) * 10) / 10} MB` : `${n} bytes`)
+export const sizeText = (n: number): string => (n >= 1048576 ? `${Math.round((n / 1048576) * 10) / 10} MB` : `${n} bytes`)
 const tmpName = (): string => `.chimp-${process.pid}-${randomBytes(6).toString("hex")}.tmp`
 
 function lstatOrNull(p: string): Stats | null {

@@ -24,7 +24,7 @@
 // toca. Limpieza (pruneStore): se conservan los objetos de los puntos que quedan por la política (turnos, días, tamaño)
 // contando los de TODAS las sesiones del proyecto y los vivos en memoria, con la gracia de una hora de forget().
 import { randomBytes } from "node:crypto"
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs"
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, type Stats } from "node:fs"
 import { join, posix } from "node:path"
 import type { PermissionReply } from "../agent/events"
 import type { Decision } from "../permissions"
@@ -39,6 +39,7 @@ import {
   FORGET_GRACE_MS,
   HardLinked,
   OutsideProject,
+  sizeText,
   TargetChanged,
   TooLarge,
   UnsafeTarget,
@@ -90,12 +91,45 @@ function pushUncovered(c: OpenTurn, entry: string): void {
   else c.overflow++
 }
 
+/** Bytes que lee a lo más cada peek() (el guardado a media vuelta no debe costar como leer el proyecto entero). */
+export const PEEK_MAX_BYTES = 50 << 20
+/** Un archivo modificado hace menos de esto se vuelve a leer en cada peek(): podría cambiar otra vez sin que cambie su
+ * fecha (la resolución de la fecha de algunos sistemas de archivos es de 1-2 s). */
+const PEEK_RACY_MS = 2000
+
+/** Lo que peek() ya leyó de una ruta: si su lstat sigue igual, el siguiente peek usa ese "después" sin leerla. */
+interface PeekSeen {
+  dev: number
+  ino: number
+  size: number
+  mtimeMs: number
+  ctimeMs: number
+  /** st_mode completo (tipo y permisos). */
+  stMode: number
+  state: FileState
+}
+
+const sameStat = (s: PeekSeen, st: Stats) =>
+  s.dev === st.dev && s.ino === st.ino && s.size === st.size && s.mtimeMs === st.mtimeMs && s.ctimeMs === st.ctimeMs && s.stMode === st.mode
+
+/** Un "después" que peek() no leyó: pasaba de los bytes que lee por guardado. */
+const OVER_BUDGET = Symbol("over budget")
+
 export class CheckpointRecorder {
   private cur: OpenTurn | null = null
+  /** Lo que vio el último peek() del turno abierto (se vacía al abrir y cerrar cada turno). */
+  private seen = new Map<string, PeekSeen>()
+  private peekBytes: number
 
-  constructor(private store: SnapshotStore) {}
+  constructor(
+    private store: SnapshotStore,
+    o: { /** Bytes que lee a lo más cada peek() (por omisión PEEK_MAX_BYTES; pruebas). */ peekBytes?: number } = {},
+  ) {
+    this.peekBytes = o.peekBytes ?? PEEK_MAX_BYTES
+  }
 
   begin(question: string, msgIndex: number): void {
+    this.seen.clear()
     this.cur = {
       cp: {
         id: randomBytes(6).toString("hex"),
@@ -195,6 +229,7 @@ export class CheckpointRecorder {
   end(): Checkpoint | null {
     const c = this.cur
     this.cur = null
+    this.seen.clear()
     return c ? this.close(c) : null
   }
 
@@ -202,21 +237,77 @@ export class CheckpointRecorder {
    * El turno abierto como si se cerrara ahora, sin cerrarlo (el guardado de la sesión a media vuelta, SP7 Task 3): el
    * mismo id que dará end(), los archivos que cambiaron hasta ahora con su "después" ya en el almacén (/redo tras
    * retomar la sesión lo necesita). El turno abierto no cambia. null sin turno abierto o si todavía no cambió nada.
+   *
+   * Barato en árboles grandes: un archivo cuyo lstat no cambió desde el peek anterior no se vuelve a leer ni a guardar
+   * (su "después" es el de entonces); de los demás se leen a lo más `peekBytes` por peek y los que no caben van en
+   * `uncovered` con el motivo. Con `unfinishedAt` (Agent.openCheckpoint) el punto nunca se presenta como completo: lleva
+   * primero la nota "el turno seguía cuando se guardó (hora)" y `partial`, para que /undo lo diga si el proceso murió (el
+   * guardado del final del turno lo reemplaza).
    */
-  peek(): Checkpoint | null {
-    const c = this.cur
-    if (!c) return null
-    return this.close({ ...c, cp: { ...c.cp, files: [...c.cp.files], uncovered: [...c.cp.uncovered] } })
+  peek(o: { unfinishedAt?: string } = {}): Checkpoint | null {
+    const cur = this.cur
+    if (!cur) return null
+    const c: OpenTurn = { ...cur, cp: { ...cur.cp, files: [...cur.cp.files], uncovered: [...cur.cp.uncovered] } }
+    if (o.unfinishedAt !== undefined) {
+      // primero (antes del tope): la nota nunca se pierde entre las demás
+      c.cp.uncovered.unshift(`the turn was still running when this was saved (${o.unfinishedAt}); changes after that are not covered`)
+      if (c.cp.uncovered.length > CHECKPOINT_LIMITS.uncovered - 1) {
+        c.cp.uncovered.pop()
+        c.overflow++
+      }
+      c.cp.partial = true
+    }
+    const cp = this.close(c, { left: this.peekBytes })
+    // solo la nota: todavía no cambió nada
+    if (cp && o.unfinishedAt !== undefined && cp.files.length === 0 && cp.uncovered.length === 1) return null
+    return cp
   }
 
-  /** Los "después" de `c` y su punto de control (end y peek; `c` ya está fuera del recorder o es una copia). */
-  private close(c: OpenTurn): Checkpoint | null {
+  /**
+   * El "después" de una ruta para peek(): el del peek anterior si su lstat no cambió (sin leerla); si no, se lee
+   * (afterState) gastando su tamaño de `budget`, u OVER_BUDGET si ya no cabe. Un archivo recién modificado no se recuerda.
+   */
+  private peekAfter(path: string, budget: { left: number }, now: number): FileState | null | typeof OVER_BUDGET {
+    let st: Stats | null = null
+    try {
+      st = lstatSync(path)
+    } catch {
+      // no existe (o no se puede ver): afterState lo dice
+    }
+    if (st?.isFile()) {
+      const s = this.seen.get(path)
+      // la carpeta del camino también se revisa: un camino que ahora lleva a otro lado no es el mismo archivo
+      if (s && sameStat(s, st) && this.store.has(s.state.sha) && targetIdentity(path) === path) return s.state
+      if (st.size <= this.store.maxFileBytes) {
+        if (st.size > budget.left) return OVER_BUDGET
+        budget.left -= st.size
+      }
+    }
+    this.seen.delete(path)
+    const after = this.afterState(path)
+    // el lstat es de antes de leerla: si cambió mientras tanto, el siguiente peek ve otro lstat y la vuelve a leer
+    if (after && st?.isFile() && now - st.mtimeMs >= PEEK_RACY_MS)
+      this.seen.set(path, { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, stMode: st.mode, state: after })
+    return after
+  }
+
+  /**
+   * Los "después" de `c` y su punto de control (end y peek; `c` ya está fuera del recorder o es una copia). Con `budget`
+   * (peek) se reutiliza lo que no cambió desde el peek anterior y se leen a lo más `budget.left` bytes.
+   */
+  private close(c: OpenTurn, budget?: { left: number }): Checkpoint | null {
     const add = (entry: string) => pushUncovered(c, entry)
+    const now = Date.now()
     let extraFiles = 0
     for (const [path, b] of c.before) {
       let after: FileState | null
       try {
-        after = this.afterState(path)
+        const a = budget ? this.peekAfter(path, budget, now) : this.afterState(path)
+        if (a === OVER_BUDGET) {
+          add(`${path} (not read for this save during the turn: over the ${sizeText(this.peekBytes)} it reads per save; /undo will not restore it from this save)`)
+          continue
+        }
+        after = a
       } catch (e) {
         // no se sabe cómo quedó: nunca "el turno lo borró". Demasiado grande: sin su hash /undo no puede comprobar que
         // sigue como lo dejó el turno, así que tampoco lo restaura
