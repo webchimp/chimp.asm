@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { defaultConfig } from "../src/config"
+import { writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { defaultConfig, loadConfig } from "../src/config"
 import { createEgress } from "../src/net/egress"
 import { OpenAICompatProvider } from "../src/providers/openai-compat"
 import { cloudflareProfile } from "../src/providers/profiles/cloudflare"
@@ -8,6 +10,7 @@ import { geminiProfile } from "../src/providers/profiles/gemini"
 import { profilesFor } from "../src/providers/registry"
 import { nextPacificMidnight, nextUtcMidnight } from "../src/router/resets"
 import { chunk, DONE, startFakeOpenAI, type FakeServer } from "./fixtures/fake-openai"
+import { tempDir } from "./helpers"
 
 let server: FakeServer | null = null
 afterEach(() => server?.stop())
@@ -47,6 +50,17 @@ describe("cloudflare and custom profiles", () => {
     cfg.providers = { ...cfg.providers, cloudflare: { enabled: true, accountId: "a1" }, "mi-gateway": { kind: "openai-compatible", baseUrl: "https://gw.example/v1", keyEnv: "K", dataPolicy: "trains", models: ["m"] } }
     expect(Object.keys(profilesFor(cfg)).sort()).toEqual(["cloudflare", "gemini", "groq", "mi-gateway", "nvidia", "openrouter"])
     expect(profilesFor(defaultConfig({ HOME: "/h" })).cloudflare).toBeUndefined()
+  })
+  test("custom: models listed under vision see images; vision must be a subset of models and is only for custom providers", async () => {
+    const c = customProfile("gw", { kind: "openai-compatible", baseUrl: "https://gw.example/v1", keyEnv: "GW_KEY", dataPolicy: "trains", models: ["a", "b"], vision: ["b"] })
+    const cat = await c.catalog(async () => ({}))
+    expect(cat.map((m) => [m.id, m.vision])).toEqual([["a", false], ["b", true]])
+    const d = tempDir()
+    const p = join(d, "config.json")
+    writeFileSync(p, JSON.stringify({ providers: { gw: { kind: "openai-compatible", baseUrl: "https://gw.example/v1", keyEnv: "GW_KEY", dataPolicy: "trains", models: ["a"], vision: ["z"] } } }))
+    expect(() => loadConfig(p, { HOME: d })).toThrow('"providers.gw.vision" must only list models of "providers.gw.models" (not "z")')
+    writeFileSync(p, JSON.stringify({ providers: { groq: { vision: ["x"] } } }))
+    expect(() => loadConfig(p, { HOME: d })).toThrow('unknown key "providers.groq.vision" (only custom providers set it)')
   })
   test("custom: undeclared policy is trains; a custom id cannot replace a fixed profile; disabled cloudflare is left out", () => {
     expect(customProfile("x", { kind: "openai-compatible", baseUrl: "http://127.0.0.1:1/v1/", keyEnv: "K", models: [] }).dataPolicy("m", "any")).toBe("trains")

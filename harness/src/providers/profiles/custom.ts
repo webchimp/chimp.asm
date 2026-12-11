@@ -18,7 +18,8 @@ export function customProfile(id: string, e: ProviderEntry): ProviderProfile {
     limits: {},
     parseError: genericParseError,
     async catalog() {
-      return (e.models ?? []).map((m): ModelInfo => ({ id: m, tools: true, vision: false, reasoning: false, parallelCalls: true, maxOutput: 0 }))
+      const sees = new Set(e.vision ?? [])
+      return (e.models ?? []).map((m): ModelInfo => ({ id: m, tools: true, vision: sees.has(m), reasoning: false, parallelCalls: true, maxOutput: 0 }))
     },
   }
 }

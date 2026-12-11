@@ -16,6 +16,8 @@ export interface ProviderEntry {
   keyEnv?: string
   dataPolicy?: DataPolicyDecl
   models?: string[]
+  /** Los modelos de `models` que ven imágenes (solo proveedores propios). */
+  vision?: string[]
 }
 export interface HookCommand {
   type: "command"
@@ -148,7 +150,7 @@ const SPECS: Record<(typeof SECTION_NAMES)[number], S> = {
     k: "map",
     of: {
       k: "obj",
-      f: { enabled: bool, accountId: { k: "str" }, kind: one("openai-compatible"), baseUrl: { k: "str" }, keyEnv: { k: "str", env: true }, dataPolicy: one("no-train", "trains"), models: strs },
+      f: { enabled: bool, accountId: { k: "str" }, kind: one("openai-compatible"), baseUrl: { k: "str" }, keyEnv: { k: "str", env: true }, dataPolicy: one("no-train", "trains"), models: strs, vision: strs },
     },
   },
   privacy: { k: "obj", f: { default: one("ask", "local", "no-train", "any"), projects: { k: "map", of: level, absKey: true } } },
@@ -310,7 +312,7 @@ function crossCheck(name: string, sec: Sections, file: string) {
     const known = (KNOWN_PROVIDERS as readonly string[]).includes(id)
     const at = `providers.${id}`
     if (known) {
-      for (const k of ["kind", "baseUrl", "keyEnv", "dataPolicy", "models"] as const)
+      for (const k of ["kind", "baseUrl", "keyEnv", "dataPolicy", "models", "vision"] as const)
         if (p[k] !== undefined) throw new ConfigError(`${file}: unknown key "${at}.${k}" (only custom providers set it)`)
       if (p.accountId !== undefined && id !== "cloudflare") throw new ConfigError(`${file}: unknown key "${at}.accountId"`)
       continue
@@ -329,6 +331,8 @@ function crossCheck(name: string, sec: Sections, file: string) {
     if (u === null || (u.protocol !== "https:" && !(u.protocol === "http:" && loop)) || u.username || u.password)
       throw new ConfigError(`${file}: "${at}.baseUrl" must be an https:// URL without credentials (http:// only for 127.0.0.1, ::1 or localhost)`)
     if (p.models!.length === 0) throw new ConfigError(`${file}: "${at}.models" must list at least one model`)
+    for (const v of p.vision ?? [])
+      if (!p.models!.includes(v)) throw new ConfigError(`${file}: "${at}.vision" must only list models of "${at}.models" (not "${v}")`)
   }
 }
 
