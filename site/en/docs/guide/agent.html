@@ -196,6 +196,10 @@
       </ul>
       <p>The four terminal themes of this site are available: Tokyo Night (default), Dracula, Catppuccin Mocha and Gruvbox Dark. <code>/theme</code> switches them and saves the choice.</p>
 
+      <h2 id="copy-images">Copying and images in the input<a class="anchor" href="#copy-images" aria-label="Link to this section">#</a></h2>
+      <p>Selecting with the mouse copies: the text goes to the clipboard with OSC&nbsp;52 (and, in WSL, also through <code>clip.exe</code>), and the status bar says <code>copied N chars</code>. Right-click copies the selection or, when nothing is selected, pastes (an image or text). Ctrl+C with a selection copies it instead of arming the exit. Shift+drag uses Windows Terminal's own selection.</p>
+      <p>To show the model an image, drag a file from Explorer (Windows Terminal pastes its path) or paste a path (Windows <code>C:\…</code>, <code>\\wsl.localhost\&lt;distro&gt;\…</code>, Linux, <code>~</code> or <code>file://</code>), or press Alt+V for the image in the clipboard (in WSL it is read through <code>powershell.exe</code>). Each image shows up as an <code>[Image #n]</code> chip in the input; if you delete a chip, that image is not sent. If the active model can see, the image goes inline; if not, a model from the <code>vision</code> chain describes it. The transcript shows a <code>▣ n images</code> line.</p>
+
       <h2 id="tools">Tools<a class="anchor" href="#tools" aria-label="Link to this section">#</a></h2>
       <div class="table-wrap">
         <table>
@@ -211,6 +215,7 @@
             <tr><td><code>web_fetch</code>, <code>web_search</code></td><td>Read a page and search the web; only with cloud models, unless <code>web.inLocal</code> (<a href="#web">web_fetch and web_search</a>).</td></tr>
             <tr><td><code>screenshot</code></td><td>Captures a local page on desktop and mobile with a text report; only when there is a browser (<a href="#vision">Screenshots and vision</a>).</td></tr>
             <tr><td><code>view_image</code></td><td>Shows the model an image from the folder; only with cloud models (the local one cannot see).</td></tr>
+            <tr><td><code>task</code></td><td>Launches a subagent with its own context; only with cloud models (<a href="#subagents">Subagents</a>).</td></tr>
             <tr><td><code>skill</code></td><td>Loads a skill by name; only when there are skills (<a href="#skills">Skills and commands</a>).</td></tr>
           </tbody>
         </table>
@@ -260,12 +265,13 @@
       <h2 id="permission-modes">Permission modes<a class="anchor" href="#permission-modes" aria-label="Link to this section">#</a></h2>
       <p>Shift+Tab (with no list open) cycles <code>ask</code> → <code>edits</code> → <code>auto</code>, and <code>/permissions ask|edits|auto</code> sets one. <code>ask</code> is everything above. <code>edits</code> (badge <code>[edits]</code>) does not ask for <code>write_file</code> or <code>edit_file</code> inside the project (the working folder or the repository root). <code>auto</code> (red <code>[auto]</code> badge, and an input border of the same color) does not ask for normal work: writes inside the project or <code>/tmp</code>, any <code>bash</code> (with the environment of an approved command, no keys), <code>web_fetch</code>, <code>web_search</code>, <code>screenshot</code>, skills and the <code>!</code> lines of skills and commands.</p>
       <p>In <code>auto</code> these still ask, with one line that says why: paths outside the project and <code>/tmp</code> (written, read or in a command), <code>sudo</code>, <code>su</code> and <code>doas</code>, <code>rm -r</code> outside the project, on the whole project or on a path with <code>$VAR</code>, <code>mkfs</code> and <code>fdisk</code>, <code>dd</code> to a device, <code>chmod -R /</code>, <code>git push --force</code> or <code>--delete</code>, <code>git reset --hard</code>, <code>git clean</code>, <code>shutdown</code> and <code>reboot</code>, <code>crontab -r</code>, <code>curl … | sh</code>, the usual protected writes and a command that may dodge a <code>deny</code> rule. Reading the command is best effort: it does not look inside <code>python -c</code> or a script. <code>deny</code> rules, <code>plan</code> mode, sensitive files with the cloud, consent and <code>/undo</code> do not change. The mode is not saved with the session: each launch starts at <code>permissions.mode</code> (<code>"ask"</code> by default) in your <code>config.json</code>; a project's <code>.chimp/config.json</code> cannot set it.</p>
+      <p><code>chimp --dangerously-skip-permissions</code> starts a run in bypass mode: every permission dialog is answered &ldquo;once&rdquo; by itself, outside the project too (badge <code>[bypass]</code>). <code>deny</code> rules and <code>plan</code> mode still deny, and the repeated-call warning (<code>loopDetect.askAt</code>) still asks. Shift+Tab and <code>/permissions bypass</code> only reach it in a run started with the flag, and it can never come from <code>config.json</code>, neither yours nor a project's.</p>
 
       <h2 id="background-jobs">Background jobs<a class="anchor" href="#background-jobs" aria-label="Link to this section">#</a></h2>
       <p><code>bash</code> with <code>run_in_background: true</code> keeps a server or a watcher running as a job (<code>job-1</code>, <code>job-2</code>…) and returns after about 1.5&nbsp;s with its pid, its log, whether it is still alive and the TCP ports it listens on (for example <code>job-1 running (pid 1234) · listening on 127.0.0.1:3002</code>). It asks for the same permission as the command (in <code>auto</code> the same limits apply; <code>plan</code> denies it) and runs with the same environment, without keys. Its output goes to a private log (0600, in a 0700 folder of the run) that keeps at most the last MiB. <code>job_output</code> (status, ports and the last lines) and <code>job_kill</code> (the whole group, grandchildren included) are for cloud models only, so the local preamble stays within 1,500 tokens; the local model reads the log or stops the group with <code>bash</code>. At most 8 at a time; they die when chimp exits (also on a signal or an internal error), not on <code>/clear</code>. <code>/jobs</code> lists them (id, status, uptime, ports, command), <code>/jobs kill &lt;id&gt;</code> stops one and the status row shows <code>⚙ 1 job</code>. In a normal command, whatever was left running with <code>&amp;</code> is stopped when it finishes, and the result starts with a warning (<code>WARNING: … nothing started here is still running</code>, with the ports that stopped listening).</p>
 
       <h2 id="providers">Providers and keys<a class="anchor" href="#providers" aria-label="Link to this section">#</a></h2>
-      <p>Five providers with a free tier are built in: <code>openrouter</code>, <code>nvidia</code>, <code>gemini</code> and <code>groq</code> (on by default: <code>providers.&lt;p&gt;.enabled</code> is <code>true</code>) and <code>cloudflare</code> (off by default; it needs <code>providers.cloudflare.accountId</code>). A provider of your own that is OpenAI-compatible is declared with <code>kind: "openai-compatible"</code>, <code>baseUrl</code> (https; http only to 127.0.0.1, ::1 or localhost), <code>keyEnv</code> (the name of the variable, never the key), <code>dataPolicy</code> (<code>"no-train"</code> or <code>"trains"</code>) and <code>models</code>.</p>
+      <p>Five providers with a free tier are built in: <code>openrouter</code>, <code>nvidia</code>, <code>gemini</code> and <code>groq</code> (on by default: <code>providers.&lt;p&gt;.enabled</code> is <code>true</code>) and <code>cloudflare</code> (off by default; it needs <code>providers.cloudflare.accountId</code>). A provider of your own that is OpenAI-compatible is declared with <code>kind: "openai-compatible"</code>, <code>baseUrl</code> (https; http only to 127.0.0.1, ::1 or localhost), <code>keyEnv</code> (the name of the variable, never the key), <code>dataPolicy</code> (<code>"no-train"</code> or <code>"trains"</code>), <code>models</code> and, optionally, <code>vision</code> (the models in <code>models</code> that can see images: they get the image inline instead of going through the <code>vision</code> chain).</p>
       <p>Each key is looked up in <code>CHIMP_&lt;P&gt;_API_KEY</code>, then in the standard variable (<code>OPENROUTER_API_KEY</code>, <code>NVIDIA_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>GROQ_API_KEY</code>) and then in <code>~/.config/chimp/secrets.json</code>, which must be a regular file of yours, mode 0600, at most 64&nbsp;KiB. <code>chimp --set-key P</code> writes it there, reading it without echo (it never lands in the shell history); <code>--remove</code> deletes it. Cloudflare only takes <code>CHIMP_CLOUDFLARE_AI_TOKEN</code> or <code>secrets.json</code>: <code>CLOUDFLARE_API_TOKEN</code> is never read and no child process inherits it. The Brave key for <code>web_search</code> works the same way (<code>chimp --set-key brave</code>).</p>
       <p>Keys never reach the model, the tools (<code>bash</code>, hooks and scripts run without them), the sessions, the logs or <code>--doctor</code>, and a key-looking entry in <code>config.json</code> is an error that says where to put it.</p>
 
@@ -322,6 +328,11 @@
       <p><code>screenshot</code> opens a localhost URL (or a public one outside <code>local</code>) or an HTML file in the folder in a headless browser, on desktop (1440×900) and mobile (390×844); <code>full_page</code> goes up to 4,000&nbsp;px. It returns the images plus a text report that needs no vision: broken images, console errors, failed requests, horizontal overflow and fonts that did not load. At <code>local</code> everything remote is blocked. It asks first, because it runs the page's JavaScript. <code>view_image</code> shows the model a PNG, JPEG or WebP from the folder.</p>
       <p>If the active model can see, the image goes inline; if not, a model from the <code>vision</code> chain describes it in text; with none allowed by the level, the report is what remains. <code>chimp</code> never downloads a browser: it looks for <code>browser.path</code> (<code>null</code>), <code>CHIMP_BROWSER</code>, <code>~/.cache/chimp/browser/chrome-headless-shell…</code> and <code>chromium</code> or <code>google-chrome</code> on the <code>PATH</code>, and <code>chimp --doctor</code> explains how to install Chrome for Testing's <code>chrome-headless-shell</code> there. <code>browser.noSandbox</code> (<code>false</code>) launches it without a sandbox and <code>browser.allowWindows</code> (<code>false</code>) allows the Windows Chrome from WSL in a reduced mode, without the console or network report.</p>
 
+      <h2 id="subagents">Subagents<a class="anchor" href="#subagents" aria-label="Link to this section">#</a></h2>
+      <p>The <code>task</code> tool launches a child agent with its own context and returns a summary, so a long job does not fill the main conversation. <code>type</code> is <code>explore</code> (read-only tools; several in one reply run in parallel) or <code>general</code> (every tool except <code>task</code>; it runs alone). Subagents are cloud only: never from a turn on the local engine, and refused at the <code>local</code> privacy level.</p>
+      <p>Each one appears as a card: type · description · provider · model · N tool uses · the tool it is running. Ctrl+O shows the child's transcript. <code>/undo</code> reverts the writes of a <code>general</code> child together with the parent's turn. Transcripts are saved next to the session and <code>/resume</code> brings them back. Children run <code>PostToolUse</code> hooks but not <code>Stop</code> hooks.</p>
+      <p><code>subagents</code> keys: <code>enabled</code> (<code>true</code>; <code>false</code> removes the tool), <code>maxParallel</code> (3; 1 to 8), <code>maxSteps</code> (200; 1 to 100,000) and <code>resultMaxChars</code> (12,000; 1,000 to 200,000).</p>
+
       <h2 id="undo">Undo<a class="anchor" href="#undo" aria-label="Link to this section">#</a></h2>
       <p>Before a tool touches a file, its content is saved in <code>~/.local/share/chimp/snapshots/</code>, no git needed; for <code>bash</code> a separate git is used that never touches the project's own. <code>/undo</code> restores only the files of the last turn (asking if any changed since), removes the turn from the conversation and puts your question back in the input; <code>/redo</code> applies it again and <code>/undo list</code> shows the saved points.</p>
       <p><code>snapshots</code> keys: <code>enabled</code> (<code>true</code>), <code>maxFileMB</code> (10), <code>maxTreeFiles</code> (20,000) and <code>maxTreeMB</code> (200; on larger trees <code>bash</code> runs without a backup and the dialog says so), <code>keepTurns</code> (50), <code>keepDays</code> (14) and <code>maxStoreMB</code> (1,024).</p>
@@ -376,11 +387,13 @@
             <tr><td>Esc</td><td>Interrupt the model or a running command; a question the model had not started on goes back to the input</td></tr>
             <tr><td>Tab</td><td>Switch the <code>build</code> and <code>plan</code> modes (with no list open)</td></tr>
             <tr><td>Shift+Tab</td><td>Permission mode: <code>ask</code> → <code>edits</code> → <code>auto</code> (with no list open)</td></tr>
-            <tr><td>Ctrl+O</td><td>Expand thinking and tool output</td></tr>
+            <tr><td>Ctrl+O</td><td>Expand thinking, tool output and subagent transcripts</td></tr>
             <tr><td>PgUp, PgDn</td><td>Scroll the conversation</td></tr>
             <tr><td>↑, ↓</td><td>Input history</td></tr>
             <tr><td><code>/</code>, <code>@</code></td><td>Command palette, attach a file</td></tr>
-            <tr><td>Ctrl+C twice</td><td>Quit</td></tr>
+            <tr><td>Alt+V</td><td>Attach the image in the clipboard</td></tr>
+            <tr><td>Mouse</td><td>Select to copy; right-click copies the selection or pastes; Shift+drag uses the terminal's own selection</td></tr>
+            <tr><td>Ctrl+C twice</td><td>Quit (with a selection, Ctrl+C copies it)</td></tr>
           </tbody>
         </table>
       </div>
@@ -415,7 +428,7 @@
           </tbody>
         </table>
       </div>
-      <p>The <code>providers</code>, <code>privacy</code>, <code>routing</code>, <code>engine</code>, <code>skills</code>, <code>hooks</code>, <code>web</code>, <code>browser</code>, <code>modes</code>, <code>memory</code>, <code>snapshots</code> and <code>loopDetect</code> sections are explained above, each with its defaults. Every key is optional. The file can also live in <code>$XDG_CONFIG_HOME/chimp/</code>, and relative paths in it are resolved against its own folder, never against the current one. An unknown key, a wrong type or a value out of range stops <code>chimp</code> with a message, so a typo does not go unnoticed. The command line overrides the file: <code>--model</code>, <code>--engine</code>, <code>-t</code>, <code>--ctx</code>, <code>--theme</code>, <code>--no-think</code>, <code>--ready-timeout</code>, <code>--resume [ID]</code>, <code>--fake [SCRIPT]</code>, <code>--doctor</code>, <code>--set-key P [--remove]</code>, <code>--consent all|P [--remove]</code> and <code>-h</code>.</p>
+      <p>The <code>providers</code>, <code>privacy</code>, <code>routing</code>, <code>engine</code>, <code>skills</code>, <code>hooks</code>, <code>web</code>, <code>browser</code>, <code>modes</code>, <code>memory</code>, <code>snapshots</code>, <code>loopDetect</code> and <code>subagents</code> sections are explained above, each with its defaults. Every key is optional. The file can also live in <code>$XDG_CONFIG_HOME/chimp/</code>, and relative paths in it are resolved against its own folder, never against the current one. An unknown key, a wrong type or a value out of range stops <code>chimp</code> with a message, so a typo does not go unnoticed. The command line overrides the file: <code>--model</code>, <code>--engine</code>, <code>-t</code>, <code>--ctx</code>, <code>--theme</code>, <code>--no-think</code>, <code>--ready-timeout</code>, <code>--dangerously-skip-permissions</code>, <code>--resume [ID]</code>, <code>--fake [SCRIPT]</code>, <code>--doctor</code>, <code>--set-key P [--remove]</code>, <code>--consent all|P [--remove]</code> and <code>-h</code>.</p>
 
       <h2 id="limits">Limits<a class="anchor" href="#limits" aria-label="Link to this section">#</a></h2>
       <ul>
@@ -441,6 +454,7 @@
       <li><a href="#install">Installation</a></li>
       <li><a href="#first-session">First session</a></li>
       <li><a href="#interface">The interface</a></li>
+      <li><a href="#copy-images">Copying and images in the input</a></li>
       <li><a href="#tools">Tools</a></li>
       <li><a href="#permissions">Permissions</a></li>
       <li><a href="#permission-modes">Permission modes</a></li>
@@ -452,6 +466,7 @@
       <li><a href="#hooks">Hooks</a></li>
       <li><a href="#web">web_fetch and web_search</a></li>
       <li><a href="#vision">Screenshots and vision</a></li>
+      <li><a href="#subagents">Subagents</a></li>
       <li><a href="#undo">Undo</a></li>
       <li><a href="#modes">Modes</a></li>
       <li><a href="#memory">Memory</a></li>

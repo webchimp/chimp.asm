@@ -335,7 +335,7 @@ chimp --set-key openrouter                       # opcional: la llave de un prov
 ```
 
 Opciones: `--model RUTA`, `--engine RUTA`, `-t N`, `--ctx N`, `--theme NOMBRE`, `--no-think`,
-`--ready-timeout S`, `--resume [ID]`, `--fake [GUION]`, `--doctor` (con `--probe [P:M…]`: una petición mínima por modelo de las cadenas o
+`--ready-timeout S`, `--dangerously-skip-permissions` (ver "Modos de permiso"), `--resume [ID]`, `--fake [GUION]`, `--doctor` (con `--probe [P:M…]`: una petición mínima por modelo de las cadenas o
 solo los nombrados; los de menos de 100 peticiones al día, solo nombrados), `--set-key P [--remove]`,
 `--consent all|P [--remove]`, `-h`. Solo las rutas
 relativas de estas opciones se resuelven contra la carpeta desde la que se lanza (las escribió el
@@ -357,7 +357,7 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   `~/.local/share/chimp/history` no se lee ni se escribe) y `permissions`. Una clave desconocida, un
   valor del tipo equivocado o fuera de rango es un error al arrancar. `/theme` guarda el tema elegido.
   Las secciones `providers`, `privacy`, `routing`, `engine`, `skills`, `hooks`, `web`, `browser`,
-  `modes`, `memory`, `snapshots`, `loopDetect` y `subagents` se describen abajo, cada una con sus valores por
+  `modes`, `memory`, `snapshots`, `loopDetect` y `subagents` se describen abajo (`subagents` en "Subagentes"), cada una con sus valores por
   omisión; una clave que parezca una llave (`apiKey`, `token`, `secret`…) es un error que dice dónde
   ponerla.
 
@@ -389,7 +389,7 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
 - **Herramientas:** `read_file`, `write_file`, `edit_file` (reemplazo exacto y único, o
   `replace_all`), `list_dir`, `glob`, `grep` (con `rg` si está) y `bash` (con límite de tiempo);
   además `web_fetch` y `web_search` (solo con modelos de la nube salvo `web.inLocal`),
-  `screenshot` (si hay navegador), `view_image` (solo la nube: el modelo local no ve) y `skill` (si
+  `screenshot` (si hay navegador), `view_image` (solo la nube: el modelo local no ve), `task` (subagentes, solo la nube) y `skill` (si
   hay skills). Ver abajo.
 - **Permisos:** leer dentro de la carpeta es libre. Leer fuera de ella, escribir, editar y `bash`
   preguntan con vista previa (diff o comando): `y` una vez, `a` siempre en esta sesión (por
@@ -426,6 +426,11 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   siguen igual. El modo no se guarda en la sesión: cada arranque empieza en `permissions.mode`
   (`"ask"` por omisión) del `config.json` del usuario; el `.chimp/config.json` de un proyecto no
   puede fijarlo.
+- **Modo bypass:** `chimp --dangerously-skip-permissions` empieza la corrida sin preguntar nada: cada
+  diálogo de permiso se contesta "una vez" solo, también fuera del proyecto (insignia `[bypass]`). Las reglas
+  `deny` y el modo `plan` siguen negando, y la advertencia de la llamada repetida (`loopDetect.askAt`) sigue
+  preguntando. Shift+Tab y `/permissions bypass` solo lo activan o lo dejan en una corrida lanzada con la
+  bandera, y nunca sale de `config.json`: ni el del usuario ni el de un proyecto lo pueden fijar.
 - **Trabajos en segundo plano:** `bash` con `run_in_background: true` deja corriendo un servidor o un
   watcher como trabajo (`job-1`, `job-2`…) y vuelve en ~1.5 s con su pid, el registro, si sigue vivo
   y los puertos TCP en los que escucha (p. ej. `job-1 running (pid 1234) · listening on
@@ -440,8 +445,8 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   corriendo con `&` se detiene al terminar y el resultado empieza con un aviso (`WARNING: … nothing
   started here is still running`, con los puertos que dejaron de escuchar).
 - **Teclas:** Enter envía, Shift+Enter o Ctrl+J agregan una línea, Esc interrumpe (y devuelve a la
-  entrada una pregunta que el modelo aún no empezaba a contestar), Ctrl+O expande el pensamiento y
-  los resultados, PgUp/PgDn desplazan, ↑/↓ recorren el historial (que se guarda entre sesiones),
+  entrada una pregunta que el modelo aún no empezaba a contestar), Ctrl+O expande el pensamiento, los resultados y la
+  transcripción de los subagentes, PgUp/PgDn desplazan, ↑/↓ recorren el historial (que se guarda entre sesiones),
   Ctrl+C dos veces sale, Tab alterna los modos `build` y `plan` y Shift+Tab los modos de permiso (sin
   una lista abierta). Lo que se
   escribe mientras el modelo trabaja queda en cola. `/` abre la paleta de comandos (`/help`,
@@ -470,7 +475,8 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   `true` por omisión) y `cloudflare` (`false` por omisión; pide `providers.cloudflare.accountId`).
   Un proveedor propio compatible con OpenAI se declara con `kind: "openai-compatible"`, `baseUrl`
   (https; http solo a 127.0.0.1, ::1 o localhost), `keyEnv` (el nombre de la variable, nunca la
-  llave), `dataPolicy` (`"no-train"` o `"trains"`) y `models`. Las llaves se buscan en
+  llave), `dataPolicy` (`"no-train"` o `"trains"`), `models` y, opcional, `vision` (los modelos de `models` que ven
+  imágenes: van en línea en vez de pasar por la cadena `vision`). Las llaves se buscan en
   `CHIMP_<P>_API_KEY`, luego en la variable estándar (`OPENROUTER_API_KEY`, `NVIDIA_API_KEY`,
   `GEMINI_API_KEY`, `GROQ_API_KEY`) y luego en `~/.config/chimp/secrets.json` (archivo regular tuyo,
   0600, a lo más 64 KiB). `chimp --set-key P` la escribe ahí sin eco (no queda en el historial del
@@ -556,6 +562,14 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   proceso de chimp: dos chimp abiertos (o uno reiniciado) no comparten la cuenta, y entonces manda lo
   que conteste el servidor (429, 403 o throttle), que también se respeta. Mismas reglas de red que la
   web: en `local` se niegan salvo `web.inLocal`.
+- **Copiar:** seleccionar con el mouse copia (OSC 52 y, en WSL, también `clip.exe`; la barra de estado dice
+  `copied N chars`). El clic derecho copia la selección o, si no hay, pega (una imagen o texto); Ctrl+C con
+  selección copia en vez de armar la salida; Shift+arrastrar usa la selección propia de Windows Terminal.
+- **Imágenes en la entrada:** arrastra un archivo desde el Explorador (Windows Terminal pega su ruta) o pega
+  una ruta (Windows `C:\…`, `\\wsl.localhost\<distro>\…`, Linux, `~` o `file://`), o Alt+V con una imagen
+  en el portapapeles (en WSL se lee con `powershell.exe`): aparece una ficha `[Image #n]` en la entrada. Si
+  borras la ficha, esa imagen no se manda. Si el modelo activo ve, la imagen va en línea; si no, la describe
+  un modelo de la cadena `vision`. La transcripción muestra una línea `▣ n images`.
 - **Capturas y visión:** `screenshot` abre una URL de localhost (o pública fuera de `local`) o un
   HTML de la carpeta en un navegador sin ventana, en escritorio 1440×900 y móvil 390×844
   (`full_page` hasta 4,000 px), y regresa las imágenes más un reporte de texto (imágenes rotas,
@@ -582,6 +596,15 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   `{ "model": "proveedor:modelo" }`, siempre dentro del nivel de privacidad. La misma llamada repetida
   con el mismo resultado se omite a la `loopDetect.warnAt` (3) y a la `loopDetect.askAt` (5) se te
   pregunta.
+- **Subagentes:** la herramienta `task` lanza un agente hijo con su propio contexto y regresa un resumen
+  (`type`: `explore`, solo lectura, o `general`, todas las herramientas menos `task`). Varios `explore` de la
+  misma respuesta corren en paralelo; un `general` corre solo. Solo con modelos de la nube: nunca desde un
+  turno del motor local y se rechaza con el nivel de privacidad `local`. Cada uno aparece como una tarjeta
+  (tipo · descripción · proveedor · modelo · N usos de herramientas · la herramienta en curso); Ctrl+O muestra
+  la transcripción del hijo. `/undo` revierte lo que escribió un hijo `general` junto con el turno del padre.
+  Las transcripciones se guardan junto a la sesión y `/resume` las recupera. Los hijos corren los hooks
+  `PostToolUse`, no los `Stop`. Sección `subagents`: `enabled` (`true`; `false` quita la herramienta),
+  `maxParallel` (3, de 1 a 8), `maxSteps` (200, de 1 a 100,000) y `resultMaxChars` (12,000, de 1,000 a 200,000).
 - **Memoria:** `AGENTS.md` (o, si no hay, `CLAUDE.md` o `.claude/CLAUDE.md`) de cada carpeta desde la
   raíz del proyecto hasta la actual, más el global `~/.config/chimp/AGENTS.md` (o `~/.claude/CLAUDE.md`
   si no existe), van con tu primer mensaje como instrucciones del proyecto (nunca cambian permisos

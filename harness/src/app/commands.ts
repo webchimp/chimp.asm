@@ -43,7 +43,7 @@ export const KEYS: [string, string][] = [
   ["Alt+V", "attach the image in the clipboard"],
   ["Drag a file", "drop an image (or paste its path) to attach it"],
   ["PgUp / PgDn", "scroll the conversation"],
-  ["Ctrl+O", "expand thinking and tool output"],
+  ["Ctrl+O", "expand thinking, tool output and subagent transcripts"],
   ["↑ / ↓", "input history"],
   ["/", "commands"],
   ["@", "attach a file"],
