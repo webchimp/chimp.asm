@@ -49,14 +49,14 @@ describe("SSE framing", () => {
     const one = "data: " + "y".repeat(9 * 1024 * 1024) + "\n\n"
     await expect(collect([one])).rejects.toBeInstanceOf(ProviderError)
   })
-  test("onActivity fires per data event (not for keep-alive comments) and an early [DONE] cancels the source", async () => {
+  test("onComment fires per keep-alive comment line (not for data or blank lines) and an early [DONE] cancels the source", async () => {
     let n = 0
     let cancelled = false
     const src = new ReadableStream<Uint8Array>({
       start(c) {
         c.enqueue(enc.encode(": OPENROUTER PROCESSING\n\n"))
         c.enqueue(enc.encode(": keepalive\n\n\n\n"))
-        c.enqueue(enc.encode("data: a\n\n"))
+        c.enqueue(enc.encode(": in the event\ndata: a\n\n"))
         c.enqueue(enc.encode(DONE))
       },
       cancel() {
@@ -64,17 +64,17 @@ describe("SSE framing", () => {
       },
     })
     const out: string[] = []
-    for await (const d of sseData(src, () => n++)) out.push(d)
+    for await (const d of sseData(src, { onComment: () => n++ })) out.push(d)
     expect(out).toEqual(["a"])
-    // "a" y [DONE]; los comentarios y las líneas vacías no cuentan (SP7)
-    expect(n).toBe(2)
+    // los tres comentarios; ni "a", ni [DONE], ni las líneas vacías (SP7)
+    expect(n).toBe(3)
     expect(cancelled).toBe(true)
   })
   test("state.done says whether [DONE] arrived (in the middle, as the unterminated last event, or never)", async () => {
     const run = async (parts: string[]) => {
       const st = { done: false }
       const out: string[] = []
-      for await (const d of sseData(body(parts), () => {}, st)) out.push(d)
+      for await (const d of sseData(body(parts), { state: st })) out.push(d)
       return [out, st.done]
     }
     expect(await run(["data: a\n\n", DONE])).toEqual([["a"], true])

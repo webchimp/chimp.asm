@@ -89,9 +89,11 @@ export type ErrorClass =
   | { kind: "catalog" }
   | { kind: "tool-call" }
   | { kind: "history" }
-  /** `stalled`: el modelo no contestó (502/503/504 de pasarela o venció el reloj del stream); reintentarlo sería volver a
-   * esperar, así que el ruteo pasa directo al siguiente modelo (SP7). */
-  | { kind: "transient"; stalled?: true }
+  /** `stalled`: el modelo no contestó (504/524 de pasarela o venció el reloj del stream); reintentarlo sería volver a
+   * esperar, así que el ruteo pasa directo al siguiente modelo y lo deja en cooldown (SP7). `gateway`: la pasarela no
+   * llegó al modelo (502/503, o un error en el stream sin código); con ruteo automático pasa al siguiente, un modelo
+   * fijado con /model se reintenta una vez. */
+  | { kind: "transient"; stalled?: true; gateway?: true }
   /** `consent`: el usuario negó (o cerró con Esc) el consentimiento del proveedor: fuera del turno, no un fallo del modelo. */
   | { kind: "privacy"; consent?: true }
 

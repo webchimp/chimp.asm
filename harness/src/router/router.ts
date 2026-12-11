@@ -29,6 +29,9 @@ export type { Candidate } from "./select"
 export const MID_TASK_MAX_WAIT_MS = 20_000
 /** Cooldown de un modelo que se cortó después de mostrar texto (falla transitoria a media respuesta). */
 export const CUT_COOLDOWN_MS = 30_000
+/** Cooldown de un modelo que no contestó (504/524 o venció el reloj del stream) con ruteo automático: la siguiente tarea
+ * empieza por otro en vez de volver a esperarlo (SP7). */
+export const STALL_COOLDOWN_MS = 4 * 60_000
 
 export interface RouteDeps {
   set: Pick<ProviderSet, "get">
@@ -506,9 +509,30 @@ export class Router {
             continue
           }
         }
-        // transitorio (500, red, stream cortado sin nada visible): 2 reintentos. Uno trabado (502/503/504 de pasarela o el
-        // primer evento o el silencio que se pasan del tiempo) no: reintentarlo es volver a esperar; sigue el siguiente (SP7)
-        if (cls.kind === "transient" && !cls.stalled && n < 2) {
+        // trabado (504/524 de pasarela o el primer evento o el silencio que se pasan del tiempo): reintentarlo es volver a
+        // esperar; sigue el siguiente y, con ruteo automático, queda en cooldown para las siguientes tareas (SP7)
+        if (cls.kind === "transient" && cls.stalled) {
+          if (this.pin === null) this.d.state.applyError(c.ref, c.provider, { kind: "minute", retryAfterMs: STALL_COOLDOWN_MS })
+          this.drop(R, c, shortWhy(cls), false, { err: e })
+          continue
+        }
+        // la pasarela no llegó al modelo (502/503, error en el stream sin código): con ruteo automático sigue el siguiente;
+        // un modelo fijado con /model no tiene a quién pasar, así que se reintenta una vez tras una espera corta (SP7)
+        if (cls.kind === "transient" && cls.gateway) {
+          const ms = backoffMs(0, this.d.random)
+          if (this.pin !== null && n === 0 && ms <= budget()) {
+            R.retried.set(key, 1)
+            R.waited += ms
+            await this.d.sleep(ms, signal)
+            if (signal.aborted) throw new Interrupted()
+            R.again = c
+            continue
+          }
+          this.drop(R, c, shortWhy(cls), false, { err: e })
+          continue
+        }
+        // transitorio (500, red, stream cortado sin nada visible): 2 reintentos
+        if (cls.kind === "transient" && n < 2) {
           const ms = backoffMs(n, this.d.random)
           if (ms <= budget()) {
             R.retried.set(key, n + 1)

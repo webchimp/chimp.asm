@@ -10,11 +10,12 @@ export const MAX_SSE_EVENT = 8 * 1024 * 1024
 
 /**
  * Los datos de cada evento SSE, hasta `[DONE]` o el fin del stream. `state.done` queda en true si llegó `[DONE]`: así
- * quien lee distingue un stream completo de uno que el servidor (o un proxy) cerró a medias. `onActivity` avisa de cada
- * evento con datos (y de `[DONE]`), no de los comentarios de keep-alive (": OPENROUTER PROCESSING") ni de las líneas
- * vacías: un stream que solo manda eso no está contestando (SP7).
+ * quien lee distingue un stream completo de uno que el servidor (o un proxy) cerró a medias. `onComment` avisa de cada
+ * línea de comentario (el keep-alive ": OPENROUTER PROCESSING"): la conexión sigue viva aunque el modelo no conteste
+ * todavía; solo estira la espera del primer evento, nunca la del silencio a media respuesta (SP7).
  */
-export async function* sseData(body: ReadableStream<Uint8Array>, onActivity: () => void = () => {}, state?: { done: boolean }): AsyncGenerator<string> {
+export async function* sseData(body: ReadableStream<Uint8Array>, o: { state?: { done: boolean }; onComment?: () => void } = {}): AsyncGenerator<string> {
+  const { state, onComment } = o
   const dec = new TextDecoder()
   const reader = body.getReader()
   let buf = ""
@@ -34,6 +35,7 @@ export async function* sseData(body: ReadableStream<Uint8Array>, onActivity: () 
   const block = (b: string): string | null => {
     const data: string[] = []
     for (const l of b.split("\n")) {
+      if (l.startsWith(":")) onComment?.()
       if (l === "" || l.startsWith(":")) continue
       if (l === "data") data.push("")
       else if (l.startsWith("data:")) data.push(l.slice(5).replace(/^ /, ""))
@@ -53,7 +55,6 @@ export async function* sseData(body: ReadableStream<Uint8Array>, onActivity: () 
         const d = block(buf.slice(0, i))
         buf = buf.slice(i + 2)
         if (d !== null) {
-          onActivity()
           if (d === "[DONE]") {
             if (state) state.done = true
             return
@@ -70,7 +71,6 @@ export async function* sseData(body: ReadableStream<Uint8Array>, onActivity: () 
     const rest = norm(buf + dec.decode(), true)
     if (rest.length > MAX_SSE_EVENT) throw tooBig()
     const d = block(rest)
-    if (d !== null) onActivity()
     if (d === "[DONE]") {
       if (state) state.done = true
     } else if (d !== null) yield d

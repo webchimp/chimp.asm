@@ -19,6 +19,10 @@ import { ProviderError, type GenRequest, type GenResult, type ModelInfo, type Mo
 
 export const FIRST_EVENT_MS = 120_000
 export const IDLE_MS = 90_000
+/** Tope de la espera del primer evento cuando la pasarela manda keep-alive (el modelo sigue en cola o pensando, SP7). */
+export const FIRST_EVENT_MAX_MS = 240_000
+/** Un keep-alive de hace más que esto ya no cuenta: la conexión se quedó callada del todo. */
+export const KEEPALIVE_RECENT_MS = 30_000
 /** Tope de un GET de catálogo (/models, /key). */
 export const CATALOG_MS = 15_000
 
@@ -103,8 +107,9 @@ export class OpenAICompatProvider implements ModelProvider {
       egress: Egress
       level: () => PrivacyLevel
       baseUrl?: string
-      /** catalogMs: tope de /models y /key (CATALOG_MS si no se da). */
-      timeouts?: { firstEventMs: number; idleMs: number; catalogMs?: number }
+      /** catalogMs: tope de /models y /key (CATALOG_MS si no se da). firstEventMaxMs y keepAliveRecentMs: hasta dónde y
+       * con qué keep-alive se estira la espera del primer evento (FIRST_EVENT_MAX_MS y KEEPALIVE_RECENT_MS si no se dan). */
+      timeouts?: { firstEventMs: number; idleMs: number; catalogMs?: number; firstEventMaxMs?: number; keepAliveRecentMs?: number }
       now?: () => number
       /** Capacidades del catálogo (Task 20) para modelos que /models no describe. */
       info?: (model: string) => Partial<ModelInfo> | undefined
@@ -273,16 +278,37 @@ export class OpenAICompatProvider implements ModelProvider {
     const onAbort = () => ac.abort(new Error("user"))
     signal.addEventListener("abort", onAbort, { once: true })
     const to = this.o.timeouts ?? { firstEventMs: FIRST_EVENT_MS, idleMs: IDLE_MS }
+    const firstMax = this.o.timeouts?.firstEventMaxMs ?? FIRST_EVENT_MAX_MS
+    const recent = this.o.timeouts?.keepAliveRecentMs ?? KEEPALIVE_RECENT_MS
     let timer: ReturnType<typeof setTimeout> | undefined
     let armed = false
     let timedOut = false
+    // las cuentas del primer evento van con el reloj real (el de setTimeout), no con this.now()
+    let firstAt = 0
+    let lastComment = Number.NEGATIVE_INFINITY
+    let waitingFirst = true
+    const expire = () => {
+      // sin nada de la respuesta todavía, un keep-alive reciente dice que la pasarela sigue esperando al modelo: la espera
+      // se estira de a poco (si los keep-alive paran, vence) hasta el tope. El silencio a media respuesta no se estira (SP7)
+      if (waitingFirst) {
+        const t = Date.now()
+        const left = firstAt + firstMax - t
+        if (left > 0 && t - lastComment <= recent) {
+          timer = setTimeout(expire, Math.min(recent, left))
+          return
+        }
+      }
+      timedOut = true
+      ac.abort(new Error("timeout"))
+    }
     const arm = (ms: number) => {
       armed = true
       clearTimeout(timer)
-      timer = setTimeout(() => {
-        timedOut = true
-        ac.abort(new Error("timeout"))
-      }, ms)
+      timer = setTimeout(expire, ms)
+    }
+    const armFirst = () => {
+      firstAt = Date.now()
+      arm(to.firstEventMs)
     }
     const asm = new StreamAssembler({
       extrasFields: this.o.profile.reasoning.extrasFields,
@@ -302,7 +328,7 @@ export class OpenAICompatProvider implements ModelProvider {
         // el temporizador del primer evento arranca cuando egress manda la petición (ya con consentimiento): el
         // diálogo de consentimiento puede quedarse abierto lo que haga falta
         res = await this.o.egress(
-          { url: this.url("chat/completions"), init: { method: "POST", headers: this.headers(), body: JSON.stringify(body), signal: ac.signal }, provider: this.egressProvider(req.model), onDispatch: () => arm(to.firstEventMs) },
+          { url: this.url("chat/completions"), init: { method: "POST", headers: this.headers(), body: JSON.stringify(body), signal: ac.signal }, provider: this.egressProvider(req.model), onDispatch: armFirst },
           "llm",
         )
       } catch (e) {
@@ -310,7 +336,7 @@ export class OpenAICompatProvider implements ModelProvider {
         throw e
       }
       // una salida sin onDispatch: el primer evento cuenta desde los encabezados
-      if (!armed) arm(to.firstEventMs)
+      if (!armed) armFirst()
       headers = Object.fromEntries([...res.headers.entries()].filter(([k]) => k.startsWith("x-ratelimit") || k === "retry-after"))
       if (!res.ok) {
         const parsed = parseBody(await res.text().catch(() => ""))
@@ -319,8 +345,12 @@ export class OpenAICompatProvider implements ModelProvider {
       }
       if (!res.body) throw new ProviderError({ kind: "transient" }, `${this.id} ${req.model}: empty response`)
       // los relojes solo se reinician con un chunk que trae algo de la respuesta: los comentarios de keep-alive
-      // (": OPENROUTER PROCESSING") y los chunks vacíos no, o un modelo trabado espera hasta el 504 de la pasarela (SP7)
-      for await (const data of sseData(res.body, undefined, sse)) {
+      // (": OPENROUTER PROCESSING") y los chunks vacíos no, o un modelo trabado espera hasta el 504 de la pasarela (SP7);
+      // el keep-alive solo cuenta para estirar la espera del primer evento (expire)
+      const onComment = () => {
+        lastComment = Date.now()
+      }
+      for await (const data of sseData(res.body, { state: sse, onComment })) {
         let json: unknown
         try {
           json = JSON.parse(data)
@@ -332,7 +362,10 @@ export class OpenAICompatProvider implements ModelProvider {
           if (!ttft && (e.type === "content" || e.type === "reasoning" || e.type === "call-delta")) ttft = this.now() - t0
           onEvent(e)
         }
-        if (asm.progress !== seen) arm(to.idleMs)
+        if (asm.progress !== seen) {
+          waitingFirst = false
+          arm(to.idleMs)
+        }
       }
     } catch (e) {
       if (signal.aborted && !timedOut) interrupted = true

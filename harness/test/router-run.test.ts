@@ -19,7 +19,7 @@ import { nvidiaProfile } from "../src/providers/profiles/nvidia"
 import { ProviderSet } from "../src/providers/registry"
 import { ProviderError, type ErrorClass, type GenRequest, type GenResult, type ModelProvider, type PrivacyLevel, type StreamEvent } from "../src/providers/types"
 import { Limiter } from "../src/router/limiter"
-import { abortableSleep, backoffMs, Router } from "../src/router/router"
+import { abortableSleep, backoffMs, Router, STALL_COOLDOWN_MS } from "../src/router/router"
 import { RouterState } from "../src/router/state"
 import { Secrets } from "../src/secrets"
 import { SessionStore } from "../src/sessions"
@@ -801,7 +801,7 @@ describe("stalled models fall back to the next one at once (SP7)", () => {
     const b = startFakeOpenAI(gq)
     servers.push(a, b)
     const egress = createEgress({ level: () => "any", consent: async () => true, secretValues: () => [], webInLocal: false })
-    const timeouts = { firstEventMs: 300, idleMs: 300 }
+    const timeouts = { firstEventMs: 300, idleMs: 300, firstEventMaxMs: 600, keepAliveRecentMs: 150 }
     const provs: Record<string, ModelProvider> = {
       nvidia: new OpenAICompatProvider({ profile: { ...nvidiaProfile, baseUrl: a.url }, key: "n".repeat(20), egress, level: () => "any", timeouts }),
       groq: new OpenAICompatProvider({ profile: { ...groqProfile, baseUrl: b.url }, key: "g".repeat(20), egress, level: () => "any", timeouts }),
@@ -831,7 +831,8 @@ describe("stalled models fall back to the next one at once (SP7)", () => {
     const run = () => router.run(build, 100, () => {}, new AbortController().signal)
     const notices = () => events.flatMap((e) => (e.type === "notice" ? [e.text] : []))
     const posts = () => a.requests.filter((q) => q.method === "POST").length
-    return { run, state, slept, notices, posts }
+    const postsB = () => b.requests.filter((q) => q.method === "POST").length
+    return { router, run, state, slept, notices, posts, postsB }
   }
 
   test("a stream that only sends keep-alive comments times out and the next model answers", async () => {
@@ -843,15 +844,65 @@ describe("stalled models fall back to the next one at once (SP7)", () => {
     expect(r.slept).toEqual([])
     expect(r.state.telemetry("nvidia:a")?.fail).toBe(1)
     expect(r.notices()).toEqual(["nvidia · a not responding → trying groq · b."])
+    expect(r.state.get("nvidia:a").kind).toBe("cooldown")
   }, 10_000)
 
-  test("a gateway 504 (and 502/503) falls back to the next model without retrying the same one", async () => {
-    for (const status of [504, 502, 503]) {
+  test("a gateway 504/524 (and 502/503) falls back to the next model without retrying the same one", async () => {
+    for (const status of [504, 524, 502, 503]) {
       const r = stallRig([{ kind: "json", status, body: { error: { message: "Gateway Timeout" } } }, ok("A")], [ok("B")])
       expect(await r.run()).toMatchObject({ kind: "ok", cand: { ref: "groq:b" } })
       expect(r.posts()).toBe(1)
       expect(r.slept).toEqual([])
       expect(r.state.telemetry("nvidia:a")?.fail).toBe(1)
+    }
+  })
+
+  test("a stalled model cools down: the next task starts at the next model and skips it", async () => {
+    const r = stallRig([{ kind: "json", status: 504, body: "x" }, ok("A")], [ok("B"), ok("B2")])
+    expect(await r.run()).toMatchObject({ kind: "ok", cand: { ref: "groq:b" } })
+    const st = r.state.get("nvidia:a")
+    expect(st.kind).toBe("cooldown")
+    const left = (st as { until: number }).until - Date.now()
+    expect(left).toBeGreaterThan(STALL_COOLDOWN_MS - 5000)
+    expect(left).toBeLessThanOrEqual(STALL_COOLDOWN_MS)
+    r.router.startTask("heavy")
+    expect(await r.run()).toMatchObject({ kind: "ok", cand: { ref: "groq:b" } })
+    expect([r.posts(), r.postsB()]).toEqual([1, 2])
+    // el motivo del fallback sigue siendo "not responding", no una cuota
+    expect(r.notices()).toEqual(["nvidia · a not responding → trying groq · b."])
+  })
+
+  test("a gateway 502/503 does not cool the model down", async () => {
+    const r = stallRig([{ kind: "json", status: 502, body: "x" }], [ok("B")])
+    expect(await r.run()).toMatchObject({ kind: "ok", cand: { ref: "groq:b" } })
+    expect(r.state.get("nvidia:a").kind).not.toBe("cooldown")
+  })
+
+  test("pinned: a stalled model gets no retry and no cooldown", async () => {
+    for (const step of [{ kind: "json", status: 504, body: "x" }, { kind: "sse", events: [": OPENROUTER PROCESSING\n\n"], keepAliveMs: 50 }] as FakeStep[]) {
+      const r = stallRig([step, ok("A")], [ok("B")])
+      r.router.pin = "nvidia:a"
+      expect(await r.run()).toMatchObject({ kind: "none" })
+      expect(r.posts()).toBe(1)
+      expect(r.slept).toEqual([])
+      expect(r.state.get("nvidia:a").kind).not.toBe("cooldown")
+    }
+  }, 10_000)
+
+  test("pinned: a gateway 502/503 (or a stream error without a code) is retried once, after a short wait", async () => {
+    const upstream: FakeStep = { kind: "sse", events: [chunk({}, "error", { error: { message: "upstream" } })] }
+    for (const fail of [{ kind: "json", status: 502, body: "x" }, { kind: "json", status: 503, body: "x" }, upstream] as FakeStep[]) {
+      let r = stallRig([fail, ok("A")], [ok("B")])
+      r.router.pin = "nvidia:a"
+      expect(await r.run()).toMatchObject({ kind: "ok", cand: { ref: "nvidia:a" } })
+      expect(r.posts()).toBe(2)
+      expect(r.slept).toEqual([backoffMs(0, () => 0.5)])
+      // solo uno: el segundo fallo termina
+      r = stallRig([fail, fail, ok("A")], [ok("B")])
+      r.router.pin = "nvidia:a"
+      expect(await r.run()).toMatchObject({ kind: "none" })
+      expect(r.posts()).toBe(2)
+      expect(r.state.get("nvidia:a").kind).not.toBe("cooldown")
     }
   })
 

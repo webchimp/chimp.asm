@@ -12,7 +12,7 @@ let server: FakeServer | null = null
 afterEach(() => server?.stop())
 
 const KEY = "sk-or-v1-test-key-123456"
-type Opts = { level?: "no-train" | "any"; timeouts?: { firstEventMs: number; idleMs: number; catalogMs?: number }; models?: unknown; key?: unknown; consent?: () => Promise<boolean>; profile?: ProviderProfile; baseUrl?: string }
+type Opts = { level?: "no-train" | "any"; timeouts?: { firstEventMs: number; idleMs: number; catalogMs?: number; firstEventMaxMs?: number; keepAliveRecentMs?: number }; models?: unknown; key?: unknown; consent?: () => Promise<boolean>; profile?: ProviderProfile; baseUrl?: string }
 function provider(steps: Parameters<typeof startFakeOpenAI>[0], o: Opts = {}) {
   server = startFakeOpenAI(steps, { models: o.models, key: o.key })
   const egress = createEgress({ level: () => o.level ?? "any", consent: o.consent ?? (async () => true), secretValues: () => [KEY], webInLocal: false })
@@ -124,21 +124,60 @@ describe("openai-compatible client (OpenRouter profile)", () => {
     await expect(p.generate(req(), () => {}, new AbortController().signal)).rejects.toMatchObject({ visible: true, cls: { kind: "transient" } })
   })
 
-  // SP7: OpenRouter manda ": OPENROUTER PROCESSING" mientras el modelo no contesta; si eso cuenta como actividad, un stream
-  // trabado espera hasta el 504 de la pasarela (~300 s) en vez de vencer a los 120 s / 90 s
-  test("keep-alive comments do not reset the timers: a stream of only comments fails at the first-event limit", async () => {
-    const p = provider([{ kind: "sse", events: [], keepAliveMs: 50 }], { timeouts: { firstEventMs: 300, idleMs: 300 } })
+  // SP7: OpenRouter manda ": OPENROUTER PROCESSING" mientras el modelo no contesta; si eso reinicia los relojes, un stream
+  // trabado espera hasta el 504 de la pasarela (~300 s). Solo estira la espera del primer evento, hasta su tope
+  test("keep-alive comments extend only the first-event wait, up to its cap (not the base limit, not forever)", async () => {
+    const p = provider([{ kind: "sse", events: [], keepAliveMs: 50 }], { timeouts: { firstEventMs: 200, idleMs: 200, firstEventMaxMs: 900, keepAliveRecentMs: 150 } })
     const t0 = Date.now()
-    const err = await errorOf(within(p.generate(req(), () => {}, new AbortController().signal), 3000))
+    const err = await errorOf(within(p.generate(req(), () => {}, new AbortController().signal), 4000))
+    const ms = Date.now() - t0
     expect(err.cls).toEqual({ kind: "transient", stalled: true })
     expect(err.message).toContain("no response within the time limit")
-    expect(Date.now() - t0).toBeLessThan(2000)
+    expect(ms).toBeGreaterThanOrEqual(850)
+    expect(ms).toBeLessThan(2000)
   })
 
-  test("keep-alive comments after some reasoning do not reset the idle timer", async () => {
-    const p = provider([{ kind: "sse", events: [": OPENROUTER PROCESSING\n\n", chunk({ reasoning: "hmm" })], keepAliveMs: 50 }], { timeouts: { firstEventMs: 300, idleMs: 300 } })
-    const err = await errorOf(within(p.generate(req(), () => {}, new AbortController().signal), 3000))
+  test("without keep-alive comments the first event fails at the base limit", async () => {
+    const p = provider([{ kind: "sse", events: [], hangAfter: true }], { timeouts: { firstEventMs: 200, idleMs: 200, firstEventMaxMs: 900, keepAliveRecentMs: 150 } })
+    const t0 = Date.now()
+    const err = await errorOf(within(p.generate(req(), () => {}, new AbortController().signal), 4000))
+    const ms = Date.now() - t0
+    expect(err.cls).toEqual({ kind: "transient", stalled: true })
+    expect(ms).toBeGreaterThanOrEqual(180)
+    expect(ms).toBeLessThan(700)
+  })
+
+  test("keep-alive comments after some reasoning do not reset or extend the idle timer", async () => {
+    const p = provider([{ kind: "sse", events: [": OPENROUTER PROCESSING\n\n", chunk({ reasoning: "hmm" })], keepAliveMs: 50 }], { timeouts: { firstEventMs: 300, idleMs: 300, firstEventMaxMs: 5000, keepAliveRecentMs: 150 } })
+    const t0 = Date.now()
+    const err = await errorOf(within(p.generate(req(), () => {}, new AbortController().signal), 4000))
     expect(err).toMatchObject({ visible: false, cls: { kind: "transient", stalled: true } })
+    expect(Date.now() - t0).toBeLessThan(1500)
+  })
+
+  test("chunks with only the role or an empty delta do not reset the timers", async () => {
+    const roles = Array.from({ length: 30 }, () => chunk({ role: "assistant" }))
+    let p = provider([{ kind: "sse", events: roles, delayMs: 50 }], { timeouts: { firstEventMs: 300, idleMs: 300, firstEventMaxMs: 5000, keepAliveRecentMs: 150 } })
+    let t0 = Date.now()
+    let err = await errorOf(within(p.generate(req(), () => {}, new AbortController().signal), 4000))
+    expect(err).toMatchObject({ visible: false, cls: { kind: "transient", stalled: true } })
+    expect(Date.now() - t0).toBeLessThan(1000)
+    server!.stop()
+    const empties = [chunk({ content: "a" }), ...Array.from({ length: 30 }, () => chunk({}))]
+    p = provider([{ kind: "sse", events: empties, delayMs: 50 }], { timeouts: { firstEventMs: 300, idleMs: 300, firstEventMaxMs: 5000, keepAliveRecentMs: 150 } })
+    t0 = Date.now()
+    err = await errorOf(within(p.generate(req(), () => {}, new AbortController().signal), 4000))
+    expect(err).toMatchObject({ visible: true, cls: { kind: "transient", stalled: true } })
+    expect(Date.now() - t0).toBeLessThan(1000)
+  })
+
+  test("Esc during a stream of only keep-alive comments ends as interrupted, not stalled", async () => {
+    const p = provider([{ kind: "sse", events: [], keepAliveMs: 50 }], { timeouts: { firstEventMs: 200, idleMs: 200, firstEventMaxMs: 3000, keepAliveRecentMs: 150 } })
+    const ac = new AbortController()
+    // después del primer vencimiento (200 ms), que el keep-alive estiró
+    setTimeout(() => ac.abort(), 500)
+    const r = await within(p.generate(req(), () => {}, ac.signal), 4000)
+    expect(r.finish).toBe("interrupted")
   })
 
   test("keep-alive comments between useful data: no timeout while the data keeps coming", async () => {
@@ -152,11 +191,18 @@ describe("openai-compatible client (OpenRouter profile)", () => {
     expect(r.msg.content).toBe("012345")
   })
 
-  test("gateway 502/503/504 (HTTP or in the stream) are a stalled transient; a plain 500 is not", async () => {
-    for (const status of [502, 503, 504]) expect(genericParseError(status, new Headers(), "x", 0)).toEqual({ kind: "transient", stalled: true })
+  test("gateway timeouts 504/524 are a stalled transient; 502/503 a gateway transient; a plain 500 neither", async () => {
+    for (const status of [504, 524]) expect(genericParseError(status, new Headers(), "x", 0)).toEqual({ kind: "transient", stalled: true })
+    for (const status of [502, 503]) expect(genericParseError(status, new Headers(), "x", 0)).toEqual({ kind: "transient", gateway: true })
     expect(genericParseError(500, new Headers(), "x", 0)).toEqual({ kind: "transient" })
-    const p = provider([{ kind: "json", status: 504, body: { error: { message: "Gateway Timeout" } } }])
+    let p = provider([{ kind: "json", status: 504, body: { error: { message: "Gateway Timeout" } } }])
     expect((await errorOf(p.generate(req(), () => {}, new AbortController().signal))).cls).toEqual({ kind: "transient", stalled: true })
+    server!.stop()
+    p = provider([{ kind: "json", status: 524, body: "A timeout occurred" }])
+    expect((await errorOf(p.generate(req(), () => {}, new AbortController().signal))).cls).toEqual({ kind: "transient", stalled: true })
+    server!.stop()
+    p = provider([{ kind: "json", status: 503, body: { error: { message: "Service Unavailable" } } }])
+    expect((await errorOf(p.generate(req(), () => {}, new AbortController().signal))).cls).toEqual({ kind: "transient", gateway: true })
   })
 
   test("Esc: the partial answer is kept, unfinished calls are dropped", async () => {
@@ -284,8 +330,8 @@ describe("openai-compatible client (OpenRouter profile)", () => {
       [{ error: { code: 429, message: "Rate limit exceeded: free-models-per-day" } }, "daily"],
       [{ error: { code: 429, message: "Rate limit exceeded: free-models-per-min." } }, { kind: "minute" }],
       [{ error: { code: 400, message: "This endpoint's maximum context length is 131072 tokens" } }, { kind: "size" }],
-      // sin código cuenta como 502: la pasarela dice que el modelo de atrás falló (stalled, SP7)
-      [{ error: { message: "upstream" } }, { kind: "transient", stalled: true }],
+      // sin código cuenta como 502: la pasarela dice que el modelo de atrás falló (gateway, SP7)
+      [{ error: { message: "upstream" } }, { kind: "transient", gateway: true }],
     ]
     for (const [err, want] of cases) {
       const p = provider([{ kind: "sse", events: [chunk({}, "error", err)] }])
