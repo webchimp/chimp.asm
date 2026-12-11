@@ -282,13 +282,13 @@ export class ToolRunner {
       this.status("asking")
       let a: PermissionReply | null
       try {
-        a = await this.askUser({ id: gc.id, tool: "bash", icon: tool.icon, summary: command.split("\n")[0]!, preview: { kind: "command", command, cwd: this.h.cwd }, note, rule: shownRule ?? d.rule })
+        a = await this.askUser({ id: gc.id, tool: "bash", icon: tool.icon, summary: command.split("\n")[0]!, preview: { kind: "command", command, cwd: this.h.cwd }, note, rule: shownRule ?? d.rule, ...(d.once ? { once: true } : {}) })
       } finally {
         this.status("tool")
       }
       if (a === null || this.h.interrupted) return { kind: "denied", reason: "interrupted by the user" }
       if (a !== "once" && a !== "session") return { kind: "denied", reason: a === "deny" ? "the user denied it" : "the dialog was closed without an answer" }
-      if (a === "session") this.h.policy.remember(d.rule)
+      if (a === "session" && !d.once) this.h.policy.remember(d.rule)
     }
     // aprobado: las guardias `exec` lo envuelven como a un bash del modelo (el respaldo de /undo antes y después); lo que
     // contestó el usuario en el diálogo de una guardia vale como en el del permiso. Una guardia que lanza aquí impide que
@@ -626,7 +626,7 @@ export class ToolRunner {
       const t0 = performance.now()
       let ans: PermissionReply | null
       try {
-        ans = await this.askUser({ id, tool: c.name, icon: tool.icon, summary, preview, ...(note ? { note } : {}), rule: shownRule ?? d.rule })
+        ans = await this.askUser({ id, tool: c.name, icon: tool.icon, summary, preview, ...(note ? { note } : {}), rule: shownRule ?? d.rule, ...(d.once ? { once: true } : {}) })
       } finally {
         timing.waited(performance.now() - t0)
       }
@@ -642,7 +642,8 @@ export class ToolRunner {
         finish(false, "Error: the user denied this tool call. Do not retry it; ask the user how to continue.", { denied: true })
         return "user-denied"
       }
-      if (ans === "session") this.h.policy.remember(d.rule)
+      // `once`: el diálogo no ofrece "esta sesión" (la llamada pregunta siempre); si llega, vale como "esta vez"
+      if (ans === "session" && !d.once) this.h.policy.remember(d.rule)
       // lo aprobado obliga: si el archivo cambió desde la vista previa, la herramienta falla
       if (preview.kind === "diff") expectedHash = preview.baseHash
     }

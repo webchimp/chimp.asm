@@ -13,17 +13,22 @@
 // - Corre con argv (sin shell salvo el `/bin/sh -c` de un comando propio, como un hook), con el entorno de los hooks
 //   (hookEnv: sin llaves ni CLOUDFLARE_API_TOKEN) y un PATH sin entradas del proyecto, en su propio grupo de procesos
 //   (el tope de tiempo y Esc matan el grupo entero), con tope de salida y cwd en la raíz del proyecto.
+// - Con la jaula de bash activa corre DENTRO de ella (runSandboxed), como bash: el tsc del proyecto o los build.rs de
+//   `cargo check` no escriben fuera del proyecto ni ven las llaves. Los hooks del usuario (PostToolUse, Stop,
+//   Notification) no: los escribió él y corren fuera de la jaula.
 // - Lo que ve el modelo va etiquetado ("[hook verify]"), sin caracteres de control y con tope; solo si la verificación
 //   falla y algo toca los archivos editados (o es una línea nueva con ubicación desde la corrida anterior).
 // - El modo plan no edita (solo .chimp/plans/*.md): lo de .chimp nunca se verifica.
-import { existsSync, realpathSync } from "node:fs"
+import { closeSync, existsSync, realpathSync } from "node:fs"
 import { dirname, extname, isAbsolute, join, relative, sep } from "node:path"
 import type { AgentEvent } from "../agent/events"
 import type { ExtCommand } from "../config-sections"
 import type { GuardCall, ToolGuard } from "../core/tool-runner"
 import { autoAllowPath } from "../permissions"
 import type { CallResult } from "../providers/types"
-import type { ToolOutput } from "../tools/types"
+import { SECCOMP_FD } from "../sandbox/bwrap"
+import { jailedCommand, type JailedCommand } from "../sandbox/runtime"
+import type { BashSandbox, ToolOutput } from "../tools/types"
 import { cutText } from "./format"
 import { clean, hookEnv, HOOK_TO_MODEL_MAX, readCapped } from "./runner"
 
@@ -130,10 +135,13 @@ export function shownArgv(argv: string[]): string {
   return argv.map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`)).join(" ")
 }
 
-/** Corre un verificador: grupo de procesos propio, tope de tiempo, Esc, tope de salida. */
-export async function runVerifier(v: VerifyCmd, o: { env: Record<string, string>; signal?: AbortSignal }): Promise<VerifyRun> {
+/** Corre un verificador: grupo de procesos propio, tope de tiempo, Esc, tope de salida. `fd`: el filtro seccomp de la
+ * jaula (va en stdio[SECCOMP_FD]; quien llama lo cierra). */
+export async function runVerifier(v: VerifyCmd, o: { env: Record<string, string>; signal?: AbortSignal; fd?: number }): Promise<VerifyRun> {
   if (o.signal?.aborted) return { code: -1, out: "", timedOut: false, aborted: true }
-  const start = () => Bun.spawn(v.argv, { cwd: v.cwd, env: o.env, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true })
+  const stdio: ("ignore" | "pipe" | number)[] = ["ignore", "pipe", "pipe"]
+  if (o.fd !== undefined) stdio[SECCOMP_FD] = o.fd
+  const start = () => Bun.spawn(v.argv, { cwd: v.cwd, env: o.env, stdio: stdio as ["ignore", "pipe", "pipe"], detached: true })
   let proc: ReturnType<typeof start>
   try {
     proc = start()
@@ -164,6 +172,37 @@ export async function runVerifier(v: VerifyCmd, o: { env: Record<string, string>
     o.signal?.removeEventListener("abort", onAbort)
   }
   return { code, out: `${a}\n${b}`, timedOut: stopped === "timeout", ...(stopped === "abort" ? { aborted: true } : {}) }
+}
+
+/**
+ * Corre un verificador o un formateador como corre bash: con la jaula activa (`sandbox`), DENTRO de ella (jailedCommand:
+ * el mismo plan, escribibles el proyecto y la carpeta de la sesión `sessionCwd`, la red según `sandbox.network`, el
+ * entorno mínimo de `env` sin credenciales y con las cachés de la jaula) y después la red de seguridad de git (un
+ * `cargo check` corre los build.rs del proyecto, un tsc del proyecto es código del repositorio). Con `sandbox.mode` "on"
+ * y la jaula sin servir no corre (`failed`: la guardia lo apaga en la sesión y lo avisa). Sin jaula, como siempre.
+ * Lo que no funciona dentro (p. ej. un `cargo check` que tiene que bajar crates nuevos con la red apagada, o escribir en
+ * ~/.cargo) falla como fallaría en bash, con su salida.
+ */
+export async function runSandboxed(v: VerifyCmd, o: { env: Record<string, string>; signal?: AbortSignal; sandbox?: BashSandbox | null; sessionCwd: string }): Promise<VerifyRun> {
+  const sb = o.sandbox
+  const st = sb?.status()
+  const base = { env: o.env, ...(o.signal ? { signal: o.signal } : {}) }
+  if (!sb || !st || st.kind === "off") return runVerifier(v, base)
+  if (st.kind === "broken") return { code: -1, out: "", timedOut: false, failed: `the sandbox is required (sandbox.mode "on") but it does not work: ${st.why}` }
+  await sb.ready()
+  let c: JailedCommand
+  try {
+    c = jailedCommand(sb.jail(), o.sessionCwd, v.cwd, v.argv, o.env)
+  } catch (e) {
+    return { code: -1, out: "", timedOut: false, failed: clean((e as Error).message).slice(0, 200) }
+  }
+  const since = Date.now()
+  try {
+    return await runVerifier({ ...v, argv: c.argv }, { ...base, env: c.env, fd: c.fd })
+  } finally {
+    closeSync(c.fd)
+    sb.afterCommand(since)
+  }
 }
 
 /**
@@ -198,6 +237,8 @@ export interface VerifyGuardOptions {
   providers?: Record<string, { keyEnv?: string }>
   /** Las respuestas de la sesión compartidas con otras guardias (las del padre y sus hijos); sin ellas, unas propias. */
   session?: SessionAnswers
+  /** La jaula de bash de la corrida: activa, el verificador corre dentro (runSandboxed). */
+  sandbox?: () => BashSandbox | null | undefined
   /** Solo pruebas: en lugar de correr el proceso. */
   run?: (v: VerifyCmd) => Promise<VerifyRun>
   /** Solo pruebas: en lugar de detectVerifier. */
@@ -270,7 +311,7 @@ export class VerifyGuard implements ToolGuard {
     // sin entradas del proyecto en el PATH (node_modules/.bin, ./bin…): un comando propio no encuentra ahí sus programas
     env.PATH = autoAllowPath(this.o.project) ?? SAFE_PATH
     const signal = this.o.signal?.()
-    return runVerifier(v, { env, ...(signal ? { signal } : {}) })
+    return runSandboxed(v, { env, sandbox: this.o.sandbox?.(), sessionCwd: this.o.cwd, ...(signal ? { signal } : {}) })
   }
 
   async afterBatch(_calls: GuardCall[], results: CallResult[]): Promise<void> {

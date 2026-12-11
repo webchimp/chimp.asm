@@ -18,13 +18,15 @@
 //   worktree o un submódulo); a una carpeta de git que chimp no conoce, se revisa como repo nuevo ("error" si está
 //   fuera del proyecto: su config y sus hooks no se ven desde aquí).
 // - Repo EXISTENTE cuya huella ganó algo de riesgo: se avisa con el mismo criterio de niveles.
-// - Lo que la búsqueda no alcanzó (se cortó) se registra tal cual cuando aparezca, y el corte se avisa.
+// - Lo que la búsqueda no alcanzó (se cortó) se registra tal cual cuando aparezca, y el corte se avisa UNA vez por sesión
+//   (cada límite: la búsqueda cortada, el tiempo que no alcanzó, los repos registrados tal cual), nunca al hook
+//   Notification: con un árbol grande se corta en cada comando y el aviso no dice nada nuevo.
 //
 // Los avisos llevan nombres de llaves, hooks y rutas (sin caracteres de control), nunca valores (pueden ser secretos);
 // de las llaves cuya subsección puede llevar uno (url, credential, includeIf, remote, submodule) solo la sección y el
 // nombre (`url.<…>.insteadof`), y todas con tope (shownGitKey).
-// Quien use el registro pone cada aviso en la transcripción con su nivel y, si el más alto es "warn" o "error", dispara
-// el hook Notification con kind GIT_NOTIFY_KIND. Las configs las lee el git del sistema (`git config -f <archivo>
+// Quien use el registro pone cada aviso en la transcripción con su nivel y, si hay un HALLAZGO de nivel "warn" o "error"
+// (notifyNotice), dispara el hook Notification con kind GIT_NOTIFY_KIND. Las configs las lee el git del sistema (`git config -f <archivo>
 // --list --no-includes`, entorno mínimo, desde `/`); nada del repo se ejecuta. Los nombres se comparan sin distinguir
 // mayúsculas (`.GIT` en /mnt es `.git` para git). Riesgo residual: lo que un git de fuera (VS Code, el de Windows sobre
 // /mnt) lea mientras el comando corre, y lo que nadie mira (dentro de las carpetas de GIT_WALK_SKIP).
@@ -364,7 +366,7 @@ function higher(a: GitLevel | null, b: GitLevel): GitLevel {
   return a !== null && LEVEL_RANK[a] >= LEVEL_RANK[b] ? a : b
 }
 
-/** El `kind` del hook Notification para los avisos de git (cuando el nivel más alto es "warn" o "error"). */
+/** El `kind` del hook Notification para los avisos de git (un hallazgo de nivel "warn" o "error": notifyNotice). */
 export const GIT_NOTIFY_KIND = "git"
 
 // --- la huella de un repo ---
@@ -642,6 +644,9 @@ export interface GitNotice {
   level: GitLevel
   /** En inglés; nombres de llaves, hooks y rutas (sin caracteres de control), nunca valores. */
   text: string
+  /** El aviso de un hallazgo (un repo nuevo, uno que cambió, un `.git` nuevo); sin esto es un aviso de los límites de la
+   * búsqueda (se cortó, no alcanzó el tiempo…), que va una sola vez por sesión y nunca al hook Notification. */
+  finding?: true
 }
 
 export interface AfterCommand {
@@ -650,8 +655,17 @@ export interface AfterCommand {
   capped: boolean
   /** Los avisos para la transcripción, cada uno con su nivel. */
   notices: GitNotice[]
-  /** El nivel más alto de los avisos (null: ninguno). Con "warn" o "error", el hook Notification (GIT_NOTIFY_KIND). */
+  /** El nivel más alto de los avisos (null: ninguno). El hook Notification (GIT_NOTIFY_KIND) solo va con un HALLAZGO de
+   * nivel "warn" o "error" (notifyNotice), nunca por un aviso de los límites de la búsqueda. */
   level: GitLevel | null
+}
+
+/** El aviso que va al hook Notification después de un comando: el hallazgo de nivel más alto si es "error" o "warn" (un
+ * repo nuevo con algo de riesgo, una llave, un hook o un `exec` nuevos, un `commondir` que sale del proyecto), o null.
+ * Los avisos de los límites de la búsqueda nunca notifican. */
+export function notifyNotice(r: AfterCommand): GitNotice | null {
+  const found = r.notices.filter((n) => n.finding)
+  return found.find((n) => n.level === "error") ?? found.find((n) => n.level === "warn") ?? null
 }
 
 export interface RegistryOptions {
@@ -705,6 +719,9 @@ export class RepoRegistry {
   private readonly carry = new Map<string, boolean>()
   private lastScan = 0
   private chain: Promise<unknown> = Promise.resolve()
+  /** Los avisos de los límites de la búsqueda ya dados (uno de cada uno por sesión: con un árbol grande la búsqueda se
+   * corta en cada comando y el aviso no cambia). */
+  private readonly said = new Set<string>()
 
   constructor(private readonly o: RegistryOptions = {}) {
     this.git = o.git === undefined ? systemGit() : o.git
@@ -725,7 +742,7 @@ export class RepoRegistry {
    * Esperarla antes del primer comando. */
   seed(project: string, budgetMs: number): Promise<{ repos: number; capped: boolean }> {
     return this.serial(async () => {
-      const r = await this.run(project, budgetMs, true)
+      const r = await this.run(project, budgetMs, true, undefined, false)
       return { repos: this.repos.size, capped: r.capped }
     })
   }
@@ -745,7 +762,8 @@ export class RepoRegistry {
     return p
   }
 
-  private async run(project: string, budgetMs: number, seeding: boolean, since?: number): Promise<AfterCommand> {
+  /** `shown`: los avisos llegan a alguien (la siembra los descarta: sus avisos de límites no cuentan como dados). */
+  private async run(project: string, budgetMs: number, seeding: boolean, since?: number, shown = true): Promise<AfterCommand> {
     const out: AfterCommand = { findings: [], capped: false, notices: [], level: null }
     const start = performance.now()
     const deadline = start + Math.max(0, budgetMs)
@@ -829,12 +847,20 @@ export class RepoRegistry {
     this.roots.set(rootKey, baseCapped || (seeding && (scan.capped || cut.length > 0)))
     out.capped = scan.capped || unchecked > 0 || cut.length > 0 || c.innerCut
     const s = (n: number) => (n === 1 ? "" : "s")
-    if (scan.capped) this.say(out, "warn", `the search for git repos in ${clean(root)} stopped early (a big tree or a slow disk): parts of it were not checked`)
-    if (cut.length > 0 && !seeding) this.say(out, "warn", `chimp ran out of time deciding about ${cut.length} .git entr${cut.length === 1 ? "y" : "ies"}; they are checked after the next command`)
-    if (unchecked > 0) this.say(out, "warn", `chimp ran out of time checking ${unchecked} git repo${s(unchecked)}; they are checked after the next command`)
-    if (c.innerCut) this.say(out, "warn", "chimp ran out of time (or room) listing the submodules and worktrees inside a git folder; the rest are checked when a .git leads to them")
-    if (!seeding && c.asIs > 0) this.say(out, "warn", `${c.asIs} git repo${s(c.asIs)} found where chimp had not looked before${baseCapped ? " (its first search stopped early)" : ""}: registered as they are, not checked as new`)
-    if (unseeded) this.say(out, "warn", `chimp had not scanned ${clean(root)} before this command: the git repos found there were registered as they are`)
+    // los límites de la búsqueda: cada uno una sola vez por sesión (y raíz), sin el hook Notification
+    const limit = (key: string, text: string) => {
+      if (!shown) return
+      const k = `${key}\0${rootKey}`
+      if (this.said.has(k)) return
+      this.said.add(k)
+      this.say(out, "warn", text)
+    }
+    if (scan.capped) limit("scan", `the search for git repos in ${clean(root)} stopped early (a big tree or a slow disk): parts of it were not checked (said once per session)`)
+    if (cut.length > 0 && !seeding) limit("cut", `chimp ran out of time deciding about ${cut.length} .git entr${cut.length === 1 ? "y" : "ies"}; they are checked after the next command (said once per session)`)
+    if (unchecked > 0) limit("unchecked", `chimp ran out of time checking ${unchecked} git repo${s(unchecked)}; they are checked after the next command (said once per session)`)
+    if (c.innerCut) limit("inner", "chimp ran out of time (or room) listing the submodules and worktrees inside a git folder; the rest are checked when a .git leads to them (said once per session)")
+    if (!seeding && c.asIs > 0) limit("as-is", `${c.asIs} git repo${s(c.asIs)} found where chimp had not looked before${baseCapped ? " (its first search stopped early)" : ""}: registered as they are, not checked as new (said once per session)`)
+    if (unseeded) limit("unseeded", `chimp had not scanned ${clean(root)} before this command: the git repos found there were registered as they are`)
     return out
   }
 
@@ -940,7 +966,8 @@ export class RepoRegistry {
 
   private add(c: Ctx, f: GitFinding, text: string): void {
     c.out.findings.push(f)
-    this.say(c.out, f.level, text)
+    c.out.notices.push({ level: f.level, text, finding: true })
+    c.out.level = higher(c.out.level, f.level)
   }
 
   private what(path: string, gitDir: string, rel: (p: string) => string): string {

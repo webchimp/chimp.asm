@@ -4,22 +4,25 @@
 // /permissions y --doctor. Las pruebas de integración usan bwrap de verdad (se saltan si no sirve) con un HOME falso en
 // /var/tmp; nunca tocan las llaves ni la configuración del usuario.
 import { afterAll, afterEach, describe, expect, test } from "bun:test"
-import { closeSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { AgentEvent, PermissionRequest } from "../src/agent/events"
 import { Notifier } from "../src/app/notify"
 import { defaultConfig, loadConfig } from "../src/config"
 import { ToolRunner } from "../src/core/tool-runner"
+import { FormatGuard } from "../src/hooks/format-on-edit"
 import { specsFrom, type HookSpec } from "../src/hooks/runner"
+import { runSandboxed, VerifyGuard } from "../src/hooks/verify"
 import { OUTSIDE_SANDBOX_NOTE, PermissionPolicy } from "../src/permissions"
-import { jailCacheDir, probeBwrap, SANDBOX_HINT, sandboxEmptyFile, sandboxSeccompFile, type SandboxSettings } from "../src/sandbox/bwrap"
+import { credentialEnvName, jailCacheDir, probeBwrap, SANDBOX_HINT, sandboxEmptyFile, sandboxEnv, sandboxEnvDenied, sandboxSeccompFile, type SandboxSettings } from "../src/sandbox/bwrap"
 import { GIT_KEY_SHOWN_MAX, GIT_NOTIFY_KIND, RepoRegistry, shownGitKey, systemGit } from "../src/sandbox/git"
-import { BashJail, brokenJailError, noJailNotice, sandboxDoctorLine, type JailOptions } from "../src/sandbox/runtime"
+import { BashJail, brokenJailError, cleanStaleJailDirs, noJailNotice, sandboxDoctorLine, type JailOptions } from "../src/sandbox/runtime"
 import { launch } from "../src/tools/bash"
 import { JOB_TOOLS } from "../src/tools/job-tools"
 import { JobManager } from "../src/tools/jobs"
 import { ALL_TOOLS, ToolRegistry } from "../src/tools/registry"
 import type { JailInfo, ToolContext } from "../src/tools/types"
+import { choicesFor } from "../src/ui/components/PermissionDialog"
 import { sandboxTag } from "../src/ui/components/ToolCard"
 import { initialState, reduce } from "../src/ui/state"
 import { reply } from "./agent-helpers"
@@ -216,6 +219,67 @@ describe("BashJail: the mode at start", () => {
   })
 })
 
+describe("credentials and leftovers", () => {
+  test("credential env vars never reach a jailed command; common ones (PATH, HOME, LANG, TERM…) do", () => {
+    for (const n of ["GH_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN", "NPM_TOKEN", "NODE_AUTH_TOKEN", "HF_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE", "AZURE_CLIENT_SECRET", "AZURE_TENANT_ID", "GOOGLE_APPLICATION_CREDENTIALS", "STRIPE_SECRET", "DJANGO_SECRET_KEY", "CLIENT_SECRET_VALUE", "DB_PASSWORD", "OPENAI_API_KEY", "MAPS_APIKEY", "MINIO_ACCESS_KEY", "R2_ACCESS_KEY_ID", "DATABASE_URL", "SENTRY_DSN", "PGPASSWORD", "npm_config__authToken", "gh_token"])
+      expect([n, credentialEnvName(n), sandboxEnvDenied(n)]).toEqual([n, true, true])
+    for (const n of ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "COLORTERM", "TZ", "TMPDIR", "EDITOR", "PAGER", "NO_COLOR", "GIT_PAGER", "NODE_ENV", "CI", "GOPATH", "CARGO_HOME", "RUSTUP_HOME", "JAVA_HOME", "VIRTUAL_ENV", "AWS_REGION", "AWS_DEFAULT_REGION", "SSH_TTY", "TOKENIZERS_PARALLELISM", "KEYMAP", "PASSWORD_STORE_DIR_X", "XDG_SESSION_TYPE"])
+      expect([n, credentialEnvName(n)]).toEqual([n, false])
+    expect(sandboxEnv({ PATH: "/usr/bin", GH_TOKEN: "t", AWS_REGION: "x", AWS_SECRET_ACCESS_KEY: "s" })).toEqual({ PATH: "/usr/bin", AWS_REGION: "x" })
+    // launch(): el entorno de un comando en la jaula sin ellas; sin jaula, como siempre
+    const project = realpathSync(tempDir())
+    const home = realpathSync(tempDir())
+    const tmpBase = realpathSync(tempDir("chimp-sbx-base-"))
+    const info: JailInfo = { bin: "/usr/bin/bwrap", project, home, settings: AUTO, tmpDir: join(tmpBase, "chimp-sbx-cred"), configDir: join(home, ".config", "chimp"), runtimeDir: "/run/user/0", cacheHome: join(home, ".cache"), uid: UID, readonly: [] }
+    const names = ["GITLAB_TOKEN", "AWS_SECRET_ACCESS_KEY", "AWS_REGION", "DATABASE_URL", "LANG"]
+    const saved = Object.fromEntries(names.map((k) => [k, process.env[k]]))
+    for (const k of names) process.env[k] = `fake-${k.toLowerCase()}`
+    try {
+      const l = launch("echo hi", ctxFor(project), undefined, project, info)
+      if (l.fd !== undefined) closeSync(l.fd)
+      for (const k of ["GITLAB_TOKEN", "AWS_SECRET_ACCESS_KEY", "DATABASE_URL"]) expect(l.env[k]).toBeUndefined()
+      expect(l.env.AWS_REGION).toBe("fake-aws_region")
+      expect(l.env.LANG).toBe("fake-lang")
+      expect(l.env.PATH).toBe(process.env.PATH!)
+      expect(launch("echo hi", ctxFor(project), undefined, project).env.GITLAB_TOKEN).toBe("fake-gitlab_token")
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+    }
+  })
+
+  test.skipIf(!existsSync("/proc/self"))("at start, leftover session folders of dead chimps (and their .empty/.seccomp) are removed, never following links; live ones and others' stay", () => {
+    const base = realpathSync(tempDir("chimp-sbx-stale-"))
+    const outside = realpathSync(tempDir())
+    writeFileSync(join(outside, "keep.txt"), "keep")
+    const dead = join(base, "chimp-sbx-999999999-0a1b2c")
+    mkdirSync(join(dead, "sub"), { recursive: true })
+    writeFileSync(join(dead, "sub", "f"), "x")
+    symlinkSync(outside, join(dead, "link"))
+    writeFileSync(`${dead}.empty`, "")
+    writeFileSync(`${dead}.seccomp`, "x")
+    // un enlace con el nombre de una sesión muerta: se deja (y su destino también)
+    const linked = join(base, "chimp-sbx-999999998-0a1b2c")
+    symlinkSync(outside, linked)
+    // vivas: la de este proceso y la de un pid que existe (1)
+    const mine = join(base, `chimp-sbx-${process.pid}-0a1b2c`)
+    const live = join(base, "chimp-sbx-1-0a1b2c")
+    const other = join(base, "chimp-sbx-other")
+    for (const d of [mine, live, other]) mkdirSync(d)
+    const { j } = jailWith({ project: realpathSync(tempDir()), home: tempDir(), tmpBase: base, probe: noBwrap })
+    j.start()
+    expect(existsSync(dead) || existsSync(`${dead}.empty`) || existsSync(`${dead}.seccomp`)).toBe(false)
+    expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("keep")
+    expect(lstatSync(linked).isSymbolicLink()).toBe(true)
+    for (const d of [mine, live, other]) expect(existsSync(d)).toBe(true)
+    // a mano: el pid "vivo" según quien pregunta, y nada que borrar la segunda vez
+    expect(cleanStaleJailDirs(base, UID, { alive: () => true })).toEqual([])
+    expect(cleanStaleJailDirs(base, UID + 1, { alive: () => false, self: -1 })).toEqual([])
+  })
+})
+
 describe("sandbox: false is a sticky ask", () => {
   function proj(): string {
     const root = realpathSync(tempDir())
@@ -227,7 +291,7 @@ describe("sandbox: false is a sticky ask", () => {
     const p = new PermissionPolicy({ allow: ["bash", "bash:echo"], deny: ["bash:rm"] }, dir, { protectedDirs: [join(dir, ".cfg")], sandboxed: () => true })
     p.remember("bash=echo hi")
     const out = (command: string) => ({ command, sandbox: false })
-    expect(await p.decide(T("bash"), out("echo hi"))).toEqual({ kind: "ask", rule: "bash=echo hi", note: OUTSIDE_SANDBOX_NOTE })
+    expect(await p.decide(T("bash"), out("echo hi"))).toEqual({ kind: "ask", rule: "bash=echo hi", note: OUTSIDE_SANDBOX_NOTE, once: true })
     expect((await p.decide(T("bash"), { command: "echo hi" })).kind).toBe("allow")
     expect((await p.decide(T("bash"), out("ls"))).kind).toBe("ask")
     expect((await p.decide(T("bash"), out("rm x"))).kind).toBe("deny")
@@ -237,6 +301,7 @@ describe("sandbox: false is a sticky ask", () => {
       expect(d.kind).toBe("ask")
       // edits no cubre bash (la nota de siempre); auto sí, y dice que igual pregunta
       expect(d.kind === "ask" && d.note).toBe(m === "auto" ? `Still asks in auto mode: ${OUTSIDE_SANDBOX_NOTE}.` : OUTSIDE_SANDBOX_NOTE)
+      expect(d.kind === "ask" && d.once).toBe(true)
     }
     expect(p.check(T("bash"), out("ls")).kind).toBe("ask")
     expect(p.describe().join("\n")).toContain("always asked: bash with sandbox: false")
@@ -248,6 +313,84 @@ describe("sandbox: false is a sticky ask", () => {
     expect((await p.decide(T("bash"), { command: "ls", sandbox: false })).kind).toBe("allow")
     expect(await p.decide(T("bash"), { command: "npm test", sandbox: false })).toEqual({ kind: "ask", rule: "bash:npm test" })
     expect(p.describe().join("\n")).not.toContain("sandbox: false")
+  })
+
+  test("the dialog of a sandbox: false ask offers only once/deny (\"always this session\" would never cover it); a session answer is not remembered", async () => {
+    expect(choicesFor({ once: true }).map((c) => `[${c.key}] ${c.label("bash=git push")}`)).toEqual(["[y] Allow once", "[n] Deny (esc)"])
+    expect(choicesFor({}).map((c) => c.key)).toEqual(["y", "a", "n"])
+    const dir = proj()
+    const { j } = jailWith({ project: dir, home: tempDir(), settings: { ...AUTO, mode: "on" }, probe: noBwrap })
+    j.start()
+    const config = defaultConfig({ HOME: dir })
+    const asks: PermissionRequest[] = []
+    let seq = 0
+    const policy = new PermissionPolicy(config.permissions, dir, { protectedDirs: [join(dir, ".cfg")], sandboxed: () => true })
+    const runner = new ToolRunner({
+      cwd: dir,
+      config,
+      tools: reg,
+      policy,
+      ask: async (r) => {
+        asks.push(r)
+        return "session"
+      },
+      emit: () => {},
+      safeEmit: () => {},
+      id: (p) => `${p}${++seq}`,
+      interrupted: false,
+      signal: new AbortController().signal,
+      maxOutputChars: () => 20000,
+      sandbox: j,
+    })
+    const call = { ok: true as const, name: "bash", arguments: { command: "echo hi", sandbox: false }, raw: "" }
+    const a = await runner.run([call])
+    const b = await runner.run([call])
+    expect([a[0]!.status, b[0]!.status]).toEqual(["ok", "ok"])
+    expect(asks.length).toBe(2)
+    expect(asks.every((r) => r.once === true)).toBe(true)
+    expect(policy.sessionRules.size).toBe(0)
+    // un bash normal no lleva la marca: el diálogo de siempre
+    asks.length = 0
+    const plain = new PermissionPolicy(config.permissions, dir, { protectedDirs: [join(dir, ".cfg")] })
+    expect(await plain.decide(T("bash"), { command: "npm test" })).toEqual({ kind: "ask", rule: "bash:npm test" })
+  })
+
+  test("the rendered dialog of a sandbox: false call shows no [a] option", async () => {
+    const dir = realpathSync(tempDir())
+    writeFileSync(join(dir, "README.md"), "# demo\n")
+    const u = await startUi({
+      dir,
+      sandbox: { home: realpathSync(tempDir()), env: {}, uid: UID, tmpBase: tempDir("chimp-sbx-base-"), configDir: join(dir, ".cfg"), probe: () => ({ ok: true, bin: "/usr/bin/bwrap" }), probePlan: (_p, bin) => ({ ok: true, bin }), version: () => "bubblewrap 0.9.0" },
+      responses: [reply({ calls: [{ name: "bash", arguments: { command: "echo out", sandbox: false } }] }), reply({ text: "Done." })],
+      height: 50,
+    })
+    try {
+      await u.ready()
+      await u.until((x) => x.includes("Ask chimp anything"), "input")
+      await u.type("go")
+      await u.key("return")
+      const f = await u.until((x) => x.includes("[y] Allow once"), "dialog")
+      expect(f).toContain("[n] Deny (esc)")
+      expect(f).not.toContain("[a]")
+      expect(f).not.toContain("Always allow")
+      expect(u.store.getState().permission?.once).toBe(true)
+    } finally {
+      await u.close()
+    }
+  })
+
+  test('mode "on" with a broken jail and bypass: a sandbox: false command that runs outside leaves the transcript line', async () => {
+    const dir = proj()
+    const { j, notices } = jailWith({ project: dir, home: tempDir(), settings: { ...AUTO, mode: "on" }, probe: noBwrap, bypass: () => true })
+    expect(j.start().kind).toBe("broken")
+    const out = await reg.run("bash", { command: "echo hi\nmore", sandbox: false }, ctxFor(dir, { sandbox: j }))
+    expect(out).toMatchObject({ ok: true, sandbox: "outside" })
+    expect(notices.at(-1)).toEqual(["warn", "ran outside the sandbox: echo hi"])
+    // "off": nada
+    const off = jailWith({ project: dir, home: tempDir(), settings: { ...AUTO, mode: "off" }, bypass: () => true })
+    off.j.start()
+    off.j.ranOutside("echo hi")
+    expect(off.notices).toEqual([])
   })
 
   test("bypass answers it like everything else: the card says outside the sandbox and the transcript notes the command; the bypass notice and /permissions say the jail is active", async () => {
@@ -268,6 +411,7 @@ describe("sandbox: false is a sticky ask", () => {
       await u.ready()
       let f = await u.until((x) => x.includes("Ask chimp anything"), "input")
       expect(f).toContain("Bypass with the sandbox active")
+      expect(JSON.stringify(u.store.getState().items)).toContain("Your own hooks (PostToolUse, Stop, Notification) run outside the sandbox: you wrote them.")
       await u.type("go")
       await u.key("return")
       f = await u.until((x) => x.includes("Done.") && x.includes("Ask chimp anything"), "answer")
@@ -359,7 +503,13 @@ describe("the card and the git notices", () => {
     await j.settle()
     expect(notices).toEqual([["info", "git safety net: new git repo x: nothing in it runs commands"]])
     expect(notified).toEqual([])
-    next = { findings: [], capped: false, notices: [{ level: "error", text: "existing git repo . changed: settings that run commands: core.fsmonitor (new)" }], level: "error" }
+    // un aviso de los límites de la búsqueda (warn, sin hallazgo): a la transcripción, nunca al hook
+    next = { findings: [], capped: true, notices: [{ level: "warn", text: "the search for git repos in . stopped early" }], level: "warn" }
+    j.afterCommand(Date.now())
+    await j.settle()
+    expect(notices.at(-1)).toEqual(["warn", "git safety net: the search for git repos in . stopped early"])
+    expect(notified).toEqual([])
+    next = { findings: [], capped: true, notices: [{ level: "warn", text: "the search stopped early" }, { level: "error", text: "existing git repo . changed: settings that run commands: core.fsmonitor (new)", finding: true }], level: "error" }
     j.afterCommand(Date.now())
     await j.settle()
     expect(notices.at(-1)).toEqual(["error", "git safety net: existing git repo . changed: settings that run commands: core.fsmonitor (new)"])
@@ -367,6 +517,27 @@ describe("the card and the git notices", () => {
     // la marca de un comando que corrió fuera, en bypass, deja su línea; fuera de bypass no (el usuario lo aprobó)
     j.ranOutside("git push\nmore")
     expect(notices.at(-1)![1]).not.toContain("ran outside")
+  })
+
+  test("a big tree over 4 commands: the capped search is said at most once and nothing goes to the Notification hook", async () => {
+    const project = realpathSync(tempDir())
+    for (let i = 0; i < 400; i++) mkdirSync(join(project, `d${i % 20}`, `e${i}`), { recursive: true })
+    const { j, notices, notified } = jailWith({
+      project,
+      home: realpathSync(tempDir()),
+      probe: () => ({ ok: true, bin: "/usr/bin/bwrap" }),
+      probePlan: (_p, bin) => ({ ok: true, bin }),
+      registry: new RepoRegistry({ maxDirs: 5 }),
+    })
+    j.start()
+    await j.ready()
+    for (let i = 0; i < 4; i++) {
+      j.afterCommand(Date.now())
+      await j.settle()
+    }
+    expect(notices.filter(([, t]) => t.includes("stopped early")).length).toBeLessThanOrEqual(1)
+    expect(notices.filter(([, t]) => t.includes("stopped early")).length).toBe(1)
+    expect(notified).toEqual([])
   })
 
   test("the notifier's git alert runs the Notification hooks with kind git (a matcher can pick it)", async () => {
@@ -564,6 +735,63 @@ describe.skipIf(!probe.ok)("bash in the real jail", () => {
     expect(second.notices.every(([l]) => l === "info")).toBe(true)
     expect(second.notices.some(([, t]) => t.includes("new git repo sub-clone"))).toBe(true)
     expect(second.notified).toEqual([])
+  })
+
+  test("the verifier and the formatter run in the jail: they write in the project, not outside it, and do not see the keys; without a jail, as before", async () => {
+    const w = world()
+    const { j } = realJail(w)
+    expect(j.start().kind).toBe("jailed")
+    const file = join(w.project, "a.ts")
+    writeFileSync(file, "let x = 1\n")
+    const call = { id: "t1", tool: T("write_file"), name: "write_file", args: { path: "a.ts", content: "let x = 1\n" }, index: 0 }
+    const probeCmd = (tag: string, extra: string) =>
+      [`cat "${w.home}/.ssh/id_test" 2>&1 || echo "no key"`, `touch "${w.other}/${tag}" 2>&1 || echo "no outside write"`, `echo "gh=\${GH_TOKEN:-none}"`, extra].join("; ")
+    const saved = process.env.GH_TOKEN
+    process.env.GH_TOKEN = "fake-gh-token"
+    try {
+      // el verificador: un comando propio que intenta leer una llave y escribir fuera
+      const vcmd = { label: "fake", argv: ["/bin/sh", "-c", probeCmd("verify", `echo in > "${w.project}/v.txt"; echo "a.ts:1: error"; exit 1`)], cwd: w.project, timeoutMs: 20000, rule: "verify:fake", perFile: true }
+      const mk = (sandbox: () => BashJail | null) =>
+        new VerifyGuard({ project: w.project, cwd: w.project, config: () => "auto", which: () => null, ask: async () => "session", notice: () => {}, detect: () => vcmd, sandbox })
+      const results = [{ content: "", status: "ok" as const, ran: true }]
+      const g = mk(() => j)
+      await g.afterRun(call, { ok: true, output: "" })
+      await g.afterBatch([call], results as never)
+      expect(results[0]!.content).toContain("[verify fake]")
+      expect(results[0]!.content).toContain("no key")
+      expect(results[0]!.content).toContain("Read-only file system")
+      expect(results[0]!.content).toContain("gh=none")
+      expect(results[0]!.content).not.toContain("FAKE-KEY")
+      expect(existsSync(join(w.other, "verify"))).toBe(false)
+      expect(readFileSync(join(w.project, "v.txt"), "utf8")).toBe("in\n")
+      // sin jaula (la misma guardia, otra corrida): escribe fuera, como antes
+      const plainRes = [{ content: "", status: "ok" as const, ran: true }]
+      const plain = mk(() => null)
+      await plain.afterRun(call, { ok: true, output: "" })
+      await plain.afterBatch([call], plainRes as never)
+      expect(existsSync(join(w.other, "verify"))).toBe(true)
+
+      // el formateador: reescribe el archivo (dentro del proyecto) pero no puede escribir fuera
+      const fcmd = { label: "fake", argv: ["/bin/sh", "-c", probeCmd("format", `printf 'let x = 2\\n' > "$FILE"`)], cwd: w.project, timeoutMs: 20000, rule: "format:fake", perFile: true }
+      const emitted: AgentEvent[] = []
+      const fg = new FormatGuard({ project: w.project, cwd: w.project, config: () => true, which: () => null, ask: async () => "session", emit: (e) => emitted.push(e), detect: () => fcmd, sandbox: () => j })
+      expect(await fg.afterRun(call, { ok: true, output: "" })).toContain("[format fake] the file was reformatted")
+      expect(readFileSync(file, "utf8")).toBe("let x = 2\n")
+      expect(existsSync(join(w.other, "format"))).toBe(false)
+      await j.settle()
+    } finally {
+      if (saved === undefined) delete process.env.GH_TOKEN
+      else process.env.GH_TOKEN = saved
+    }
+  })
+
+  test('with sandbox.mode "on" and a broken jail the verifier does not run (fail closed)', async () => {
+    const project = realpathSync(tempDir())
+    const { j } = jailWith({ project, home: tempDir(), settings: { ...AUTO, mode: "on" }, probe: noBwrap })
+    j.start()
+    const r = await runSandboxed({ label: "x", argv: ["/bin/sh", "-c", `touch "${project}/ran"`], cwd: project, timeoutMs: 5000, rule: "verify:x" }, { env: { PATH: "/usr/bin:/bin" }, sandbox: j, sessionCwd: project })
+    expect(r.failed).toContain('sandbox.mode "on"')
+    expect(existsSync(join(project, "ran"))).toBe(false)
   })
 
   test("the cost of the jail per bash call (through the tool)", async () => {

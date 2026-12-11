@@ -112,6 +112,9 @@ export interface PermissionRequest {
   rule: string
   /** Esc solo salta esta vez (no es un "no"): el permiso de un verificador o formateador, donde "n" lo apaga para la sesión. */
   escSkips?: boolean
+  /** Solo "esta vez" o "no": "siempre en esta sesión" no cubriría la llamada (un bash con `sandbox: false`, que pregunta
+   * siempre); el diálogo no lo ofrece. */
+  once?: boolean
 }
 
 /** Lo que contesta el diálogo: una respuesta, o "esc" (el controlador decide si vale "no" o solo salta esta vez). */

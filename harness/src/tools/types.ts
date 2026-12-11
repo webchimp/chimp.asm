@@ -62,7 +62,7 @@ export interface BashSandbox {
   /** Terminó un comando en la jaula (también un trabajo en segundo plano): la red de seguridad de git, en segundo plano y
    * con presupuesto. `since`: Date.now() cuando empezó. Nunca lanza. */
   afterCommand(since: number): void
-  /** Corrió un comando FUERA de la jaula (sandbox: false) estando la jaula activa (el aviso de bypass). */
+  /** Corrió un comando FUERA de la jaula (sandbox: false) con la jaula configurada, activa o rota (el aviso de bypass). */
   ranOutside(command: string): void
 }
 

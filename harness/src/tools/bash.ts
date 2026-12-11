@@ -12,8 +12,8 @@
 // pregunta). Un comando en la jaula que falla con señales de ella (EROFS, una llave oculta…) recibe la línea de ayuda, y
 // al terminar corre la red de seguridad de git (BashSandbox.afterCommand, en segundo plano).
 import { closeSync, statSync } from "node:fs"
-import { bwrapArgs, jailCacheDir, jailCacheEnv, openSeccomp, prepareSandbox, sandboxEnvDenied, sandboxHint, sandboxMounts, SECCOMP_FD, trustedBinary, wrapArgv } from "../sandbox/bwrap"
-import { brokenJailError, planFor } from "../sandbox/runtime"
+import { sandboxHint, SECCOMP_FD, trustedBinary } from "../sandbox/bwrap"
+import { brokenJailError, jailedCommand, type JailedCommand } from "../sandbox/runtime"
 import { childScrubNames, inheritEnv } from "../secrets"
 import { jobStatusLine, portsPhrase } from "./jobs"
 import { groupAlive, hasProc, sessionMembers, sessionPorts, signalSession } from "./procs"
@@ -246,11 +246,12 @@ async function jailFor(a: Record<string, unknown>, ctx: ToolContext): Promise<Ja
  * El comando va como un único argumento de `bash -c`; nada del modelo se interpola en otra cadena de shell.
  * Los lanzadores (setsid, bash) se fijan a rutas absolutas fuera del proyecto; el comando sí usa el PATH del usuario.
  *
- * En la jaula (`jail`): primero prepareSandbox (la carpeta /tmp de la sesión, el archivo vacío de las máscaras, el filtro
- * seccomp y la caché de la jaula de este proyecto; revisa que nada de eso quede escribible) y después bwrapArgs con
- * `sessionCwd` = la carpeta de trabajo de la sesión (escribible) y `chdir` = el `cwd` de la herramienta (nunca agrega
- * escritura). El entorno pierde lo que lleva a sockets de fuera (sandboxEnvDenied), gana las cachés de la jaula
- * (jailCacheEnv) y TMPDIR=/tmp (la carpeta privada). `fd`: el filtro (stdio[SECCOMP_FD]); quien lanza lo cierra.
+ * En la jaula (`jail`, con jailedCommand de sandbox/runtime.ts, el mismo que usan el verificador y el formateador): primero
+ * prepareSandbox (la carpeta /tmp de la sesión, el archivo vacío de las máscaras, el filtro seccomp y la caché de la jaula
+ * de este proyecto; revisa que nada de eso quede escribible) y después bwrapArgs con `sessionCwd` = la carpeta de trabajo
+ * de la sesión (escribible) y `chdir` = el `cwd` de la herramienta (nunca agrega escritura). El entorno pierde lo que
+ * lleva a sockets de fuera y las credenciales (sandboxEnvDenied: GH_TOKEN, AWS_*, *_PASSWORD…), gana las cachés de la
+ * jaula (jailCacheEnv) y TMPDIR=/tmp (la carpeta privada). `fd`: el filtro (stdio[SECCOMP_FD]); quien lanza lo cierra.
  * `writable`: lo que de verdad se escribe (para la línea de ayuda).
  */
 export function launch(
@@ -272,25 +273,13 @@ export function launch(
   if (!bashBin) throw new ToolError("cannot find a trusted bash (looked in /usr/bin, /bin and the absolute PATH entries outside the project)")
   const inner = [bashBin, "-c", "--", command]
   if (!jail) return { env, argv: [setsid, ...inner], writable: [] }
-  const plan = planFor(jail, ctx.cwd, cwd)
-  const writable = sandboxMounts(plan).writable
-  const cache = jailCacheDir(jail.cacheHome, jail.project)
-  let args: string[]
+  let c: JailedCommand
   try {
-    prepareSandbox({ tmpDir: jail.tmpDir, uid: jail.uid, writable, jailCache: cache })
-    args = bwrapArgs(plan)
+    c = jailedCommand(jail, ctx.cwd, cwd, inner, env)
   } catch (e) {
-    throw new ToolError(`the sandbox could not be prepared: ${(e as Error).message}`)
+    throw new ToolError((e as Error).message)
   }
-  for (const k of Object.keys(env)) if (sandboxEnvDenied(k)) delete env[k]
-  Object.assign(env, jailCacheEnv(cache), { TMPDIR: "/tmp" })
-  let fd: number
-  try {
-    fd = openSeccomp(jail.tmpDir)
-  } catch (e) {
-    throw new ToolError(`the sandbox's seccomp filter can not be opened: ${(e as Error).message}`)
-  }
-  return { env, argv: [setsid, ...wrapArgv(jail.bin, args, inner)], fd, writable }
+  return { env: c.env, argv: [setsid, ...c.argv], fd: c.fd, writable: c.writable }
 }
 
 /** El stdio de un comando: con el filtro de la jaula, en stdio[SECCOMP_FD] (3: justo después de stdin, stdout y stderr). */

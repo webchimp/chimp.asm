@@ -61,8 +61,10 @@ export type AllowDecision = { kind: "allow"; reason: string; env?: GitEnv; timeo
 /** Git de solo lectura auto-permitido: SIEMPRE trae el entorno de lista blanca con el endurecimiento (gitHardeningEnv()). */
 export type GitAllowDecision = { kind: "allow"; reason: "read-only git command"; env: GitEnv; timeoutMs: number; hardenedGit: true }
 
-/** `note`: por qué pregunta aunque el modo de permiso permitiría (una línea para el diálogo; ver control/permission-modes.ts). */
-export type AskDecision = { kind: "ask"; rule: string; note?: string }
+/** `note`: por qué pregunta aunque el modo de permiso permitiría (una línea para el diálogo; ver control/permission-modes.ts).
+ * `once`: el diálogo solo ofrece "esta vez" o "no" (un "siempre en esta sesión" no cubriría la llamada: `sandbox: false`
+ * pregunta siempre). */
+export type AskDecision = { kind: "ask"; rule: string; note?: string; once?: true }
 export type Decision = AllowDecision | GitAllowDecision | { kind: "deny"; reason: string } | AskDecision
 
 export type PermissionAnswer = "once" | "session" | "deny"
@@ -1504,7 +1506,7 @@ export const OUTSIDE_SANDBOX_NOTE = "⚠ outside the sandbox: this command runs 
 type Pending = { kind: "git"; dir: string; rule: string; env: GitEnv }
 /** Una pregunta que ningún modo de permiso afloja (`sticky`: el porqué, para la nota del diálogo; `note`: la nota que
  * lleva también en el modo ask). */
-type Sticky = { kind: "ask"; rule: string; sticky: string; note?: string }
+type Sticky = { kind: "ask"; rule: string; sticky: string; note?: string; once?: true }
 
 /** Herramientas que una regla de skill puede nombrar sola (allowed-tools traducidas o skills.allow). */
 const SKILL_TOOL_RULES = new Set(["read_file", "write_file", "edit_file", "glob", "grep", "list_dir"])
@@ -1573,7 +1575,10 @@ export class PermissionPolicy {
   private applyMode(tool: Tool, args: Args, r: AskDecision | Sticky): Decision {
     const m = this.mode
     const covers = m === "auto" || (m === "edits" && tool.kind === "write")
-    if ("sticky" in r) return covers ? { kind: "ask", rule: r.rule, note: stillAsksNote(m, r.sticky) } : { kind: "ask", rule: r.rule, ...(r.note ? { note: r.note } : {}) }
+    if ("sticky" in r) {
+      const once = r.once ? { once: true as const } : {}
+      return covers ? { kind: "ask", rule: r.rule, note: stillAsksNote(m, r.sticky), ...once } : { kind: "ask", rule: r.rule, ...(r.note ? { note: r.note } : {}), ...once }
+    }
     if (!covers) return r
     const roots = this.projectRoots()
     const allow: Decision = { kind: "allow", reason: MODE_ALLOW_REASON[m as "edits" | "auto"] }
@@ -1645,7 +1650,7 @@ export class PermissionPolicy {
       if (d.kind === "deny") return { kind: "deny", reason: `denied by rule "${d.rule}" in config.json` }
       // fuera de la jaula: siempre pregunta (ni las reglas allow, ni los comandos de solo lectura, ni edits/auto la aflojan;
       // en bypass el controlador contesta como a todo lo demás)
-      if (args.sandbox === false && this.sandboxed()) return { kind: "ask", rule: "bash=" + cmd.trim(), sticky: OUTSIDE_SANDBOX_NOTE, note: OUTSIDE_SANDBOX_NOTE }
+      if (args.sandbox === false && this.sandboxed()) return { kind: "ask", rule: "bash=" + cmd.trim(), sticky: OUTSIDE_SANDBOX_NOTE, note: OUTSIDE_SANDBOX_NOTE, once: true }
       if (d.kind === "uncertain") {
         // Solo una regla exacta aprobada por el usuario permite un comando que podría esquivar una regla deny.
         if (inCwd) for (const [r, src] of rules) if (r.startsWith("bash=") && matchesBashRule(r, args)) return { kind: "allow", reason: `rule "${r}" (${src})` }

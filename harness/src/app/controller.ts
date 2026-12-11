@@ -68,7 +68,7 @@ import { abortableSleep, Router, type RouteDeps } from "../router/router"
 import { expandChain } from "../router/select"
 import { RouterState, routerStatePath } from "../router/state"
 import { groupItems, LOCAL_ITEM_MODEL, pickerItems, quotaLine, usageText, type KeyInfo, type PickerItem, type SessionUsage } from "../router/usage"
-import { BashJail, type JailOptions } from "../sandbox/runtime"
+import { BashJail, USER_HOOKS_OUTSIDE, type JailOptions } from "../sandbox/runtime"
 import { redactSecrets, type Secrets } from "../secrets"
 import { newSessionId, titleOf, type SessionStore, type SubagentTranscript } from "../sessions"
 
@@ -730,8 +730,8 @@ export class Controller implements AppActions {
   /** La línea del modo bypass sobre la jaula (al arrancar en bypass y al pasar a bypass). */
   private bypassJailLine(): string {
     const st = this.jail?.status()
-    if (st?.kind === "jailed") return "Bypass with the sandbox active: bash still runs read-only outside the project with keys and ~/.ssh hidden; sandbox: false runs outside it without asking."
-    if (st?.kind === "broken") return `Bypass with sandbox.mode "on" and no working sandbox: bash commands fail (${st.why}); sandbox: false runs outside it without asking.`
+    if (st?.kind === "jailed") return `Bypass with the sandbox active: bash (and the verifier and formatter) still run read-only outside the project with keys and ~/.ssh hidden; sandbox: false runs outside it without asking. ${USER_HOOKS_OUTSIDE}`
+    if (st?.kind === "broken") return `Bypass with sandbox.mode "on" and no working sandbox: bash commands fail (${st.why}); sandbox: false runs outside it without asking. ${USER_HOOKS_OUTSIDE}`
     return `Bypass without a sandbox: bash can write anywhere and read your keys${st?.kind === "off" && st.why ? ` (${st.why})` : ""}.`
   }
 
@@ -954,6 +954,7 @@ export class Controller implements AppActions {
         which: (bin) => trustedProgram(bin, project),
         ask: (_label, _rule, v, toolId) => this.askVerify(v, toolId, "format", verifyVia),
         session: this.formatAnswers,
+        sandbox: () => this.jail,
         notice: (t) => notice(t, "warn"),
         emit: o.emit,
         signal: o.signal,
@@ -995,6 +996,7 @@ export class Controller implements AppActions {
         which: (bin) => trustedProgram(bin, project),
         ask: (_label, _rule, v, toolId) => this.askVerify(v, toolId, "verify", verifyVia),
         session: this.verifyAnswers,
+        sandbox: () => this.jail,
         notice: (t) => notice(t, "warn"),
         emit: o.emit,
         signal: o.signal,
@@ -2284,6 +2286,8 @@ export class Controller implements AppActions {
     if (p.deny.includes(v.rule)) return false
     if (p.allow.includes(v.rule)) return "session"
     const signal = via.signal()
+    // con la jaula activa corre dentro de ella (hooks/verify.ts runSandboxed)
+    const jailed = this.jail?.status().kind === "jailed" ? " inside the sandbox" : ""
     via.emit({ type: "status", status: "asking" })
     const a = await via.ask(
       {
@@ -2294,8 +2298,8 @@ export class Controller implements AppActions {
         preview: { kind: "command", command: shownArgv(v.argv), cwd: v.cwd },
         note:
           kind === "format"
-            ? `chimp runs this formatter on each file after the model writes or edits it, with a minimal environment (no API keys) and a ${Math.round(v.timeoutMs / 1000)} s limit; it rewrites the file in place (/undo restores the version from before the edit) and the model is told to re-read it. Run it now (y), after every edit this session (a), or turn it off for this session (n)? Esc skips only this time.`
-            : `chimp runs this check after the edits of a reply, with a minimal environment (no API keys) and a ${Math.round(v.timeoutMs / 1000)} s limit; its errors go to the model. Run it now (y), after every reply this session (a), or turn it off for this session (n)? Esc skips only this time.`,
+            ? `chimp runs this formatter${jailed} on each file after the model writes or edits it, with a minimal environment (no API keys) and a ${Math.round(v.timeoutMs / 1000)} s limit; it rewrites the file in place (/undo restores the version from before the edit) and the model is told to re-read it. Run it now (y), after every edit this session (a), or turn it off for this session (n)? Esc skips only this time.`
+            : `chimp runs this check${jailed} after the edits of a reply, with a minimal environment (no API keys) and a ${Math.round(v.timeoutMs / 1000)} s limit; its errors go to the model. Run it now (y), after every reply this session (a), or turn it off for this session (n)? Esc skips only this time.`,
         rule: v.rule,
         // m4: Esc salta esta corrida (null); solo "n" lo apaga para la sesión
         escSkips: true,

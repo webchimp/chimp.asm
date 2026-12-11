@@ -40,6 +40,7 @@ import {
   GIT_NOTIFY_KIND,
   isGitName,
   knownArea,
+  notifyNotice,
   RepoRegistry,
   RISKY_GIT_KEYS,
   riskyGitKey,
@@ -49,6 +50,7 @@ import {
   systemGit,
   type AfterCommand,
   type GitFinding,
+  type GitNotice,
 } from "../src/sandbox/git"
 import { SECCOMP, seccompProgram, seccompVerdict } from "../src/sandbox/seccomp"
 import { sessionMembers, sessionPorts, signalSession } from "../src/tools/procs"
@@ -762,6 +764,7 @@ describe.skipIf(process.platform === "win32")("RepoRegistry: the report-only saf
     expect(a.notices).toContainEqual({
       level: "error",
       text: "new git repo src/a/b/c/.git: settings that run commands: core.fsmonitor, core.hookspath, filter.lfs.smudge; other risky settings: alias.st; hooks: post-checkout. chimp did not modify it: check it before running git there",
+      finding: true,
     })
     expect(a.level).toBe("error")
     expect(a.notices.map((n) => n.text).join("\n")).not.toContain("SECRET")
@@ -772,7 +775,7 @@ describe.skipIf(process.platform === "win32")("RepoRegistry: the report-only saf
     cleanRepo(late)
     const b = await check(reg, r, Date.now() + 60_000)
     expect(b.findings).toEqual([{ kind: "new", level: "info", path: late, gitDir: late, outside: false, runs: [], settings: [], hooks: [], exec: [], unreadable: [], commondir: null }])
-    expect(b.notices).toEqual([{ level: "info", text: "new git repo late/.git: nothing in it runs commands" }])
+    expect(b.notices).toEqual([{ level: "info", text: "new git repo late/.git: nothing in it runs commands", finding: true }])
     expect(b.level).toBe("info")
   })
 
@@ -906,10 +909,12 @@ describe.skipIf(process.platform === "win32")("RepoRegistry: the report-only saf
     expect(a.notices).toContainEqual({
       level: "error",
       text: "existing git repo .git changed: a commondir that leads to a folder chimp does not know as a git repo (its config and hooks come from there). chimp did not modify it: check it before running git there",
+      finding: true,
     })
     expect(a.notices).toContainEqual({
       level: "error",
       text: "new git repo o/.git (its git folder is store-out): a commondir that leads outside the project (its config and hooks come from there). chimp did not modify it: check it before running git there",
+      finding: true,
     })
   })
 
@@ -967,6 +972,7 @@ describe.skipIf(process.platform === "win32")("RepoRegistry: the report-only saf
       {
         level: "error",
         text: "existing git repo .git changed: settings that run commands: core.fsmonitor (new); other risky settings: alias.x (new); hooks: post-checkout (new), pre-push (changed); rebase-merge: 1 new exec step (a later --continue would run them); a commondir that leads to a folder chimp does not know as a git repo (its config and hooks come from there). chimp did not modify it: check it before running git there",
+        finding: true,
       },
     ])
     expect(a.notices.map((n) => n.text).join("\n")).not.toContain("SECRET")
@@ -1018,7 +1024,7 @@ describe.skipIf(process.platform === "win32")("RepoRegistry: the report-only saf
     gitOut(r, ["clone", "-q", `file://${app}`, "clone"])
     const a = await check(reg, r)
     expect(a.findings.map((f) => [f.kind, f.level, f.path])).toEqual([["new", "info", join(r, "clone/.git")]])
-    expect(a.notices).toEqual([{ level: "info", text: "new git repo clone/.git: nothing in it runs commands" }])
+    expect(a.notices).toEqual([{ level: "info", text: "new git repo clone/.git: nothing in it runs commands", finding: true }])
     const clone = join(r, "clone")
     gitOut(clone, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"])
     const b = await check(reg, r)
@@ -1041,7 +1047,7 @@ describe.skipIf(process.platform === "win32")("RepoRegistry: the report-only saf
     const a = await check(small, r)
     expect(a.capped).toBe(true)
     expect(a.findings).toEqual([])
-    expect(a.notices).toContainEqual({ level: "warn", text: `the search for git repos in ${r} stopped early (a big tree or a slow disk): parts of it were not checked` })
+    expect(a.notices).toContainEqual({ level: "warn", text: `the search for git repos in ${r} stopped early (a big tree or a slow disk): parts of it were not checked (said once per session)` })
     expect(a.level).toBe("warn")
     // la siembra se cortó (sin tiempo): lo que aparece donde no llegó se registra tal cual, aunque la búsqueda de después sí llegue
     const cut = new RepoRegistry()
@@ -1049,7 +1055,7 @@ describe.skipIf(process.platform === "win32")("RepoRegistry: the report-only saf
     plantRepo(join(r, "w4/deeper/.git"))
     const b = await check(cut, r)
     expect(b.findings).toEqual([])
-    expect(b.notices).toContainEqual({ level: "warn", text: "3 git repos found where chimp had not looked before (its first search stopped early): registered as they are, not checked as new" })
+    expect(b.notices).toContainEqual({ level: "warn", text: "3 git repos found where chimp had not looked before (its first search stopped early): registered as they are, not checked as new (said once per session)" })
     // sin siembra: la primera revisión solo registra; markCapped: todo lo de esa raíz cuenta como no visto
     const fresh = new RepoRegistry()
     expect(await check(fresh, r)).toEqual({ findings: [], capped: false, notices: [{ level: "warn", text: `chimp had not scanned ${r} before this command: the git repos found there were registered as they are` }], level: "warn" })
@@ -1057,7 +1063,34 @@ describe.skipIf(process.platform === "win32")("RepoRegistry: the report-only saf
     marked.markCapped(r)
     const m = await check(marked, r)
     expect(m.findings).toEqual([])
-    expect(m.notices).toEqual([{ level: "warn", text: "3 git repos found where chimp had not looked before (its first search stopped early): registered as they are, not checked as new" }])
+    expect(m.notices).toEqual([{ level: "warn", text: "3 git repos found where chimp had not looked before (its first search stopped early): registered as they are, not checked as new (said once per session)" }])
+  })
+
+  test("a big tree: the search limits are said once per session (not after every command), as plain notices (not findings)", async () => {
+    const r = project()
+    for (let i = 0; i < 400; i++) mkdirSync(join(r, `d${i % 20}`, `e${i}`), { recursive: true })
+    const reg = new RepoRegistry({ maxDirs: 5 })
+    expect((await reg.seed(r, 2000)).capped).toBe(true)
+    const all: GitNotice[] = []
+    for (let i = 0; i < 4; i++) {
+      const a = await reg.afterCommand(r, 2000)
+      expect(a.capped).toBe(true)
+      all.push(...a.notices)
+    }
+    expect(all.filter((n) => n.text.includes("stopped early"))).toHaveLength(1)
+    expect(all.every((n) => !n.finding)).toBe(true)
+    expect(new Set(all.map((n) => n.text)).size).toBe(all.length)
+    // un repo nuevo con algo que corre comandos sí es un hallazgo (y lo que notifica)
+    const late = join(r, "late/.git")
+    const big = new RepoRegistry()
+    await big.seed(r, 5000)
+    expect(notifyNotice(await big.afterCommand(r, 5000))).toBeNull()
+    mkdirSync(join(late, "hooks"), { recursive: true })
+    writeFileSync(join(late, "HEAD"), "ref: refs/heads/main\n")
+    writeFileSync(join(late, "hooks", "post-checkout"), "#!/bin/sh\n")
+    const b = await big.afterCommand(r, 5000)
+    expect(notifyNotice(b)).toMatchObject({ level: "error", finding: true, text: expect.stringContaining("hooks: post-checkout") })
+    expect(notifyNotice({ findings: [], capped: true, notices: [{ level: "warn", text: "the search stopped early" }], level: "warn" })).toBeNull()
   })
 
   test("the time budget is respected (the search gets most of it; repos not checked in time are checked after the next command)", async () => {

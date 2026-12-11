@@ -129,7 +129,8 @@ export const SYSTEM_KEEP: string[] = ["/etc/resolv.conf", "/run/systemd/resolve"
 export const JAIL_CACHE = "chimp-jail"
 
 /** Las variables que no pasan a un comando en la jaula: llevan a sockets o servicios de fuera (interop de WSL, bus de
- * sesión, docker, ssh-agent, tmux, X11/Wayland). Más las VSCODE_IPC_HOOK* (sandboxEnvDenied). */
+ * sesión, docker, ssh-agent, tmux, X11/Wayland). Más las VSCODE_IPC_HOOK* y las credenciales (credentialEnvName; todo
+ * en sandboxEnvDenied). */
 export const SANDBOX_ENV_DENY: string[] = [
   "WSL_INTEROP",
   "WSLENV",
@@ -143,9 +144,38 @@ export const SANDBOX_ENV_DENY: string[] = [
   "WAYLAND_DISPLAY",
 ]
 
-/** ¿Esta variable se quita del entorno de un comando en la jaula? */
+/** Las credenciales comunes por nombre exacto (las de patrón van en CREDENTIAL_ENV_PATTERNS). */
+export const CREDENTIAL_ENV_NAMES: string[] = ["GOOGLE_APPLICATION_CREDENTIALS", "DATABASE_URL", "PGPASSWORD", "MYSQL_PWD"]
+
+/** Las credenciales comunes por patrón (sin distinguir mayúsculas): tokens (GH_TOKEN, GITHUB_TOKEN, GITLAB_TOKEN,
+ * NPM_TOKEN, NODE_AUTH_TOKEN…), secretos, contraseñas, llaves de API y de acceso, cadenas de conexión (`*_DSN`) y las
+ * familias de las nubes (`AWS_*`, `AZURE_*`; de AWS se quedan la región: CREDENTIAL_ENV_KEEP). */
+export const CREDENTIAL_ENV_PATTERNS: RegExp[] = [
+  /(^|_)(AUTH_?)?TOKEN$/i,
+  /(^|_)SECRET(_|$)/i,
+  /(^|_)PASSWORD$/i,
+  /(^|_)API_?KEY$/i,
+  /_ACCESS_KEY/i,
+  /_DSN$/i,
+  /^AWS_/i,
+  /^AZURE_/i,
+]
+
+/** Lo que pasa aunque caiga en un patrón: no es un secreto y muchas herramientas lo necesitan. */
+export const CREDENTIAL_ENV_KEEP: string[] = ["AWS_REGION", "AWS_DEFAULT_REGION"]
+
+/** ¿Esta variable parece una credencial (un token de GitHub, una llave de AWS, una contraseña…)? Se quita del entorno de
+ * todo lo que corre en la jaula (bash, el verificador y el formateador): la jaula tapa los archivos de llaves, y una
+ * llave en el entorno saldría igual por la red. Las comunes (PATH, HOME, LANG, TERM…) no caen en ninguna. */
+export function credentialEnvName(name: string): boolean {
+  const n = name.toUpperCase()
+  if (CREDENTIAL_ENV_KEEP.includes(n)) return false
+  return CREDENTIAL_ENV_NAMES.includes(n) || CREDENTIAL_ENV_PATTERNS.some((re) => re.test(n))
+}
+
+/** ¿Esta variable se quita del entorno de un comando en la jaula? Lo que lleva a sockets de fuera y las credenciales. */
 export function sandboxEnvDenied(name: string): boolean {
-  return SANDBOX_ENV_DENY.includes(name) || name.startsWith("VSCODE_IPC_HOOK")
+  return SANDBOX_ENV_DENY.includes(name) || name.startsWith("VSCODE_IPC_HOOK") || credentialEnvName(name)
 }
 
 /** Una copia del entorno sin lo que sandboxEnvDenied quita. */

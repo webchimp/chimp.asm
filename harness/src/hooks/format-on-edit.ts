@@ -8,7 +8,8 @@
 // - Los formateadores propios salen solo de la configuración del usuario (<proyecto>/.chimp/config.json no habilita
 //   ni permite ninguno) y piden permiso la primera vez.
 // - Corre con argv (sin shell salvo el `/bin/sh -c` de un comando propio), con hookEnv (sin llaves), un PATH sin entradas
-//   del proyecto, su propio grupo de procesos (tope de tiempo y Esc lo matan) y tope de salida.
+//   del proyecto, su propio grupo de procesos (tope de tiempo y Esc lo matan) y tope de salida. Con la jaula de bash
+//   activa, dentro de ella (runSandboxed): el prettier/biome del proyecto solo escribe en el proyecto.
 // - El respaldo de /undo (SnapshotGuard.check) se toma antes de la herramienta, así que /undo deja el archivo como antes
 //   de la edición y del formateo. El modo plan no edita (solo .chimp/plans): lo de .chimp nunca se formatea.
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
@@ -17,10 +18,10 @@ import type { AgentEvent } from "../agent/events"
 import type { ExtCommand } from "../config-sections"
 import type { GuardCall, ToolGuard } from "../core/tool-runner"
 import { autoAllowPath } from "../permissions"
-import type { ToolOutput } from "../tools/types"
+import type { BashSandbox, ToolOutput } from "../tools/types"
 import { diffStats, unifiedDiff } from "../tools/util"
 import { hookEnv } from "./runner"
-import { runVerifier, type SessionAnswers, type VerifyCmd } from "./verify"
+import { runSandboxed, type SessionAnswers, type VerifyCmd } from "./verify"
 
 const FORMAT_TIMEOUT_MS = 30_000
 /** Un archivo más grande no se formatea ni se compara. */
@@ -72,6 +73,8 @@ export interface FormatGuardOptions {
   providers?: Record<string, { keyEnv?: string }>
   /** Las respuestas de la sesión compartidas con otras guardias (las del padre y sus hijos); sin ellas, unas propias. */
   session?: SessionAnswers
+  /** La jaula de bash de la corrida: activa, el formateador corre dentro (runSandboxed, como el verificador). */
+  sandbox?: () => BashSandbox | null | undefined
   /** Solo pruebas: en lugar de detectFormatter. */
   detect?: (file: string) => VerifyCmd | null
 }
@@ -138,7 +141,7 @@ export class FormatGuard implements ToolGuard {
     const t0 = performance.now()
     const env = hookEnv({ project: this.o.project, file, ...(this.o.providers ? { providers: this.o.providers } : {}) })
     env.PATH = autoAllowPath(this.o.project) ?? SAFE_PATH
-    const r = await runVerifier(f, { env, ...(signal ? { signal } : {}) })
+    const r = await runSandboxed(f, { env, sandbox: this.o.sandbox?.(), sessionCwd: this.o.cwd, ...(signal ? { signal } : {}) })
     const ms = Math.round(performance.now() - t0)
     const end = (ok: boolean, text?: string) => this.o.emit({ type: "hook-end", toolId: c.id, name, ok, ms, ...(text ? { text } : {}) })
     if (r.aborted || signal?.aborted) return void end(false)

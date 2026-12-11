@@ -33,6 +33,12 @@ export const CHOICES: { key: string; answer: PermissionAnswer; label: (rule: str
   { key: "n", answer: "deny", label: (_rule, escSkips) => (escSkips ? "Deny (esc skips only this time)" : "Deny (esc)") },
 ]
 
+/** Las opciones de una petición: con `once` (un bash con `sandbox: false`, que pregunta siempre) sin "siempre en esta
+ * sesión", que no la cubriría; solo "esta vez" y "no". */
+export function choicesFor(req: { once?: boolean }): typeof CHOICES {
+  return req.once ? CHOICES.filter((c) => c.answer !== "session") : CHOICES
+}
+
 /** Milisegundos desde que aparece el diálogo durante los que y/a/n/Enter no contestan. */
 export const ARM_MS = 400
 
@@ -195,6 +201,7 @@ export function PermissionDialog({
     return () => clock.clearTimeout(id)
   }, [armed, armMs, clock])
 
+  const choices = choicesFor(req)
   const cols = dialogCols(width)
   const rows = previewLines(req, cols, t)
   const height = Math.max(1, Math.min(MAX_PREVIEW, termHeight - CHROME_ROWS, rows.length))
@@ -211,13 +218,13 @@ export function PermissionDialog({
     if (k.name === "escape") return onAnswer("esc")
     // ↑/↓ mueven la vista previa si no cabe; si cabe, eligen opción (como ←/→/Tab)
     if ((k.name === "up" || k.name === "down") && maxTop > 0) return scrollTo(at + (k.name === "up" ? -1 : 1))
-    if (k.name === "left" || k.name === "up" || (k.name === "tab" && k.shift)) return setSel((x) => (x + CHOICES.length - 1) % CHOICES.length)
-    if (k.name === "right" || k.name === "down" || k.name === "tab") return setSel((x) => (x + 1) % CHOICES.length)
-    const byKey = CHOICES.find((c) => c.key === k.name)
+    if (k.name === "left" || k.name === "up" || (k.name === "tab" && k.shift)) return setSel((x) => (x + choices.length - 1) % choices.length)
+    if (k.name === "right" || k.name === "down" || k.name === "tab") return setSel((x) => (x + 1) % choices.length)
+    const byKey = choices.find((c) => c.key === k.name)
     if (!byKey && k.name !== "return") return
     // teclas que venían de antes (en cola o escritas al aparecer el diálogo): no contestan
     if (!armedRef.current && clock.now() - mountedAt.current < armMs) return
-    onAnswer(byKey ? byKey.answer : CHOICES[sel]!.answer)
+    onAnswer(byKey ? byKey.answer : choices[Math.min(sel, choices.length - 1)]!.answer)
   })
 
   return (
@@ -254,7 +261,7 @@ export function PermissionDialog({
         </text>
       ) : null}
       <box flexDirection="column" marginTop={1}>
-        {CHOICES.map((c, i) => {
+        {choices.map((c, i) => {
           const on = i === sel
           // hasta que se arma, todo tenue (el diálogo se ve, pero todavía no escucha)
           const fgKey = !armed ? t.faint : on ? t.warn : t.muted

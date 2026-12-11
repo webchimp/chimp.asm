@@ -445,19 +445,22 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   corriendo con `&` se detiene al terminar y el resultado empieza con un aviso (`WARNING: … nothing
   started here is still running`, con los puertos que dejaron de escuchar).
 - **La jaula de bash:** con bubblewrap instalado (`sudo apt install bubblewrap`), todo comando de `bash`
-  (normal, trabajo en segundo plano y las líneas `!` de skills y comandos) corre en una jaula. Protege lo
+  (normal, trabajo en segundo plano y las líneas `!` de skills y comandos), el verificador después de
+  editar (el `tsc` del proyecto, `cargo check` con sus `build.rs`…) y el formateador corren en una jaula. Protege lo
   de FUERA del proyecto, también en bypass y sin nadie mirando: todo el sistema es de solo lectura
   (`EROFS`) salvo el proyecto, la carpeta de trabajo de la sesión, un `/tmp` privado de la sesión y las
   cachés de paquetes propias de la jaula (una por proyecto; las tuyas quedan de solo lectura); las llaves
   quedan ocultas (configuración de chimp, `~/.ssh`, `~/.aws`, `~/.gnupg`, `gh`, `docker`, `kube`,
   credenciales de git y de registros, gestores de contraseñas, otros agentes, historiales), igual que
-  `/mnt` (las unidades de Windows), `/run` (interop de WSL, bus de sesión, socket de docker) y vsock.
+  `/mnt` (las unidades de Windows), `/run` (interop de WSL, bus de sesión, socket de docker) y vsock;
+  del entorno se quitan las credenciales (`GH_TOKEN`, `GITHUB_TOKEN`, `NPM_TOKEN`, `AWS_*` salvo la
+  región, `AZURE_*`, `DATABASE_URL`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_API_KEY`, `*_DSN`…).
   Dentro del proyecto permite lo mismo que `write_file`/`edit_file`. Un comando que choca con la jaula
   recibe una línea de ayuda; la tarjeta marca `⛉`; `/permissions`, el aviso de bypass y `chimp --doctor`
   (`sandbox   bubblewrap 0.9.0 · auto · network on`) dicen si está activa. Cuesta unos 10 ms por
   comando. Lo que necesita lo escondido (`git push` por SSH, `gh`, `docker`, `sudo`, escribir fuera)
-  va con `sandbox: false`: siempre pregunta (ni `auto` ni una regla `allow` lo aflojan), con
-  `⚠ outside the sandbox` en el diálogo y la tarjeta; en bypass se contesta solo y la transcripción
+  va con `sandbox: false`: siempre pregunta (ni `auto` ni una regla `allow` lo aflojan; el diálogo solo
+  ofrece "esta vez" o "no"), con `⚠ outside the sandbox` en el diálogo y la tarjeta; en bypass se contesta solo y la transcripción
   anota `ran outside the sandbox: <comando>`. Los trabajos en segundo plano corren en la jaula igual
   (`job_output`, `job_kill`, Esc y los puertos funcionan como antes) y, con su propio espacio de
   procesos y `--die-with-parent`, nada de ellos sobrevive a chimp, ni con un `kill -9`.
@@ -467,8 +470,13 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   un submódulo), `warn` para otras llaves de riesgo, `error` para las que corren comandos
   (`core.fsmonitor`, `core.hooksPath`, `core.sshCommand`, filtros, `textconv`, `include`, un
   `commondir` hacia fuera), con nombres y nunca valores (de `url`, `credential`, `includeIf`, `remote`
-  y `submodule` sin su subsección); `warn` y `error` disparan además el hook `Notification` con el tipo
-  `git`. Configuración (solo la tuya; el `.chimp/config.json` de un proyecto no la apaga ni la amplía):
+  y `submodule` sin su subsección); un hallazgo `warn` o `error` dispara además el hook `Notification`
+  con el tipo `git`. Con un árbol grande o un disco lento la búsqueda se corta: eso se avisa una sola vez
+  por sesión y nunca dispara el hook. Los hooks que configuras tú (`PostToolUse`, `Stop`,
+  `Notification`) corren FUERA de la jaula: los escribiste tú (la línea de bypass lo recuerda); un
+  `cargo check` que necesita bajar crates nuevos o un verificador que escribe fuera del proyecto falla
+  dentro igual que `bash`. Al arrancar se borran las carpetas `/tmp` de sesiones de chimp que murieron
+  sin limpiar. Configuración (solo la tuya; el `.chimp/config.json` de un proyecto no la apaga ni la amplía):
   `sandbox.mode` (`"auto"`: la jaula si bwrap sirve, si no un aviso y `bash` sigue como antes; `"on"`:
   sin jaula que sirva, todo `bash` falla con el motivo; `"off"`), `sandbox.network` (`true`; `false`
   corta también el DNS y los servicios de localhost), `sandbox.writable` y `sandbox.hidden` (rutas
