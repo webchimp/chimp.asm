@@ -21,9 +21,16 @@ export interface FileMatches {
   partial: boolean
 }
 
+/** Una imagen pegada: el número de su etiqueta [Image #n] en la entrada y la imagen guardada (attachImage). */
+export interface PastedImage {
+  n: number
+  ref: ImageRef
+}
+
 export interface InputActions {
-  /** `images`: las imágenes pegadas (attachImage) que van con el mensaje, en el orden de sus etiquetas [Image #n]. */
-  submit(text: string, images?: ImageRef[]): void
+  /** `images`: las imágenes pegadas (attachImage) que van con el mensaje, en el orden en que aparecen sus etiquetas
+   * [Image #n] en el texto (la parte de cada una lleva alt "Image #n"). */
+  submit(text: string, images?: PastedImage[]): void
   /** Guarda una imagen pegada (una ruta) o del portapapeles (sus bytes) (spec SP6 §3.1); sin ella, no se pegan imágenes. */
   attachImage?(src: { path: string } | { bytes: Uint8Array }): Promise<{ ref: ImageRef } | { error: string }>
   /** Una línea de aviso ("warn") en la transcripción. */

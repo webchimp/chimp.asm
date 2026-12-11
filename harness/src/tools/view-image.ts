@@ -23,14 +23,18 @@ export const isImagePath = (p: string) => IMAGE_EXTS.includes(extname(p).toLower
 
 /**
  * Los bytes de un archivo regular de a lo más `max` bytes, sin bloquear con un FIFO (O_NONBLOCK, fstat). Lanza un Error
- * con el motivo en inglés ("file not found", "not a regular file", "larger than … MB").
+ * con el motivo en inglés ("file not found", "permission denied", "not a regular file", "larger than … MB").
  */
 export function readImageFile(abs: string, max = IMAGE_MAX_BYTES): Uint8Array {
   let fd: number
   try {
     fd = openSync(abs, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
-  } catch {
-    throw new Error("file not found")
+  } catch (e) {
+    // "file not found" solo si no existe; otro fallo dice el motivo (permisos, o el código del error)
+    const code = (e as NodeJS.ErrnoException).code
+    if (code === "ENOENT") throw new Error("file not found")
+    if (code === "EACCES" || code === "EPERM") throw new Error("permission denied")
+    throw new Error(`could not open it (${code ?? (e instanceof Error ? e.message : String(e))})`)
   }
   try {
     const st = fstatSync(fd)

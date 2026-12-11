@@ -4,10 +4,9 @@ import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
 import { useEffect, useMemo, useRef } from "react"
 import type { DialogAnswer } from "../agent/events"
 import { systemClipboard, type Clipboard } from "../clipboard"
-import type { ImageRef } from "../core/conversation"
 import { Footer } from "./components/Footer"
 import { Header } from "./components/Header"
-import { InputBar, type InputActions } from "./components/InputBar"
+import { InputBar, type InputActions, type PastedImage } from "./components/InputBar"
 import { ChoiceDialog, choiceDialogRows } from "./components/ChoiceDialog"
 import { ModelPicker } from "./components/ModelPicker"
 import { ARM_MS, PermissionDialog, type ArmClock, type PermissionDialogApi } from "./components/PermissionDialog"
@@ -19,7 +18,7 @@ import { useUiState, type UiStore } from "./state"
 import { syntaxStyleFor, THEMES } from "./theme"
 
 export interface AppActions extends InputActions {
-  submit(text: string, images?: ImageRef[]): void
+  submit(text: string, images?: PastedImage[]): void
   interrupt(): void
   /** "esc": Esc en el diálogo (un "no", o con escSkips solo saltar esta vez). */
   answerPermission(a: DialogAnswer): void

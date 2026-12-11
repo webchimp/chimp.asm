@@ -89,7 +89,7 @@ import { makeViewImageTool, readImageFile } from "../tools/view-image"
 import { makeWebFetchTool } from "../tools/web-fetch"
 import { makeWebSearchTool, SEARCH_DEFAULTS } from "../tools/web-search"
 import type { AppActions } from "../ui/App"
-import type { FileMatches } from "../ui/components/InputBar"
+import type { FileMatches, PastedImage } from "../ui/components/InputBar"
 import type { InputHistory } from "../ui/history-store"
 import type { ChoiceRequest, UiStore } from "../ui/state"
 import { CommandRegistry, invocationMessage, reattachSkills, skillBody, skillsReport, type PaletteItem } from "./command-registry"
@@ -241,6 +241,10 @@ const RESTART_WINDOW_MS = 5 * 60_000
 const LINK_CHECK_MAX_BYTES = 2 << 20
 /** La señal de las guardias mientras no hay agente (nunca se aborta). */
 const NEVER_ABORTED = new AbortController().signal
+/** Una pregunta con imágenes pegadas volvió a la entrada (interrumpida, con error o con /undo): el texto vuelve, ellas no. */
+const IMAGES_NOT_RESTORED = "The pasted images were not restored; paste them again."
+/** El mensaje del usuario llevaba imágenes pegadas (alt "Image #n"; las de @ llevan su ruta). */
+const hasPastedImages = (m: Msg | undefined) => m?.role === "user" && (m.parts ?? []).some((p) => p.type === "image" && /^Image #\d+$/.test(p.alt ?? ""))
 /** Espera mínima del READY por omisión (config readyTimeoutMs). */
 export const MIN_READY_TIMEOUT_MS = 120_000
 /** Lectura del modelo que se supone en el peor caso (un disco lento): 40 MB/s. 18.6 GB → 465 s. */
@@ -327,7 +331,7 @@ export class Controller implements AppActions {
    * `/nombre args` (`typed`: lo que escribió el usuario; `name`: el nombre como se escribió, p. ej. `cmd:review`). */
   private queue: (
     | string
-    | { typed: string; images: ImageRef[] }
+    | { typed: string; images: PastedImage[] }
     | { typed: string; skill: Skill; args: string }
     | { typed: string; cmd: CustomCommand; args: string; name: string }
   )[] = []
@@ -340,8 +344,9 @@ export class Controller implements AppActions {
   private exitPromise: Promise<void> | null = null
   /** Aborta el arranque del motor (salir durante la precarga). */
   private startAbort = new AbortController()
-  /** El turno en curso: el texto escrito y el que se mandó (con los archivos adjuntos). */
-  private turnText: { typed: string; sent: string } | null = null
+  /** El turno en curso: el texto escrito y el que se mandó (con los archivos adjuntos); `pasted`: llevaba imágenes pegadas
+   * (si la pregunta vuelve a la entrada, ellas no vuelven: se avisa). */
+  private turnText: { typed: string; sent: string; pasted: boolean } | null = null
   /** Hubo una compactación (el agente resumió la conversación) desde que se puso en false. */
   private sawCompacted = false
   /** Los respaldos de /undo de esta corrida (undefined: apagados o no se pudieron preparar). */
@@ -463,7 +468,8 @@ export class Controller implements AppActions {
     this.store.dispatch({ type: "queue", queued: this.queue.map((q) => (typeof q === "string" ? q : q.typed)) })
   }
 
-  /** Los eventos del agente van al store; una pregunta devuelta regresa como la escribió el usuario. El
+  /** Los eventos del agente van al store; una pregunta devuelta regresa como la escribió el usuario (sin sus imágenes
+   * pegadas: se avisa). El
    * aviso del agente de que el turno falló por la caída del motor no se muestra: onCrash() ya avisa de esa
    * caída (y del reinicio), así que una caída da un solo aviso de error. */
   private onAgentEvent(e: AgentEvent) {
@@ -473,8 +479,13 @@ export class Controller implements AppActions {
       // el resumen ya no trae los cuerpos de las skills: la siguiente llamada los vuelve a entregar
       this.skillsLoaded.clear()
     }
-    if (e.type === "user-returned" && this.turnText && e.text === this.turnText.sent) e = { ...e, text: this.turnText.typed }
+    let lost = false
+    if (e.type === "user-returned" && this.turnText && e.text === this.turnText.sent) {
+      lost = this.turnText.pasted
+      e = { ...e, text: this.turnText.typed }
+    }
     this.store.dispatch(e)
+    if (lost) this.info(IMAGES_NOT_RESTORED, "warn")
     // el ruteo cambió de modelo: la insignia dice quién ve los datos ahora
     if (e.type === "route") this.store.dispatch({ type: "privacy", level: this.level, seenBy: e.provider })
   }
@@ -2041,9 +2052,9 @@ export class Controller implements AppActions {
 
   /** Enter en la entrada: un comando "/" conocido, o un mensaje (en cola si el agente está ocupado). Todo lo
    * que empieza con "/" es un comando: "/algo" desconocido, "/" solo o "/ texto" se avisan y nunca van al
-   * modelo (con un espacio antes, sí es un mensaje). `images`: las imágenes pegadas (attachImage), que van con el mensaje
-   * como partes; un comando no las lleva (se avisa). */
-  submit(text: string, images?: ImageRef[]): void {
+   * modelo (con un espacio antes, sí es un mensaje). `images`: las imágenes pegadas (attachImage) con el número de su
+   * etiqueta [Image #n], que van con el mensaje como partes en ese orden; un comando no las lleva (se avisa). */
+  submit(text: string, images?: PastedImage[]): void {
     if (this.exiting) return
     if (text.startsWith("/")) {
       if (images?.length) this.info("Images are only sent with messages.", "warn")
@@ -2102,12 +2113,12 @@ export class Controller implements AppActions {
   }
 
   /** `images`: las imágenes pegadas (attachImage), antes que las de @; en el texto queda la etiqueta [Image #n] que puso
-   * la entrada y cada parte lleva ese nombre (alt "Image #n", en orden). */
-  private async runTurn(agent: Agent, typed: string, images: ImageRef[] = []): Promise<void> {
+   * la entrada y cada parte lleva ese nombre (alt "Image #n", en el orden dado). */
+  private async runTurn(agent: Agent, typed: string, images: PastedImage[] = []): Promise<void> {
     let sent = typed
     // @imagen.png (Task 50): las imágenes van aparte, en `parts` del mensaje (el núcleo pone su marcador y la revisión de
     // visión si el modelo activo no ve)
-    const pasted = images.map((ref, i): ContentPart => ({ type: "image", ref, alt: `Image #${i + 1}` }))
+    const pasted = images.map(({ n, ref }): ContentPart => ({ type: "image", ref, alt: `Image #${n}` }))
     let parts: ContentPart[] = pasted
     try {
       const x = expandMentionsWithImages(typed, this.o.cwd)
@@ -2116,7 +2127,7 @@ export class Controller implements AppActions {
     } catch (e) {
       this.info(`Could not attach the mentioned files: ${errMsg(e)}`, "warn")
     }
-    this.turnText = { typed, sent }
+    this.turnText = { typed, sent, pasted: pasted.length > 0 }
     const lastCp = agent.checkpoints.at(-1)
     try {
       await agent.send(sent, { mentions: sent !== typed || parts.length > 0, ...(parts.length ? { parts } : {}) })
@@ -2127,6 +2138,7 @@ export class Controller implements AppActions {
       // send() solo lanza si el agente ya estaba ocupado
       this.info(`The message was not sent: ${errMsg(e)}`, "error")
       this.store.dispatch({ type: "user-returned", text: typed })
+      if (pasted.length) this.info(IMAGES_NOT_RESTORED, "warn")
     } finally {
       this.turnText = null
     }
@@ -2803,6 +2815,9 @@ export class Controller implements AppActions {
     }
     await this.withAgent(async (agent) => {
       const confirm = (p: string, why: string, signal: AbortSignal) => this.confirmOverwrite(dir, p, why, signal)
+      // /undo regresa a la entrada la pregunta del último punto de control, pero no sus imágenes pegadas: se avisa
+      const cp = dir === "undo" ? agent.checkpoints.at(-1) : undefined
+      const pasted = cp !== undefined && hasPastedImages(agent.messages[cp.msgIndex])
       let rep
       try {
         rep = dir === "undo" ? await agent.undo(confirm) : await agent.redo(confirm)
@@ -2816,6 +2831,7 @@ export class Controller implements AppActions {
       }
       this.store.dispatch({ type: "set-items", items: itemsFromMessages(agent.messages) })
       this.info(summarize(rep, dir, sn.project), rep.failed.length || rep.missing.length ? "warn" : "info")
+      if (rep.rewound && pasted) this.info(IMAGES_NOT_RESTORED, "warn")
       this.files.invalidate()
       // también si /undo dejó la conversación vacía: el archivo de la sesión no debe conservar el turno deshecho
       this.save(true)
