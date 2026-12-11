@@ -23,7 +23,7 @@ export function splitPasted(text: string): string[] {
 
 function fromDrive(p: string, env: PathEnv): string {
   const viaWsl = env.wslpath?.(p)
-  if (viaWsl) return viaWsl
+  if (viaWsl && viaWsl.startsWith("/")) return viaWsl
   return `/mnt/${p[0]!.toLowerCase()}/${p.slice(3).replace(/\\/g, "/")}`
 }
 
@@ -32,7 +32,14 @@ export function toLocalPath(token: string, env: PathEnv): string | null {
   let t = token
   if (/^file:\/\//i.test(t)) {
     try {
-      t = decodeURIComponent(new URL(t).pathname)
+      const u = new URL(t)
+      const host = u.hostname.toLowerCase()
+      const path = decodeURIComponent(u.pathname)
+      // Host vacío o localhost: la ruta tal cual; wsl.localhost / wsl$: el primer segmento es la distro (como el UNC);
+      // cualquier otro host (un recurso de red) no es local.
+      if (host === "" || host === "localhost") t = path
+      else if (host === "wsl.localhost" || host === "wsl$") t = "//" + host + path
+      else return null
     } catch {
       return null
     }
@@ -42,6 +49,9 @@ export function toLocalPath(token: string, env: PathEnv): string | null {
   if (/^[A-Za-z]:[\\/]/.test(t)) return fromDrive(t, env)
   const unc = /^\\\\wsl(?:\.localhost|\$)\\([^\\]+)\\(.*)$/i.exec(t)
   if (unc) return env.distro && unc[1]!.toLowerCase() === env.distro.toLowerCase() ? "/" + unc[2]!.replace(/\\/g, "/") : null
+  const unc2 = /^\/\/wsl(?:\.localhost|\$)\/([^/]+)\/(.*)$/i.exec(t)
+  if (unc2) return env.distro && unc2[1]!.toLowerCase() === env.distro.toLowerCase() ? "/" + unc2[2]! : null
+  if (t.startsWith("//")) return null
   if (t.startsWith("~/")) return env.home ? `${env.home.replace(/\/+$/, "")}/${t.slice(2)}` : null
   if (t.startsWith("/")) return t
   return null
@@ -53,6 +63,8 @@ export function pastedImagePaths(text: string, env: PathEnv): string[] | null {
   if (tokens.length === 0) return null
   const out: string[] = []
   for (const tok of tokens) {
+    // La extensión se mira en la ficha cruda: wslpath (un proceso) solo corre para lo que parece imagen.
+    if (!IMAGE_EXT.test(tok)) return null
     const p = toLocalPath(tok, env)
     if (!p || !IMAGE_EXT.test(p)) return null
     out.push(p)
@@ -64,7 +76,7 @@ export function defaultPathEnv(): PathEnv {
   const wslpath = existsSync("/usr/bin/wslpath")
     ? (w: string) => {
         try {
-          const r = Bun.spawnSync(["/usr/bin/wslpath", "-u", w], { env: { PATH: "/usr/bin:/bin" }, stdout: "pipe", stderr: "ignore" })
+          const r = Bun.spawnSync(["/usr/bin/wslpath", "-u", w], { env: { PATH: "/usr/bin:/bin" }, stdout: "pipe", stderr: "ignore", timeout: 2000 })
           const out = r.stdout.toString().trim()
           return r.exitCode === 0 && out.startsWith("/") ? out : null
         } catch {
