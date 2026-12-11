@@ -3,13 +3,14 @@
 // `subagent`), contra el servidor falso compatible con OpenAI.
 import { afterEach, describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
-import type { AgentEvent } from "../src/agent/events"
+import { dirname, join } from "node:path"
+import type { AgentEvent, PermissionRequest } from "../src/agent/events"
 import { Controller } from "../src/app/controller"
 import { SUBAGENT_NOTE } from "../src/app/subagents"
 import { Catalog } from "../src/catalog/models-dev"
 import { defaultConfig, type ChimpConfig } from "../src/config"
 import { createEgress } from "../src/net/egress"
+import type { PermissionAnswer } from "../src/permissions"
 import { ConsentStore, PrivacyState } from "../src/privacy"
 import { ProviderSet } from "../src/providers/registry"
 import type { PrivacyLevel } from "../src/providers/types"
@@ -19,6 +20,7 @@ import { task } from "../src/tools/task"
 import { ToolError, type SubagentRun, type ToolContext } from "../src/tools/types"
 import { initialState, UiStore, type UiAction } from "../src/ui/state"
 import { chunk, DONE, startFakeOpenAI, type FakeServer, type FakeStep } from "./fixtures/fake-openai"
+import { reply } from "./agent-helpers"
 import { fakeCommand, tempDir } from "./helpers"
 
 const answer = (text: string): FakeStep => ({ kind: "sse", events: [chunk({ content: text }, "stop"), DONE] })
@@ -44,7 +46,7 @@ const isChild = (body: any): boolean => typeof body?.messages?.[0]?.content === 
  * Un controlador con una llave de OpenRouter contra el servidor falso (nivel `any`: el motor no se carga). `parent` y
  * `child`: los guiones de las peticiones del padre y de los hijos (por la nota del subagente en el prompt de sistema).
  */
-function make(o: { parent: FakeStep[]; child: FakeStep[]; level?: PrivacyLevel; config?: Partial<ChimpConfig> }) {
+function make(o: { parent: FakeStep[]; child: FakeStep[]; level?: PrivacyLevel; config?: Partial<ChimpConfig>; engine?: string[]; engineLog?: string; files?: Record<string, string> }) {
   const parent = [...o.parent]
   const child = [...o.child]
   const server = startFakeOpenAI((_n, body) => (isChild(body) ? child.shift() : parent.shift()) ?? { kind: "json", status: 500, body: "no more steps" })
@@ -53,6 +55,10 @@ function make(o: { parent: FakeStep[]; child: FakeStep[]; level?: PrivacyLevel; 
   const home = tempDir()
   mkdirSync(join(home, ".config", "chimp"), { recursive: true })
   writeFileSync(join(root, "README.md"), "hello from the readme\n")
+  for (const [p, text] of Object.entries(o.files ?? {})) {
+    mkdirSync(dirname(join(root, p)), { recursive: true })
+    writeFileSync(join(root, p), text)
+  }
   const config = { ...defaultConfig({ HOME: home }), ...o.config }
   const store = new UiStore(initialState({ cwd: root, model: "qwen3-30b-a3b-q4km", theme: "tokyo-night", think: true, expectedLoadMs: 4000, now: 0 }))
   const actions: UiAction[] = []
@@ -71,7 +77,7 @@ function make(o: { parent: FakeStep[]; child: FakeStep[]; level?: PrivacyLevel; 
   const c = new Controller({
     config,
     cwd: root,
-    engineCommand: fakeCommand({ responses: [], ctx: 32768 }),
+    engineCommand: fakeCommand({ responses: o.engine ?? [], ctx: 32768, ...(o.engineLog ? { log: o.engineLog } : {}) }),
     store,
     sessions: new SessionStore(join(tempDir(), "sessions")),
     statePath: join(tempDir(), "state.json"),
@@ -87,15 +93,15 @@ function make(o: { parent: FakeStep[]; child: FakeStep[]; level?: PrivacyLevel; 
   })
   controllers.push(c)
   const posts = () => server.requests.filter((q) => q.method === "POST")
-  /** Espera a que el turno termine; contesta "una vez" cada diálogo de permiso (y los guarda). */
-  const settle = async (asked: string[] = []) => {
+  /** Espera a que el turno termine; contesta cada diálogo de permiso ("una vez", o lo que diga `answer`) y los guarda. */
+  const settle = async (asked: string[] = [], answer: (p: PermissionRequest) => PermissionAnswer = () => "once") => {
     const until = Date.now() + 15_000
     await Bun.sleep(20)
     while (Date.now() < until) {
       const p = store.getState().permission
       if (p) {
         asked.push(p.summary)
-        c.answerPermission("once")
+        c.answerPermission(answer(p))
       }
       if (!c.busy && !p) break
       await Bun.sleep(10)
@@ -277,5 +283,152 @@ describe("subagents: the controller's factory", () => {
     expect(r.wrapped().some((e) => e.event.type === "turn-end" && e.event.reason === "interrupted")).toBe(true)
     // el padre no pidió otra respuesta después de la llamada
     expect(r.posts().filter((q) => !isChild(q.body)).length).toBe(1)
+  })
+})
+
+/** hooks.builtin.verify con un verificador propio para .txt que deja una línea en `mark` cada vez que corre. */
+const verifyTxt = (mark: string): Partial<ChimpConfig> => {
+  const base = defaultConfig({ HOME: tempDir() })
+  return { hooks: { ...base.hooks, builtin: { ...base.hooks.builtin, verify: [{ ext: [".txt"], command: `echo ran >> '${mark}'` }] } } }
+}
+
+describe("subagents: review fixes", () => {
+  test("a task call from a turn on the local engine (a command with model: local) is a tool error and never starts a cloud child", async () => {
+    const r = make({
+      parent: [],
+      child: [answer("never")],
+      engine: [reply({ calls: [{ name: "task", arguments: { description: "look", prompt: "Read README.md.", type: "explore" } }] }), reply({ text: "done locally" })],
+      files: { ".claude/commands/loc.md": "---\nmodel: local\n---\nLook around.\n" },
+    })
+    await r.c.start()
+    r.c.submit("/loc")
+    await r.settle()
+    expect(r.c.agent!.messages.at(-1)).toMatchObject({ role: "assistant", content: "done locally" })
+    expect(toolResult(r.c)).toContain("subagents need a cloud model; this turn runs on the local engine")
+    // ninguna petición a la nube (ni del hijo ni del padre) y ningún evento de un hijo
+    expect(r.posts().length).toBe(0)
+    expect(r.wrapped()).toEqual([])
+  })
+
+  test("verify: the parent answers n (off this session) → a general child that edits neither asks nor runs it", async () => {
+    const mark = join(tempDir(), "verify.log")
+    const r = make({
+      parent: [call("call_w", "write_file", { path: "a.txt", content: "a\n" }), taskCall("general", "Write b.txt."), answer("done")],
+      child: [call("call_cw", "write_file", { path: "b.txt", content: "b\n" }), answer("wrote b")],
+      config: verifyTxt(mark),
+    })
+    await r.c.start()
+    r.c.submit("write both")
+    const tools: string[] = []
+    await r.settle([], (p) => (tools.push(p.tool), p.tool === "verify" ? "deny" : "once"))
+    expect(readFileSync(join(r.root, "b.txt"), "utf8")).toBe("b\n")
+    expect(tools.filter((t) => t === "verify")).toHaveLength(1)
+    expect(existsSync(mark)).toBe(false)
+  })
+
+  test("verify: the parent answers a (this session) → a general child that edits runs it without asking", async () => {
+    const mark = join(tempDir(), "verify.log")
+    const r = make({
+      parent: [call("call_w", "write_file", { path: "a.txt", content: "a\n" }), taskCall("general", "Write b.txt."), answer("done")],
+      child: [call("call_cw", "write_file", { path: "b.txt", content: "b\n" }), answer("wrote b")],
+      config: verifyTxt(mark),
+    })
+    await r.c.start()
+    r.c.submit("write both")
+    const tools: string[] = []
+    await r.settle([], (p) => (tools.push(p.tool), p.tool === "verify" ? "session" : "once"))
+    expect(readFileSync(join(r.root, "b.txt"), "utf8")).toBe("b\n")
+    expect(tools.filter((t) => t === "verify")).toHaveLength(1)
+    // una corrida del padre (a.txt) y una del hijo (b.txt)
+    expect(readFileSync(mark, "utf8")).toBe("ran\nran\n")
+  })
+
+  test("the plan-mode refusal follows the parent agent's turn mode, not the UI mode", async () => {
+    const r = make({ parent: [], child: [answer("hi")] })
+    await r.c.start()
+    const run = runnerOf(r.c)!
+    const signal = new AbortController().signal
+    // el agente en plan con la interfaz en build: se niega
+    r.c.agent!.mode = "plan"
+    await expect(run({ description: "x", prompt: "write", type: "general" }, { toolId: "t1", signal })).rejects.toThrow(/plan mode/)
+    // la interfaz en plan con el agente en build: corre
+    await r.c.command("plan", "")
+    r.c.agent!.mode = "build"
+    const res = await run({ description: "x", prompt: "write", type: "general" }, { toolId: "t2", signal })
+    expect(res).toMatchObject({ text: "hi", reason: "done" })
+  })
+
+  test("the child thinks as the parent agent does now (/no_think), not as config.think", async () => {
+    const r = make({ parent: [taskCall("explore", "Look."), answer("done")], child: [answer("looked")] })
+    await r.c.start()
+    expect(r.c.agent!.think).toBe(true)
+    await r.c.command("no_think", "")
+    r.c.submit("go")
+    await r.settle()
+    const starts = r.wrapped().filter((e) => e.event.type === "assistant-start")
+    expect(starts.length).toBeGreaterThan(0)
+    for (const s of starts) expect((s.event as { think: boolean }).think).toBe(false)
+  })
+
+  test("a general child runs the user's PostToolUse hooks on its writes; an explore child runs none", async () => {
+    const marks = tempDir()
+    const wrote = join(marks, "write.log")
+    const read = join(marks, "read.log")
+    const base = defaultConfig({ HOME: tempDir() })
+    const r = make({
+      parent: [taskCall("general", "Write notes.txt."), call("call_task2", "task", { description: "read it", prompt: "Read README.md.", type: "explore" }), answer("done")],
+      child: [
+        call("call_cw", "write_file", { path: "notes.txt", content: "n\n" }),
+        answer("wrote it"),
+        call("call_cr", "read_file", { path: "README.md" }),
+        answer("read it"),
+      ],
+      config: {
+        hooks: {
+          ...base.hooks,
+          PostToolUse: [
+            { matcher: "Write", hooks: [{ type: "command", command: `echo ran >> '${wrote}'` }] },
+            { matcher: "Read", hooks: [{ type: "command", command: `echo ran >> '${read}'` }] },
+          ],
+        },
+      },
+    })
+    await r.c.start()
+    r.c.submit("go")
+    await r.settle()
+    expect(readFileSync(join(r.root, "notes.txt"), "utf8")).toBe("n\n")
+    expect(readFileSync(wrote, "utf8")).toBe("ran\n")
+    // el hijo explore leyó (su resultado llegó) pero sin hooks
+    expect(toolResult(r.c)).toContain("read it")
+    expect(existsSync(read)).toBe(false)
+  })
+
+  test("a child whose cloud requests all fail ends with error and never touches the local engine, even when the parent has it loaded", async () => {
+    const log = join(tempDir(), "engine.log")
+    const base = defaultConfig({ HOME: tempDir() })
+    const r = make({ parent: [], child: [], engineLog: log, config: { engine: { start: "eager" }, routing: { ...base.routing, maxAttempts: 1 } } })
+    await r.c.start()
+    expect(r.store.getState().engine.loaded).toBe(true)
+    const res = await runnerOf(r.c)!({ description: "x", prompt: "look", type: "explore" }, { toolId: "t1", signal: new AbortController().signal })
+    expect(res.reason).toBe("error")
+    expect(r.posts().some((q) => isChild(q.body))).toBe(true)
+    const gens = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter((l) => l.startsWith("GEN ")) : []
+    expect(gens).toEqual([])
+    expect(r.wrapped().some((e) => e.event.type === "route" && e.event.provider === "local")).toBe(false)
+  })
+
+  test("the session usage (/usage) counts the child's requests", async () => {
+    const r = make({
+      parent: [taskCall("explore", "Read README.md."), answer("done")],
+      child: [call("call_r", "read_file", { path: "README.md" }), answer("found it")],
+    })
+    await r.c.start()
+    r.c.submit("go")
+    await r.settle()
+    const usage = (r.c as unknown as { sessionUsage: Map<string, { requests: number }> }).sessionUsage
+    const total = [...usage.values()].reduce((n, u) => n + u.requests, 0)
+    expect(r.posts().filter((q) => isChild(q.body)).length).toBe(2)
+    expect(total).toBe(r.posts().length)
+    expect(total).toBe(4)
   })
 })

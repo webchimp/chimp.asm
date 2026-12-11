@@ -20,7 +20,7 @@ import { autoAllowPath } from "../permissions"
 import type { ToolOutput } from "../tools/types"
 import { diffStats, unifiedDiff } from "../tools/util"
 import { hookEnv } from "./runner"
-import { runVerifier, type VerifyCmd } from "./verify"
+import { runVerifier, type SessionAnswers, type VerifyCmd } from "./verify"
 
 const FORMAT_TIMEOUT_MS = 30_000
 /** Un archivo más grande no se formatea ni se compara. */
@@ -70,15 +70,20 @@ export interface FormatGuardOptions {
   notice?: (t: string) => void
   signal?: () => AbortSignal
   providers?: Record<string, { keyEnv?: string }>
+  /** Las respuestas de la sesión compartidas con otras guardias (las del padre y sus hijos); sin ellas, unas propias. */
+  session?: SessionAnswers
   /** Solo pruebas: en lugar de detectFormatter. */
   detect?: (file: string) => VerifyCmd | null
 }
 
 export class FormatGuard implements ToolGuard {
   readonly name = "format"
-  private allowed = new Set<string>()
-  private off = new Set<string>()
-  constructor(private o: FormatGuardOptions) {}
+  private allowed: Set<string>
+  private off: Set<string>
+  constructor(private o: FormatGuardOptions) {
+    this.allowed = o.session?.allowed ?? new Set()
+    this.off = o.session?.off ?? new Set()
+  }
 
   private inProject(p: string): boolean {
     const inside = (root: string, file: string) => {

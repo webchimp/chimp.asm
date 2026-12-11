@@ -166,6 +166,16 @@ export async function runVerifier(v: VerifyCmd, o: { env: Record<string, string>
   return { code, out: `${a}\n${b}`, timedOut: stopped === "timeout", ...(stopped === "abort" ? { aborted: true } : {}) }
 }
 
+/**
+ * Las respuestas de la sesión por regla: "a" (ya no se pregunta) y "n" o un fallo al arrancar/colgarse (apagado). El
+ * controlador pasa el MISMO objeto a las guardias del agente principal y a las de cada subagente: lo que se contestó en
+ * uno vale para todos.
+ */
+export interface SessionAnswers {
+  allowed: Set<string>
+  off: Set<string>
+}
+
 export interface VerifyGuardOptions {
   /** La raíz del proyecto (cwd del verificador y base de los nombres que ve el modelo). */
   project: string
@@ -186,6 +196,8 @@ export interface VerifyGuardOptions {
   signal?: () => AbortSignal
   /** config.providers: sus `keyEnv` tampoco llegan al entorno. */
   providers?: Record<string, { keyEnv?: string }>
+  /** Las respuestas de la sesión compartidas con otras guardias (las del padre y sus hijos); sin ellas, unas propias. */
+  session?: SessionAnswers
   /** Solo pruebas: en lugar de correr el proceso. */
   run?: (v: VerifyCmd) => Promise<VerifyRun>
   /** Solo pruebas: en lugar de detectVerifier. */
@@ -205,11 +217,14 @@ export class VerifyGuard implements ToolGuard {
   readonly name = "verify"
   /** archivo → la última llamada que lo editó en esta respuesta */
   private edited = new Map<string, { index: number; id: string }>()
-  private allowed = new Set<string>()
-  private off = new Set<string>()
+  private allowed: Set<string>
+  private off: Set<string>
   /** Las líneas de la corrida anterior de cada verificador (lo nuevo en otros archivos sí cuenta). */
   private seen = new Map<string, Set<string>>()
-  constructor(private o: VerifyGuardOptions) {}
+  constructor(private o: VerifyGuardOptions) {
+    this.allowed = o.session?.allowed ?? new Set()
+    this.off = o.session?.off ?? new Set()
+  }
 
   /** La ruta relativa al proyecto, o null si queda fuera (o en .chimp, lo único que edita el modo plan). */
   private rel(p: string): string | null {

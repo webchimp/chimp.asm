@@ -46,7 +46,7 @@ import type { Catalog } from "../catalog/models-dev"
 import { FormatGuard } from "../hooks/format-on-edit"
 import { ImpeccableGuard, impeccableStatus, type ImpeccableStatus } from "../hooks/impeccable"
 import { LinkCheckGuard } from "../hooks/link-check"
-import { shownArgv, VerifyGuard, type VerifyCmd } from "../hooks/verify"
+import { shownArgv, VerifyGuard, type SessionAnswers, type VerifyCmd } from "../hooks/verify"
 import { specsFrom, type HookSpec } from "../hooks/runner"
 import { hookSources, sourceJson, TrustStore, type HookSource } from "../hooks/trust"
 import { findMemoryFiles, fitMemory, initPrompt, loadMemory, memoryBlock, memoryTokens, type MemoryFile } from "../memory"
@@ -390,6 +390,10 @@ export class Controller implements AppActions {
   private routeDeps: RouteDeps | null = null
   /** El runner de la herramienta task (spec SP6 §4.2): null sin subagents.enabled o sin proveedores de la nube. */
   private subagentRun: SubagentRun | null = null
+  /** Las respuestas de la sesión a los verificadores y formateadores ("a", "n"): las comparten las guardias del agente
+   * principal y las de cada subagente (lo que se contestó en uno ya no se pregunta en otro). */
+  private verifyAnswers: SessionAnswers = { allowed: new Set(), off: new Set() }
+  private formatAnswers: SessionAnswers = { allowed: new Set(), off: new Set() }
   /** La nota de entorno de esta corrida (cwd, fecha, plataforma, git), fijada al arrancar. */
   private env: { cwd: string; date: string; platform: string; gitRepo: boolean } | null = null
   /** Lo que refreshImpeccable encendió (las guardias de impeccable de los subagentes empiezan con esto). */
@@ -831,7 +835,8 @@ export class Controller implements AppActions {
    * Las guardias del controlador para un agente: las del agente principal (`parent`: su impeccable es el que enciende
    * refreshImpeccable) y unas NUEVAS para cada subagente (spec SP6 §4.2), con la señal, los eventos, los diálogos y el
    * destino de ese agente. El orden importa: archivos sensibles, formateador (antes de link-check y de la verificación),
-   * link-check, impeccable y la verificación.
+   * link-check, impeccable y la verificación. Las respuestas de la sesión ("a", "n") al formateador y a la verificación
+   * son las mismas para todas (verifyAnswers, formatAnswers).
    */
   private makeGuards(o: ChildGuardOptions & { notice?: (t: string, level: "info" | "warn") => void; parent?: boolean }): ToolGuard[] {
     const project = this.memoryRoot ?? this.o.cwd
@@ -859,6 +864,7 @@ export class Controller implements AppActions {
         config: () => this.o.config.hooks.builtin.format,
         which: (bin) => trustedProgram(bin, project),
         ask: (_label, _rule, v, toolId) => this.askVerify(v, toolId, "format", verifyVia),
+        session: this.formatAnswers,
         notice: (t) => notice(t, "warn"),
         emit: o.emit,
         signal: o.signal,
@@ -899,6 +905,7 @@ export class Controller implements AppActions {
         config: () => this.o.config.hooks.builtin.verify,
         which: (bin) => trustedProgram(bin, project),
         ask: (_label, _rule, v, toolId) => this.askVerify(v, toolId, "verify", verifyVia),
+        session: this.verifyAnswers,
         notice: (t) => notice(t, "warn"),
         emit: o.emit,
         signal: o.signal,
@@ -923,7 +930,13 @@ export class Controller implements AppActions {
       policy: this.policy,
       level: () => this.level,
       pin: () => router.pin,
-      mode: () => this.mode,
+      // el modo del TURNO del padre (un comando con agent: plan lo pone en plan aunque la interfaz diga build)
+      mode: () => this.agent?.currentMode ?? this.mode,
+      // el /think de la sesión (el del agente), no config.think
+      think: () => this.agent?.think ?? this.o.config.think,
+      // los mismos hooks que recibe el agente principal (un hijo general los corre; explore, no)
+      hooks: () => this.hookSpecs,
+      sessionId: () => this.sessionId,
       routeDeps: deps,
       hasCloud: () => router.hasCloud(),
       baseTools: () => this.baseTools,

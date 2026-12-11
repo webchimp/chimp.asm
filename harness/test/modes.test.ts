@@ -73,8 +73,9 @@ describe("plan and build modes", () => {
     r.agent.mode = "plan"
     expect(await r.agent.send("plan it")).toBe("done")
     const tools = r.agent.messages.filter((m) => m.role === "tool")
-    expect(tools[0]!.status).toBe("ok")
-    expect(tools[0]!.content).toStartWith("ok")
+    // la explore pasa el modo plan; la herramienta task la niega después porque este turno corre en el motor local
+    expect(tools[0]!.content).not.toContain(PLAN_DENIED)
+    expect(tools[0]!.content).toContain("this turn runs on the local engine")
     expect(tools[1]!.content).toBe(`Error: ${PLAN_DENIED}.`)
     await r.engine.quit()
   })

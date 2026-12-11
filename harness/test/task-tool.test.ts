@@ -24,6 +24,7 @@ function ctxWith(sub?: ToolContext["subagent"], resultMaxChars = 12000): ToolCon
     maxOutputChars: 100000,
     bashTimeoutMs: 1000,
     toolId: "t9",
+    cloud: true,
     ...(sub ? { subagent: sub, subagentLimits: { maxParallel: 3, resultMaxChars } } : {}),
   }
 }
@@ -52,6 +53,14 @@ describe("task tool", () => {
 
   test("without ctx.subagent it is an error and nothing runs", async () => {
     await expect(task.run(args(), ctxWith())).rejects.toThrow("subagents are not available here (they need a cloud model)")
+  })
+
+  test("from a turn on the local engine (ctx.cloud not true) it is an error and the capability is never called", async () => {
+    const seen: SubagentRequest[] = []
+    const { cloud: _, ...local } = ctxWith(async (req) => (seen.push(req), result()))
+    await expect(task.run(args(), local)).rejects.toThrow("subagents need a cloud model; this turn runs on the local engine")
+    await expect(task.run(args(), { ...local, cloud: false })).rejects.toThrow("this turn runs on the local engine")
+    expect(seen).toEqual([])
   })
 
   test("delegates with the call id and the signal; the output ends with the subagent line", async () => {
@@ -119,6 +128,8 @@ function rig(o: { answer?: (r: PermissionRequest) => PermissionReply; maxParalle
     safeEmit: (e: AgentEvent) => events.push(e),
     id: (p: string) => `${p}${++seq}`,
     interrupted: false,
+    // un turno en la nube (en el motor local la herramienta task se niega)
+    cloud: true,
     signal: abort.signal,
     maxOutputChars: () => config.toolOutputMaxChars,
     subagent: async (req: SubagentRequest, x: { toolId: string; signal: AbortSignal }): Promise<SubagentResult> => {
@@ -254,23 +265,24 @@ describe("ToolRunner with task calls", () => {
 })
 
 describe("Agent threads the subagent capability to the task tool", () => {
-  test("AgentOptions.subagent reaches ctx.subagent with the card id of the call", async () => {
-    const seen: { req: SubagentRequest; toolId: string }[] = []
+  // en la nube, la capacidad llega con el id de la tarjeta (subagents.test.ts: los eventos del hijo llevan ese id)
+  test("a turn on the local engine: AgentOptions.subagent is never called and the call ends with the tool error", async () => {
+    const seen: SubagentRequest[] = []
     const r = await makeAgent({
       responses: [reply({ calls: [{ name: "task", arguments: { description: "look around", prompt: "List the files.", type: "explore" } }] }), reply({ text: "Done." })],
       tools: [...ALL_TOOLS, task],
       agentOptions: () => ({
-        subagent: async (req, o) => {
-          seen.push({ req, toolId: o.toolId })
+        subagent: async (req) => {
+          seen.push(req)
           return { text: "README.md only.", steps: 1, model: "m", ms: 1000, reason: "done" }
         },
       }),
     })
     expect(await r.agent.send("what is here?")).toBe("done")
+    expect(seen).toEqual([])
     const start = r.events.find((e) => e.type === "tool-start" && e.name === "task") as Extract<AgentEvent, { type: "tool-start" }>
-    expect(seen).toEqual([{ req: { description: "look around", prompt: "List the files.", type: "explore" }, toolId: start.id }])
     const end = r.events.find((e) => e.type === "tool-end" && e.id === start.id) as Extract<AgentEvent, { type: "tool-end" }>
-    expect(end.output).toBe("README.md only.\n\n(subagent: 1 step, m, 1.0 s)")
+    expect(end.output).toContain("subagents need a cloud model; this turn runs on the local engine")
     await r.engine.quit()
   })
 })

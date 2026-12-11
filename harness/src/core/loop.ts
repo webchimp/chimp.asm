@@ -191,6 +191,10 @@ export class Agent {
   mode: Mode = "build"
   /** El modo del turno en curso (el guardián del modo plan lo lee): se fija al empezar cada send(). */
   private turnMode: Mode = "build"
+  /** El modo del turno en curso (el de `agent: plan` de un comando, aunque `mode` diga otra cosa); sin turno, `mode`. */
+  get currentMode(): Mode {
+    return this.busy ? this.turnMode : this.mode
+  }
   /** El modo del último mensaje que quedó en la conversación: al pasar de plan a build, el siguiente cita el plan. */
   private lastMode: Mode = "build"
   /** Cuándo empezó en ESTA corrida la racha de mensajes en plan (Date.now()), o null: un plan escrito desde entonces es de

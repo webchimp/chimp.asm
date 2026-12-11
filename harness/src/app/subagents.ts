@@ -5,7 +5,9 @@
 //   false, y su propia CloudSession con el prompt de la nube más SUBAGENT_NOTE. Hereda el pin de la nube del padre.
 // - Misma PermissionPolicy (con `child: true`: no borra las reglas del turno del padre), el nivel de privacidad del padre,
 //   y guardias NUEVAS por hijo (archivos sensibles, formateador, link-check, impeccable, verificación) desde la fábrica del
-//   controlador. Sus diálogos de permiso llevan `⑂ <description>` delante del resumen.
+//   controlador (sus respuestas "a"/"n" de la sesión a un verificador o formateador son las del padre: se comparten). Sus
+//   diálogos de permiso llevan `⑂ <description>` delante del resumen. Un `general` corre los hooks del usuario
+//   (PostToolUse/Stop) como el padre; `explore`, ninguno. Piensa como el agente del padre ahora (/think), no config.think.
 // - Herramientas: `explore` solo las de lectura (la protección real en el modo plan: nunca escribe ni corre comandos);
 //   `general` las base del padre menos task (sin recursión). Un `general` escribe en el punto de control ABIERTO del turno
 //   del padre (/undo del padre lo revierte); `explore` no respalda nada.
@@ -19,6 +21,7 @@ import type { Snapshots } from "../control/checkpoints"
 import type { Mode } from "../control/modes"
 import type { ToolGuard } from "../core/tool-runner"
 import { routerVision } from "../core/vision"
+import type { HookSpec } from "../hooks/runner"
 import type { PermissionPolicy } from "../permissions"
 import { CloudSession } from "../providers/cloud"
 import type { PrivacyLevel } from "../providers/types"
@@ -55,8 +58,14 @@ export interface SubagentHost {
   level: () => PrivacyLevel
   /** El pin del padre ("local", "proveedor:modelo" o null). */
   pin: () => string | null
-  /** El modo del padre (plan/build): en plan solo `explore`. */
+  /** El modo del TURNO del agente del padre (plan/build; el de `agent: plan` de un comando): en plan solo `explore`. */
   mode: () => Mode
+  /** El /think del agente del padre ahora (no config.think). */
+  think: () => boolean
+  /** Los hooks del usuario que recibe el agente del padre (PostToolUse/Stop): solo los hijos `general`. */
+  hooks?: () => HookSpec[]
+  /** El id de la sesión del padre (session_id de la entrada de los hooks). */
+  sessionId?: () => string
   /** Las dependencias de ruteo del padre (estado, limitador, consentimiento, uso: compartidos). */
   routeDeps: RouteDeps
   hasCloud: () => boolean
@@ -129,10 +138,12 @@ export function makeSubagentRunner(h: SubagentHost): (req: SubagentRequest, o: {
       maxSteps: h.config.subagents.maxSteps,
       ...(req.type === "general" && h.snapshots ? { snapshots: h.snapshots, joinSnapshots: true } : {}),
       ...(h.jobs ? { jobs: h.jobs } : {}),
+      // los hooks del usuario ven las escrituras y el bash de un `general` como los del padre; `explore` no corre ninguno
+      ...(req.type === "general" && h.hooks ? { hooks: h.hooks, ...(h.sessionId ? { sessionId: h.sessionId } : {}) } : {}),
       vision: routerVision(router, () => child.signal),
       cloud: (host) => new CloudSession(host, { router, system: (c) => h.systemFor(c, names) + SUBAGENT_NOTE, maxTokens: h.config.maxTokensPerTurn }),
     })
-    child.think = h.config.think
+    child.think = h.think()
     const result = (reason: SubagentResult["reason"], text?: string): SubagentResult => {
       const a = child.lastAnswer()
       return { text: text ?? a.text, steps: a.steps, model: model ?? "cloud", ms: Math.round(performance.now() - t0), reason }
