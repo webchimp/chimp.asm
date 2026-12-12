@@ -4,7 +4,7 @@
 // - Entorno: `env` es el base (explícito; sin OPENCODE_PASSWORD aunque viniera) y `after` lo que el lanzador agrega
 //   DESPUÉS de su filtro de entorno (el de la jaula quita OPENCODE_PASSWORD): la contraseña aleatoria (48 hex) y
 //   XDG_{DATA,CONFIG,CACHE,STATE}_HOME en una carpeta dada (opencode no ve ~/.config/opencode del usuario). `xdgDir` es la
-//   carpeta en este sistema (se crean las cuatro con 0700); `xdgInside`, la ruta que ve el proceso (en la jaula,
+//   carpeta en este sistema (se vacía en cada arranque y se crean las cuatro con 0700: nada plantado ahí sobrevive); `xdgInside`, la ruta que ve el proceso (en la jaula,
 //   /tmp/opencode-xdg). También en `after`: OPENCODE_LOCKDOWN_ENV (sin la configuración del proyecto, sin la
 //   compatibilidad con Claude Code, sin actualizarse solo).
 // - Arranque: la primera línea de stdout es `{"url":"http://127.0.0.1:PUERTO"}` (tope `startTimeoutMs`, 10 s); después
@@ -29,11 +29,12 @@
 // la jaula de chimp (A2: jailedCommand + seccomp: qué archivos ve, a dónde puede conectarse, sin salir del proyecto). La
 // prueba en vivo (test/live/opencode.test.ts) registra las dos cuentas (nunca el valor).
 import { randomBytes } from "node:crypto"
-import { chmodSync, mkdirSync } from "node:fs"
+import { chmodSync, lstatSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 import { createLoopbackEgress, type LoopbackContext } from "../net/egress"
 import { isIpLiteral, isLoopbackHost, normalizeHost } from "../net/url-safety"
 import { workerPath } from "../permissions"
+import { removeTree } from "../sandbox/runtime"
 import { OpencodeClient, OpencodeError, parseModelRef } from "./client"
 
 export { parseModelRef }
@@ -102,7 +103,7 @@ export interface StartOpencodeOptions {
   project: string
   /** El entorno base (explícito). */
   env: Record<string, string>
-  /** La carpeta XDG en este sistema (data/config/cache/state se crean con 0700). */
+  /** La carpeta XDG en este sistema: se vacía al arrancar y data/config/cache/state se crean con 0700. */
   xdgDir: string
   /** La misma carpeta como la ve el proceso (dentro de la jaula); por omisión `xdgDir`. */
   xdgInside?: string
@@ -176,6 +177,16 @@ export async function startOpencode(o: StartOpencodeOptions): Promise<OpencodeSe
   const password = randomBytes(24).toString("hex")
   const inside = o.xdgInside ?? o.xdgDir
   const after: Record<string, string> = {}
+  // La carpeta XDG se vacía y se crea otra vez en cada arranque: en la jaula vive en la carpeta /tmp de la sesión, que
+  // los comandos de bash de chimp (y los del propio opencode) también escriben. Un plugin o una config plantados ahí
+  // (config/opencode/plugin/*, config/opencode/opencode.json, data/opencode/bin/*, cache/opencode/node_modules/*)
+  // correrían con red en el siguiente arranque del servidor. Cada arranque queda como el primero de la sesión.
+  // removeTree no sigue enlaces: si la carpeta misma es un enlace plantado, se borra el enlace, nunca su destino.
+  removeTree(o.xdgDir)
+  mkdirSync(o.xdgDir, { recursive: true, mode: 0o700 })
+  const top = lstatSync(o.xdgDir)
+  if (!top.isDirectory() || top.isSymbolicLink()) throw new OpencodeError(`could not prepare opencode's XDG folder ${o.xdgDir}: it is not a plain folder`)
+  chmodSync(o.xdgDir, 0o700)
   for (const d of ["data", "config", "cache", "state"]) {
     const dir = join(o.xdgDir, d)
     mkdirSync(dir, { recursive: true, mode: 0o700 })

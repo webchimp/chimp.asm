@@ -14,7 +14,9 @@ import { checkOpencode, OpencodeWorker } from "../../src/opencode/worker"
 import { BashJail, jailSystem, jailedLauncher, OPENCODE_XDG_INSIDE } from "../../src/sandbox/runtime"
 
 const live = process.env.CHIMP_LIVE === "1"
-const BIN = process.env.CHIMP_OPENCODE_BIN ?? join(process.env.HOME ?? "/nonexistent", ".opencode", "bin", "opencode")
+// el HOME real del usuario (las pruebas corren con un HOME temporal): solo para LEER el binario de opencode
+const HOME_READ = process.env.HOME_REAL ?? process.env.HOME ?? "/nonexistent"
+const BIN = process.env.CHIMP_OPENCODE_BIN ?? join(HOME_READ, ".opencode", "bin", "opencode")
 const MODEL = "opencode/deepseek-v4.1-flash-free"
 const tag = randomBytes(4).toString("hex")
 const project = `/var/tmp/chimp-ocw-live-${tag}`
@@ -36,7 +38,7 @@ describe.skipIf(!live || !existsSync(BIN))("live: the opencode worker inside chi
       mkdirSync(project, { recursive: true, mode: 0o700 })
       writeFileSync(join(project, "README.md"), "# live\n")
       // la comprobación de --doctor y de "auto": el --version de verdad
-      expect(checkOpencode({ enabled: "auto", bin: BIN, version: "2.5.1", model: MODEL, jail: true }, process.env.HOME ?? "/")).toEqual({ ok: true, version: "2.5.1", path: BIN })
+      expect(checkOpencode({ enabled: "auto", bin: BIN, version: "2.5.1", model: MODEL, jail: true }, HOME_READ)).toEqual({ ok: true, version: "2.5.1", path: BIN })
       const notices: string[] = []
       jail = new BashJail({ ...jailSystem(process.env), settings: { mode: "on", network: false, writable: [], hidden: [] }, project, cwd: project, notice: (_l, t) => notices.push(t), noSeed: true })
       expect(jail.start().kind).toBe("jailed")

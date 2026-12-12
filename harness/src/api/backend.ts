@@ -81,26 +81,28 @@ export class RouterBackend implements ApiBackend {
   }
 
   /**
-   * Las clases con algún modelo con llave que el nivel permita (Router.hasAllowed; chimp/vision, uno que vea), con la
-   * ventana real del primero de su cadena. Sin estado: una cuota agotada, un cooldown o un modelo deshabilitado no quitan
+   * Las clases con algún modelo con llave que el nivel permita (Router.hasAllowed; chimp/vision, uno que vea) y cuyo
+   * proveedor tenga el consentimiento guardado, con la ventana real del primero de su cadena. Sin estado: una cuota agotada, un cooldown o un modelo deshabilitado no quitan
    * el id (si no, el cliente vería un 404 de un modelo que en un rato vuelve); eso lo contesta complete() con 429 o 503.
    */
   models(): ApiModel[] {
     const out: ApiModel[] = []
     for (const [id, cls] of Object.entries(ROUTED_MODELS)) {
       if (!this.router(() => {}).hasAllowed(cls)) continue
-      // el primero de la cadena con un estado vacío: con el consentimiento guardado y, si ninguno lo tiene, sin él
-      let c: Candidate | null = null
-      for (const consent of [this.o.deps.consent, () => true]) {
-        const r = new Router({ ...this.o.deps, state: new RouterState({ path: null, now: this.o.deps.now }), consent, localReady: () => false, emit: () => {} })
-        r.startTask(cls)
-        c = r.first()
-        if (c) break
-      }
+      // el primero de la cadena con un estado vacío y SOLO con el consentimiento guardado: un id cuyos modelos no tienen
+      // consentimiento contestaría siempre 503 (complete() nunca los usa), así que no se publica
+      const r = new Router({ ...this.o.deps, state: new RouterState({ path: null, now: this.o.deps.now }), localReady: () => false, emit: () => {} })
+      r.startTask(cls)
+      const c: Candidate | null = r.first()
       const p = c ? this.o.deps.set.get(c.provider) : null
       if (!c || !p) continue
       const w = p.window(c.model)
-      out.push({ id, context: w.context, maxOutput: Math.min(w.maxOutput, this.o.config.routing.cloudMaxTokens), tools: cls !== "vision", vision: p.sees?.(c.model) === true })
+      // una salida máxima desconocida (0: proveedores propios, gemini) no se publica como 0 (chimp --setup-opencode
+      // descartaría el modelo) ni como el tope entero del ruteo (opencode reserva la salida dentro de la ventana: con
+      // salida = ventana compactaría siempre): un cuarto de la ventana, entre CLOUD_MIN_OUTPUT_TOKENS y el tope
+      const cap = this.o.config.routing.cloudMaxTokens
+      const maxOutput = w.maxOutput > 0 ? Math.min(w.maxOutput, cap) : Math.min(cap, Math.max(CLOUD_MIN_OUTPUT_TOKENS, Math.floor(w.context / 4)))
+      out.push({ id, context: w.context, maxOutput, tools: cls !== "vision", vision: p.sees?.(c.model) === true })
     }
     return out
   }
@@ -431,7 +433,7 @@ export async function runServeApi(o: ServeApiOptions): Promise<{ server: ApiServ
   o.say(`chimp serve-api: listening on ${server.url} (OpenAI-compatible)`)
   o.say(`  key       ${join(dirname(configPath()), "api-key")}${key.created ? " (new)" : ""} · Authorization: Bearer <key>`)
   o.say(`  privacy   ${level} (${privacy.why}) · applies to every client, whatever folder it works in · only providers with saved consent`)
-  o.say(`  models    ${names.length ? names.join(", ") : "none (no cloud provider with a key at this level; --local adds chimp/local)"}`)
+  o.say(`  models    ${names.length ? names.join(", ") : `none (no cloud provider with a key and saved consent at the ${level} level${level === "local" ? ': set privacy.default to "no-train" or "any" and no privacy.projects entry to "local"' : ": chimp --consent all|PROVIDER"}; --local adds chimp/local)`}`)
   return {
     server,
     stop: async () => {

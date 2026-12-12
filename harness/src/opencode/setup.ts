@@ -15,8 +15,10 @@
 //   archivo puede tener llaves de otros proveedores). Un opencode.json que es un enlace (dotfiles) se escribe en su destino.
 // - Los modelos son los que publica un `chimp serve-api` corriendo en ese puerto (GET /v1/models con la llave, por la
 //   capacidad loopback atada a 127.0.0.1:<puerto>); si no contesta, unos por omisión con límites conservadores y el aviso
-//   de correr esto otra vez con el servidor arriba.
-import { closeSync, constants, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeSync } from "node:fs"
+//   de correr esto otra vez con el servidor arriba. Si contesta con CERO modelos (nivel local o sin consentimiento), no se
+//   escribe nada: registrar auto/fast daría 404 en cada petición; sale con el motivo y el arreglo.
+// - Siempre 127.0.0.1: un serve-api con --host ::1 no es el que se registra aquí.
+import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { DEFAULT_API_PORT, loadOrCreateApiKey, type ApiModel } from "../api/server"
@@ -247,15 +249,28 @@ export interface RunSetupOpencodeOptions {
   timeoutMs?: number
 }
 
+/** Por qué un serve-api que contesta no publica modelos, y qué hacer (sin la llave). */
+export function noModelsMessage(port: number): string {
+  const portFlag = port === DEFAULT_API_PORT ? "" : ` --port ${port}`
+  return [
+    `chimp serve-api on 127.0.0.1:${port} publishes no models, so opencode.json was not changed (chimp/auto would answer 404).`,
+    `serve-api uses the strictest of privacy.default and every privacy.projects level in ~/.config/chimp/config.json ("ask", the default, counts as local; <repo>/.chimp/config.json does not apply to it), and only providers with a key and saved consent.`,
+    `Set privacy.default to "no-train" or "any", make sure no privacy.projects entry is "local", give consent (chimp --consent all or chimp --consent PROVIDER), restart chimp serve-api${portFlag} and run chimp --setup-opencode${portFlag} again.`,
+  ].join("\n")
+}
+
 /** `chimp --setup-opencode [--port N]`: la llave (creada si falta), los modelos de serve-api (o los de omisión), el
- * archivo y lo que se le dice al usuario (sin la llave). */
+ * archivo y lo que se le dice al usuario (sin la llave). Si serve-api contesta pero no publica ningún modelo, no se
+ * escribe nada (registrar auto/fast daría 404) y se lanza un Error con el motivo y el arreglo. */
 export async function runSetupOpencode(o: RunSetupOpencodeOptions): Promise<SetupOpencodeResult & { served: boolean }> {
   const env = o.env ?? process.env
   const keyPath = join(chimpConfigDir(env), "api-key")
   const key = loadOrCreateApiKey(keyPath)
   const served = await fetchServedModels(o.port, key.key, o.timeoutMs !== undefined ? { timeoutMs: o.timeoutMs } : {})
-  const models = served?.length ? served : DEFAULT_OPENCODE_MODELS
-  const r = setupOpencode({ path: opencodeConfigPath(env), port: o.port, keyPath, models, ...(o.now ? { now: o.now } : {}) })
+  if (served && !served.length) throw new Error(noModelsMessage(o.port))
+  const models = served ?? DEFAULT_OPENCODE_MODELS
+  const path = opencodeConfigPath(env)
+  const r = setupOpencode({ path, port: o.port, keyPath, models, ...(o.now ? { now: o.now } : {}) })
   const where = r.target === r.path ? r.path : `${r.path} → ${r.target}`
   const portFlag = o.port === DEFAULT_API_PORT ? "" : ` --port ${o.port}`
   o.say(
@@ -268,8 +283,11 @@ export async function runSetupOpencode(o: RunSetupOpencodeOptions): Promise<Setu
   o.say(`  models    ${models.map((m) => `chimp/${m.id} (${m.context} ctx, ${m.maxOutput} out${m.vision ? ", images" : ""})`).join(", ")}`)
   if (!served)
     o.say(`  note      chimp serve-api is not running on 127.0.0.1:${o.port}, so these are default models and limits; start it and run chimp --setup-opencode${portFlag} again to register its real ones`)
-  else if (!served.length) o.say(`  note      chimp serve-api publishes no models (no cloud provider with a key and consent at its privacy level), so these are the default ones`)
-  o.say(`start the server:  chimp serve-api${portFlag}   (leave it running; opencode talks to it)`)
+  // opencode también lee otros archivos que pueden tapar o cambiar lo que se escribió aquí
+  const jsonc = join(dirname(path), "opencode.jsonc")
+  if (existsSync(jsonc)) o.say(`  warning   ${jsonc} also exists; opencode merges it too, and a "providers.chimp" there can override this one`)
+  if (env.OPENCODE_CONFIG) o.say(`  warning   OPENCODE_CONFIG is set (${env.OPENCODE_CONFIG}); opencode also loads that file, and a "providers.chimp" there can override this one`)
+  o.say(`start the server:  chimp serve-api${portFlag}   (leave it running; opencode talks to it on 127.0.0.1, not with --host ::1)`)
   o.say(`then in opencode:  opencode run -m chimp/auto "…"  or pick chimp/auto with /models`)
   return { ...r, served: served !== null }
 }

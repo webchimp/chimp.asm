@@ -15,7 +15,9 @@ import { OpencodeMapper, type OpencodeEnd } from "../../src/opencode/events"
 import { opencodeBaseEnv, startOpencode, type OpencodeServer } from "../../src/opencode/server"
 
 const live = process.env.CHIMP_LIVE === "1"
-const BIN = process.env.CHIMP_OPENCODE_BIN ?? join(process.env.HOME ?? "/nonexistent", ".opencode", "bin", "opencode")
+// el HOME real del usuario (las pruebas corren con un HOME temporal): solo para LEER el binario de opencode
+const HOME_READ = process.env.HOME_REAL ?? process.env.HOME ?? "/nonexistent"
+const BIN = process.env.CHIMP_OPENCODE_BIN ?? join(HOME_READ, ".opencode", "bin", "opencode")
 const MODEL = "opencode/deepseek-v4.1-flash-free"
 const project = `/var/tmp/chimp-oc-live-${randomBytes(4).toString("hex")}`
 let server: OpencodeServer | null = null

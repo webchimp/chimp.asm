@@ -324,6 +324,30 @@ describe("chimp serve-api: the server (spec SP9 §3)", () => {
     expect(r.a.requests.length).toBe(0)
   })
 
+  test("/v1/models lists only classes with a provider that has saved consent (no id that would always answer 503)", async () => {
+    const dir = tempDir()
+    const none = rig([ok("a")], [ok("b")], { consent: new ConsentStore(join(dir, "none.json")) })
+    const empty = await (await fetch(`${none.api.url}/models`, { headers: auth })).json()
+    expect(empty.data).toEqual([])
+    // solo groq con consentimiento: chimp/auto empieza en groq:b (nvidia:a se salta) y chimp/fast también
+    const consent = new ConsentStore(join(dir, "some.json"))
+    consent.set("groq", true)
+    const some = rig([ok("a")], [ok("b")], { consent })
+    const listed = await (await fetch(`${some.api.url}/models`, { headers: auth })).json()
+    expect(listed.data.map((m: { id: string }) => m.id).sort()).toEqual(["chimp/auto", "chimp/fast"])
+  })
+
+  test("/v1/models: a model with an unknown max output (0: custom providers, gemini) publishes a quarter of its window, never 0", async () => {
+    const r = rig([ok("a")], [ok("b")])
+    const p = r.deps.set.get("nvidia")!
+    p.window = () => ({ context: 65536, maxOutput: 0 })
+    const auto = async () => (await (await fetch(`${r.api.url}/models`, { headers: auth })).json()).data.find((m: { id: string }) => m.id === "chimp/auto")
+    expect(await auto()).toMatchObject({ context_length: 65536, max_output_tokens: 16384 })
+    // nunca menos que el piso de la salida en la nube
+    p.window = () => ({ context: 8192, maxOutput: 0 })
+    expect(await auto()).toMatchObject({ context_length: 8192, max_output_tokens: 4096 })
+  })
+
   test("listens only on loopback", () => {
     expect(() => startApiServer({ host: "0.0.0.0", port: 0, key: KEY, backends: [], saveImage: () => { throw new Error("x") } })).toThrow("loopback")
   })

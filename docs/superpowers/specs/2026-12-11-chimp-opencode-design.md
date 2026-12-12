@@ -69,8 +69,11 @@ modo plan no está permitido. Rechazo sin correr nada si: nivel `local`; el mode
   empezó.
 - Privacidad: nivel y consentimientos de la configuración; sin preguntas interactivas (un proveedor sin consentimiento
   guardado no se usa). Nunca reexpone Zen (no está entre los proveedores de chimp).
-- Bucles: cabecera `X-Chimp-Depth`; B rechaza peticiones con profundidad ≥ 1 que vengan de un opencode lanzado por A; A
-  rechaza modelos `chimp/*`.
+- Bucles: B rechaza peticiones con `X-Chimp-Depth` ≥ 1; esa cabecera la pone chimp en sus propias peticiones a modelos,
+  así que solo cubre chimp → proveedor propio → serve-api. Un opencode lanzado por A NO la manda (revisión final SP9):
+  el bucle A → B lo impiden el XDG privado del trabajador (no ve el `opencode.json` del usuario con `providers.chimp`;
+  se vacía en cada arranque), la jaula que oculta `~/.config/chimp` y la llave, y que A solo acepta modelos `opencode/*`
+  (rechaza `chimp/*`).
 - `chimp --setup-opencode`: agrega a `~/.config/opencode/opencode.json` (2.x: `providers`, `package:
   "@opencode/ai/providers/openai-compatible"`, `settings.baseURL`, `models` con `capabilities` y `limit`) el proveedor
   `chimp` con la llave (respaldo antes; idempotente).

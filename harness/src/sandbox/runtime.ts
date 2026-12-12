@@ -429,7 +429,8 @@ export function jailedCommand(j: JailInfo, sessionCwd: string, chdir: string, in
   return { argv: wrapArgv(j.bin, args, inner), env: out, fd, writable }
 }
 
-/** Dentro de la jaula, la carpeta XDG del servidor de opencode (la carpeta /tmp de la sesión se monta como /tmp). */
+/** Dentro de la jaula, la carpeta XDG del servidor de opencode (la carpeta /tmp de la sesión se monta como /tmp). Los
+ * comandos de bash también escriben ahí: startOpencode la vacía en cada arranque (nada plantado llega al servidor). */
 export const OPENCODE_XDG_INSIDE = "/tmp/opencode-xdg"
 
 /**

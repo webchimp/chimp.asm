@@ -674,7 +674,8 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   tarea y cada segundo mientras trabaja: si pasan a `local`, el trabajador se interrumpe. Un servidor por sesión de
   chimp, que arranca la primera tarea opencode (~2 s) y se reutiliza: `opencode serve --stdio` dentro de la jaula
   de bash (el mismo plan, con la red encendida: el trabajador necesita su gateway), con una contraseña al azar y
-  sus carpetas de datos en el `/tmp` privado de la sesión (no ve tu `~/.config/opencode`); no lee la
+  sus carpetas de datos en el `/tmp` privado de la sesión (no ve tu `~/.config/opencode`; se vacían en cada
+  arranque del servidor, así que un plugin o una config que un comando deje ahí no llega a opencode); no lee la
   configuración del proyecto (`opencode.json`, `.opencode/`: plugins, MCP, permisos) ni la compatibilidad con
   Claude Code (`~/.claude/CLAUDE.md`, sus skills), y no se actualiza solo. Al salir de chimp se apaga. La
   tarjeta es la de los subagentes (`opencode` · descripción · `opencode · modelo` · usos · la herramienta en
@@ -713,6 +714,12 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   opencode run -m chimp/auto "explica src/main.ts" # o elige chimp/auto con /models dentro de opencode
   ```
 
+  Antes de eso, en `~/.config/chimp/config.json`: `privacy.default` en `"no-train"` o `"any"`, ningún proyecto en
+  `"local"` dentro de `privacy.projects`, y consentimiento guardado para los proveedores (`chimp --consent all`). Con
+  `"ask"` (la omisión) o un proyecto en `"local"`, `serve-api` queda en `local` y no publica ningún modelo de la nube.
+  El `<repo>/.chimp/config.json` de un proyecto **no aplica** a `serve-api` (no sabe en qué carpeta trabaja el
+  cliente): solo cuenta la configuración del usuario.
+
   `chimp serve-api [--port 4141] [--host 127.0.0.1|::1] [--local] [--privacy local|no-train|any]` abre un endpoint
   compatible con OpenAI (`/v1/models`, `/v1/chat/completions`, con y sin stream: `tool_calls` por pedazos,
   `reasoning_content`, `usage`, imágenes `data:`) solo en loopback. Publica `chimp/auto` (la cadena `heavy`),
@@ -725,8 +732,11 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   pregunta nada: usa solo los proveedores con consentimiento guardado (`chimp --consent`) y nunca OpenCode Zen. El
   cambio de modelo (fallback) solo ocurre antes del primer token; si ninguno contesta responde 429 con `Retry-After`
   o 503, y un fallo a media respuesta corta el stream con un evento de error. Hasta 8 respuestas a la vez (una más,
-  429). Una petición con `X-Chimp-Depth` ≥ 1 (la manda un opencode lanzado por chimp, o chimp mismo) se rechaza con
-  508, así que el trabajador opencode y el proveedor `chimp` no se llaman en círculo. Una línea por petición en
+  429). Una petición con `X-Chimp-Depth` ≥ 1 se rechaza con 508: chimp la pone en todas sus peticiones a modelos,
+  así que un proveedor propio de chimp que apunte a `serve-api` no entra en círculo. El trabajador opencode no manda
+  esa cabecera; lo que evita que llame a `serve-api` es otra cosa: sus carpetas de datos privadas (no ve tu
+  `opencode.json` con `providers.chimp`), la jaula que oculta `~/.config/chimp` (y la llave) y que su modelo solo
+  puede ser `opencode/…`. Una línea por petición en
   stderr y en `~/.local/share/chimp/debug.log` (modelo, proveedor, estado, tiempo; nunca el contenido ni llaves).
 
   `chimp --setup-opencode [--port N]` agrega (o actualiza) el proveedor `chimp` en `~/.config/opencode/opencode.json`
@@ -735,12 +745,18 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   `capabilities` y `limit`. La llave va por referencia (`"apiKey": "{file:~/.config/chimp/api-key}"`, con la ruta
   absoluta): opencode la lee de ese archivo y nunca se copia (si no existe, se crea). Con `chimp serve-api` corriendo
   en ese puerto toma sus modelos y límites de `/v1/models`; si no está, registra `chimp/auto` y `chimp/fast` con
-  límites conservadores y te pide correrlo otra vez con el servidor arriba. Es idempotente (una segunda corrida igual
+  límites conservadores y te pide correrlo otra vez con el servidor arriba. Si `serve-api` contesta pero no publica
+  ningún modelo (nivel `local` o sin consentimiento), no escribe nada y sale con un error que dice por qué y cómo
+  arreglarlo (registrar `chimp/auto` daría 404 en cada petición). Siempre apunta a `127.0.0.1`: un `serve-api` con
+  `--host ::1` no es el que registra. Si junto a `opencode.json` hay un `opencode.jsonc`, o `OPENCODE_CONFIG` está
+  definida, te avisa en una línea (opencode también lee esos y pueden tapar `providers.chimp`). Es idempotente (una segunda corrida igual
   no escribe nada); si algo cambia, primero guarda una copia `opencode.json.bak-AAAAMMDD-HHMMSS` (0600) y luego
   reemplaza solo `providers.chimp`, sin tocar lo demás del archivo (otros proveedores, modelo por omisión,
   permisos), con escritura atómica y el archivo en 0600. Un `opencode.json` con comentarios (JSONC) no se toca: te
   dice qué pegar a mano. Si es un enlace simbólico (dotfiles), se escribe en su destino. Con otro `--port` en
-  `serve-api`, usa el mismo en `--setup-opencode`.
+  `serve-api`, usa el mismo en `--setup-opencode`. Si borras `~/.config/chimp/api-key` o quitas chimp, opencode ya no
+  resuelve el `{file:…}` de `providers.chimp`: quita esa entrada de `opencode.json`, o corre `chimp serve-api` o
+  `chimp --setup-opencode` (cualquiera de los dos crea una llave nueva en el mismo archivo).
 - **Memoria:** `AGENTS.md` (o, si no hay, `CLAUDE.md` o `.claude/CLAUDE.md`) de cada carpeta desde la
   raíz del proyecto hasta la actual, más el global `~/.config/chimp/AGENTS.md` (o `~/.claude/CLAUDE.md`
   si no existe), van con tu primer mensaje como instrucciones del proyecto (nunca cambian permisos

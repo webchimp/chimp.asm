@@ -1,6 +1,7 @@
 // Argumentos de la línea de comandos de chimp y las comprobaciones de `chimp --doctor`.
 import { accessSync, closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
+import { DEFAULT_API_PORT } from "./api/server"
 import { THEME_NAMES, type ChimpConfig, type ThemeName } from "./config"
 import { cacheStats, dirProblem } from "./engine/prefix-cache"
 import type { PrivacyLevel } from "./providers/types"
@@ -35,8 +36,6 @@ export interface CliArgs {
   setupOpencode?: { port: number }
 }
 
-/** Puerto por omisión de `chimp serve-api`. */
-export const SERVE_API_PORT = 4141
 /** Los niveles que acepta `--privacy` de serve-api ("ask" no: el servidor no pregunta). */
 const PRIVACY_LEVELS: readonly PrivacyLevel[] = ["local", "no-train", "any"]
 /** Los hosts que acepta `--host` de serve-api: solo loopback ("localhost" es 127.0.0.1). */
@@ -64,15 +63,18 @@ usage: chimp [options]
   --set-key P [--remove]  save (or remove) the API key of provider P in ~/.config/chimp/secrets.json, typed without echo
   --consent all|P [--remove]  give (or withdraw) consent to send project data to provider P (or all of them), once
                     for every project (~/.config/chimp/consent.json)
-  --setup-opencode [--port N]  register chimp serve-api (127.0.0.1, port 4141 by default) as the "chimp" provider in
-                    ~/.config/opencode/opencode.json (backup first; the key goes by reference, never copied)
+  --setup-opencode [--port N]  register chimp serve-api (127.0.0.1, port ${DEFAULT_API_PORT} by default; not --host ::1) as
+                    the "chimp" provider in ~/.config/opencode/opencode.json (backup first; the key goes by reference,
+                    never copied); with serve-api running and publishing no models it changes nothing and says why
   -h, --help        this help
 
-serve-api: an OpenAI-compatible endpoint (/v1/models, /v1/chat/completions) on 127.0.0.1 (port 4141 by default,
+serve-api: an OpenAI-compatible endpoint (/v1/models, /v1/chat/completions) on 127.0.0.1 (port ${DEFAULT_API_PORT} by default,
   loopback only) backed by chimp's router: chimp/auto, chimp/fast and chimp/vision (free cloud models with fallback;
   saved consent only), plus chimp/local with --local (loads the local engine). No TUI. Key (Authorization: Bearer):
   ~/.config/chimp/api-key, created on first run (mode 600). It serves clients in any folder, so its privacy level is
-  the strictest of privacy.default and every privacy.projects level; --privacy can only make it stricter.
+  the strictest of privacy.default and every privacy.projects level in ~/.config/chimp/config.json ("ask", the
+  default, counts as local: no cloud models; <repo>/.chimp/config.json does not apply); --privacy can only make it
+  stricter.
 
 config: ~/.config/chimp/config.json · sessions: ~/.local/share/chimp/sessions/`
 
@@ -101,7 +103,7 @@ export function parseArgs(argv: string[]): CliArgs {
   }
   // el subcomando va primero: `chimp serve-api …`
   let start = 0
-  const serve: CliArgs["serveApi"] = argv[0] === "serve-api" ? { port: SERVE_API_PORT, host: "127.0.0.1", local: false } : undefined
+  const serve: CliArgs["serveApi"] = argv[0] === "serve-api" ? { port: DEFAULT_API_PORT, host: "127.0.0.1", local: false } : undefined
   if (serve) {
     a.serveApi = serve
     start = 1
@@ -123,7 +125,7 @@ export function parseArgs(argv: string[]): CliArgs {
         break
       }
       case "--setup-opencode":
-        a.setupOpencode = { port: SERVE_API_PORT }
+        a.setupOpencode = { port: DEFAULT_API_PORT }
         break
       case "--host": {
         const s = onlyServe(f)

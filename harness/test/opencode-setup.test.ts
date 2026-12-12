@@ -233,6 +233,46 @@ describe("opencode setup: the models of a running chimp serve-api", () => {
     await expect(runSetupOpencode({ port: server.port, env, say: () => {}, now: NOW })).rejects.toThrow("chmod 600")
   })
 
+  test("runSetupOpencode: serve-api answers with no models → nothing is written and the error says why and how to fix it", async () => {
+    const dir = tempDir()
+    const env = { HOME: join(dir, "home") }
+    const keyPath = join(dir, "home", ".config", "chimp", "api-key")
+    const path = opencodeConfigPath(env)
+    // la llave primero (la de serve-api), luego un servidor que contesta con la lista vacía (nivel local)
+    await runSetupOpencode({ port: 1, env, say: () => {}, now: NOW, timeoutMs: 1000 })
+    const before = readFileSync(path, "utf8")
+    const key = readFileSync(keyPath, "utf8").trim()
+    const server = startApiServer({ host: "127.0.0.1", port: 0, key, backends: [listing([])], saveImage: () => ({ path: "/x", mime: "image/png", bytes: 0 }) as never })
+    stops.push(() => server.stop())
+    const lines: string[] = []
+    const e = await runSetupOpencode({ port: server.port, env, say: (l) => lines.push(l), now: NOW }).catch((x: Error) => x)
+    expect(e).toBeInstanceOf(Error)
+    const msg = (e as Error).message
+    expect(msg).toContain("publishes no models")
+    expect(msg).toContain("privacy.default")
+    expect(msg).toContain('"local"')
+    expect(msg).toContain(".chimp/config.json does not apply")
+    expect(msg).not.toContain(key)
+    expect(lines).toEqual([])
+    // ni el archivo ni un respaldo nuevo
+    expect(readFileSync(path, "utf8")).toBe(before)
+    expect(readdirSync(join(path, "..")).filter((f) => f.includes(".bak-"))).toEqual([])
+  })
+
+  test("runSetupOpencode: one warning line for opencode.jsonc next to it and one for OPENCODE_CONFIG", async () => {
+    const dir = tempDir()
+    const home = join(dir, "home")
+    mkdirSync(join(home, ".config", "opencode"), { recursive: true })
+    writeFileSync(join(home, ".config", "opencode", "opencode.jsonc"), "{}\n")
+    const lines: string[] = []
+    await runSetupOpencode({ port: 1, env: { HOME: home, OPENCODE_CONFIG: "/etc/oc.json" }, say: (l) => lines.push(l), now: NOW, timeoutMs: 1000 })
+    expect(lines.filter((l) => l.includes("opencode.jsonc also exists")).length).toBe(1)
+    expect(lines.filter((l) => l.includes("OPENCODE_CONFIG is set")).length).toBe(1)
+    const quiet: string[] = []
+    await runSetupOpencode({ port: 1, env: { HOME: join(dir, "other") }, say: (l) => quiet.push(l), now: NOW, timeoutMs: 1000 })
+    expect(quiet.some((l) => l.includes("warning"))).toBe(false)
+  })
+
   test("chimp --setup-opencode [--port N]", () => {
     expect(parseArgs(["--setup-opencode"]).setupOpencode).toEqual({ port: 4141 })
     expect(parseArgs(["--setup-opencode", "--port", "5000"]).setupOpencode).toEqual({ port: 5000 })

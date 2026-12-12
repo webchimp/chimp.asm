@@ -7,8 +7,10 @@
 //   (test/architecture.test.ts).
 // - `Authorization: Bearer <llave>` obligatorio en todo; la llave vive en ~/.config/chimp/api-key (0600, generada la
 //   primera vez) y se compara en tiempo constante. Nunca se imprime ni va a un log.
-// - `X-Chimp-Depth` ≥ 1 se rechaza (508): una petición que viene de un opencode lanzado por chimp no vuelve a entrar,
-//   ni una de chimp mismo (egress pone `X-Chimp-Depth: 1` en toda petición llm: un proveedor custom que apunte aquí).
+// - `X-Chimp-Depth` ≥ 1 se rechaza (508): cubre a chimp mismo (egress pone `X-Chimp-Depth: 1` en toda petición llm, así
+//   que un proveedor custom de chimp que apunte aquí no entra). Un opencode lanzado por chimp NO manda esa cabecera:
+//   lo que impide el bucle trabajador → serve-api es otra cosa (su XDG privado no ve el opencode.json del usuario con
+//   providers.chimp, la jaula oculta ~/.config/chimp y su api-key, y el modelo del trabajador solo puede ser opencode/*).
 // - El tope de inactividad de Bun sigue puesto (una conexión sin llave no se queda abierta); solo una petición de
 //   chat/completions con llave lo quita (un stream puede quedarse callado mientras el modelo piensa). A lo más
 //   MAX_CONCURRENT respuestas a la vez (las demás, 429).
@@ -385,7 +387,7 @@ export function startApiServer(o: ApiServerOptions): ApiServer {
       const url = new URL(r.url)
       if (!authorized(r.headers.get("authorization"), o.key)) return errorResponse(401, "missing or wrong API key (Authorization: Bearer <key from ~/.config/chimp/api-key>)")
       const depth = Number(r.headers.get("x-chimp-depth") ?? "0")
-      if (!Number.isFinite(depth) || depth >= 1) return errorResponse(508, "loop detected: this request comes from an agent that chimp launched (X-Chimp-Depth)", { code: "loop_detected" })
+      if (!Number.isFinite(depth) || depth >= 1) return errorResponse(508, "loop detected: this request comes from chimp itself (X-Chimp-Depth), e.g. a chimp provider that points at chimp serve-api", { code: "loop_detected" })
       try {
         if (r.method === "GET" && url.pathname === "/v1/models") return models()
         if (r.method === "POST" && url.pathname === "/v1/chat/completions") return await chat(r, server)

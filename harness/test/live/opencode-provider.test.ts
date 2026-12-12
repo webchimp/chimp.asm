@@ -142,11 +142,12 @@ describe.skipIf(!ready)("live: opencode 2.5.1 with chimp as its provider", () =>
         return { out, err, code }
       }
       const first = await setup()
+      // primero el código y stderr: si falló (p. ej. serve-api sin modelos), el motivo sale en el error de la prueba
+      expect({ code: first.code, err: redact(first.err) }).toEqual({ code: 0, err: "" })
       const second = await setup()
       const ocPath = join(home, ".config", "opencode", "opencode.json")
       const written = JSON.parse(readFileSync(ocPath, "utf8"))
       const keyFile = join(chimpCfg, "api-key")
-      expect({ code: first.code, err: redact(first.err) }).toEqual({ code: 0, err: "" })
       expect(first.out).toContain(`created ${ocPath}`)
       expect(first.out).not.toContain("not running")
       expect(second.code).toBe(0)

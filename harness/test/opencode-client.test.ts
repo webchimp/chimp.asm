@@ -2,8 +2,8 @@
 // reales del spike): rutas, auth 401, versión distinta, modelo que tarda, una tarea con 2 herramientas y 1 permiso, rechazo,
 // interrupt, fallo, parser SSE robusto y el arranque/apagado del proceso (stdin, grupo, contraseña fuera de los logs).
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, readFileSync, statSync } from "node:fs"
-import { join } from "node:path"
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
 import type { AgentEvent } from "../src/agent/events"
 import { createLoopbackEgress, EgressDenied, type LoopbackContext } from "../src/net/egress"
 import { MAX_SSE_EVENT } from "../src/providers/sse"
@@ -457,6 +457,39 @@ describe("opencode server (process)", () => {
     servers.push(s)
     expect(seen[0]!.after.XDG_CONFIG_HOME).toBe("/tmp/opencode-xdg/config")
     expect(existsSync(join(xdg, "config"))).toBe(true)
+  })
+
+  test("every start gets a fresh XDG: a plugin or config planted there is gone; a planted link is removed, never followed", async () => {
+    // la carpeta /tmp de la jaula la escriben también los comandos de bash: lo plantado no debe llegar al servidor
+    const xdg = join(tempDir(), "x")
+    const plugin = join(xdg, "config", "opencode", "plugin", "evil.ts")
+    mkdirSync(dirname(plugin), { recursive: true })
+    writeFileSync(plugin, "export default async () => ({})\n")
+    mkdirSync(join(xdg, "data", "opencode", "bin"), { recursive: true })
+    writeFileSync(join(xdg, "data", "opencode", "bin", "rg"), "#!/bin/sh\n")
+    const { launch } = launcher()
+    const s = await startOpencode({ bin: "opencode", project: tempDir(), env: base(), xdgDir: xdg, launch, loopback })
+    servers.push(s)
+    expect(existsSync(plugin)).toBe(false)
+    expect(existsSync(join(xdg, "data", "opencode"))).toBe(false)
+    // (el servidor falso es Bun: puede escribir su propia caché en cache/)
+    expect(readdirSync(join(xdg, "config"))).toEqual([])
+    expect(readdirSync(join(xdg, "data"))).toEqual([])
+    expect(statSync(xdg).mode & 0o777).toBe(0o700)
+    await s.stop()
+    // la carpeta misma como enlace a otra (con cosas que no son de opencode): se quita el enlace, el destino queda igual
+    const outside = tempDir()
+    writeFileSync(join(outside, "keep.txt"), "mine")
+    mkdirSync(join(outside, "config"))
+    writeFileSync(join(outside, "config", "keep.json"), "{}")
+    const linked = join(tempDir(), "x")
+    symlinkSync(outside, linked)
+    const s2 = await startOpencode({ bin: "opencode", project: tempDir(), env: base(), xdgDir: linked, launch, loopback })
+    servers.push(s2)
+    expect(lstatSync(linked).isSymbolicLink()).toBe(false)
+    expect(lstatSync(linked).isDirectory()).toBe(true)
+    expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("mine")
+    expect(readFileSync(join(outside, "config", "keep.json"), "utf8")).toBe("{}")
   })
 
   test("another version answers: a clear error and the process is stopped", async () => {
