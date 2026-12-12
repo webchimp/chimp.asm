@@ -13,7 +13,8 @@
 //   permission.rejected).
 // - `permission.asked` → un OpencodePermission (resumen y vista previa: el diff de `edit`, el comando de `shell`) y
 //   `tool-status asking` de su llamada; `permission.replied` (no reject) → `tool-status running`.
-// - Fin: `session.execution.succeeded|failed|interrupted` de la sesión de la tarea (nunca session.idle, que 2.5.1 no emite).
+// - Fin: `session.execution.succeeded|failed|interrupted` de la sesión de la tarea (nunca session.idle, que 2.5.1 no emite);
+//   cierra las respuestas abiertas y da `tool-end` (interrumpida) a las herramientas que no terminaron.
 // Un evento sin la forma esperada se ignora (nunca lanza).
 import type { AgentEvent, PermissionReply, PermissionRequest } from "../agent/events"
 import type { EndReason } from "../engine/protocol"
@@ -172,7 +173,7 @@ export class OpencodeMapper {
   model: string | null = null
   private readonly sessions = new Set<string>()
   private readonly names = new Map<string, string>()
-  private readonly calls = new Map<string, { t0: number; command?: string }>()
+  private readonly calls = new Map<string, { t0: number; command?: string; ended?: boolean }>()
   private readonly perms = new Map<string, string>()
   private readonly answers = new Map<string, OpenAnswer>()
   private origin: { provider: string; model: string } | null = null
@@ -259,6 +260,7 @@ export class OpencodeMapper {
         const id = str(d.id)
         if (!id) break
         const c = this.calls.get(id)
+        if (c) c.ended = true
         const ms = c ? Math.max(0, at - c.t0) : 0
         if (e.type === "session.tool.success") {
           ev.push({ type: "tool-end", id, ok: true, denied: false, output: cut(contentText(d.content), MAX_OUTPUT), durationMs: ms })
@@ -293,6 +295,12 @@ export class OpencodeMapper {
         if (sid !== this.o.sessionID) break
         const interrupted = e.type === "session.execution.interrupted"
         for (const mid of [...this.answers.keys()]) this.close(mid, at, interrupted ? "int" : "stop", undefined, ev)
+        // las herramientas que siguen abiertas (de la sesión o de sus hijas) terminan aquí: su tarjeta no se queda activa
+        for (const [id, c] of this.calls) {
+          if (c.ended) continue
+          c.ended = true
+          ev.push({ type: "tool-end", id, ok: false, denied: false, output: interrupted ? "interrupted" : "the opencode execution ended before the tool finished", durationMs: Math.max(0, at - c.t0) })
+        }
         if (e.type === "session.execution.succeeded") out.end = { reason: "done" }
         else if (interrupted) out.end = str(d.reason) ? { reason: "interrupted", why: str(d.reason)! } : { reason: "interrupted" }
         else out.end = { reason: "error", error: str(rec(d.error).message) ?? "opencode failed" }
@@ -331,14 +339,18 @@ export class OpencodeMapper {
 
 /**
  * La petición de permiso de chimp para un permiso de opencode (A2 le antepone `⑂ opencode · `). Solo "esta vez" o "no"
- * (`once`): "siempre en esta sesión" de chimp no se traduce a las reglas de opencode. El id es el de la llamada (tool-start)
- * si vino.
+ * (`once`): "siempre en esta sesión" de chimp no se traduce a las reglas de opencode. El id es `<callID>:<acción>` si vino
+ * la llamada (tool-start) — una misma llamada puede pedir dos permisos (external_directory y shell) y no se deben juntar
+ * en uno —, o el id del permiso de opencode si no.
  */
 export function toPermissionRequest(p: OpencodePermission): PermissionRequest {
-  return { id: p.callID ?? p.requestID, tool: "opencode", icon: opencodeIcon(p.action), summary: p.summary, preview: p.preview, rule: `opencode:${p.action}`, once: true }
+  return { id: p.callID ? `${p.callID}:${p.action}` : p.requestID, tool: "opencode", icon: opencodeIcon(p.action), summary: p.summary, preview: p.preview, rule: `opencode:${p.action}`, once: true }
 }
 
-/** La respuesta de opencode para la de chimp: once → once, session → always, lo demás (deny, cancelled) → reject. */
-export function opencodeDecision(a: PermissionReply): "once" | "always" | "reject" {
-  return a === "once" ? "once" : a === "session" ? "always" : "reject"
+/**
+ * La respuesta de opencode para la de chimp: once y session → once (nunca `always`: guardaría una regla en el trabajador que
+ * chimp no ve ni puede quitar), lo demás (deny, cancelled) → reject.
+ */
+export function opencodeDecision(a: PermissionReply): "once" | "reject" {
+  return a === "once" || a === "session" ? "once" : "reject"
 }

@@ -40,13 +40,10 @@
 // Los cuerpos de la web (web_fetch, link_check, web_search) tienen que ser texto: uno binario esquivaría la búsqueda de
 // llaves cargadas.
 //
-// loopback (SP9 A1, el servidor local de opencode que chimp arranca): solo a una dirección loopback LITERAL (127.0.0.0/8,
-// ::1; nunca "localhost" ni otro nombre del DNS), http o https, sin credenciales en la URL, sin proveedor ni las marcas de la
-// web, sin redirecciones (redirect "error"). No depende del nivel de privacidad: nada sale de la máquina en esta petición (lo
-// que el trabajador mande después lo decide quien lo arranca), y el interrupt o la respuesta a un permiso tienen que llegar
-// aunque el proyecto pase a local a media tarea. Puede llevar Authorization (el Basic con la contraseña aleatoria del
-// servidor; en el log va como [REDACTED]). El cuerpo, si lo hay, es JSON y se redacta valor por valor como el de llm (el
-// trabajador reenvía los prompts a un modelo); una llave cargada en la URL o en un encabezado se niega.
+// El servidor local de opencode (SP9 A1) NO es un propósito de este Egress (que nunca abre una dirección loopback salvo
+// el http de un proveedor de modelos local o web_fetch con permiso): es una capacidad aparte, createLoopbackEgress(origen),
+// que solo crea src/opencode/server.ts con el origen EXACTO (esquema, dirección y puerto) de la línea {"url":…} del
+// servidor que arrancó (test/architecture.test.ts lo exige). Ver su comentario.
 import type { DataPolicy, PrivacyLevel } from "../providers/types"
 import { levelAllows } from "../providers/types"
 import { LOADED_FRAGMENT_CHARS, PROVIDER_LOADED_MIN_CHARS, redactProviderKeys, redactSecrets } from "../secrets"
@@ -54,8 +51,8 @@ import { EgressDenied } from "./egress-error"
 import { checkPublicUrl, defaultResolver, isIpLiteral, isLoopbackHost, normalizeHost, type Resolver } from "./url-safety"
 
 export { EgressDenied }
-export type Purpose = "llm" | "catalog" | "web_fetch" | "link_check" | "web_search" | "loopback"
-const PURPOSES: readonly string[] = ["llm", "catalog", "web_fetch", "link_check", "web_search", "loopback"]
+export type Purpose = "llm" | "catalog" | "web_fetch" | "link_check" | "web_search"
+const PURPOSES: readonly string[] = ["llm", "catalog", "web_fetch", "link_check", "web_search"]
 
 /** El único buscador con llave: la llave solo viaja a este host exacto (por https, sin redirecciones). */
 export const SEARCH_PROVIDER: Readonly<EgressProvider> = Object.freeze({ id: "brave", host: "api.search.brave.com", dataPolicy: "no-train" })
@@ -333,8 +330,6 @@ export function createEgress(ctx: EgressContext): Egress {
   }
   /** El nivel de privacidad del proyecto, leído en el momento: se llama antes del consentimiento y antes de cada fetch. */
   const gate = (purpose: Purpose, p: EgressProvider | undefined): void => {
-    // loopback no sale de la máquina: no depende del nivel (ver arriba)
-    if (purpose === "loopback") return
     const level = ctx.level()
     if (purpose === "llm" || purpose === "catalog") {
       const id = p?.id ?? "?"
@@ -381,28 +376,6 @@ export function createEgress(ctx: EgressContext): Egress {
     }
   }
 
-  /** loopback: el servidor local que chimp arrancó (ver el comentario de arriba). */
-  const loopback = async (url: URL, req: EgressRequest): Promise<Response> => {
-    if (req.provider !== undefined) throw new EgressDenied("loopback requests do not take a provider")
-    if (req.searxng !== undefined) throw new EgressDenied("loopback requests do not go to SearXNG")
-    if (req.allowLoopback !== undefined) throw new EgressDenied("loopback requests do not take allowLoopback")
-    if (url.username || url.password) throw new EgressDenied("URLs with credentials are not allowed")
-    const h = normalizeHost(url.hostname)
-    if ((url.protocol !== "http:" && url.protocol !== "https:") || !isIpLiteral(h) || !isLoopbackHost(h))
-      throw new EgressDenied(`loopback requests only go to a literal loopback address (127.0.0.1 or ::1), not ${url.protocol}//${url.host}`)
-    let init = cleanInit(req.init)
-    const values = ctx.secretValues().filter((v) => v.length >= PROVIDER_LOADED_MIN_CHARS)
-    const carried = [req.url, url.href, ...[...new Headers(init.headers)].map(([, v]) => v)]
-    if (values.some((v) => carried.some((s) => s.includes(v)))) throw new EgressDenied("the request carries a loaded API key")
-    if (init.body !== undefined && init.body !== null) {
-      if (typeof init.body !== "string" || !isJson(init.body)) throw new EgressDenied("loopback request bodies must be JSON text (keys are redacted in each text value)")
-      const r = redactJsonText(init.body, ctx.secretValues(), 0)
-      if (r.count > 0) log(`egress: redacted ${r.count} secret(s) in a loopback request`)
-      init = { ...init, body: r.text }
-    }
-    return send(url, { ...init, redirect: "error" }, "loopback")
-  }
-
   return async (req, purpose) => {
     if (!PURPOSES.includes(purpose)) throw new EgressDenied(`unknown purpose ${String(purpose)}`)
     let url: URL
@@ -411,7 +384,6 @@ export function createEgress(ctx: EgressContext): Egress {
     } catch {
       throw new EgressDenied("invalid URL")
     }
-    if (purpose === "loopback") return loopback(url, req)
     // SearXNG del usuario: solo búsquedas, sin proveedor, al origen exacto configurado (http permitido si la base lo es)
     const sx = req.searxng === true
     if (sx) {
@@ -467,5 +439,73 @@ export function createEgress(ctx: EgressContext): Egress {
     if (sx) return send(url, { ...init, redirect: "error" }, purpose)
     // web_search sin proveedor (DuckDuckGo) nunca a localhost
     return web(url, init, purpose !== "web_search" && req.allowLoopback === true, purpose)
+  }
+}
+
+/** Lo que necesita la capacidad loopback: los valores cargados (se redactan en los cuerpos), el log y, en pruebas, fetch. */
+export interface LoopbackContext {
+  secretValues(): string[]
+  fetchImpl?: typeof fetch
+  /** Log de depuración (cada línea ya redactada). */
+  log?: (line: string) => void
+}
+
+/** Una petición al servidor local de opencode: la URL completa (tiene que ser del origen fijado) y las opciones de fetch. */
+export type LoopbackEgress = (url: string, init?: RequestInit) => Promise<Response>
+
+/**
+ * La capacidad loopback (SP9 A1): una función atada al ORIGEN EXACTO `origin` (esquema + dirección + puerto) del servidor
+ * de opencode que chimp arrancó; solo la crea src/opencode/server.ts, con la url de la línea {"url":…}. `origin` tiene que
+ * ser http(s) a una dirección loopback LITERAL (127.0.0.0/8, ::1; nunca "localhost" ni otro nombre del DNS), sin
+ * credenciales ni ruta: si no, lanza EgressDenied al crearla. Cada petición tiene que ir a ese mismo origen (otro puerto,
+ * otra dirección loopback u otro esquema se niega), sin credenciales en la URL ni opciones de fetch fuera de INIT_KEYS, y
+ * sin redirecciones (redirect "error"). No depende del nivel de privacidad: nada sale de la máquina en esta petición (lo
+ * que el trabajador mande después lo decide quien lo arranca), y el interrupt o la respuesta a un permiso tienen que llegar
+ * aunque el proyecto pase a local a media tarea. Puede llevar Authorization (el Basic con la contraseña aleatoria del
+ * servidor; en el log va como [REDACTED]). El cuerpo, si lo hay, es JSON y se redacta valor por valor como el de llm (el
+ * trabajador reenvía los prompts a un modelo); una llave cargada en la URL o en un encabezado se niega.
+ */
+export function createLoopbackEgress(origin: string, ctx: LoopbackContext): LoopbackEgress {
+  let o: URL
+  try {
+    o = new URL(origin)
+  } catch {
+    throw new EgressDenied("the loopback origin is not a URL")
+  }
+  const oh = normalizeHost(o.hostname)
+  if ((o.protocol !== "http:" && o.protocol !== "https:") || o.username || o.password || !isIpLiteral(oh) || !isLoopbackHost(oh) || origin.replace(/\/$/, "") !== o.origin)
+    throw new EgressDenied(`the loopback origin must be http(s)://<literal loopback address>:<port> with no path (got ${o.protocol}//${o.host})`)
+  const bound = o.origin
+  const log = (line: string) => {
+    if (ctx.log) ctx.log(redactSecrets(line, ctx.secretValues()).text)
+  }
+  return async (raw, init0) => {
+    let url: URL
+    try {
+      url = new URL(raw)
+    } catch {
+      throw new EgressDenied("invalid URL")
+    }
+    if (url.username || url.password) throw new EgressDenied("URLs with credentials are not allowed")
+    if (url.origin !== bound) throw new EgressDenied(`loopback requests only go to ${bound} (the opencode server chimp started), not ${url.protocol}//${url.host}`)
+    let init = cleanInit(init0)
+    const values = ctx.secretValues().filter((v) => v.length >= PROVIDER_LOADED_MIN_CHARS)
+    const carried = [raw, url.href, ...[...new Headers(init.headers)].map(([, v]) => v)]
+    if (values.some((v) => carried.some((s) => s.includes(v)))) throw new EgressDenied("the request carries a loaded API key")
+    if (init.body !== undefined && init.body !== null) {
+      if (typeof init.body !== "string" || !isJson(init.body)) throw new EgressDenied("loopback request bodies must be JSON text (keys are redacted in each text value)")
+      const r = redactJsonText(init.body, ctx.secretValues(), 0)
+      if (r.count > 0) log(`egress: redacted ${r.count} secret(s) in a loopback request`)
+      init = { ...init, body: r.text }
+    }
+    init = { ...init, redirect: "error" }
+    log(`egress loopback ${init.method ?? "GET"} ${redactUrl(url)} ${JSON.stringify(redactHeaders(init.headers))}`)
+    // se busca en cada llamada (no al cargar el módulo): las pruebas espían globalThis.fetch
+    const f = ctx.fetchImpl ?? globalThis.fetch
+    try {
+      return await f(url.toString(), init)
+    } catch (e) {
+      throw scrubError(e, url, ctx.secretValues())
+    }
   }
 }

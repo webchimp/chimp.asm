@@ -1,9 +1,14 @@
-// Cliente HTTP del servidor de opencode 2.5.1 (SP9 A1; API 2.x, rutas /api/…; formas reales del spike). Todo va por egress
-// con el propósito `loopback` (solo a la dirección loopback literal del servidor que chimp arrancó, sin redirecciones) y
-// Basic `opencode:<contraseña>` en cada petición, también en el SSE. La contraseña vive en un campo privado: no sale al
-// inspeccionar el objeto, ni en JSON, ni en los errores (que solo dicen el método, la ruta y el estado).
+// Cliente HTTP del servidor de opencode 2.5.1 (SP9 A1; API 2.x, rutas /api/…; formas reales del spike). Todo va por la
+// capacidad loopback que le da startOpencode (createLoopbackEgress: atada al origen exacto del servidor que chimp arrancó,
+// sin redirecciones) y con Basic `opencode:<contraseña>` en cada petición, también en el SSE. La contraseña vive en un campo
+// privado: no sale al inspeccionar el objeto, ni en JSON, ni en los errores (que solo dicen el método, la ruta y el estado).
+//
+// Topes: cada petición que no es el SSE tiene `timeoutMs` (15 s) hasta el final del cuerpo (un servidor que acepta y no
+// contesta da un OpencodeError, no una espera eterna); la `signal` de quien llama también la corta. El SSE no tiene tope (es
+// largo por diseño) pero no termina en silencio: si el servidor lo cierra sin que quien lee lo haya abortado, o manda un
+// evento demasiado grande, la iteración lanza OpencodeError.
 import { randomBytes } from "node:crypto"
-import type { Egress } from "../net/egress"
+import type { LoopbackEgress } from "../net/egress"
 import { sseData } from "../providers/sse"
 import type { OpencodeEvent } from "./events"
 
@@ -47,13 +52,25 @@ export const OPENCODE_ASK_RULES: readonly PermissionRule[] = Object.freeze([
   { action: "webfetch", resource: "*", effect: "ask" },
 ] as const satisfies readonly PermissionRule[])
 
+/** chimp nunca manda `always` (opencodeDecision): la API lo acepta, pero guardaría una regla en el trabajador. */
 export type PermissionDecision = "once" | "always" | "reject"
+
+/** El tope de cada petición que no es el SSE. */
+export const OPENCODE_REQUEST_TIMEOUT_MS = 15_000
 
 export interface OpencodeClientOptions {
   /** `http://127.0.0.1:<puerto>` (la línea `{"url":…}` del servidor). */
   url: string
   password: string
-  egress: Egress
+  /** La capacidad loopback atada al origen de `url` (createLoopbackEgress; la crea startOpencode). */
+  egress: LoopbackEgress
+  /** Tope de cada petición que no es el SSE (OPENCODE_REQUEST_TIMEOUT_MS). */
+  timeoutMs?: number
+}
+
+/** Una petición que se puede cancelar. */
+export interface RequestOptions {
+  signal?: AbortSignal
 }
 
 export interface CreateSessionOptions {
@@ -79,50 +96,66 @@ const MAX_ERROR_BODY = 300
 export class OpencodeClient {
   readonly url: string
   readonly #auth: string
-  readonly #egress: Egress
+  readonly #egress: LoopbackEgress
+  readonly #timeoutMs: number
 
   constructor(o: OpencodeClientOptions) {
     this.url = o.url.replace(/\/+$/, "")
     this.#auth = "Basic " + Buffer.from(`opencode:${o.password}`).toString("base64")
     this.#egress = o.egress
+    this.#timeoutMs = o.timeoutMs ?? OPENCODE_REQUEST_TIMEOUT_MS
   }
 
-  /** Una petición; lanza OpencodeError si no es 2xx (401: la contraseña). `path` ya codificado. */
-  async #req(method: string, path: string, body?: unknown, o: { signal?: AbortSignal; accept?: string } = {}): Promise<Response> {
+  /**
+   * Una petición; lanza OpencodeError si no es 2xx (401: la contraseña), si se acaba `timeout` (ms, si lo hay) o si
+   * `signal` la cancela. `path` ya codificado. `read` lee el cuerpo bajo el mismo tope.
+   */
+  async #req<T>(method: string, path: string, body: unknown, o: { signal?: AbortSignal; accept?: string; timeout?: number }, read: (res: Response) => Promise<T>): Promise<T> {
+    const route = path.split("?")[0]
     const headers: Record<string, string> = { authorization: this.#auth, accept: o.accept ?? "application/json" }
     if (body !== undefined) headers["content-type"] = "application/json"
-    const init: RequestInit = { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}), ...(o.signal ? { signal: o.signal } : {}) }
-    const res = await this.#egress({ url: this.url + path, init }, "loopback")
-    if (res.ok) return res
-    const route = path.split("?")[0]
-    const text = await res.text().catch(() => "")
-    if (res.status === 401) throw new OpencodeError(`opencode refused the request (401): wrong password for ${method} ${route}`, 401)
-    const msg = text.replace(/\s+/g, " ").trim()
-    throw new OpencodeError(`opencode ${method} ${route} failed: ${res.status}${msg ? ` ${msg.length > MAX_ERROR_BODY ? `${msg.slice(0, MAX_ERROR_BODY)}…` : msg}` : ""}`, res.status)
-  }
-
-  async #json(method: string, path: string, body?: unknown): Promise<unknown> {
-    const res = await this.#req(method, path, body)
-    if (res.status === 204) return null
-    const text = await res.text()
-    if (!text) return null
+    const timer = o.timeout !== undefined ? AbortSignal.timeout(o.timeout) : undefined
+    const signals = [o.signal, timer].filter((s): s is AbortSignal => s !== undefined)
+    const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0]
+    const init: RequestInit = { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}), ...(signal ? { signal } : {}) }
     try {
-      return JSON.parse(text)
-    } catch {
-      throw new OpencodeError(`opencode ${method} ${path.split("?")[0]} answered something that is not JSON`, res.status)
+      const res = await this.#egress(this.url + path, init)
+      if (res.ok) return await read(res)
+      const text = await res.text().catch(() => "")
+      if (res.status === 401) throw new OpencodeError(`opencode refused the request (401): wrong password for ${method} ${route}`, 401)
+      const msg = text.replace(/\s+/g, " ").trim()
+      throw new OpencodeError(`opencode ${method} ${route} failed: ${res.status}${msg ? ` ${msg.length > MAX_ERROR_BODY ? `${msg.slice(0, MAX_ERROR_BODY)}…` : msg}` : ""}`, res.status)
+    } catch (e) {
+      if (e instanceof OpencodeError) throw e
+      if (o.signal?.aborted) throw new OpencodeError(`opencode ${method} ${route} was cancelled`)
+      if (timer?.aborted) throw new OpencodeError(`opencode ${method} ${route} did not answer within ${Math.round(o.timeout! / 100) / 10} s`)
+      throw e
     }
   }
 
+  async #json(method: string, path: string, body?: unknown, o: RequestOptions = {}): Promise<unknown> {
+    return this.#req(method, path, body, { ...o, timeout: this.#timeoutMs }, async (res) => {
+      if (res.status === 204) return null
+      const text = await res.text()
+      if (!text) return null
+      try {
+        return JSON.parse(text)
+      } catch {
+        throw new OpencodeError(`opencode ${method} ${path.split("?")[0]} answered something that is not JSON`, res.status)
+      }
+    })
+  }
+
   /** `GET /api/info`: la versión (chimp fija 2.5.1). */
-  async info(): Promise<OpencodeInfo> {
-    const j = (await this.#json("GET", "/api/info")) as OpencodeInfo | null
+  async info(o: RequestOptions = {}): Promise<OpencodeInfo> {
+    const j = (await this.#json("GET", "/api/info", undefined, o)) as OpencodeInfo | null
     if (!j || typeof j.version !== "string") throw new OpencodeError("opencode /api/info has no version")
     return j
   }
 
   /** `GET /api/model?location[directory]=…`: vacío los primeros ~1–1.5 s (hasta models-dev.refreshed). */
-  async models(directory: string): Promise<OpencodeModel[]> {
-    const j = (await this.#json("GET", `/api/model?${encodeURIComponent("location[directory]")}=${encodeURIComponent(directory)}`)) as { data?: unknown } | null
+  async models(directory: string, o: RequestOptions = {}): Promise<OpencodeModel[]> {
+    const j = (await this.#json("GET", `/api/model?${encodeURIComponent("location[directory]")}=${encodeURIComponent(directory)}`, undefined, o)) as { data?: unknown } | null
     const data = Array.isArray(j?.data) ? j.data : []
     return data.filter((m): m is OpencodeModel => m !== null && typeof m === "object" && typeof (m as OpencodeModel).id === "string" && typeof (m as OpencodeModel).providerID === "string")
   }
@@ -151,11 +184,12 @@ export class OpencodeClient {
 
   /**
    * El SSE global `GET /api/event`. La promesa se cumple cuando el servidor ya contestó (la suscripción está viva: lo que
-   * pase después del prompt llega); después se itera. Abortar `signal` termina la iteración sin error. Los eventos que no
-   * son JSON con `type` se saltan.
+   * pase después del prompt llega); después se itera. Abortar `signal` termina la iteración sin error; si el servidor
+   * cierra el stream (o manda un evento de más de MAX_SSE_EVENT) sin ese aborto, la iteración lanza OpencodeError: quien
+   * espera el fin de una tarea nunca lo toma por un fin normal. Los eventos que no son JSON con `type` se saltan.
    */
   async events(signal?: AbortSignal): Promise<AsyncGenerator<OpencodeEvent>> {
-    const res = await this.#req("GET", "/api/event", undefined, { accept: "text/event-stream", ...(signal ? { signal } : {}) })
+    const res = await this.#req("GET", "/api/event", undefined, { accept: "text/event-stream", ...(signal ? { signal } : {}) }, async (r) => r)
     if (!res.body) throw new OpencodeError("opencode /api/event has no body")
     const body = res.body
     return (async function* () {
@@ -172,8 +206,10 @@ export class OpencodeClient {
         }
       } catch (err) {
         if (signal?.aborted) return
-        throw err
+        throw err instanceof OpencodeError ? err : new OpencodeError(`the opencode event stream failed: ${(err as Error).message}`)
       }
+      if (signal?.aborted) return
+      throw new OpencodeError("the opencode event stream closed before the task ended")
     })()
   }
 

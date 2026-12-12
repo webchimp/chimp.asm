@@ -9,14 +9,28 @@
 // - Arranque: la primera línea de stdout es `{"url":"http://127.0.0.1:PUERTO"}` (tope `startTimeoutMs`, 10 s); después
 //   stdout se sigue drenando y stderr se guarda (solo el final, sin la contraseña). `GET /api/info` tiene que dar la versión
 //   fija (la API cambió en 2.0 y 2.4.4): si no, se apaga y se lanza un error claro.
-// - waitModel: sondea `/api/model` hasta que liste el modelo (tope 10 s: models.dev tarda ~1–1.5 s).
+// - Red: este módulo es el ÚNICO que crea la capacidad loopback (createLoopbackEgress, test/architecture.test.ts), atada al
+//   origen exacto de esa línea `{"url":…}`; el cliente solo habla por ella (nunca por el Egress general, que no abre
+//   loopback). Cada petición que no es el SSE tiene `requestTimeoutMs` (15 s).
+// - waitModel: sondea `/api/model` hasta que liste el modelo (tope 10 s: models.dev tarda ~1–1.5 s); su `signal` corta
+//   también la petición en curso.
 // - Apagado: cerrar stdin (el arriendo: opencode sale con 0 en <1 s); si no sale en `killAfterMs` (3 s), SIGKILL al grupo
 //   (el lanzador directo lo arranca como líder de su grupo) y al proceso.
-// La contraseña nunca sale de aquí: la tienen el cliente (campo privado) y el entorno del proceso.
+// La contraseña nunca sale de aquí hacia chimp: la tienen el cliente (campo privado) y el entorno del proceso; stderrTail
+// quita la contraseña y su Basic en base64.
+//
+// LÍMITE CONOCIDO (la contraseña frente a lo que opencode corre): OPENCODE_PASSWORD está en el entorno del proceso de
+// opencode. En 2.5.1 no pasa al `env` de los comandos de shell que corre el modelo (medido en vivo: `env | grep -c` da 0),
+// pero cualquier proceso del mismo usuario en la misma jaula puede leer /proc/<pid>/environ del servidor (medido en vivo:
+// desde un comando de shell de opencode, 1 proceso con la variable). Un comando que la lea puede llamar a la API del
+// servidor con ella y contestarse sus propios permisos o cambiar las reglas de la sesión: los permisos de opencode (las
+// reglas `ask` de chimp) son una ayuda para el usuario, NO una barrera de seguridad contra el modelo. La barrera real es
+// la jaula de chimp (A2: jailedCommand + seccomp: qué archivos ve, a dónde puede conectarse, sin salir del proyecto). La
+// prueba en vivo (test/live/opencode.test.ts) registra las dos cuentas (nunca el valor).
 import { randomBytes } from "node:crypto"
 import { chmodSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
-import type { Egress } from "../net/egress"
+import { createLoopbackEgress, type LoopbackContext } from "../net/egress"
 import { isIpLiteral, isLoopbackHost, normalizeHost } from "../net/url-safety"
 import { OpencodeClient, OpencodeError, parseModelRef } from "./client"
 
@@ -68,11 +82,14 @@ export interface StartOpencodeOptions {
   /** La misma carpeta como la ve el proceso (dentro de la jaula); por omisión `xdgDir`. */
   xdgInside?: string
   launch?: OpencodeLauncher
-  egress: Egress
+  /** Lo que necesita la capacidad loopback que se crea aquí (los valores cargados, para redactar los cuerpos; el log). */
+  loopback: LoopbackContext
   /** Por omisión OPENCODE_VERSION. */
   version?: string
   /** Tope para la línea `{"url":…}` (10 s). */
   startTimeoutMs?: number
+  /** Tope de cada petición que no es el SSE (OPENCODE_REQUEST_TIMEOUT_MS, 15 s). */
+  requestTimeoutMs?: number
   /** Espera tras cerrar stdin antes de matar el grupo (3 s). */
   killAfterMs?: number
 }
@@ -150,7 +167,8 @@ export async function startOpencode(o: StartOpencodeOptions): Promise<OpencodeSe
   } catch (e) {
     throw new OpencodeError(`could not start opencode (${o.bin}): ${(e as Error).message}`)
   }
-  const scrub = (s: string) => s.split(password).join("[REDACTED]")
+  const basic = Buffer.from(`opencode:${password}`).toString("base64")
+  const scrub = (s: string) => s.split(password).join("[REDACTED]").split(basic).join("[REDACTED]")
   let stderr = ""
   if (proc.stderr) {
     const err = proc.stderr
@@ -206,9 +224,11 @@ export async function startOpencode(o: StartOpencodeOptions): Promise<OpencodeSe
     }
   })()
 
-  const client = new OpencodeClient({ url, password, egress: o.egress })
+  let client: OpencodeClient
   let version: string
   try {
+    // la capacidad loopback, atada al origen exacto que el servidor anunció
+    client = new OpencodeClient({ url, password, egress: createLoopbackEgress(url, o.loopback), ...(o.requestTimeoutMs !== undefined ? { timeoutMs: o.requestTimeoutMs } : {}) })
     version = (await client.info()).version
   } catch (e) {
     await stop()
@@ -223,9 +243,18 @@ export async function startOpencode(o: StartOpencodeOptions): Promise<OpencodeSe
     const ref = parseModelRef(model)
     const deadline = Date.now() + (w.timeoutMs ?? MODEL_TIMEOUT_MS)
     let listed: string[] = []
+    const cancelled = () => new OpencodeError("cancelled while waiting for the opencode models")
     for (;;) {
-      if (w.signal?.aborted) throw new OpencodeError("cancelled while waiting for the opencode models")
-      listed = (await client.models(o.project)).map((m) => `${m.providerID}/${m.id}`)
+      if (w.signal?.aborted) throw cancelled()
+      // la petición en curso tampoco pasa del tope de waitModel ni de la señal de quien espera
+      const dl = AbortSignal.timeout(Math.max(1, deadline - Date.now()))
+      try {
+        listed = (await client.models(o.project, { signal: w.signal ? AbortSignal.any([w.signal, dl]) : dl })).map((m) => `${m.providerID}/${m.id}`)
+      } catch (e) {
+        if (w.signal?.aborted) throw cancelled()
+        if (dl.aborted) break
+        throw e
+      }
       if (listed.includes(`${ref.providerID}/${ref.id}`)) return
       if (Date.now() + MODEL_POLL_MS > deadline) break
       await Bun.sleep(MODEL_POLL_MS)

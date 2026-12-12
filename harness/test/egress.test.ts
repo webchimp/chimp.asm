@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { createEgress, EgressDenied, MAX_REDIRECTS, redactHeaders, type EgressContext } from "../src/net/egress"
+import { createEgress, createLoopbackEgress, EgressDenied, MAX_REDIRECTS, redactHeaders, type EgressContext, type LoopbackContext } from "../src/net/egress"
 import { checkPublicUrl, isLoopbackHost, isPrivateAddress, parseIPv4, parseIPv6 } from "../src/net/url-safety"
 import { redactProviderKeys, redactSecrets } from "../src/secrets"
 
@@ -581,54 +581,70 @@ describe("egress fix 2: object keys, numbers, deep nesting, a linear PEM search 
   })
 })
 
-describe("egress: loopback (SP9 A1, the local opencode server)", () => {
+describe("egress: loopback capability (SP9 A1, the local opencode server)", () => {
   const seen: { url: string; init: RequestInit }[] = []
   const spy = (async (url: string | URL, init?: RequestInit) => {
     seen.push({ url: String(url), init: init ?? {} })
     return new Response("ok")
   }) as typeof fetch
-  const lctx = (o: Partial<EgressContext> & { lvl?: "local" | "no-train" | "any" } = {}): EgressContext => ({ ...ctx(o), fetchImpl: spy })
+  const lctx = (o: Partial<LoopbackContext> = {}): LoopbackContext => ({ secretValues: o.secretValues ?? (() => []), fetchImpl: spy, ...(o.log ? { log: o.log } : {}) })
   afterEach(() => {
     seen.length = 0
   })
 
-  test("only to a literal loopback address (http or https), with no redirects; works at every privacy level", async () => {
+  test("the general egress has no loopback purpose and never reaches 127.0.0.1 (no provider, no allowLoopback)", async () => {
     for (const lvl of ["local", "no-train", "any"] as const) {
-      const eg = createEgress(lctx({ lvl }))
-      await eg({ url: "http://127.0.0.1:4096/api/info", init: { headers: { authorization: "Basic eA==" } } }, "loopback")
-      await eg({ url: "http://[::1]:4096/api/event" }, "loopback")
-      await eg({ url: "https://127.0.0.2:4096/api/info" }, "loopback")
+      const eg = createEgress({ ...ctx({ lvl, webInLocal: true }), resolve: async () => ["127.0.0.1"] })
+      expect(await denied(eg({ url: "http://127.0.0.1:4096/api/info" }, "loopback" as never))).toContain("unknown purpose")
+      for (const p of ["web_fetch", "link_check", "web_search"] as const) {
+        expect(await denied(eg({ url: "http://127.0.0.1:4096/api/info" }, p))).toBeTruthy()
+        expect(await denied(eg({ url: "https://127.0.0.1:4096/api/info" }, p))).toBeTruthy()
+        expect(await denied(eg({ url: "http://[::1]:4096/api/info" }, p))).toBeTruthy()
+      }
+      // un proveedor de otro host no abre 127.0.0.1
+      expect(await denied(eg({ url: "http://127.0.0.1:4096/api/info", provider: or }, "llm"))).toBeTruthy()
+      expect(await denied(eg({ url: "http://127.0.0.1:4096/api/info", provider: or }, "catalog"))).toBeTruthy()
     }
-    expect(seen.length).toBe(9)
+    expect(calls.length).toBe(0)
+  })
+
+  test("bound to the exact origin: other port, host, scheme or address is denied; no redirects; every privacy level", async () => {
+    const lb = createLoopbackEgress("http://127.0.0.1:4096", lctx())
+    await lb("http://127.0.0.1:4096/api/info", { headers: { authorization: "Basic eA==" } })
+    await lb("http://127.0.0.1:4096/api/event")
+    expect(seen.length).toBe(2)
     expect(seen.every((s) => s.init.redirect === "error")).toBe(true)
     expect(new Headers(seen[0]!.init.headers).get("authorization")).toBe("Basic eA==")
-    const eg = createEgress(lctx())
-    for (const u of ["http://localhost:4096/x", "http://10.0.0.1/x", "http://example.com/x", "http://169.254.169.254/x", "ftp://127.0.0.1/x"])
-      expect(await denied(eg({ url: u }, "loopback"))).toContain("loopback")
-    expect(await denied(eg({ url: "http://u:p@127.0.0.1:1/x" }, "loopback"))).toContain("credentials")
-    expect(await denied(eg({ url: "http://127.0.0.1:1/x", provider: or }, "loopback"))).toContain("provider")
-    expect(await denied(eg({ url: "http://127.0.0.1:1/x", allowLoopback: true }, "loopback"))).toContain("allowLoopback")
-    expect(await denied(eg({ url: "http://127.0.0.1:1/x", searxng: true }, "loopback"))).toContain("SearXNG")
-    expect(await denied(eg({ url: "http://127.0.0.1:1/x", init: { unix: "/tmp/s" } as RequestInit }, "loopback"))).toContain("unix")
-    expect(seen.length).toBe(9)
+    for (const u of ["http://127.0.0.1:4097/api/info", "http://127.0.0.2:4096/api/info", "https://127.0.0.1:4096/api/info", "http://[::1]:4096/api/info", "http://localhost:4096/x", "http://example.com/x", "ftp://127.0.0.1:4096/x", "not a url"])
+      expect(await denied(lb(u))).toBeTruthy()
+    expect(await denied(lb("http://u:p@127.0.0.1:4096/x"))).toContain("credentials")
+    expect(await denied(lb("http://127.0.0.1:4096/x", { unix: "/tmp/s" } as RequestInit))).toContain("unix")
+    // IPv6 y https también, si ese es el origen
+    const v6 = createLoopbackEgress("https://[::1]:5000", lctx())
+    await v6("https://[::1]:5000/api/info")
+    expect(await denied(v6("http://[::1]:5000/api/info"))).toBeTruthy()
+    expect(seen.length).toBe(3)
+    // el origen tiene que ser una dirección loopback literal, http(s), sin credenciales ni ruta
+    for (const o of ["http://localhost:4096", "http://10.0.0.1:4096", "http://example.com", "ftp://127.0.0.1:1", "http://u:p@127.0.0.1:1", "http://127.0.0.1:1/api", "nope"])
+      expect(() => createLoopbackEgress(o, lctx())).toThrow(EgressDenied)
   })
 
   test("bodies must be JSON text and loaded keys in them are redacted (the worker forwards prompts to a model); the log hides Authorization", async () => {
     const key = "sk-or-v1-" + "c3".repeat(32)
     const lines: string[] = []
-    const eg = createEgress(lctx({ secretValues: () => [key], log: (l) => lines.push(l) }))
+    const lb = createLoopbackEgress("http://127.0.0.1:9", lctx({ secretValues: () => [key], log: (l) => lines.push(l) }))
     const body0 = JSON.stringify({ id: "msg_1", text: `use ${key} please` })
-    await eg({ url: "http://127.0.0.1:9/api/session/s/prompt", init: { method: "POST", headers: { authorization: "Basic c2VjcmV0", "content-type": "application/json" }, body: body0 } }, "loopback")
+    await lb("http://127.0.0.1:9/api/session/s/prompt", { method: "POST", headers: { authorization: "Basic c2VjcmV0", "content-type": "application/json" }, body: body0 })
     const body = JSON.parse(String(seen[0]!.init.body))
     expect(body.text).not.toContain(key)
     expect(body.text).toContain("[REDACTED:loaded-key]")
     expect(lines.join("\n")).not.toContain("c2VjcmV0")
     expect(lines.join("\n")).toContain("egress loopback POST http://127.0.0.1:9/api/session/s/prompt")
-    expect(await denied(eg({ url: "http://127.0.0.1:9/x", init: { method: "POST", body: "not json" } }, "loopback"))).toContain("JSON")
-    expect(await denied(eg({ url: "http://127.0.0.1:9/x", init: { method: "POST", body: new Uint8Array([1]) } }, "loopback"))).toContain("JSON")
+    expect(await denied(lb("http://127.0.0.1:9/x", { method: "POST", body: "not json" }))).toContain("JSON")
+    expect(await denied(lb("http://127.0.0.1:9/x", { method: "POST", body: new Uint8Array([1]) }))).toContain("JSON")
     // una llave cargada en la URL o en un encabezado se niega
-    expect(await denied(eg({ url: `http://127.0.0.1:9/x?k=${key}` }, "loopback"))).toContain("key")
-    expect(await denied(eg({ url: "http://127.0.0.1:9/x", init: { headers: { "x-k": key } } }, "loopback"))).toContain("key")
+    expect(await denied(lb(`http://127.0.0.1:9/x?k=${key}`))).toContain("key")
+    expect(await denied(lb("http://127.0.0.1:9/x", { headers: { "x-k": key } }))).toContain("key")
     expect(seen.length).toBe(1)
   })
 })

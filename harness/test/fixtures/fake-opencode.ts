@@ -6,8 +6,8 @@
 // Dos usos: en el proceso de la prueba (startFakeOpencode) o como proceso, en lugar del binario
 // (`bun fake-opencode.ts serve --stdio --port 0`): imprime `{"url":…}` en stdout y se apaga al cerrarse su stdin, como el
 // de verdad. Variables del proceso: OPENCODE_PASSWORD, FAKE_OC_VERSION, FAKE_OC_MODEL_DELAY_MS, FAKE_OC_NO_URL (nunca
-// imprime la url), FAKE_OC_STUBBORN (no se apaga al cerrarse stdin), FAKE_OC_LEAK (escribe la contraseña en stderr) y
-// FAKE_OC_ENV_OUT (escribe ahí los nombres de las variables y los XDG que recibió; nunca la contraseña).
+// imprime la url), FAKE_OC_STUBBORN (no se apaga al cerrarse stdin), FAKE_OC_LEAK (escribe la contraseña y su Basic en
+// stderr), FAKE_OC_MUTE (rutas separadas por comas que aceptan la petición y nunca contestan) y FAKE_OC_ENV_OUT (escribe ahí los nombres de las variables y los XDG que recibió; nunca la contraseña).
 import { randomBytes } from "node:crypto"
 import { writeFileSync } from "node:fs"
 
@@ -27,6 +27,8 @@ export interface FakeOpencodeOptions {
   /** /api/model contesta vacío hasta este tiempo desde el arranque (models.dev todavía no llega). */
   modelDelayMs?: number
   script?: FakeScript
+  /** Rutas que aceptan la petición y nunca contestan (para los topes de tiempo del cliente). */
+  mute?: string[]
 }
 
 export interface FakeRequest {
@@ -47,6 +49,8 @@ export interface FakeOpencode {
   raw(text: string): void
   /** Cuántos SSE siguen abiertos. */
   streams(): number
+  /** Cierra los SSE abiertos sin ningún evento de fin (como un servidor que se cae a media tarea). */
+  closeStreams(): void
   stop(): void
 }
 
@@ -193,6 +197,7 @@ export function startFakeOpencode(o: FakeOpencodeOptions = {}): FakeOpencode {
       requests.push({ method: req.method, path: u.pathname, query: decodeURIComponent(u.search), body })
       if (auth !== null && req.headers.get("authorization") !== auth) return json(401, { _tag: "UnauthorizedError", message: "Unauthorized" })
       const p = u.pathname
+      if (o.mute?.includes(p)) return new Promise<Response>(() => {})
       if (req.method === "GET" && p === "/api/info")
         return json(200, { version, pid: process.pid, hostname: "fake", urls: [u.origin], paths: { tmp: "/tmp/opencode" }, capabilities: { persistentPty: true } })
       if (req.method === "GET" && p === "/api/model") {
@@ -256,6 +261,14 @@ export function startFakeOpencode(o: FakeOpencodeOptions = {}): FakeOpencode {
       return json(404, { _tag: "NotFound", message: p })
     },
   })
+  const closeStreams = () => {
+    for (const c of sinks) {
+      try {
+        c.close()
+      } catch {}
+    }
+    sinks.clear()
+  }
   return {
     url: `http://127.0.0.1:${server.port}`,
     requests,
@@ -263,13 +276,9 @@ export function startFakeOpencode(o: FakeOpencodeOptions = {}): FakeOpencode {
     emit,
     raw: write,
     streams: () => sinks.size,
+    closeStreams,
     stop: () => {
-      for (const c of sinks) {
-        try {
-          c.close()
-        } catch {}
-      }
-      sinks.clear()
+      closeStreams()
       server.stop(true)
     },
   }
@@ -298,8 +307,9 @@ if (import.meta.main) {
     ...(pass !== undefined ? { password: pass } : {}),
     ...(env.FAKE_OC_VERSION ? { version: env.FAKE_OC_VERSION } : {}),
     ...(env.FAKE_OC_MODEL_DELAY_MS ? { modelDelayMs: Number(env.FAKE_OC_MODEL_DELAY_MS) } : {}),
+    ...(env.FAKE_OC_MUTE ? { mute: env.FAKE_OC_MUTE.split(",") } : {}),
   })
-  if (env.FAKE_OC_LEAK && pass) process.stderr.write(`debug: password=${pass}\n`)
+  if (env.FAKE_OC_LEAK && pass) process.stderr.write(`debug: password=${pass} auth=Basic ${Buffer.from(`opencode:${pass}`).toString("base64")}\n`)
   if (!env.FAKE_OC_NO_URL) process.stdout.write(JSON.stringify({ url: fake.url }) + "\n")
   // el arriendo: cerrar stdin apaga el servidor (salvo FAKE_OC_STUBBORN)
   void (async () => {

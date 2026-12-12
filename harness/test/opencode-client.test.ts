@@ -5,7 +5,8 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { existsSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 import type { AgentEvent } from "../src/agent/events"
-import { createEgress, type Egress } from "../src/net/egress"
+import { createLoopbackEgress, EgressDenied, type LoopbackContext } from "../src/net/egress"
+import { MAX_SSE_EVENT } from "../src/providers/sse"
 import { OPENCODE_ASK_RULES, OpencodeClient, OpencodeError } from "../src/opencode/client"
 import { OpencodeMapper, opencodeDecision, toPermissionRequest, type OpencodeEnd, type OpencodePermission } from "../src/opencode/events"
 import { directLauncher, OPENCODE_VERSION, opencodeBaseEnv, parseModelRef, startOpencode, type OpencodeLauncher, type OpencodeServer } from "../src/opencode/server"
@@ -14,7 +15,8 @@ import { tempDir } from "./helpers"
 
 const FAKE = join(import.meta.dir, "fixtures", "fake-opencode.ts")
 const PASS = "a1".repeat(24)
-const egress: Egress = createEgress({ level: () => "any", consent: async () => true, secretValues: () => [], webInLocal: false })
+const loopback: LoopbackContext = { secretValues: () => [] }
+const client = (url: string, password = PASS, timeoutMs?: number) => new OpencodeClient({ url, password, egress: createLoopbackEgress(url, loopback), ...(timeoutMs !== undefined ? { timeoutMs } : {}) })
 
 const fakes: FakeOpencode[] = []
 const servers: OpencodeServer[] = []
@@ -26,7 +28,7 @@ afterEach(async () => {
 function fake(o: FakeOpencodeOptions = {}): { f: FakeOpencode; c: OpencodeClient } {
   const f = startFakeOpencode({ password: PASS, ...o })
   fakes.push(f)
-  return { f, c: new OpencodeClient({ url: f.url, password: PASS, egress }) }
+  return { f, c: client(f.url) }
 }
 
 /** Corre una tarea completa: suscripción, sesión, prompt, eventos por el mapeo; contesta cada permiso con `decide`. */
@@ -63,7 +65,7 @@ describe("opencode client (fake server)", () => {
   test("Basic auth on every request; a wrong password is a 401 OpencodeError that never carries the password", async () => {
     const { f, c } = fake()
     expect((await c.info()).version).toBe("2.5.1")
-    const bad = new OpencodeClient({ url: f.url, password: "wrong-" + PASS, egress })
+    const bad = client(f.url, "wrong-" + PASS)
     const e = await bad.info().catch((x) => x)
     expect(e).toBeInstanceOf(OpencodeError)
     expect((e as OpencodeError).status).toBe(401)
@@ -219,6 +221,60 @@ describe("opencode client (fake server)", () => {
     expect(got).toEqual(["server.connected", "one", "two", "three", "end.marker"])
   })
 
+  test("the client only talks through a capability bound to the server's origin: another port is denied", async () => {
+    const { f } = fake()
+    const port = Number(new URL(f.url).port)
+    const wrong = new OpencodeClient({ url: f.url, password: PASS, egress: createLoopbackEgress(`http://127.0.0.1:${port === 1 ? 2 : port - 1}`, loopback) })
+    const e = await wrong.info().catch((x) => x)
+    expect(e).toBeInstanceOf(EgressDenied)
+    expect(f.requests.length).toBe(0)
+  })
+
+  test("requests time out: a server that accepts and never answers fails info/models within the timeout; the caller's signal cancels", async () => {
+    const { f } = fake({ mute: ["/api/info", "/api/model"] })
+    const c = client(f.url, PASS, 300)
+    let t = performance.now()
+    const e = await c.info().catch((x) => x)
+    expect(e).toBeInstanceOf(OpencodeError)
+    expect((e as Error).message).toContain("did not answer")
+    expect(performance.now() - t).toBeLessThan(2000)
+    // la señal de quien llama corta antes del tope
+    const slow = client(f.url, PASS, 30_000)
+    const ac = new AbortController()
+    t = performance.now()
+    setTimeout(() => ac.abort(), 100)
+    const e2 = await slow.models("/p", { signal: ac.signal }).catch((x) => x)
+    expect(e2).toBeInstanceOf(OpencodeError)
+    expect((e2 as Error).message).toContain("cancelled")
+    expect(performance.now() - t).toBeLessThan(2000)
+  })
+
+  test("the event stream closing without an end, or an oversize event, is an OpencodeError (never a silent end)", async () => {
+    const { f, c } = fake()
+    const events = await c.events(new AbortController().signal)
+    const got: string[] = []
+    const reading = (async () => {
+      for await (const e of events) got.push(e.type)
+    })().catch((x) => x)
+    await Bun.sleep(20)
+    f.closeStreams()
+    const e = await reading
+    expect(e).toBeInstanceOf(OpencodeError)
+    expect((e as Error).message).toContain("closed")
+    expect(got).toEqual(["server.connected"])
+    // un evento que no cabe
+    const events2 = await c.events(new AbortController().signal)
+    const reading2 = (async () => {
+      for await (const _ of events2) {
+      }
+    })().catch((x) => x)
+    await Bun.sleep(20)
+    f.raw(`data: "${"x".repeat(MAX_SSE_EVENT + 16)}`)
+    const e2 = await reading2
+    expect(e2).toBeInstanceOf(OpencodeError)
+    expect((e2 as Error).message).toContain("larger")
+  })
+
   test("aborting the subscription ends the iteration quietly and closes the stream", async () => {
     const { f, c } = fake()
     const ac = new AbortController()
@@ -256,8 +312,58 @@ describe("opencode events (mapping)", () => {
     // un permiso de otra sesión no se toma
     expect(m.map(ev("permission.asked", { id: "per_4", sessionID: "ses_zz", action: "edit", resources: ["x"] })).permission).toBeUndefined()
     const req = toPermissionRequest(sh.permission!)
-    expect(req).toMatchObject({ id: "call_1", tool: "opencode", icon: "❯", summary: "shell: touch a.txt && echo ok", rule: "opencode:shell", once: true })
-    expect([opencodeDecision("once"), opencodeDecision("session"), opencodeDecision("deny"), opencodeDecision("cancelled")]).toEqual(["once", "always", "reject", "reject"])
+    expect(req).toMatchObject({ id: "call_1:shell", tool: "opencode", icon: "❯", summary: "shell: touch a.txt && echo ok", rule: "opencode:shell", once: true })
+    // "siempre en esta sesión" de chimp nunca se vuelve el `always` de opencode (que guardaría reglas en el trabajador)
+    expect([opencodeDecision("once"), opencodeDecision("session"), opencodeDecision("deny"), opencodeDecision("cancelled")]).toEqual(["once", "once", "reject", "reject"])
+  })
+
+  test("two permissions of one call (shell, then external_directory) get distinct request ids; without a call, the opencode id", () => {
+    const m = new OpencodeMapper({ sessionID: "ses_a", directory: "/proj" })
+    m.map(ev("session.tool.input.started", { sessionID: "ses_a", id: "call_9", name: "shell" }))
+    m.map(ev("session.tool.called", { sessionID: "ses_a", id: "call_9", input: { command: "cat /etc/hosts" } }))
+    const a = m.map(ev("permission.asked", { id: "per_a", sessionID: "ses_a", action: "external_directory", resources: ["/etc/*"], source: { type: "tool", id: "call_9" } })).permission!
+    const b = m.map(ev("permission.asked", { id: "per_b", sessionID: "ses_a", action: "shell", resources: ["cat /etc/hosts"], source: { type: "tool", id: "call_9" } })).permission!
+    expect([toPermissionRequest(a).id, toPermissionRequest(b).id]).toEqual(["call_9:external_directory", "call_9:shell"])
+    const bare = m.map(ev("permission.asked", { id: "per_c", sessionID: "ses_a", action: "webfetch", resources: ["https://x.test"] })).permission!
+    expect(toPermissionRequest(bare).id).toBe("per_c")
+  })
+
+  test("permissions asked from a child and a grandchild session are taken; an unrelated session's are not", () => {
+    const m = new OpencodeMapper({ sessionID: "ses_a", directory: "/proj" })
+    m.map(ev("session.created", { sessionID: "ses_b", parentID: "ses_a" }))
+    m.map(ev("session.created", { sessionID: "ses_c", parentID: "ses_b" }))
+    // una sesión cuyo padre no es de la tarea no entra (ni sus hijas)
+    m.map(ev("session.created", { sessionID: "ses_x", parentID: "ses_other" }))
+    m.map(ev("session.created", { sessionID: "ses_y", parentID: "ses_x" }))
+    m.map(ev("session.tool.called", { sessionID: "ses_c", id: "call_g", input: { path: "deep.txt" } }))
+    const child = m.map(ev("permission.asked", { id: "per_1", sessionID: "ses_b", action: "edit", resources: ["a.txt"] }))
+    expect(child.permission).toMatchObject({ requestID: "per_1", sessionID: "ses_b", action: "edit" })
+    const grand = m.map(ev("permission.asked", { id: "per_2", sessionID: "ses_c", action: "edit", resources: ["deep.txt"], source: { type: "tool", id: "call_g" } }))
+    expect(grand.permission).toMatchObject({ requestID: "per_2", sessionID: "ses_c", callID: "call_g" })
+    expect(grand.events).toEqual([{ type: "tool-status", id: "call_g", status: "asking" }])
+    for (const s of ["ses_x", "ses_y", "ses_other"]) expect(m.map(ev("permission.asked", { id: `per_${s}`, sessionID: s, action: "edit", resources: ["z"] })).permission).toBeUndefined()
+  })
+
+  test("on interrupt (or any end), tools still open end as interrupted so their cards do not stay active", () => {
+    const m = new OpencodeMapper({ sessionID: "ses_a", directory: "/p" })
+    m.map(ev("session.created", { sessionID: "ses_b", parentID: "ses_a" }))
+    m.map(ev("session.tool.input.started", { sessionID: "ses_a", id: "call_1", name: "shell" }))
+    m.map(ev("session.tool.called", { sessionID: "ses_a", id: "call_1", input: { command: "sleep 100" } }))
+    m.map(ev("session.tool.called", { sessionID: "ses_b", id: "call_2", input: { path: "x" } }))
+    m.map(ev("session.tool.called", { sessionID: "ses_a", id: "call_3", input: { path: "y" } }))
+    m.map(ev("session.tool.success", { sessionID: "ses_a", id: "call_3", content: [{ type: "text", text: "ok" }] }))
+    const i = m.map({ id: "evt_i", created: 1500, type: "session.execution.interrupted", data: { sessionID: "ses_a", reason: "user" } })
+    expect(i.end).toEqual({ reason: "interrupted", why: "user" })
+    const ends = i.events.filter((e): e is Extract<AgentEvent, { type: "tool-end" }> => e.type === "tool-end")
+    expect(ends.map((e) => [e.id, e.ok, e.denied, e.output, e.durationMs])).toEqual([
+      ["call_1", false, false, "interrupted", 500],
+      ["call_2", false, false, "interrupted", 500],
+    ])
+    // un fallo también cierra lo que quedó abierto
+    const m2 = new OpencodeMapper({ sessionID: "ses_a", directory: "/p" })
+    m2.map(ev("session.tool.called", { sessionID: "ses_a", id: "call_1", input: {} }))
+    const f = m2.map(ev("session.execution.failed", { sessionID: "ses_a", error: { message: "boom" } }))
+    expect(f.events.filter((e) => e.type === "tool-end").map((e) => (e as { id: string }).id)).toEqual(["call_1"])
   })
 
   test("the end comes only from the task's own session; an open answer is closed on interrupt; step failures are notices", () => {
@@ -299,7 +405,7 @@ describe("opencode server (process)", () => {
     const xdg = join(tempDir(), "xdg")
     const envOut = join(tempDir(), "env.json")
     const { seen, launch } = launcher({ FAKE_OC_MODEL_DELAY_MS: "300", FAKE_OC_ENV_OUT: envOut })
-    const s = await startOpencode({ bin: "/opt/opencode/bin/opencode", project, env: base(), xdgDir: xdg, launch, egress })
+    const s = await startOpencode({ bin: "/opt/opencode/bin/opencode", project, env: base(), xdgDir: xdg, launch, loopback })
     servers.push(s)
     expect(s.version).toBe(OPENCODE_VERSION)
     expect(s.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
@@ -331,7 +437,7 @@ describe("opencode server (process)", () => {
   test("XDG paths inside a jail: xdgInside is what the process gets", async () => {
     const xdg = join(tempDir(), "x")
     const { seen, launch } = launcher()
-    const s = await startOpencode({ bin: "opencode", project: tempDir(), env: base(), xdgDir: xdg, xdgInside: "/tmp/opencode-xdg", launch, egress })
+    const s = await startOpencode({ bin: "opencode", project: tempDir(), env: base(), xdgDir: xdg, xdgInside: "/tmp/opencode-xdg", launch, loopback })
     servers.push(s)
     expect(seen[0]!.after.XDG_CONFIG_HOME).toBe("/tmp/opencode-xdg/config")
     expect(existsSync(join(xdg, "config"))).toBe(true)
@@ -339,7 +445,7 @@ describe("opencode server (process)", () => {
 
   test("another version answers: a clear error and the process is stopped", async () => {
     const { launch } = launcher({ FAKE_OC_VERSION: "2.4.4" })
-    const e = await startOpencode({ bin: "opencode", project: tempDir(), env: base(), xdgDir: join(tempDir(), "x"), launch, egress }).catch((x) => x)
+    const e = await startOpencode({ bin: "opencode", project: tempDir(), env: base(), xdgDir: join(tempDir(), "x"), launch, loopback }).catch((x) => x)
     expect(e).toBeInstanceOf(OpencodeError)
     expect((e as Error).message).toContain("2.4.4")
     expect((e as Error).message).toContain(OPENCODE_VERSION)
@@ -347,7 +453,7 @@ describe("opencode server (process)", () => {
 
   test("a model that never appears: waitModel gives up with the listed models", async () => {
     const { launch } = launcher()
-    const s = await startOpencode({ bin: "opencode", project: tempDir(), env: base(), xdgDir: join(tempDir(), "x"), launch, egress })
+    const s = await startOpencode({ bin: "opencode", project: tempDir(), env: base(), xdgDir: join(tempDir(), "x"), launch, loopback })
     servers.push(s)
     const e = await s.waitModel("opencode/big-pickle", { timeoutMs: 400 }).catch((x) => x)
     expect(e).toBeInstanceOf(OpencodeError)
@@ -368,7 +474,7 @@ describe("opencode server (process)", () => {
         pid = p.pid
         return p
       },
-      egress,
+      loopback,
       startTimeoutMs: 500,
       killAfterMs: 300,
     }).catch((x) => x)
@@ -379,14 +485,14 @@ describe("opencode server (process)", () => {
   })
 
   test("a launcher that throws (binary missing) is an OpencodeError", async () => {
-    const e = await startOpencode({ bin: "/nonexistent/opencode", project: tempDir(), env: base(), xdgDir: join(tempDir(), "x"), egress }).catch((x) => x)
+    const e = await startOpencode({ bin: "/nonexistent/opencode", project: tempDir(), env: base(), xdgDir: join(tempDir(), "x"), loopback }).catch((x) => x)
     expect(e).toBeInstanceOf(OpencodeError)
     expect((e as Error).message).toContain("could not start opencode")
   })
 
   test("a server that ignores stdin close is killed with its group after killAfterMs", async () => {
     const { launch } = launcher({ FAKE_OC_STUBBORN: "1" })
-    const s = await startOpencode({ bin: "opencode", project: tempDir(), env: base(), xdgDir: join(tempDir(), "x"), launch, egress, killAfterMs: 300 })
+    const s = await startOpencode({ bin: "opencode", project: tempDir(), env: base(), xdgDir: join(tempDir(), "x"), launch, loopback, killAfterMs: 300 })
     const t = performance.now()
     await s.stop()
     expect(await s.exited).not.toBe(0)
@@ -394,14 +500,55 @@ describe("opencode server (process)", () => {
     expect(alive(s.pid)).toBe(false)
   })
 
-  test("stderr is kept (tail) without the password", async () => {
+  test("stderr is kept (tail) without the password nor its Basic credential (base64)", async () => {
     const { seen, launch } = launcher({ FAKE_OC_LEAK: "1" })
-    const s = await startOpencode({ bin: "opencode", project: tempDir(), env: base(), xdgDir: join(tempDir(), "x"), launch, egress })
+    const s = await startOpencode({ bin: "opencode", project: tempDir(), env: base(), xdgDir: join(tempDir(), "x"), launch, loopback })
     servers.push(s)
     await Bun.sleep(100)
     const pass = seen[0]!.after.OPENCODE_PASSWORD!
+    const basic = Buffer.from(`opencode:${pass}`).toString("base64")
     expect(s.stderrTail()).toContain("debug: password=")
+    expect(s.stderrTail()).toContain("auth=Basic ")
     expect(s.stderrTail()).not.toContain(pass)
+    expect(s.stderrTail()).not.toContain(basic)
+  })
+
+  test("a server that prints its url but never answers: startOpencode fails within the request timeout and stops it", async () => {
+    let pid = 0
+    const { launch } = launcher({ FAKE_OC_MUTE: "/api/info" })
+    const t = performance.now()
+    const e = await startOpencode({
+      bin: "opencode",
+      project: tempDir(),
+      env: base(),
+      xdgDir: join(tempDir(), "x"),
+      launch: (a, o) => {
+        const p = launch(a, o)
+        pid = p.pid
+        return p
+      },
+      loopback,
+      requestTimeoutMs: 400,
+      killAfterMs: 300,
+    }).catch((x) => x)
+    expect(e).toBeInstanceOf(OpencodeError)
+    expect((e as Error).message).toContain("did not answer")
+    expect(performance.now() - t).toBeLessThan(4000)
+    await Bun.sleep(100)
+    expect(alive(pid)).toBe(false)
+  })
+
+  test("waitModel passes its signal to the model poll: a hung /api/model is cancelled, not waited for", async () => {
+    const { launch } = launcher({ FAKE_OC_MUTE: "/api/model" })
+    const s = await startOpencode({ bin: "opencode", project: tempDir(), env: base(), xdgDir: join(tempDir(), "x"), launch, loopback, requestTimeoutMs: 30_000 })
+    servers.push(s)
+    const ac = new AbortController()
+    const t = performance.now()
+    setTimeout(() => ac.abort(), 150)
+    const e = await s.waitModel("opencode/deepseek-v4.1-flash-free", { timeoutMs: 30_000, signal: ac.signal }).catch((x) => x)
+    expect(e).toBeInstanceOf(OpencodeError)
+    expect((e as Error).message).toContain("cancelled")
+    expect(performance.now() - t).toBeLessThan(2000)
   })
 })
 

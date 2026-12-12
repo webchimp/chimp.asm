@@ -314,6 +314,21 @@ export function checkNetworkSource(rel: string, source: string): string[] {
 }
 
 describe("architecture: the single HTTP egress (spec §3, §7.5)", () => {
+  test("SP9 A1: the loopback capability is only created by opencode/server.ts (bound to the origin of the server it started)", () => {
+    const users: string[] = []
+    for (const f of files(SRC)) {
+      const rel = relative(SRC, f).replaceAll("\\", "/")
+      if (rel === "net/egress.ts") continue
+      // en el código (sin comentarios ni cadenas): importarla, llamarla o pasarla
+      if (/(?<![\w$])createLoopbackEgress(?![\w$])/.test(lexSource(readFileSync(f, "utf8")).code)) users.push(rel)
+    }
+    expect(users).toEqual(["opencode/server.ts"])
+    expect(/(?<![\w$])createLoopbackEgress(?![\w$])/.test(lexSource("import { createLoopbackEgress as c } from '../net/egress'").code)).toBe(true)
+    expect(/(?<![\w$])createLoopbackEgress(?![\w$])/.test(lexSource("// createLoopbackEgress en un comentario\nconst s = 'createLoopbackEgress'").code)).toBe(false)
+    // y egress ya no tiene un propósito "loopback" que cualquiera pueda pedir
+    expect(readFileSync(join(SRC, "net", "egress.ts"), "utf8")).not.toMatch(/Purpose\s*=[^\n]*"loopback"/)
+  })
+
   test("no file outside net/egress.ts opens a connection", () => {
     const bad: string[] = []
     let n = 0
