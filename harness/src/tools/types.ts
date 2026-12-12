@@ -1,7 +1,7 @@
 import type { ToolSpec } from "../agent/template"
 import type { ContentPart } from "../core/conversation"
 import type { SandboxSettings } from "../sandbox/bwrap"
-import type { SessionView } from "../term/send-plan"
+import type { SessionView } from "../term/sessions"
 import type { JobManager } from "./jobs"
 
 export interface ToolContext {
@@ -89,10 +89,11 @@ export interface SubagentResult {
 /** La capacidad de lanzar un subagente (la arma el controlador; `tools/` nunca importa `core/loop`). */
 export type SubagentRun = (req: SubagentRequest, o: { toolId: string; callId?: string; signal: AbortSignal }) => Promise<SubagentResult>
 
-/** Lo que se muestra en el diálogo de permisos y en la tarjeta de la herramienta. */
+/** Lo que se muestra en el diálogo de permisos y en la tarjeta de la herramienta. `screen` (session_send): las últimas
+ * líneas reales del panel, sin llaves, para ver dónde cae lo que se va a escribir. */
 export type Preview =
   | { kind: "diff"; path: string; diff: string; filetype?: string; note?: string; baseHash?: string }
-  | { kind: "command"; command: string; cwd: string }
+  | { kind: "command"; command: string; cwd: string; screen?: string }
   | { kind: "path"; path: string }
   | { kind: "error"; message: string }
 
@@ -138,7 +139,7 @@ export class ToolError extends Error {}
  * `timeoutMs`: tope de tiempo de bash que el modelo no puede subir (se usa min(timeout_ms, timeoutMs)); la
  * política lo manda para los comandos auto-permitidos.
  * `session`: session_send y session_stop, lo que la política supo de la ventana al decidir (también en una pregunta
- * aprobada); la herramienta no hace nada si la ventana cambió desde entonces (term/send-plan.ts, staleView).
+ * aprobada); la herramienta no hace nada si la ventana cambió desde entonces (term/sessions.ts, staleView).
  */
 export interface RunOptions {
   expectedHash?: string

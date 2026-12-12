@@ -16,8 +16,7 @@
 //   run.sh empieza con `cd -- '<carpeta>'` (literal): a tmux, en `-c`, solo va una carpeta sin `#` (tmuxStartDir).
 // - Identidad: start() guarda en la ventana su nombre (@chimp_name), su panel (@chimp_pane), el pid del panel
 //   (@chimp_pid), si va en la jaula (@chimp_jailed), el comando que se muestra (@chimp_cmd, el `label` en base64; nunca la
-//   cadena de la jaula), la hora (@chimp_started) y la carpeta con la que arrancó (@chimp_cwd, en base64; vacía desde que
-//   una línea pudo cambiarla: forgetCwd): una instancia nueva de chimp los ve igual. Solo chimp escribe esas
+//   cadena de la jaula) y la hora (@chimp_started): una instancia nueva de chimp los ve igual. Solo chimp escribe esas
 //   opciones (por el socket, que la jaula no ve). La identidad sale SOLO de campos de tmux (ids, pids) y de esas opciones:
 //   nada que un proceso controle (su argv, que tmux muestra como pane_current_command; títulos; el nombre de la ventana,
 //   que además no cambia: `allow-rename off`, `automatic-rename off`) entra al listado (ver PANES). send/capture/select/
@@ -80,8 +79,6 @@ export interface TermWindow {
   own: boolean
   /** ¿Corre en la jaula? (false en una ajena). */
   jailed: boolean
-  /** La carpeta con la que arrancó una propia, mientras ninguna línea pudo cambiarla (sin ella: no se sabe). */
-  cwd?: string
 }
 
 export interface TermServerOptions {
@@ -217,12 +214,11 @@ const PANE_FIELDS = [
   ["#{@chimp_started}", /^\d*$/],
   ["#{@chimp_cmd}", /^[A-Za-z0-9+/]*={0,2}$/],
   ["#{@chimp_name}", /^([a-z0-9][a-z0-9_-]{0,23})?$/],
-  ["#{@chimp_cwd}", /^[A-Za-z0-9+/]*={0,2}$/],
 ] as const
 const PANES = PANE_FIELDS.map(([f]) => f).join("\t")
 
 /** Las opciones con las que chimp marca sus ventanas (stop() las quita de una ventana que se queda con paneles ajenos). */
-const CHIMP_OPTIONS = ["@chimp_pane", "@chimp_pid", "@chimp_jailed", "@chimp_cmd", "@chimp_started", "@chimp_name", "@chimp_cwd"]
+const CHIMP_OPTIONS = ["@chimp_pane", "@chimp_pid", "@chimp_jailed", "@chimp_cmd", "@chimp_started", "@chimp_name"]
 
 /** La re-verificación de un panel de chimp justo antes de tocarlo: solo campos de tmux y opciones de chimp. */
 const VERIFY = "#{window_id}\t#{pane_pid}\t#{@chimp_pane}\t#{@chimp_pid}\t#{@chimp_name}"
@@ -242,7 +238,6 @@ export interface PaneLine {
   started: string
   cmd: string
   chimpName: string
-  cwd: string
 }
 
 /** Un renglón de list-panes con PANES, o null si no cuadra EXACTO: el número de campos, cada campo con su forma (ids
@@ -251,9 +246,9 @@ export function parsePaneLine(line: string): PaneLine | null {
   const f = line.split("\t")
   if (f.length !== PANE_FIELDS.length) return null
   for (let i = 0; i < f.length; i++) if (!PANE_FIELDS[i]![1].test(f[i]!)) return null
-  const [win, pane, pid, dead, status, signal, active, activity, chimpPane, chimpPid, chimpJailed, started, cmd, chimpName, cwd] = f as [string, string, string, string, string, string, string, string, string, string, string, string, string, string, string]
+  const [win, pane, pid, dead, status, signal, active, activity, chimpPane, chimpPid, chimpJailed, started, cmd, chimpName] = f as [string, string, string, string, string, string, string, string, string, string, string, string, string, string]
   if (!validLeader(Number(pid))) return null
-  return { win, pane, pid: Number(pid), dead: dead === "1", status, signal, active: active === "1", activity, chimpPane, chimpPid, chimpJailed, started, cmd, chimpName, cwd }
+  return { win, pane, pid: Number(pid), dead: dead === "1", status, signal, active: active === "1", activity, chimpPane, chimpPid, chimpJailed, started, cmd, chimpName }
 }
 
 function decode(b64: string): string {
@@ -362,7 +357,7 @@ export class TermServer {
       // de chimp: la marca completa (nombre, panel y pid > 1), igual en todos los paneles de la ventana, y su panel sigue
       // en ella con ese pid
       const marked = !bad && !!first && !!first.chimpName && !!first.chimpPane && validLeader(Number(first.chimpPid))
-      const same = marked && panes.every((p) => p.chimpPane === first.chimpPane && p.chimpPid === first.chimpPid && p.chimpName === first.chimpName && p.chimpJailed === first.chimpJailed && p.cmd === first.cmd && p.started === first.started && p.cwd === first.cwd)
+      const same = marked && panes.every((p) => p.chimpPane === first.chimpPane && p.chimpPid === first.chimpPid && p.chimpName === first.chimpName && p.chimpJailed === first.chimpJailed && p.cmd === first.cmd && p.started === first.started)
       const mine = same ? panes.find((p) => p.pane === first.chimpPane && p.pid === Number(first.chimpPid)) : undefined
       const p = mine ?? panes.find((x) => x.active) ?? first
       const alive = !!p && !p.dead
@@ -383,8 +378,6 @@ export class TermServer {
         jailed: !!mine && first!.chimpJailed === "1",
       }
       if (sig !== undefined) row.signal = sig
-      const cwd = mine ? decode(first!.cwd) : ""
-      if (cwd.startsWith("/")) row.cwd = cwd
       out.push(row)
     }
     return out
@@ -485,8 +478,6 @@ export class TermServer {
       ["@chimp_jailed", spec.jailed ? "1" : "0"],
       ["@chimp_cmd", Buffer.from(label, "utf8").toString("base64")],
       ["@chimp_started", String(startedAt)],
-      ["@chimp_cwd", Buffer.from(resolve(cwd), "utf8").toString("base64")],
-      // el nombre al final: sin él la ventana todavía no es de chimp
       ["@chimp_name", name],
     ]
     for (const [k, v] of opts) await this.must(["set-option", "-w", "-t", made.id, k, v], "could not label the terminal session")
@@ -575,13 +566,6 @@ export class TermServer {
       }
     }
     removeTree(dir)
-  }
-
-  /** La carpeta de la ventana propia `name` dejó de saberse (una línea pudo cambiarla): se vacía @chimp_cwd, también para
-   * otra instancia de chimp. */
-  async forgetCwd(name: string): Promise<void> {
-    const w = await this.own(name)
-    await this.must(["set-option", "-w", "-t", w.id, "@chimp_cwd", ""], `could not update "${name}"`)
   }
 
   /** Hace actual la ventana `name` y su panel de chimp (la pestaña que ve un cliente adjunto). */

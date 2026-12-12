@@ -22,8 +22,11 @@ export const CHOICES: { key: string; answer: PermissionAnswer; label: (rule: str
   {
     key: "a",
     answer: "session",
+    // session_send: la confianza en UNA ventana (en memoria, atada a la identidad de su panel: sessionTrustRule)
     label: (rule) =>
-      rule.startsWith("bash:")
+      rule.startsWith("session_send:")
+        ? `Allow sends to "${rule.slice(13).split("@")[0]}" for this run`
+        : rule.startsWith("bash:")
         ? `Always allow "${rule.slice(5)}" this session`
         : rule.startsWith("bash=")
           ? "Always allow this exact command this session"
@@ -134,6 +137,11 @@ export function previewLines(req: { summary: string; preview: Preview; note?: st
   } else if (p.kind === "command") {
     lines(p.command).forEach((l, i) => add(i === 0 ? [{ text: "$ ", fg: t.muted }, { text: l, fg: t.fg }] : [{ text: l, fg: t.fg }]))
     add([{ text: `in ${showControls(p.cwd)}`, fg: t.muted }])
+    // session_send: las últimas líneas reales del panel (ahí cae lo que se escribe: una línea a medio escribir, un REPL)
+    if (p.screen) {
+      add([{ text: "its last lines now:", fg: t.muted }])
+      for (const l of lines(p.screen)) add([{ text: "│ ", fg: t.faint }, { text: l, fg: t.muted }], undefined, [{ text: "│ ", fg: t.faint }])
+    }
     // la nota de quien pregunta (un `!` de una skill o comando, el detector de repeticiones, la nube y un archivo
     // sensible, lo que hace "n" en un verificador): se ve entera, como todo lo que se aprueba
     if (req.note) for (const l of lines(req.note)) add([{ text: l, fg: t.warn }])

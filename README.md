@@ -445,6 +445,16 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   <id>` detiene uno y la fila de estado muestra `⚙ 1 job`. En un comando normal, lo que quedó
   corriendo con `&` se detiene al terminar y el resultado empieza con un aviso (`WARNING: … nothing
   started here is still running`, con los puertos que dejaron de escuchar).
+- **Sesiones de terminal** (con tmux 3.3 o más nuevo; solo para la nube): `session_start` abre una ventana con nombre en
+  el tmux del proyecto (en la jaula, salvo `sandbox: false`) que sigue viva después de chimp; pide el mismo permiso que
+  `bash` con su comando. `session_send` **pregunta siempre** (texto con o sin Enter y toda tecla que no sea de señal), en
+  todos los modos y sobre cualquier regla `allow`: chimp no puede saber qué corre lo que se escribe en una terminal (una
+  línea a medio escribir, una continuación de la shell, un REPL, una tecla que `stty` cambió). El diálogo muestra lo que
+  se va a mandar y las últimas 8 líneas reales del panel (sin llaves), y ofrece "Allow sends to <nombre> for this run":
+  confianza en esa ventana, solo en memoria y mientras sea la misma. Sin preguntar solo `C-c`, `C-d`, `C-z` y `Escape` a
+  una ventana en la jaula; a una fuera de ella todo pregunta, una vez. Las reglas deny `bash:` revisan el texto como
+  mejor esfuerzo (no son garantía en una terminal); lo que el usuario escribe a mano en la ventana es suyo. `session_read`
+  no pregunta; `session_stop` solo pregunta por las que el modelo no creó en esta corrida. `/sessions` las lista.
 - **La jaula de bash:** con bubblewrap instalado (`sudo apt install bubblewrap`), todo comando de `bash`
   (normal, trabajo en segundo plano y las líneas `!` de skills y comandos), el verificador después de
   editar (el `tsc` del proyecto, `cargo check` con sus `build.rs`…) y el formateador corren en una jaula. Protege lo

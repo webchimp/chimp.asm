@@ -33,6 +33,7 @@ import type { ToolOutput } from "../tools/types"
 import { isInside, targetIdentity } from "../tools/util"
 import { isModeAllow } from "./permission-modes"
 import type { BlobRead, TreeSnapshot, TreeSnapshotter } from "./snapshot-git"
+import { SIGNAL_KEYS } from "../term/sessions"
 import {
   BackupFailed,
   ensurePrivateDir,
@@ -531,7 +532,9 @@ export class SnapshotGuard implements ToolGuard {
     // las sesiones de terminal (SP10): lo que corre en una ventana sigue después de la llamada (y de chimp): /undo no lo
     // cubre; el punto de control lo dice (parcial, con el comando)
     if ((c.name === "session_start" || c.name === "session_send") && rec.active) {
-      const what = String((c.name === "session_send" ? c.args.text : c.args.command) ?? "").split("\n")[0]!
+      // de session_send, el texto o, sin él, las teclas que pueden correr una línea (Up y Enter vuelven a correr la anterior)
+      const keys = Array.isArray(c.args.keys) ? c.args.keys.map(String).filter((k) => !SIGNAL_KEYS.includes(k)).join(" ") : ""
+      const what = (c.name === "session_send" ? String(c.args.text ?? "") || keys : String(c.args.command ?? "")).split("\n")[0]!
       if (what) this.bashGap(`${what} (terminal session "${String(c.args.name ?? "")}": /undo does not cover what runs in a terminal session)`)
       return
     }

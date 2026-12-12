@@ -604,7 +604,7 @@ export class Controller implements AppActions {
       projectRoot: () => this.memoryRoot,
       // con la jaula configurada (activa, o "on" sin servir), `sandbox: false` siempre pregunta
       sandboxed: () => (this.jail?.status().kind ?? "off") !== "off",
-      // las sesiones de terminal: lo que se sabe de cada ventana (jaula, carpeta, lo escrito sin Enter, quién la creó)
+      // las sesiones de terminal: lo que se sabe de cada ventana (identidad del panel, jaula, quién la creó)
       ...(this.terminal ? { sessionWindow: (name: string) => this.terminal?.view(name) } : {}),
     })
     if (o.skipPermissions) this.policy.mode = "bypass"
@@ -1058,7 +1058,7 @@ export class Controller implements AppActions {
     if (o.parent) this.impeccable = impeccable
     return [
       // leer un archivo sensible con la nube pregunta (su contenido iría al proveedor)
-      new SensitiveReadGuard({ cwd: this.o.cwd, target: o.target, sessionLine: (a) => this.policy.sessionLine(a) }),
+      new SensitiveReadGuard({ cwd: this.o.cwd, target: o.target }),
       // formateador al editar (Task 45, apagado por omisión): antes de link-check y de la verificación; el permiso es el
       // de la verificación (regla format:<comando>, solo de la configuración del usuario)
       new FormatGuard({

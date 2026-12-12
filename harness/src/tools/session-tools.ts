@@ -8,11 +8,10 @@
 //   `sandbox: false`; sin jaula configurada (o "auto" sin bwrap), sin ella, como bash. El entorno es el de bash sin llaves.
 //   Devuelve las primeras líneas de su pantalla tras ~1 s.
 // - session_send: `text` literal (send-keys -l) y/o teclas de una lista cerrada (SEND_KEYS); `enter` por omisión true con
-//   `text`. La política evalúa la línea que la terminal va a correr (lo escrito antes sin Enter más el texto, en la carpeta
-//   con la que arrancó la ventana: term/send-plan.ts) como un comando de bash; las teclas que editan o recorren el
-//   historial y un Enter suelto preguntan siempre; C-c, C-d, C-z, C-l y Escape no. Escribir en una ventana que corre fuera
-//   de la jaula es un comando nuevo fuera de ella: pregunta como `sandbox: false`. Si la ventana cambió entre la decisión
-//   y la ejecución (otro pid, fuera de la jaula, otra carpeta u otro pendiente), no se escribe nada (staleView).
+//   `text`. chimp no puede saber qué corre lo que se escribe en una terminal, así que pregunta siempre (salvo las teclas
+//   de señal a una ventana en la jaula, o "allow sends to <name> for this run": PermissionPolicy.sendDecision); el diálogo
+//   muestra lo que se va a mandar y las últimas líneas reales del panel (sin llaves). Si la ventana cambió entre la
+//   decisión y la ejecución (otra identidad, ya fuera de la jaula), no se escribe nada (staleView).
 // - session_read: sin `name`, la lista; con `name`, la pantalla y las últimas `lines` líneas, con redactSecrets y el tope
 //   de la salida de las herramientas (se conserva el final, lo más nuevo). Lectura: no pregunta.
 // - session_stop: como job_kill para las que el modelo creó en esta corrida (no pregunta); las de una corrida anterior o
@@ -21,8 +20,7 @@
 import { statSync } from "node:fs"
 import { brokenJailError } from "../sandbox/runtime"
 import { childScrubNames, inheritEnv, redactSecrets } from "../secrets"
-import { planSend, sendInput, staleView } from "../term/send-plan"
-import type { SessionOrigin, TerminalSessions } from "../term/sessions"
+import { staleView, type SessionOrigin, type TerminalSessions } from "../term/sessions"
 import { SEND_KEYS, type TermWindow } from "../term/tmux"
 import { badNameError, validSessionName, windowCommand } from "../term/window-command"
 import { fmtUptime } from "./jobs"
@@ -36,6 +34,8 @@ export const SEND_WAIT_MS = 500
 /** Las líneas de la pantalla que devuelven session_start y session_send. */
 const START_LINES = 20
 const SEND_LINES = 15
+/** Las últimas líneas del panel que muestra el diálogo de session_send. */
+export const PREVIEW_LINES = 8
 /** session_read: líneas del historial por omisión y tope. */
 export const READ_DEFAULT_LINES = 60
 export const READ_MAX_LINES = 400
@@ -244,7 +244,7 @@ export function makeSessionTools(h: SessionToolsHost): Tool[] {
   const send: Tool = {
     spec: {
       name: "session_send",
-      description: `Type into a terminal session started with session_start: text is typed literally (then Enter, unless enter is false), keys sends special keys after it (${SEND_KEYS.join(", ")}). Returns the last lines of its screen. Send whole lines as text: keys that edit or recall a line (Up, Down, Tab, Left, Right, BSpace) and Enter without text always ask the user; C-c clears the line.`,
+      description: `Type into a terminal session started with session_start: text is typed literally (then Enter, unless enter is false), keys sends special keys after it (${SEND_KEYS.join(", ")}). Returns the last lines of its screen. The user is asked before anything is typed (unless they allowed sends to this session), so send whole lines as text, in as few calls as you can; C-c, C-d, C-z and Escape alone do not ask.`,
       parameters: {
         type: "object",
         properties: {
@@ -263,15 +263,18 @@ export function makeSessionTools(h: SessionToolsHost): Tool[] {
       const keys = Array.isArray(a.keys) ? a.keys.filter((k): k is string => typeof k === "string") : []
       return `${str(a, "name")} ← ${[str(a, "text").split("\n")[0]!, ...keys].filter(Boolean).join(" ")}`
     },
-    // la carpeta con la que arrancó la ventana, mientras ninguna línea pudo cambiarla (sin ella: ninguna, y la política
-    // pregunta)
-    paths: (a) => {
-      const cwd = h.sessions()?.view(str(a, "name"))?.cwd
-      return cwd ? [cwd] : []
-    },
-    async preview(a, ctx) {
+    paths: () => [],
+    // lo que se va a mandar y las últimas líneas reales del panel (sin llaves): la línea a medio escribir, el prompt de un
+    // REPL o una continuación de la shell que el texto va a completar
+    async preview(a) {
+      const name = str(a, "name")
       const keys = Array.isArray(a.keys) ? a.keys.filter((k): k is string => typeof k === "string") : []
-      return { kind: "command", command: [str(a, "text"), ...(keys.length ? [`[keys: ${keys.join(" ")}]`] : [])].filter(Boolean).join("\n"), cwd: ctx.cwd }
+      const text = str(a, "text")
+      const noEnter = text !== "" && a.enter === false
+      const command = [text, ...(noEnter ? ["[without Enter]"] : []), ...(keys.length ? [`[keys: ${keys.join(" ")}]`] : [])].filter(Boolean).join("\n")
+      const m = validSessionName(name) ? h.sessions() : null
+      const s = m ? await screen(h, m, name, PREVIEW_LINES) : ""
+      return { kind: "command", command, cwd: `terminal session "${name}"`, ...(s ? { screen: lastLines(s, PREVIEW_LINES) } : {}) }
     },
     async run(a, ctx, opts) {
       const m = manager(h)
@@ -281,15 +284,14 @@ export function makeSessionTools(h: SessionToolsHost): Tool[] {
       const keys = (a.keys as string[] | undefined) ?? []
       const bad = keys.filter((k) => !(SEND_KEYS as readonly string[]).includes(k))
       if (bad.length) throw new ToolError(`unknown key${bad.length > 1 ? "s" : ""} ${bad.map((k) => JSON.stringify(k)).join(", ")}: use ${SEND_KEYS.join(", ")}`)
-      const input = sendInput(a)
-      const { text, enter } = input
+      const text = typeof a.text === "string" ? a.text : ""
+      const enter = typeof a.enter === "boolean" ? a.enter : text !== ""
       if (!text && !keys.length) throw new ToolError("nothing to send: give text, keys or both")
-      // la política decidió con lo que se sabía de la ventana (pid, jaula, carpeta, lo escrito sin Enter); si cambió (otra
-      // instancia de chimp la volvió a crear, el sondeo vio otra cosa), nada va: la siguiente llamada vuelve a decidir
+      // la política decidió con lo que se sabía de la ventana (identidad, jaula); si cambió (otra instancia de chimp la
+      // volvió a crear, el sondeo la vio fuera de la jaula), nada va: la siguiente llamada vuelve a decidir
       const w = (await m.list()).find((x) => x.name === name && x.own)
       checkStale(m, name, opts, "sent")
-      const plan = planSend(m.view(name)?.pending ?? null, input)
-      await m.send(name, { ...(text ? { text } : {}), ...(keys.length ? { keys } : {}), enter }, plan)
+      await m.send(name, { ...(text ? { text } : {}), ...(keys.length ? { keys } : {}), enter })
       const jailed = w?.jailed ?? false
       if (text && !jailed && ctx.sandbox && ctx.sandbox.status().kind !== "off") ctx.sandbox.ranOutside(text)
       await wait(h.sendWaitMs ?? SEND_WAIT_MS, ctx.signal)

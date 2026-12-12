@@ -9,11 +9,10 @@
 //   (`~/.local/state/chimp` o una de sus `hidden`), y la carpeta de estado tiene que ser LA MISMA que cuando se levantó la
 //   jaula (BashJail.stateMoved: si se borró y se creó otra vez, las jaulas vivas tapan la vieja y un socket nuevo quedaría
 //   a su alcance; desde ahí se pediría a tmux una ventana fuera de la jaula). Si no, nada de tmux corre.
-// - Lo que la política necesita saber sin esperar a tmux (view: SessionView): de cada ventana propia, el pid de su panel,
-//   si corre en la jaula, la carpeta con la que arrancó (mientras ninguna línea pudo cambiarla), lo que chimp escribió en
-//   ella sin Enter (el pendiente, term/send-plan.ts) y si la creó el modelo en esta corrida. Sale del último listado y de
-//   lo que esta corrida hizo (arrancar, escribir); una ventana que se creó otra vez (otro pid) vuelve a "no se sabe".
-//   Escribir en una ventana fuera de la jaula pregunta como `sandbox: false`.
+// - Lo que la política necesita saber sin esperar a tmux (view: SessionView): de cada ventana propia, la identidad de su
+//   panel (pid y hora de arranque), si corre en la jaula y si la creó el modelo en esta corrida. Sale del último listado y
+//   de lo que esta corrida arrancó; una ventana que se creó otra vez (otra identidad) pierde lo que se sabía de ella
+//   (también el "allow sends to <name> for this run" del usuario, que va atado a la identidad).
 // - Con la jaula o sin ella, tmux nunca corre desde dentro del proyecto (un `tmux` plantado en él): checkTmux evita la
 //   carpeta de trabajo y la raíz que se adivina sin git; server() revisa la raíz ya resuelta.
 // - La fila de estado (onChange): cuántas ventanas propias viven y los puertos en los que escuchan; refresh() la pone al
@@ -22,8 +21,37 @@ import { existsSync, realpathSync } from "node:fs"
 import { isAbsolute, join, relative, resolve } from "node:path"
 import { CHIMP_STATE_REL, type BashJail } from "../sandbox/runtime"
 import { ToolError } from "../tools/types"
-import type { SendPlan, SessionView } from "./send-plan"
 import { findTmux, TermServer, TMUX_CONF, tmuxServerEnv, tmuxSocket, tmuxSupported, tmuxVersion, type TermWindow, type WindowSpec } from "./tmux"
+
+/**
+ * Las teclas de señal: las únicas que session_send manda sin preguntar, y solo a una ventana en la jaula (fuera de ella
+ * un `bind -x` del .bashrc del usuario podría correr con ellas). C-l no: `stty erase ^L` la vuelve una tecla que borra.
+ */
+export const SIGNAL_KEYS: readonly string[] = ["C-c", "C-d", "C-z", "Escape"]
+
+/** Lo que chimp sabe de una ventana propia (la política decide con esto y la ejecución revisa que siga igual). */
+export interface SessionView {
+  /** El pid del panel cuando chimp supo de la ventana (con `started`, su identidad: otra = la ventana se creó otra vez). */
+  pid: number | null
+  started: number
+  jailed: boolean
+  /** La creó el modelo (session_start) en esta corrida de chimp. */
+  agent: boolean
+}
+
+/** La identidad del panel de una ventana (null si no se sabe su pid). */
+export function sessionIdentity(v: SessionView): string | null {
+  return v.pid === null ? null : `${v.pid}-${v.started}`
+}
+
+/** ¿Cambió la ventana desde que la política decidió? (el motivo, o null). Solo cuenta lo que la decisión dio por sabido. */
+export function staleView(assumed: SessionView, now: SessionView | undefined): string | null {
+  if (!now) return null
+  if (assumed.pid !== null && (now.pid !== assumed.pid || now.started !== assumed.started)) return "it was started again"
+  if (assumed.jailed && !now.jailed) return "it now runs outside the sandbox"
+  if (assumed.agent && !now.agent) return "it is no longer one the model started in this run"
+  return null
+}
 
 /** La sección `sessions` de config.json (config-sections.ts). */
 export interface SessionsSettings {
@@ -94,7 +122,7 @@ export class TerminalSessions {
   private srv: TermServer | null = null
   /** Lo que se sabe de cada ventana propia (`at`: el turno de `epoch` en que esta corrida la tocó). */
   private views = new Map<string, SessionView & { at: number }>()
-  /** Sube con cada arranque y cada envío: un listado que empezó antes no borra lo que pasó mientras tanto. */
+  /** Sube con cada arranque: un listado que empezó antes no borra lo que pasó mientras tanto. */
   private epoch = 0
   private status: SessionStatus = { count: 0, ports: [] }
   private refreshing: Promise<SessionStatus> | null = null
@@ -185,25 +213,17 @@ export class TerminalSessions {
   }
   private count = 0
 
-  /** Pone al día lo que se sabe de las ventanas con un listado que empezó en el turno `e0`. Una ventana con el mismo pid
-   * conserva su pendiente, su carpeta (la olvidada sigue olvidada) y su origen; una nueva u otra con ese nombre (otro pid)
-   * empieza sin pendiente conocido, con la carpeta de @chimp_cwd y sin origen. Lo que esta corrida tocó después de `e0`
-   * se queda aunque el listado no lo traiga. */
+  /** Pone al día lo que se sabe de las ventanas con un listado que empezó en el turno `e0`. Una ventana con la misma
+   * identidad conserva su origen; una nueva u otra con ese nombre empieza sin origen. Lo que esta corrida arrancó después
+   * de `e0` se queda aunque el listado no lo traiga. */
   private remember(ws: TermWindow[], e0: number): void {
     this.count = ws.length
     const views = new Map<string, SessionView & { at: number }>()
     for (const w of ws) {
       if (!w.own) continue
       const prev = this.views.get(w.name)
-      const same = !!prev && prev.pid === w.panePid
-      views.set(w.name, {
-        pid: w.panePid,
-        jailed: w.jailed,
-        cwd: same ? prev.cwd : (w.cwd ?? null),
-        pending: same ? prev.pending : null,
-        agent: same ? prev.agent : false,
-        at: same ? prev.at : e0,
-      })
+      const same = !!prev && prev.pid === w.panePid && prev.started === w.startedAt
+      views.set(w.name, { pid: w.panePid, started: w.startedAt, jailed: w.jailed, agent: same ? prev.agent : false, at: same ? prev.at : e0 })
     }
     for (const [n, v] of this.views) if (v.at > e0 && !views.has(n)) views.set(n, v)
     this.views = views
@@ -227,37 +247,18 @@ export class TerminalSessions {
     return p
   }
 
-  /** Crea la ventana (TermServer.start: revisa nombre, duplicado, ajena y tope antes de `build`): sin nada escrito, en
-   * `cwd`, con su origen. */
+  /** Crea la ventana (TermServer.start: revisa nombre, duplicado, ajena y tope antes de `build`) en `cwd`, con su origen. */
   async start(name: string, build: () => WindowSpec, cwd: string, label: string, origin: SessionOrigin = "user"): Promise<TermWindow> {
     const w = await this.server().start(name, build, cwd, label)
-    this.views.set(name, { pid: w.panePid, jailed: w.jailed, cwd: w.cwd ?? resolve(cwd), pending: "", agent: origin === "agent", at: ++this.epoch })
+    this.views.set(name, { pid: w.panePid, started: w.startedAt, jailed: w.jailed, agent: origin === "agent", at: ++this.epoch })
     this.count = Math.max(this.count, 1)
     void this.refresh()
     return w
   }
 
-  /**
-   * Escribe en la ventana lo que la herramienta ya decidió (`plan`, term/send-plan.ts). Mientras se escribe el pendiente
-   * no se sabe (si tmux falla a medias, sigue sin saberse); al terminar queda el del plan, y si una línea pudo cambiar de
-   * carpeta, la carpeta se olvida (también en tmux: @chimp_cwd).
-   */
-  async send(name: string, o: { text?: string; keys?: string[]; enter?: boolean }, plan?: SendPlan): Promise<void> {
-    const v = this.views.get(name)
-    if (v) {
-      v.pending = null
-      v.at = ++this.epoch
-    }
+  /** Escribe en la ventana lo que la política ya aprobó (TermServer.send: solo el panel de chimp, verificado). */
+  async send(name: string, o: { text?: string; keys?: string[]; enter?: boolean }): Promise<void> {
     await this.server().send(name, o)
-    if (!v || !plan) return
-    v.pending = plan.after
-    v.at = ++this.epoch
-    if (plan.moves && v.cwd !== null) {
-      v.cwd = null
-      await this.server()
-        .forgetCwd(name)
-        .catch(() => {})
-    }
   }
 
   async capture(name: string, lines: number): Promise<string> {
