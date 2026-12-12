@@ -8,7 +8,8 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { join } from "node:path"
 import { bwrapArgs, jailCacheDir, prepareSandbox, probeBwrap, sandboxMounts, sandboxRuntimeDir, wrapArgv, type SandboxSettings } from "../src/sandbox/bwrap"
 import { jailedCommand, planFor } from "../src/sandbox/runtime"
-import { findTmux, SEND_KEYS, TermServer, TMUX_CONF, TMUX_SESSION, tmuxArg, tmuxServerEnv, tmuxSocket, tmuxSupported, tmuxVersion, validSessionName } from "../src/term/tmux"
+import { findTmux, parsePaneLine, SEND_KEYS, TermServer, TMUX_CONF, TMUX_SESSION, tmuxArg, tmuxServerEnv, tmuxSocket, tmuxStartDir, tmuxSupported, tmuxVersion, validSessionName } from "../src/term/tmux"
+import { groupAlive, sessionAlive, sessionMembers, signalSession, validLeader } from "../src/tools/procs"
 import { shQuote, windowCommand, windowDir } from "../src/term/window-command"
 import type { JailInfo } from "../src/tools/types"
 
@@ -82,6 +83,52 @@ describe("tmux helpers", () => {
     expect(tmuxSupported({ major: 3, minor: 2 })).toBe(true)
     expect(tmuxSupported({ major: 4, minor: 0 })).toBe(true)
     expect(tmuxSupported(null)).toBe(false)
+  })
+
+  test("a list-panes row only parses EXACT: 14 fields, ids @N/%N, numbers, 0/1, base64, a valid name and a pane pid above 1 (no free text from tmux)", () => {
+    const ok = "@3\t%7\t4242\t0\t\t\t1\t1700000000\t%7\t4242\t1\t1700000000123\tbnBtIHJ1biBkZXY=\tdev"
+    expect(parsePaneLine(ok)).toMatchObject({ win: "@3", pane: "%7", pid: 4242, dead: false, active: true, chimpPane: "%7", chimpPid: "4242", chimpJailed: "1", chimpName: "dev" })
+    // una ventana ajena (sin marcas) y un panel muerto con su código
+    expect(parsePaneLine("@4\t%9\t77\t1\t3\t\t0\t5\t\t\t\t\t\t")).toMatchObject({ dead: true, status: "3", chimpName: "" })
+    const f = ok.split("\t")
+    const bad = (i: number, v: string) => f.map((x, j) => (j === i ? v : x)).join("\t")
+    for (const line of [
+      `${ok}\tevil`, // un campo de más (el formato de antes, con el nombre de tmux)
+      f.slice(0, 13).join("\t"), // uno de menos
+      bad(0, "@3x"),
+      bad(0, "x\n@3"),
+      bad(1, "7"),
+      bad(2, "1"), // pid 1: kill(-1) sería todo el usuario
+      bad(2, "0"),
+      bad(2, ""),
+      bad(3, "2"),
+      bad(8, "%7 "),
+      bad(9, "-1"),
+      bad(12, "a b"),
+      bad(13, "Evil"),
+      bad(13, "b#[fg=red]"),
+    ])
+      expect(parsePaneLine(line)).toBeNull()
+  })
+
+  test("never a signal or a watch on process group 0 or 1 (kill(-1) is every process of the user): signalSession, sessionAlive and groupAlive throw; sessionMembers is empty", () => {
+    for (const bad of [1, 0, -1, -42, 1.5, Number.NaN]) {
+      expect(validLeader(bad)).toBe(false)
+      expect(() => signalSession(bad, "SIGTERM")).toThrow("refusing to signal or watch process group")
+      expect(() => signalSession(bad, "SIGKILL")).toThrow("refusing to signal or watch process group")
+      expect(() => sessionAlive(bad)).toThrow("refusing to signal or watch process group")
+      expect(() => groupAlive(bad)).toThrow("refusing to signal or watch process group")
+      expect(sessionMembers(bad)).toEqual([])
+    }
+    expect(validLeader(2)).toBe(true)
+    // un grupo que no existe: ni lanza ni está vivo
+    expect(sessionAlive(2 ** 22 + 12345)).toBe(false)
+  })
+
+  test("the folder given to tmux (-c, a format) never has a # in it: a folder with # starts at / and run.sh cds into it literally", () => {
+    expect(tmuxStartDir("/a/b c")).toBe("/a/b c")
+    expect(tmuxStartDir("/a/b#[fg=red]")).toBe("/")
+    expect(tmuxStartDir("/a/x#(touch p)")).toBe("/")
   })
 
   test("without tmux: not alive, nothing listed, no clients, and start explains how to install it", async () => {
@@ -206,7 +253,7 @@ describe.skipIf(!OK)("the project's own tmux server", () => {
     expect(await s.capture("plain", 50)).toContain("[it's]\n[$HOME]\n[a;b]\ntwo; lines")
     const dir = windowDir(w.stateDir, w.project, "plain")
     expect(statSync(join(dir, "run.sh")).mode & 0o777).toBe(0o600)
-    expect(readFileSync(join(dir, "run.sh"), "utf8")).toBe(`${c.argv}\n`)
+    expect(readFileSync(join(dir, "run.sh"), "utf8")).toBe(`cd -- ${shQuote(w.project)} || exit 1\n${c.argv}\n`)
     const pid = win.panePid!
     await s.stop("plain")
     expect(existsSync(dir)).toBe(false)
@@ -297,6 +344,37 @@ describe.skipIf(!OK)("the project's own tmux server", () => {
     expect(existsSync(join(evil, "pwned"))).toBe(false)
   }, 20000)
 
+  // M-a: tmux 3.4 deja `##[` intacto: con `#` → `##`, la carpeta `b#[fg=red]` caía en $HOME (y sandbox: false no hace cd)
+  test("a working folder named b#[fg=red] stays literal (run.sh cds into it), with and without windowCommand; the control with ## escaping does not get there", async () => {
+    const w = world()
+    const odd = join(w.home, "work", "b#[fg=red]")
+    mkdirSync(odd, { recursive: true })
+    const ctl = join(w.root, "ctl.sock")
+    sockets.add(ctl)
+    Bun.spawnSync([TMUX!, "-S", ctl, "-f", TMUX_CONF, "new-session", "-d", "-s", "ctl", "-c", odd.replaceAll("#", "##"), "--", "/bin/sh", "-c", "pwd; sleep 30"], { cwd: "/", env: w.env, stdout: "ignore", stderr: "ignore" })
+    const ctlScreen = await until(async () => Bun.spawnSync([TMUX!, "-S", ctl, "capture-pane", "-p", "-t", "=ctl:"], { env: w.env, stdout: "pipe" }).stdout.toString().trim() || undefined)
+    expect(ctlScreen).not.toBe(odd)
+    const s = server(w)
+    await s.start("a", sh("pwd; sleep 30"), odd)
+    const c = windowCommand(null, w.project, "b", "pwd; sleep 30", { PATH: "/usr/bin:/bin", HOME: w.home }, { sandbox: false, stateDir: w.stateDir, cwd: odd })
+    await s.start("b", () => c, odd)
+    await screenHas(s, "a", odd)
+    await screenHas(s, "b", odd)
+    expect((await s.capture("a", 10)).trim()).toBe(odd)
+    expect((await s.capture("b", 10)).trim()).toBe(odd)
+    // una carpeta que ya no existe: run.sh no corre el comando en otra parte
+    const gone = join(w.home, "work", "gone")
+    mkdirSync(gone)
+    const late = () => {
+      rmSync(gone, { recursive: true })
+      return { argv: "exec /bin/sh -c 'echo ran-anyway; sleep 30'", jailed: false }
+    }
+    await s.start("g", late, gone)
+    const g = await until(async () => (await s.list()).find((x) => x.name === "g" && !x.alive))
+    expect(g.exitCode).toBe(1)
+    expect(await s.capture("g", 10)).not.toContain("ran-anyway")
+  })
+
   // I1: lo que no creó chimp corre FUERA de la jaula: ni se le escribe ni se lee
   describe("only chimp's own panes take input or are read", () => {
     const raw = (w: World, s: TermServer, ...a: string[]) => Bun.spawnSync([TMUX!, "-S", s.socket, "-f", TMUX_CONF, ...a], { cwd: "/", env: w.env, stdout: "pipe", stderr: "pipe" })
@@ -351,8 +429,34 @@ describe.skipIf(!OK)("the project's own tmux server", () => {
       expect(l).toMatchObject({ own: true, alive: true })
       await s.select("dev")
       expect(raw(w, s, "display-message", "-p", "-t", id, "#{pane_id}").stdout.toString().trim()).toBe(panes[0]!.split(" ")[0]!)
+    })
+
+    test("stop with a user's split: only chimp's pane dies (kill-pane); the user's pane keeps running and the window stays as not chimp's (its @chimp_* marks removed)", async () => {
+      const w = world()
+      const s = server(w)
+      const dev = await s.start("dev", sh("echo chimp-ready; sleep 30"), w.project)
+      await screenHas(s, "dev", "chimp-ready")
+      const id = winId(w, s, "dev")
+      const got = join(w.root, "user-got")
+      const split = raw(w, s, "split-window", "-t", id, "-P", "-F", "#{pane_id}\t#{pane_pid}", "--", "/bin/sh", "-c", userShell(got)).stdout.toString().trim().split("\t")
+      const [upane, upid] = [split[0]!, Number(split[1])]
+      expect(upid).toBeGreaterThan(1)
       await s.stop("dev")
-      expect((await s.list()).map((x) => x.name)).not.toContain("dev")
+      expect(existsSync(`/proc/${dev.panePid}`)).toBe(false)
+      expect(existsSync(`/proc/${upid}`)).toBe(true)
+      expect(raw(w, s, "list-panes", "-t", id, "-F", "#{pane_id} #{pane_dead}").stdout.toString().trim()).toBe(`${upane} 0`)
+      expect(raw(w, s, "show-options", "-w", "-t", id).stdout.toString()).not.toContain("@chimp_")
+      expect((await s.list()).map((x) => [x.name, x.own, x.alive, x.panePid])).toEqual([["dev", false, true, upid]])
+      await expect(s.send("dev", { text: "x", enter: true })).rejects.toThrow('"dev" was not started by chimp')
+      await expect(s.stop("dev")).rejects.toThrow('"dev" was not started by chimp')
+      // el panel del usuario sigue respondiendo (a tmux, no a chimp)
+      expect(raw(w, s, "send-keys", "-t", upane, "-l", "still-here").exitCode).toBe(0)
+      expect(raw(w, s, "send-keys", "-t", upane, "Enter").exitCode).toBe(0)
+      await until(async () => existsSync(got) && readFileSync(got, "utf8") === "still-here\n")
+      // sin split, stop se lleva la ventana entera
+      await s.start("solo", sh("sleep 30"), w.project)
+      await s.stop("solo")
+      expect((await s.list()).map((x) => x.name)).toEqual(["dev"])
     })
 
     test("respawn-pane -k (same pane id, another process) makes it not chimp's: send and capture fail", async () => {
@@ -473,5 +577,95 @@ describe.skipIf(!OK)("the project's own tmux server", () => {
       expect(existsSync(c.tmpDir)).toBe(false)
       expect(existsSync(windowDir(w.stateDir, w.project, "jail"))).toBe(false)
     }, 20000)
+
+    // N1: tmux toma #{pane_current_command} de /proc/<pid>/cmdline (el argv[0] que el proceso quiera, con \t y \n). Con
+    // ese campo en el listado, un `exec -a` en una ventana enjaulada falsificaba renglones: una ventana "evil" propia que
+    // apuntaba al panel del usuario (sin jaula: send le escribía, capture lo leía, start le hacía respawn-pane -k) o con pid
+    // 1 (stop → kill(-1): todos los procesos del usuario).
+    test("a jailed interactive shell can not forge rows with exec -a (tabs and newlines in argv[0]) nor rename its window: no 'evil' session, the user's pane is never written, read, respawned or signalled", async () => {
+      const w = world()
+      const s = server(w)
+      const raw = (...a: string[]) => Bun.spawnSync([TMUX!, "-S", s.socket, "-f", TMUX_CONF, ...a], { cwd: "/", env: w.env, stdout: "pipe", stderr: "pipe" })
+      const jail: JailInfo = {
+        bin: probe.bin!,
+        project: w.project,
+        home: w.home,
+        settings: { mode: "on", network: true, writable: [], hidden: [] },
+        tmpDir: join(w.root, "unused"),
+        configDir: `${w.home}/.config/chimp`,
+        runtimeDir: sandboxRuntimeDir(process.env, UID),
+        cacheHome: `${w.home}/.cache`,
+        uid: UID,
+        readonly: [],
+      }
+      const c = windowCommand(jail, w.project, "jail", "exec bash --norc --noprofile -i", { PATH: "/usr/bin:/bin", HOME: w.home, LANG: "C.UTF-8" }, { sandbox: true, stateDir: w.stateDir })
+      const jw = await s.start("jail", () => c, w.project, "bash")
+      // el panel del usuario, hecho a mano: anota en un testigo (temporal) lo que recibe
+      const got = join(w.root, "user-got")
+      const made = raw("new-window", "-d", "-t", `=${TMUX_SESSION}:`, "-n", "user", "-P", "-F", "#{window_id}\t#{pane_id}\t#{pane_pid}", "--", "/bin/sh", "-c", `echo user-secret; while IFS= read -r l; do printf '%s\\n' "$l" >> ${shQuote(got)}; done`)
+      const [uwin, upane, upidText] = made.stdout.toString().trim().split("\t") as [string, string, string]
+      const upid = Number(upidText)
+      expect(upid).toBeGreaterThan(1)
+      // un proceso testigo del usuario fuera de todo: kill(-1) lo mataría
+      const canary = Bun.spawn(["/bin/sleep", "60"], { env: { PATH: "/usr/bin:/bin" }, stdin: "ignore", stdout: "ignore", stderr: "ignore" })
+      try {
+        await s.send("jail", { text: "echo jail-ready", enter: true })
+        await screenHas(s, "jail", "jail-ready", 8000)
+        // renombrar la ventana o poner el título con secuencias de escape no cambia nada (allow-rename off)
+        await s.send("jail", { text: String.raw`printf '\033kevil\033\\'; printf '\033]2;evil\007'; echo renamed`, enter: true })
+        await screenHas(s, "jail", "renamed")
+        // los renglones falsos: con el formato de antes (15 campos) y con el de ahora (14), con el pid del usuario y con 1
+        const rows = [
+          `@99\t${upane}\t1\t0\t\t\t0\t0\t${upane}\t1\t1\t0\t\tx\tevil`,
+          `${uwin}\t${upane}\t${upid}\t0\t\t\t1\t0\t${upane}\t${upid}\t1\t0\t\tevil`,
+          `${uwin}\t${upane}\t1\t1\t\t\t0\t0\t${upane}\t1\t1\t0\t\tevil`,
+        ]
+        const argv0 = `x\n${rows.join("\n")}\n.`
+        const ansi = argv0.replaceAll("\\", "\\\\").replaceAll("'", "\\'").replaceAll("\t", "\\t").replaceAll("\n", "\\n")
+        await s.send("jail", { text: `(exec -a $'${ansi}' sleep 60)`, enter: true })
+        const jpane = raw("display-message", "-p", "-t", `=${TMUX_SESSION}:jail`, "#{pane_id}").stdout.toString().trim()
+        // el ataque es real: tmux da ese argv[0] tal cual, con \t y \n
+        await until(async () => raw("display-message", "-p", "-t", jpane, "#{pane_current_command}").stdout.toString().includes(`\n${rows[1]}\n`))
+        const l = await s.list()
+        expect(l.map((x) => [x.name, x.own, x.jailed])).toEqual([
+          ["jail", true, true],
+          ["user", false, false],
+        ])
+        expect(l.find((x) => x.name === "jail")!.panePid).toBe(jw.panePid)
+        expect(l.find((x) => x.name === "user")!.panePid).toBe(upid)
+        expect(l.some((x) => x.panePid === 1)).toBe(false)
+        // el proceso que se muestra de una ajena: solo texto, sin saltos
+        for (const x of l) expect(x.command).not.toMatch(/[\n\t]/)
+        const none = 'no terminal session named "evil"'
+        await expect(s.send("evil", { text: "echo pwned", enter: true })).rejects.toThrow(none)
+        await expect(s.capture("evil", 50)).rejects.toThrow(none)
+        await expect(s.select("evil")).rejects.toThrow(none)
+        await expect(s.stop("evil")).rejects.toThrow(none)
+        await expect(s.send("user", { text: "echo pwned", enter: true })).rejects.toThrow('"user" was not started by chimp')
+        await expect(s.capture("user", 50)).rejects.toThrow('"user" was not started by chimp')
+        // start("evil") hace una ventana NUEVA; el panel del usuario sigue con su proceso
+        const ev = await s.start("evil", sh("sleep 30"), w.project)
+        expect(ev).toMatchObject({ own: true, alive: true })
+        expect(ev.panePid).not.toBe(upid)
+        await s.stop("evil")
+        // la ventana enjaulada sigue siendo de chimp y se le escribe y se detiene bien (con el argv falso aún en pantalla)
+        await s.send("jail", { keys: ["C-c"] })
+        await s.send("jail", { text: "echo after", enter: true })
+        await screenHas(s, "jail", "after")
+        expect(await s.capture("jail", 200)).not.toContain("user-secret")
+        await s.stop("jail")
+        expect(existsSync(`/proc/${jw.panePid}`)).toBe(false)
+        expect(raw("display-message", "-p", "-t", upane, "#{pane_pid} #{pane_dead}").stdout.toString().trim()).toBe(`${upid} 0`)
+        expect(existsSync(`/proc/${upid}`)).toBe(true)
+        expect(canary.exitCode).toBeNull()
+        expect(existsSync(`/proc/${canary.pid}`)).toBe(true)
+        await Bun.sleep(200)
+        expect(existsSync(got)).toBe(false)
+        expect((await s.list()).map((x) => x.name)).toEqual(["user"])
+      } finally {
+        canary.kill("SIGKILL")
+        await canary.exited
+      }
+    }, 30000)
   })
 })

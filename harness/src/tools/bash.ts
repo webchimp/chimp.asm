@@ -16,7 +16,7 @@ import { sandboxHint, SECCOMP_FD, trustedBinary } from "../sandbox/bwrap"
 import { brokenJailError, jailedCommand, type JailedCommand } from "../sandbox/runtime"
 import { childScrubNames, inheritEnv } from "../secrets"
 import { jobStatusLine, portsPhrase } from "./jobs"
-import { groupAlive, hasProc, sessionMembers, sessionPorts, signalSession } from "./procs"
+import { groupAlive, hasProc, sessionMembers, sessionPorts, signalSession, validLeader } from "./procs"
 import { ToolError, type JailInfo, type RunOptions, type Tool, type ToolContext, type ToolOutput } from "./types"
 import { bool, int, resolvePath, str, userPath } from "./util"
 
@@ -35,6 +35,8 @@ export function stoppedWarning(ports: string[]): string {
 }
 
 function killGroup(pid: number, sig: NodeJS.Signals) {
+  // nunca kill(-1) (todos los procesos del usuario) ni kill(0)
+  if (!validLeader(pid)) return
   try {
     process.kill(-pid, sig)
   } catch {

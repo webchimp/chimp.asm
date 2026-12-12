@@ -42,10 +42,20 @@ Fuera de alcance: la página compañera en el navegador (diffs, vistas previas, 
   tmux una ventana FUERA de la jaula. Prueba de arquitectura/seguridad que lo fija. La carpeta (y la que mueva
   `XDG_STATE_HOME`) se crea 0700 ANTES de lanzar cualquier jaula (`prepareHiddenState`): la jaula monta `/` en vivo y
   solo tapa lo que existe.
-- **Solo los paneles de chimp.** `start` guarda en la ventana `@chimp_pane`, `@chimp_pid` y `@chimp_jailed`; enviar,
-  leer, seleccionar y matar apuntan a `-t %<panel>` y fallan (`"<name>" was not started by chimp`) si el panel ya no
-  está o su pid cambió (ventana hecha a mano, panel partido por el usuario, `respawn-pane -k`). Las rutas de `-c` van
-  con `#` → `##` (tmux las expande como formato: `#(cmd)` correría fuera de la jaula).
+- **Solo los paneles de chimp.** `start` guarda en la ventana `@chimp_name`, `@chimp_pane`, `@chimp_pid` y
+  `@chimp_jailed` (solo chimp escribe esas opciones: el socket no se ve desde la jaula); enviar, leer, seleccionar,
+  reemplazar y matar apuntan a `-t %<panel>` y fallan (`"<name>" was not started by chimp`) si el panel ya no está o su
+  pid cambió (ventana hecha a mano, panel partido por el usuario, `respawn-pane -k`).
+- **La identidad sale solo de campos de tmux** (ids, pids, estados) y de las opciones `@chimp_*`; nada que un proceso
+  controle entra al listado: `pane_current_command` es el argv[0] del proceso (con `\t` y `\n`, que tmux no sanea) y un
+  `exec -a` falsificaba renglones; `window_name`/`pane_title` tampoco (y `allow-rename off`, `automatic-rename off`). Cada
+  renglón se valida exacto (campos, formas, pid > 1, sin paneles repetidos); el nombre de una ventana ajena y su proceso
+  se piden aparte (`display-message -p`) y solo se muestran. Justo antes de actuar, tmux re-confirma ventana, pid y marca
+  del panel. Nunca una señal a un grupo ≤ 1 (`procs.ts` lanza: `kill(-1)` sería todo el usuario).
+- **Carpeta de trabajo literal:** `run.sh` empieza con `cd -- '<carpeta>'`; a tmux (`-c`, que expande formatos: `#(cmd)`
+  correría fuera de la jaula, y `##[` queda intacto) solo va la carpeta si no tiene `#`, y si no, `/`.
+- **Matar** quita solo el panel de chimp (`kill-pane`): si el usuario le partió la ventana, sus paneles se quedan y la
+  ventana deja de ser de chimp; si era el único panel, la ventana se cierra con él.
 - **Vida:** las ventanas no mueren con chimp (es el objetivo). Al arrancar, chimp ve si el servidor del proyecto vive y
   avisa: `2 terminal sessions still running (dev, test) — /sessions`. Un servidor sin ventanas se apaga solo (tmux).
   `--die-with-parent` de bwrap queda atado al proceso de la ventana (hijo del servidor de tmux), no a chimp.

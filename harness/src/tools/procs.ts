@@ -35,8 +35,20 @@ export function hasProc(): boolean {
   }
 }
 
-/** Los procesos vivos (no zombis) de la sesión o del grupo `leader`. */
+/** ¿`leader` puede ser el líder de una sesión o un grupo nuestro? Un entero mayor que 1: con 0, `kill(-0)` es el grupo
+ * del que llama, y con 1, `kill(-1)` manda la señal a TODOS los procesos del usuario. */
+export function validLeader(leader: number): boolean {
+  return Number.isSafeInteger(leader) && leader > 1
+}
+
+/** Lanza si `leader` no es validLeader (antes de cualquier señal o consulta). */
+function mustLeader(leader: number): void {
+  if (!validLeader(leader)) throw new Error(`refusing to signal or watch process group ${String(leader)}: only a process group leader above 1`)
+}
+
+/** Los procesos vivos (no zombis) de la sesión o del grupo `leader` (ninguno si `leader` no es validLeader). */
 export function sessionMembers(leader: number): number[] {
+  if (!validLeader(leader)) return []
   let names: string[]
   try {
     names = readdirSync("/proc")
@@ -56,6 +68,7 @@ export function sessionMembers(leader: number): number[] {
 
 /** ¿Queda alguien en el grupo `pid`? (señal 0; cuenta zombis). */
 export function groupAlive(pid: number): boolean {
+  mustLeader(pid)
   try {
     process.kill(-pid, 0)
     return true
@@ -64,13 +77,17 @@ export function groupAlive(pid: number): boolean {
   }
 }
 
-/** ¿Queda algún proceso vivo de la sesión o del grupo? Con /proc, sin zombis; sin /proc, por el grupo. */
+/** ¿Queda algún proceso vivo de la sesión o del grupo? Con /proc, sin zombis; sin /proc, por el grupo. Lanza si `leader`
+ * no es validLeader. */
 export function sessionAlive(leader: number): boolean {
+  mustLeader(leader)
   return hasProc() ? sessionMembers(leader).length > 0 : groupAlive(leader)
 }
 
-/** Manda `sig` al grupo y a cada miembro de la sesión (un hijo que cambió de grupo también la recibe). */
+/** Manda `sig` al grupo y a cada miembro de la sesión (un hijo que cambió de grupo también la recibe). Lanza si `leader`
+ * no es validLeader (nunca `kill(-1)` ni `kill(0)`). */
 export function signalSession(leader: number, sig: NodeJS.Signals): void {
+  mustLeader(leader)
   try {
     process.kill(-leader, sig)
   } catch {
