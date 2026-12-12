@@ -50,6 +50,9 @@ export interface JailInfo {
   cacheHome: string
   uid: number
   readonly: string[]
+  /** Más rutas absolutas que se tapan siempre (la carpeta de estado de chimp, con los sockets de tmux, si
+   * XDG_STATE_HOME la mueve fuera de ~/.local/state). */
+  hidden?: string[]
 }
 
 /** La jaula de bash de una corrida, vista desde las herramientas (sandbox/runtime.ts BashJail). */

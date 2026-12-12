@@ -251,6 +251,7 @@ describe("bwrapArgs", () => {
   test("hidden folders get an empty read-only tmpfs, a hidden file the empty file, after every writable bind", () => {
     expect(DEFAULT_HIDDEN).toEqual([
       ".config/chimp",
+      ".local/state/chimp",
       ".ssh",
       ".aws",
       ".gnupg",
@@ -294,6 +295,22 @@ describe("bwrapArgs", () => {
     // las máscaras van después de los binds: un oculto dentro de algo escribible sigue oculto
     expect(at(a, "--tmpfs", `${H}/.ssh`)).toBeGreaterThan(a.lastIndexOf("--bind"))
     expect(sandboxMounts(p).dropped.map((d) => d.path)).toEqual(["relative"])
+  })
+
+  test("SP10: chimp's state folder (the tmux sockets) is hidden whole, also when XDG_STATE_HOME moves it (plan.hidden); it can never be made writable", () => {
+    const state = `${H}/.local/state/chimp`
+    const moved = "/xdg/state/chimp"
+    const p = plan({ exists: fake([P, JAIL, state, `${state}/tmux`, moved, `${moved}/tmux`]), hidden: [moved, "relative/state"] }, { writable: [`~/.local/state/chimp/tmux`, `${moved}/tmux`, "~/.local/state"] })
+    const a = bwrapArgs(p)
+    expect(emptied(a)).toEqual([state, moved])
+    // ni la carpeta de los sockets ni algo que la contenga se vuelve escribible
+    expect(binds(a)).toEqual(["/tmp", P, JAIL])
+    const dropped = Object.fromEntries(sandboxMounts(p).dropped.map((d) => [d.path, d.why]))
+    expect(dropped["~/.local/state/chimp/tmux"]).toContain("inside a hidden folder")
+    expect(dropped[`${moved}/tmux`]).toContain("inside a hidden folder")
+    expect(dropped["~/.local/state"]).toContain("contains a hidden folder")
+    // los de SandboxPlan.hidden solo valen absolutos (una relativa no tapa nada)
+    expect(a.join("\n")).not.toContain("relative/state")
   })
 
   test("every ~/.*_history file is hidden too", () => {

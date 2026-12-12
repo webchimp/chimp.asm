@@ -24,7 +24,7 @@ import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import type { OpencodeLauncher, OpencodeProcess } from "../opencode/server"
 import type { BashSandbox, JailInfo, SandboxStatus } from "../tools/types"
-import { chimpConfigDir, chimpDataDir } from "../xdg"
+import { chimpConfigDir, chimpDataDir, chimpStateDir } from "../xdg"
 import {
   bwrapArgs,
   jailCacheEnv,
@@ -86,6 +86,8 @@ export interface JailOptions {
   configDir: string
   /** Más rutas de solo lectura (la carpeta de datos de chimp si XDG_DATA_HOME la mueve). */
   readonly?: string[]
+  /** Más rutas que se tapan siempre (la carpeta de estado de chimp, con los sockets de tmux, si XDG_STATE_HOME la mueve). */
+  hidden?: string[]
   /** Pruebas: la búsqueda de bwrap, la prueba de la jaula entera y la versión. */
   probe?: (o: ProbeOptions) => SandboxProbe
   probePlan?: (plan: SandboxPlan, bin: string) => SandboxProbe
@@ -104,9 +106,18 @@ export interface JailOptions {
 }
 
 /** Lo del sistema que necesita la jaula (main.tsx y --doctor): HOME, el entorno, el uid, la carpeta temporal, la de
- * configuración REAL de chimp y la de datos (de solo lectura, también si XDG_DATA_HOME la mueve). */
-export function jailSystem(env: Record<string, string | undefined> = process.env): Pick<JailOptions, "home" | "env" | "uid" | "tmpBase" | "configDir" | "readonly"> {
-  return { home: env.HOME || homedir(), env: { XDG_CACHE_HOME: env.XDG_CACHE_HOME, XDG_RUNTIME_DIR: env.XDG_RUNTIME_DIR }, uid: process.getuid?.() ?? -1, tmpBase: tmpdir(), configDir: chimpConfigDir(env), readonly: [chimpDataDir(env)] }
+ * configuración REAL de chimp, la de datos (de solo lectura, también si XDG_DATA_HOME la mueve) y la de estado (tapada,
+ * también si XDG_STATE_HOME la mueve: ahí viven los sockets de tmux). */
+export function jailSystem(env: Record<string, string | undefined> = process.env): Pick<JailOptions, "home" | "env" | "uid" | "tmpBase" | "configDir" | "readonly" | "hidden"> {
+  return {
+    home: env.HOME || homedir(),
+    env: { XDG_CACHE_HOME: env.XDG_CACHE_HOME, XDG_RUNTIME_DIR: env.XDG_RUNTIME_DIR },
+    uid: process.getuid?.() ?? -1,
+    tmpBase: tmpdir(),
+    configDir: chimpConfigDir(env),
+    readonly: [chimpDataDir(env)],
+    hidden: [chimpStateDir(env)],
+  }
 }
 
 /** La línea de la jaula de `chimp --doctor`: la prueba de verdad (bwrap y el plan real del proyecto), sin sembrar nada. */
@@ -242,6 +253,7 @@ export class BashJail implements BashSandbox {
       cacheHome: sandboxCacheHome(this.o.env, this.o.home),
       uid: this.o.uid,
       readonly: this.o.readonly ?? [],
+      ...(this.o.hidden?.length ? { hidden: this.o.hidden } : {}),
     }
   }
 
@@ -389,6 +401,7 @@ export function planFor(j: JailInfo, sessionCwd: string, chdir: string): Sandbox
     exists: statKind,
     realpath: realPath,
     readonly: j.readonly,
+    ...(j.hidden?.length ? { hidden: j.hidden } : {}),
   }
 }
 
@@ -409,6 +422,23 @@ export interface JailedCommand {
  * launch() (tools/bash.ts), el verificador y el formateador. Lanza un Error con el motivo si no se puede preparar.
  */
 export function jailedCommand(j: JailInfo, sessionCwd: string, chdir: string, inner: string[], env: Record<string, string>): JailedCommand {
+  const c = jailedArgs(j, sessionCwd, chdir, inner, env)
+  let fd: number
+  try {
+    fd = openSeccomp(j.tmpDir)
+  } catch (e) {
+    throw new Error(`the sandbox's seccomp filter can not be opened: ${(e as Error).message}`)
+  }
+  return { argv: c.argv, env: c.env, fd, writable: c.writable }
+}
+
+/**
+ * Lo mismo que jailedCommand sin abrir el filtro: devuelve la RUTA del archivo del filtro (`seccompFile`, 0444 junto a
+ * `j.tmpDir`, que prepareSandbox ya escribió). Para quien no lanza el proceso él mismo y no puede heredarle un
+ * descriptor: una ventana de tmux la lanza el servidor de tmux, así que su cadena de shell abre el filtro con
+ * `3< <seccompFile>` (term/window-command.ts; ahí `j.tmpDir` es la carpeta /tmp de la VENTANA, no la de la sesión).
+ */
+export function jailedArgs(j: JailInfo, sessionCwd: string, chdir: string, inner: string[], env: Record<string, string>): { argv: string[]; env: Record<string, string>; writable: string[]; seccompFile: string } {
   const plan = planFor(j, sessionCwd, chdir)
   const writable = sandboxMounts(plan).writable
   const cache = jailCacheDir(j.cacheHome, j.project)
@@ -420,13 +450,7 @@ export function jailedCommand(j: JailInfo, sessionCwd: string, chdir: string, in
     throw new Error(`the sandbox could not be prepared: ${(e as Error).message}`)
   }
   const out = { ...sandboxEnv(env), ...jailCacheEnv(cache), TMPDIR: "/tmp" }
-  let fd: number
-  try {
-    fd = openSeccomp(j.tmpDir)
-  } catch (e) {
-    throw new Error(`the sandbox's seccomp filter can not be opened: ${(e as Error).message}`)
-  }
-  return { argv: wrapArgv(j.bin, args, inner), env: out, fd, writable }
+  return { argv: wrapArgv(j.bin, args, inner), env: out, writable, seccompFile: sandboxSeccompFile(j.tmpDir) }
 }
 
 /** Dentro de la jaula, la carpeta XDG del servidor de opencode (la carpeta /tmp de la sesión se monta como /tmp). Los

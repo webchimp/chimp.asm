@@ -18,3 +18,14 @@ export function chimpConfigDir(env: Record<string, string | undefined> = process
 export function chimpDataDir(env: Record<string, string | undefined> = process.env): string {
   return join(xdgBase(env.XDG_DATA_HOME) ?? join(env.HOME ?? homedir(), ".local", "share"), "chimp")
 }
+
+/** La carpeta de estado de chimp: $XDG_STATE_HOME/chimp (solo si es absoluta) o ~/.local/state/chimp. La jaula la tapa
+ * entera (ahí viven los sockets de tmux de las sesiones de terminal). */
+export function chimpStateDir(env: Record<string, string | undefined> = process.env): string {
+  return join(xdgBase(env.XDG_STATE_HOME) ?? join(env.HOME ?? homedir(), ".local", "state"), "chimp")
+}
+
+/** La carpeta de los servidores de tmux de chimp (un socket y una carpeta de ventanas por proyecto): <estado>/tmux. */
+export function chimpTmuxDir(env: Record<string, string | undefined> = process.env): string {
+  return join(chimpStateDir(env), "tmux")
+}

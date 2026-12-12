@@ -592,3 +592,36 @@ describe("architecture: the single HTTP egress (spec §3, §7.5)", () => {
     expect(checkNetworkSource("api/server.ts", "await fetch(u)")).toEqual(["api/server.ts: fetch"])
   })
 })
+
+describe("architecture: chimp's own tmux servers (SP10 §2)", () => {
+  test("tmux only runs from term/tmux.ts and always against chimp's own socket and config (-S <socket> -f <conf>), never the user's server", () => {
+    const spawners: string[] = []
+    for (const f of files(SRC)) {
+      const rel = relative(SRC, f).replaceAll("\\", "/")
+      const src = readFileSync(f, "utf8")
+      // un spawn con "tmux" literal como programa, en cualquier archivo, es el servidor por omisión del usuario
+      if (/spawn(?:Sync)?\(\s*\[\s*["'`](?:\/usr\/bin\/)?tmux["'`]/.test(src)) spawners.push(rel)
+    }
+    expect(spawners).toEqual([])
+    const tmux = readFileSync(join(SRC, "term", "tmux.ts"), "utf8")
+    const all = tmux.match(/Bun\.spawn(?:Sync)?\(\[\s*this\.bin\b/g) ?? []
+    const own = tmux.match(/Bun\.spawn(?:Sync)?\(\[\s*this\.bin\s*,\s*"-S"\s*,\s*this\.socket\s*,\s*"-f"\s*,\s*this\.conf\s*,/g) ?? []
+    expect(all.length).toBeGreaterThan(0)
+    expect(own.length).toBe(all.length)
+    // y el argv para adjuntarse también
+    expect(tmux).toMatch(/attachArgv\(\): string\[\] \{\s*return \[this\.bin \?\? "tmux", "-S", this\.socket, "-f", this\.conf,/)
+  })
+
+  test("the jail hides chimp's whole state folder (where the tmux sockets live): ~/.local/state/chimp by default and the real one when XDG_STATE_HOME moves it", async () => {
+    const { DEFAULT_HIDDEN } = await import("../src/sandbox/bwrap")
+    const { jailSystem } = await import("../src/sandbox/runtime")
+    const { chimpTmuxDir } = await import("../src/xdg")
+    expect(DEFAULT_HIDDEN).toContain(".local/state/chimp")
+    expect(jailSystem({ HOME: "/h", XDG_STATE_HOME: "/elsewhere/state" }).hidden).toEqual(["/elsewhere/state/chimp"])
+    expect(jailSystem({ HOME: "/h" }).hidden).toEqual(["/h/.local/state/chimp"])
+    expect(chimpTmuxDir({ HOME: "/h" })).toBe("/h/.local/state/chimp/tmux")
+    expect(chimpTmuxDir({ HOME: "/h", XDG_STATE_HOME: "rel" })).toBe("/h/.local/state/chimp/tmux")
+    // las ventanas de tmux tapan además la carpeta de estado que reciben (window-command.ts)
+    expect(readFileSync(join(SRC, "term", "window-command.ts"), "utf8")).toMatch(/hidden: \[\.\.\.\(j\.hidden \?\? \[\]\), state\]/)
+  })
+})

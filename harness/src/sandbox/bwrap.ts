@@ -62,6 +62,9 @@ export interface SandboxPlan {
   realpath: (p: string) => string
   /** Más rutas que nunca se vuelven escribibles (p. ej. la carpeta de datos de chimp si XDG_DATA_HOME la mueve). */
   readonly?: string[]
+  /** Más rutas absolutas que se tapan siempre, como las de DEFAULT_HIDDEN (la carpeta de estado de chimp con los sockets
+   * de tmux si XDG_STATE_HOME la mueve; la de las ventanas de tmux, window-command.ts). */
+  hidden?: string[]
   /** Los nombres de una carpeta (para los `~/.*_history`). Por omisión, el sistema de archivos. */
   readdir?: (p: string) => string[]
   /** El filtro seccomp en el descriptor SECCOMP_FD (`--seccomp 3`; quien lanza pasa openSeccomp en stdio[3]). Por
@@ -75,11 +78,14 @@ export interface SandboxPlan {
  * agrega ~/.npm a sus escribibles). */
 const READONLY_IN_CACHES: string[] = [".npm/_npx"]
 
-/** Lo que se tapa (relativo a HOME): llaves y consentimiento de chimp, SSH, nubes, GPG, credenciales de git y de
- * registros de paquetes, gestores de contraseñas, otros agentes, el historial de bash (y todo `~/.*_history`, ver
- * sandboxMounts). La carpeta real de chimp va aparte (configDir). */
+/** Lo que se tapa (relativo a HOME): llaves y consentimiento de chimp, su carpeta de estado (los sockets de tmux de las
+ * sesiones de terminal: un socket en una montura de solo lectura sigue aceptando connect, y desde él se pediría una
+ * ventana FUERA de la jaula), SSH, nubes, GPG, credenciales de git y de registros de paquetes, gestores de contraseñas,
+ * otros agentes, el historial de bash (y todo `~/.*_history`, ver sandboxMounts). La carpeta real de chimp va aparte
+ * (configDir), y la de estado también si XDG_STATE_HOME la mueve (SandboxPlan.hidden). */
 export const DEFAULT_HIDDEN: string[] = [
   ".config/chimp",
+  ".local/state/chimp",
   ".ssh",
   ".aws",
   ".gnupg",
@@ -209,8 +215,13 @@ export function sandboxCacheHome(env: Record<string, string | undefined>, home: 
 /** La carpeta de cachés de la jaula de un proyecto: `<cache>/chimp-jail/<16 hex del sha256 de la raíz>` (un proyecto no
  * puede envenenar la caché que usa otro). */
 export function jailCacheDir(cacheHome: string, project: string): string {
-  const id = createHash("sha256").update(resolve(project)).digest("hex").slice(0, 16)
-  return join(resolve(cacheHome), JAIL_CACHE, id)
+  return join(resolve(cacheHome), JAIL_CACHE, projectHash(project))
+}
+
+/** El identificador de un proyecto en las carpetas por proyecto (la caché de la jaula, el socket de tmux): 16 hex del
+ * sha256 de su raíz. */
+export function projectHash(project: string): string {
+  return createHash("sha256").update(resolve(project)).digest("hex").slice(0, 16)
 }
 
 /**
@@ -403,9 +414,11 @@ export function sandboxMounts(p: SandboxPlan): SandboxMounts {
   const config = resolve(p.configDir)
   const histories = (p.readdir ?? listNames)(home).filter((n) => HISTORY_FILE.test(n) && !DEFAULT_HIDDEN.includes(n))
   const defaultRel = [...DEFAULT_HIDDEN, ...histories.sort()]
-  const defaults = [...defaultRel.map((r) => join(home, r)), config]
+  // las de chimp fuera de HOME (estado movido por XDG_STATE_HOME): cuentan como las de siempre; una relativa no tapa nada
+  const own = (p.hidden ?? []).filter((h) => isAbsolute(h)).map((h) => resolve(h))
+  const defaults = [...defaultRel.map((r) => join(home, r)), config, ...own]
   const guard = [resolve(p.project), resolve(p.sessionCwd)]
-  for (const raw of [...defaultRel.map((r) => `~/${r}`), config, ...p.settings.hidden]) {
+  for (const raw of [...defaultRel.map((r) => `~/${r}`), config, ...own, ...p.settings.hidden]) {
     const abs = expand(raw, home)
     if (!abs) dropped.push({ path: raw, why: "hidden paths must be absolute or start with ~/" })
     else if (abs === "/") dropped.push({ path: raw, why: "can not hide the whole file system" })
