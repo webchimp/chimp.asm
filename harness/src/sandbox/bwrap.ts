@@ -145,7 +145,7 @@ export const SANDBOX_ENV_DENY: string[] = [
 ]
 
 /** Las credenciales comunes por nombre exacto (las de patrón van en CREDENTIAL_ENV_PATTERNS). */
-export const CREDENTIAL_ENV_NAMES: string[] = ["GOOGLE_APPLICATION_CREDENTIALS", "DATABASE_URL", "PGPASSWORD", "MYSQL_PWD"]
+export const CREDENTIAL_ENV_NAMES: string[] = ["GOOGLE_APPLICATION_CREDENTIALS", "DATABASE_URL", "PGPASSWORD", "MYSQL_PWD", "GITHUB_PAT", "SLACK_WEBHOOK_URL", "DOCKER_AUTH_CONFIG"]
 
 /** Las credenciales comunes por patrón (sin distinguir mayúsculas): tokens (GH_TOKEN, GITHUB_TOKEN, GITLAB_TOKEN,
  * NPM_TOKEN, NODE_AUTH_TOKEN…), secretos, contraseñas, llaves de API y de acceso, cadenas de conexión (`*_DSN`) y las
@@ -153,7 +153,8 @@ export const CREDENTIAL_ENV_NAMES: string[] = ["GOOGLE_APPLICATION_CREDENTIALS",
 export const CREDENTIAL_ENV_PATTERNS: RegExp[] = [
   /(^|_)(AUTH_?)?TOKEN$/i,
   /(^|_)SECRET(_|$)/i,
-  /(^|_)PASSWORD$/i,
+  /(^|_)PASS(WORD|WD)?$/i,
+  /_PRIVATE_KEY$/i,
   /(^|_)API_?KEY$/i,
   /_ACCESS_KEY/i,
   /_DSN$/i,
@@ -162,26 +163,37 @@ export const CREDENTIAL_ENV_PATTERNS: RegExp[] = [
 ]
 
 /** Lo que pasa aunque caiga en un patrón: no es un secreto y muchas herramientas lo necesitan. */
-export const CREDENTIAL_ENV_KEEP: string[] = ["AWS_REGION", "AWS_DEFAULT_REGION"]
+export const CREDENTIAL_ENV_KEEP: string[] = ["AWS_REGION", "AWS_DEFAULT_REGION", "AWS_CA_BUNDLE", "AWS_PROFILE", "AWS_CONFIG_FILE", "AZURE_CONFIG_DIR"]
+
+/** Lo que pasa por prefijo aunque caiga en un patrón (AWS_ENDPOINT_URL, AWS_ENDPOINT_URL_S3…). */
+export const CREDENTIAL_ENV_KEEP_PREFIX: string[] = ["AWS_ENDPOINT_URL"]
+
+/** Una URL con contraseña en la parte de usuario (`esquema://usuario:clave@host`): REDIS_URL, MONGODB_URI, AMQP_URL… */
+const URL_WITH_PASSWORD = /[a-z][a-z0-9+.-]*:\/\/[^\s/:@]*:[^\s/@]+@/i
+
+/** ¿El valor lleva una URL con contraseña? Se quita sin importar cómo se llame la variable (ni siquiera las de KEEP). */
+export function credentialEnvValue(value: string): boolean {
+  return URL_WITH_PASSWORD.test(value)
+}
 
 /** ¿Esta variable parece una credencial (un token de GitHub, una llave de AWS, una contraseña…)? Se quita del entorno de
  * todo lo que corre en la jaula (bash, el verificador y el formateador): la jaula tapa los archivos de llaves, y una
  * llave en el entorno saldría igual por la red. Las comunes (PATH, HOME, LANG, TERM…) no caen en ninguna. */
 export function credentialEnvName(name: string): boolean {
   const n = name.toUpperCase()
-  if (CREDENTIAL_ENV_KEEP.includes(n)) return false
+  if (CREDENTIAL_ENV_KEEP.includes(n) || CREDENTIAL_ENV_KEEP_PREFIX.some((p) => n.startsWith(p))) return false
   return CREDENTIAL_ENV_NAMES.includes(n) || CREDENTIAL_ENV_PATTERNS.some((re) => re.test(n))
 }
 
 /** ¿Esta variable se quita del entorno de un comando en la jaula? Lo que lleva a sockets de fuera y las credenciales. */
-export function sandboxEnvDenied(name: string): boolean {
-  return SANDBOX_ENV_DENY.includes(name) || name.startsWith("VSCODE_IPC_HOOK") || credentialEnvName(name)
+export function sandboxEnvDenied(name: string, value?: string): boolean {
+  return SANDBOX_ENV_DENY.includes(name) || name.startsWith("VSCODE_IPC_HOOK") || credentialEnvName(name) || (value !== undefined && credentialEnvValue(value))
 }
 
 /** Una copia del entorno sin lo que sandboxEnvDenied quita. */
 export function sandboxEnv(env: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {}
-  for (const [k, v] of Object.entries(env)) if (!sandboxEnvDenied(k)) out[k] = v
+  for (const [k, v] of Object.entries(env)) if (!sandboxEnvDenied(k, v)) out[k] = v
   return out
 }
 

@@ -722,6 +722,8 @@ export class RepoRegistry {
   /** Los avisos de los límites de la búsqueda ya dados (uno de cada uno por sesión: con un árbol grande la búsqueda se
    * corta en cada comando y el aviso no cambia). */
   private readonly said = new Set<string>()
+  /** Cuántos repos se registraron tal cual, por raíz (se avisa de nuevo cuando la cuenta crece). */
+  private readonly asIsTotal = new Map<string, number>()
 
   constructor(private readonly o: RegistryOptions = {}) {
     this.git = o.git === undefined ? systemGit() : o.git
@@ -859,8 +861,13 @@ export class RepoRegistry {
     if (cut.length > 0 && !seeding) limit("cut", `chimp ran out of time deciding about ${cut.length} .git entr${cut.length === 1 ? "y" : "ies"}; they are checked after the next command (said once per session)`)
     if (unchecked > 0) limit("unchecked", `chimp ran out of time checking ${unchecked} git repo${s(unchecked)}; they are checked after the next command (said once per session)`)
     if (c.innerCut) limit("inner", "chimp ran out of time (or room) listing the submodules and worktrees inside a git folder; the rest are checked when a .git leads to them (said once per session)")
-    if (!seeding && c.asIs > 0) limit("as-is", `${c.asIs} git repo${s(c.asIs)} found where chimp had not looked before${baseCapped ? " (its first search stopped early)" : ""}: registered as they are, not checked as new (said once per session)`)
-    if (unseeded) limit("unseeded", `chimp had not scanned ${clean(root)} before this command: the git repos found there were registered as they are`)
+    // los registrados tal cual: se dicen otra vez cada vez que su cuenta (por raíz) crece; sin el hook Notification
+    if (shown && !seeding && c.asIs > 0) {
+      const total = (this.asIsTotal.get(rootKey) ?? 0) + c.asIs
+      this.asIsTotal.set(rootKey, total)
+      this.say(out, "warn", `${total} git repo${s(total)} found where chimp had not looked before${baseCapped ? " (its first search stopped early)" : ""}: registered as they are, not checked as new (said again when the count grows)`)
+    }
+    if (unseeded) limit("unseeded", `chimp had not scanned ${clean(root)} before this command: the git repos found there were registered as they are (said once per session)`)
     return out
   }
 

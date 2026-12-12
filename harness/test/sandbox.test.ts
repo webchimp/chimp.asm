@@ -1055,15 +1055,32 @@ describe.skipIf(process.platform === "win32")("RepoRegistry: the report-only saf
     plantRepo(join(r, "w4/deeper/.git"))
     const b = await check(cut, r)
     expect(b.findings).toEqual([])
-    expect(b.notices).toContainEqual({ level: "warn", text: "3 git repos found where chimp had not looked before (its first search stopped early): registered as they are, not checked as new (said once per session)" })
+    expect(b.notices).toContainEqual({ level: "warn", text: "3 git repos found where chimp had not looked before (its first search stopped early): registered as they are, not checked as new (said again when the count grows)" })
+    // sin cambios: no se repite; si la cuenta crece, se dice otra vez con el total
+    expect((await check(cut, r)).notices.filter((n) => n.text.includes("registered as they are"))).toEqual([])
     // sin siembra: la primera revisión solo registra; markCapped: todo lo de esa raíz cuenta como no visto
     const fresh = new RepoRegistry()
-    expect(await check(fresh, r)).toEqual({ findings: [], capped: false, notices: [{ level: "warn", text: `chimp had not scanned ${r} before this command: the git repos found there were registered as they are` }], level: "warn" })
+    expect(await check(fresh, r)).toEqual({ findings: [], capped: false, notices: [{ level: "warn", text: `chimp had not scanned ${r} before this command: the git repos found there were registered as they are (said once per session)` }], level: "warn" })
     const marked = new RepoRegistry()
     marked.markCapped(r)
     const m = await check(marked, r)
     expect(m.findings).toEqual([])
-    expect(m.notices).toEqual([{ level: "warn", text: "3 git repos found where chimp had not looked before (its first search stopped early): registered as they are, not checked as new (said once per session)" }])
+    expect(m.notices).toEqual([{ level: "warn", text: "3 git repos found where chimp had not looked before (its first search stopped early): registered as they are, not checked as new (said again when the count grows)" }])
+    // sin cambios no se repite; si la cuenta crece (otro repo donde no se había mirado), se dice otra vez con el total
+    expect((await check(marked, r)).notices).toEqual([])
+    // si la cuenta crece (otro repo donde no se había mirado), se dice otra vez con el total
+    const r2 = project()
+    for (let i = 0; i < 400; i++) mkdirSync(join(r2, `d${i % 20}`, `e${i}`), { recursive: true })
+    const part = new RepoRegistry({ maxDirs: 5 })
+    for (let k = 0; k < 20; k++) plantRepo(join(r2, `d${k}`, ".git"))
+    await part.seed(r2, 2000)
+    const said: string[] = []
+    for (let k = 0; k < 6; k++) {
+      for (const n of (await check(part, r2)).notices) said.push(n.text)
+    }
+    const counts = said.flatMap((t) => (t.match(/^(\d+) git repos found where chimp had not looked before/) ? [Number(t.split(" ")[0])] : []))
+    expect(counts.length).toBeGreaterThanOrEqual(2)
+    for (let i = 1; i < counts.length; i++) expect(counts[i]!).toBeGreaterThan(counts[i - 1]!)
   })
 
   test("a big tree: the search limits are said once per session (not after every command), as plain notices (not findings)", async () => {

@@ -221,11 +221,16 @@ describe("BashJail: the mode at start", () => {
 
 describe("credentials and leftovers", () => {
   test("credential env vars never reach a jailed command; common ones (PATH, HOME, LANG, TERM…) do", () => {
-    for (const n of ["GH_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN", "NPM_TOKEN", "NODE_AUTH_TOKEN", "HF_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE", "AZURE_CLIENT_SECRET", "AZURE_TENANT_ID", "GOOGLE_APPLICATION_CREDENTIALS", "STRIPE_SECRET", "DJANGO_SECRET_KEY", "CLIENT_SECRET_VALUE", "DB_PASSWORD", "OPENAI_API_KEY", "MAPS_APIKEY", "MINIO_ACCESS_KEY", "R2_ACCESS_KEY_ID", "DATABASE_URL", "SENTRY_DSN", "PGPASSWORD", "npm_config__authToken", "gh_token"])
+    for (const n of ["GH_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN", "NPM_TOKEN", "NODE_AUTH_TOKEN", "HF_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AZURE_CLIENT_SECRET", "SSH_PRIVATE_KEY", "DEPLOY_PRIVATE_KEY", "DB_PASS", "FTP_PASSWD", "GITHUB_PAT", "SLACK_WEBHOOK_URL", "DOCKER_AUTH_CONFIG", "AZURE_TENANT_ID", "GOOGLE_APPLICATION_CREDENTIALS", "STRIPE_SECRET", "DJANGO_SECRET_KEY", "CLIENT_SECRET_VALUE", "DB_PASSWORD", "OPENAI_API_KEY", "MAPS_APIKEY", "MINIO_ACCESS_KEY", "R2_ACCESS_KEY_ID", "DATABASE_URL", "SENTRY_DSN", "PGPASSWORD", "npm_config__authToken", "gh_token"])
       expect([n, credentialEnvName(n), sandboxEnvDenied(n)]).toEqual([n, true, true])
-    for (const n of ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "COLORTERM", "TZ", "TMPDIR", "EDITOR", "PAGER", "NO_COLOR", "GIT_PAGER", "NODE_ENV", "CI", "GOPATH", "CARGO_HOME", "RUSTUP_HOME", "JAVA_HOME", "VIRTUAL_ENV", "AWS_REGION", "AWS_DEFAULT_REGION", "SSH_TTY", "TOKENIZERS_PARALLELISM", "KEYMAP", "PASSWORD_STORE_DIR_X", "XDG_SESSION_TYPE"])
+    for (const n of ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "COLORTERM", "TZ", "TMPDIR", "EDITOR", "PAGER", "NO_COLOR", "GIT_PAGER", "NODE_ENV", "CI", "GOPATH", "CARGO_HOME", "RUSTUP_HOME", "JAVA_HOME", "VIRTUAL_ENV", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3", "AWS_CA_BUNDLE", "AWS_PROFILE", "AWS_CONFIG_FILE", "AZURE_CONFIG_DIR", "PASSWORD_STORE_DIR", "SSH_TTY", "TOKENIZERS_PARALLELISM", "KEYMAP", "PASSWORD_STORE_DIR_X", "XDG_SESSION_TYPE"])
       expect([n, credentialEnvName(n)]).toEqual([n, false])
     expect(sandboxEnv({ PATH: "/usr/bin", GH_TOKEN: "t", AWS_REGION: "x", AWS_SECRET_ACCESS_KEY: "s" })).toEqual({ PATH: "/usr/bin", AWS_REGION: "x" })
+    // por valor: una URL con contraseña se quita sea cual sea el nombre; sin contraseña pasa
+    const withPw = { REDIS_URL: "redis://:hunter2@h:6379/0", MONGODB_URI: "mongodb+srv://u:pw@c.example/db", POSTGRES_URL: "postgres://u:pw@h/db", AMQP_URL: "amqps://u:pw@h", AWS_ENDPOINT_URL: "https://u:pw@minio.local" }
+    const noPw = { REDIS_HOST_URL: "redis://h:6379", HOMEPAGE: "https://example.com/a:b@c", AWS_ENDPOINT_URL_S3: "https://s3.local" }
+    expect(sandboxEnv({ ...withPw, ...noPw, PATH: "/usr/bin" })).toEqual({ ...noPw, PATH: "/usr/bin" })
+    for (const k of Object.keys(withPw)) expect(sandboxEnvDenied(k, withPw[k as keyof typeof withPw])).toBe(true)
     // launch(): el entorno de un comando en la jaula sin ellas; sin jaula, como siempre
     const project = realpathSync(tempDir())
     const home = realpathSync(tempDir())
@@ -535,7 +540,6 @@ describe("the card and the git notices", () => {
       j.afterCommand(Date.now())
       await j.settle()
     }
-    expect(notices.filter(([, t]) => t.includes("stopped early")).length).toBeLessThanOrEqual(1)
     expect(notices.filter(([, t]) => t.includes("stopped early")).length).toBe(1)
     expect(notified).toEqual([])
   })
