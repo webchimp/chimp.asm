@@ -403,6 +403,16 @@ describe("opencode server (process)", () => {
   }
   const base = () => opencodeBaseEnv({ ...process.env, OPENCODE_PASSWORD: "from-the-parent-env" })
 
+  test("opencodeBaseEnv with a project: relative, empty and in-project PATH entries are dropped (the verified PATH)", () => {
+    const project = tempDir()
+    const path = ["/usr/bin", ".", "", "node_modules/.bin", join(project, "bin"), join(project, "node_modules", ".bin"), "/bin", "/usr/bin"].join(":")
+    expect(opencodeBaseEnv({ PATH: path }, project).PATH).toBe("/usr/bin:/bin")
+    // sin proyecto, como antes
+    expect(opencodeBaseEnv({ PATH: path }).PATH).toBe(path)
+    // sin nada que valga, el PATH por omisión
+    expect(opencodeBaseEnv({ PATH: ".:" + join(project, "bin") }, project).PATH).toBe("/usr/local/bin:/usr/bin:/bin")
+  })
+
   test("start: the url line, the fixed version, waitModel polls until listed; password and XDG go after the env; stdin close stops it", async () => {
     const project = tempDir()
     const xdg = join(tempDir(), "xdg")

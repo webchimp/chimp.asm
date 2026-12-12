@@ -33,6 +33,7 @@ import { chmodSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 import { createLoopbackEgress, type LoopbackContext } from "../net/egress"
 import { isIpLiteral, isLoopbackHost, normalizeHost } from "../net/url-safety"
+import { workerPath } from "../permissions"
 import { OpencodeClient, OpencodeError, parseModelRef } from "./client"
 
 export { parseModelRef }
@@ -73,12 +74,21 @@ export const OPENCODE_LOCKDOWN_ENV: Readonly<Record<string, string>> = Object.fr
   OPENCODE_DISABLE_AUTOUPDATE: "1",
 })
 
-/** Las variables base de opencode desde un entorno: solo PATH, HOME, LANG, USER, LOGNAME, SHELL y TERM ("dumb"). */
-export function opencodeBaseEnv(env: Record<string, string | undefined>): Record<string, string> {
+/**
+ * Las variables base de opencode desde un entorno: solo PATH, HOME, LANG, USER, LOGNAME, SHELL y TERM ("dumb"). Con
+ * `project`, el PATH pierde las entradas vacías, relativas y las de dentro del proyecto (workerPath, la misma regla con
+ * la que la política auto-permite comandos de solo lectura): el programa que opencode corre es el que se verificó.
+ */
+export function opencodeBaseEnv(env: Record<string, string | undefined>, project?: string): Record<string, string> {
   const out: Record<string, string> = {}
   for (const k of ["PATH", "HOME", "LANG", "USER", "LOGNAME", "SHELL"]) {
     const v = env[k]
     if (typeof v === "string" && v !== "") out[k] = v
+  }
+  if (project !== undefined && out.PATH !== undefined) {
+    const safe = workerPath(out.PATH, project)
+    if (safe) out.PATH = safe
+    else delete out.PATH
   }
   out.PATH ??= "/usr/local/bin:/usr/bin:/bin"
   out.TERM = "dumb"

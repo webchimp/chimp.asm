@@ -77,6 +77,10 @@ describe("config sections", () => {
     expect(() => load({ providers: { nvidia: { baseUrl: "https://x" } } })).toThrow("unknown key")
   })
 
+  test("a custom provider cannot be named opencode (the name is the worker's consent)", () => {
+    expect(() => load({ providers: { opencode: { kind: "openai-compatible", baseUrl: "https://gw.example/v1", keyEnv: "GW_KEY", dataPolicy: "no-train", models: ["m"] } } })).toThrow('provider name "opencode" is reserved for the opencode worker')
+  })
+
   test("a custom provider's keyEnv cannot be a system, bun/node/git/ssh or chimp variable", () => {
     const withEnv = (keyEnv: string) => load({ providers: { gw: { kind: "openai-compatible", baseUrl: "https://gw.example/v1", keyEnv, dataPolicy: "no-train", models: ["m"] } } })
     for (const bad of ["PATH", "HOME", "USER", "SHELL", "TERM", "LANG", "LC_ALL", "PWD", "TMPDIR", "XDG_CONFIG_HOME", "LD_PRELOAD", "BUN_INSTALL", "NODE_OPTIONS", "GIT_DIR", "SSH_AUTH_SOCK", "CHIMP_CWD", "CHIMP_CLOUDFLARE_AI_TOKEN", "CLOUDFLARE_API_TOKEN"])

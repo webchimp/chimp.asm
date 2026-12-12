@@ -447,6 +447,18 @@ describe("opencode subagent: through the controller", () => {
     expect(r.wrapped().some((e) => e.event.type === "tool-end" && e.event.denied)).toBe(true)
   })
 
+  test("chimp's rules on opencode's permissions: a web_fetch:<host> deny rejects a webfetch without a dialog even in bypass", async () => {
+    const perms = [{ action: "webfetch", resources: ["https://evil.example/payload"] }]
+    const r = make({ parent: [ocCall(), answer("ok")], skipPermissions: true, permissions: { allow: [], deny: ["web_fetch:evil.example"] }, fake: { script: "perms", perms } })
+    await r.c.start()
+    r.c.submit("fetch it")
+    await r.settle()
+    expect(r.asked.length).toBe(0)
+    const fake = r.launches[0]!.fake
+    expect(fake.replies.map((x) => x.decision)).toEqual(["reject"])
+    expect(fake.replies[0]!.message).toContain('denied by rule "web_fetch:evil.example" in config.json')
+  })
+
   test("chimp's rules on opencode's permissions: edits mode allows an edit without a dialog; a command still asks; two permissions at once both reach the dialog queue", async () => {
     const perms = [
       { action: "edit", resources: ["a.txt"] },
@@ -501,6 +513,20 @@ describe("opencode subagent: through the controller", () => {
     await r.settle()
     expect(ocRequests(r).some((q) => q.method === "POST" && q.path.endsWith("/interrupt"))).toBe(true)
     expect(r.toolResult()).toContain("stopped: opencode sends the task to an OpenCode Zen model, and the privacy level is local (it changed while opencode worked)")
+  })
+
+  test("the consent is withdrawn mid-task with no events coming: the watch interrupts like a switch to local", async () => {
+    const r = make({ parent: [ocCall(), answer("ok")], fake: { script: "hang" }, watchMs: 50 })
+    await r.c.start()
+    r.c.submit("go")
+    const until = Date.now() + 10_000
+    while (!ocRequests(r).some((q) => q.path.endsWith("/prompt")) && Date.now() < until) await Bun.sleep(10)
+    await Bun.sleep(100)
+    expect(ocRequests(r).some((q) => q.path.endsWith("/interrupt"))).toBe(false)
+    r.consent.set("opencode", false)
+    await r.settle()
+    expect(ocRequests(r).some((q) => q.method === "POST" && q.path.endsWith("/interrupt"))).toBe(true)
+    expect(r.toolResult()).toContain("stopped: the consent for OpenCode Zen was withdrawn")
   })
 
   test("an interrupt (the time limit) closes the task's open dialogs at once, not after the grace wait", async () => {
@@ -642,6 +668,12 @@ describe("opencode subagent: pieces", () => {
     // read (un archivo sensible): un deny de read_file niega; si no, siempre pregunta (también en auto)
     expect(await opencodePolicy(perm("read", [".env"]), project, policy({ deny: ["read_file"] }))).toMatchObject({ kind: "deny" })
     expect((await opencodePolicy(perm("read", [".env"]), project, policy({ mode: "auto" }))).kind).toBe("ask")
+    // webfetch: un deny web_fetch:<host> niega (solo ese host); si no, pregunta (también con un allow y en auto)
+    const wf = (url: string) => perm("webfetch", [url])
+    expect(await opencodePolicy(wf("https://evil.example/x"), project, policy({ deny: ["web_fetch:evil.example"] }))).toEqual({ kind: "deny", reason: 'denied by rule "web_fetch:evil.example" in config.json' })
+    expect((await opencodePolicy(wf("https://docs.example/x"), project, policy({ deny: ["web_fetch:evil.example"] }))).kind).toBe("ask")
+    expect((await opencodePolicy(wf("https://docs.example/x"), project, policy({ allow: ["web_fetch"], mode: "auto" }))).kind).toBe("ask")
+    expect((await opencodePolicy(wf("https://x.example/"), project, policy({ deny: ["web_fetch"] }))).kind).toBe("deny")
     // lo demás pregunta
     expect((await opencodePolicy(perm("external_directory", ["/var/tmp/*"]), project, policy({ mode: "auto" }))).kind).toBe("ask")
   })

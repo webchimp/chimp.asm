@@ -354,6 +354,8 @@ function crossCheck(name: string, sec: Sections, file: string) {
       if (p.accountId !== undefined && id !== "cloudflare") throw new ConfigError(`${file}: unknown key "${at}.accountId"`)
       continue
     }
+    // "opencode" es el consentimiento (consent.json) del trabajador opencode: un proveedor con ese nombre lo heredaría
+    if (id === "opencode") throw new ConfigError(`${file}: provider name "opencode" is reserved for the opencode worker (pick another name for "${at}")`)
     if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(id)) throw new ConfigError(`${file}: provider name "${id}" must be lowercase letters, digits and dashes`)
     for (const k of ["kind", "baseUrl", "keyEnv", "dataPolicy", "models"] as const)
       if (p[k] === undefined) throw new ConfigError(`${file}: custom provider "${id}" needs "${k}" (kind, baseUrl, keyEnv, dataPolicy, models)`)

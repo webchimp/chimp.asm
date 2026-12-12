@@ -1077,6 +1077,8 @@ export class Controller implements AppActions {
                 if (known !== undefined) return known
                 return (await this.askConsent(OPENCODE_CONSENT)) === true
               },
+              // a media tarea: lo guardado ahora (un /privacy consent opencode off retira el permiso; sin almacén no hay qué retirar)
+              consentNow: () => (this.o.consent ? this.o.consent.get(OPENCODE_CONSENT) === true : true),
               server: (model: string, signal: AbortSignal) => this.ensureOpencodeWorker().ensure(model, signal),
               ...(this.o.opencode?.taskMs !== undefined ? { taskMs: this.o.opencode.taskMs } : {}),
               ...(this.o.opencode?.graceMs !== undefined ? { graceMs: this.o.opencode.graceMs } : {}),
@@ -1096,7 +1098,7 @@ export class Controller implements AppActions {
       settings: this.o.config.opencode,
       bin: this.opencodeCheck!.path,
       project,
-      env: opencodeBaseEnv(oc.env ?? process.env),
+      env: opencodeBaseEnv(oc.env ?? process.env, project),
       prepare: () => this.opencodeLaunch(project),
       // la capacidad loopback redacta las llaves cargadas en los cuerpos (el trabajador reenvía los prompts a Zen)
       loopback: { secretValues: () => this.o.secrets?.values() ?? [], ...(this.o.debugLog ? { log: this.o.debugLog } : {}) },

@@ -685,7 +685,13 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   como a bash (salvo un comando que mostraría un archivo sensible). Lo demás abre el diálogo de permisos de chimp
   (`⑂ opencode · edit hello.txt` con el diff, o el comando): esta vez o no; bypass contesta esta vez. Lo que
   queda abierto: el `grep` de opencode y sus comandos pueden mostrar el contenido de un archivo sensible sin
-  pedir `read` (los comandos sí preguntan, y un `cat .env` siempre abre el diálogo). **Los comandos del
+  pedir `read` (los comandos sí preguntan, y un `cat .env` siempre abre el diálogo). Las reglas de lectura
+  sensible de opencode **no siguen enlaces simbólicos** (`notes.txt -> .env` se lee sin preguntar) y **distinguen
+  mayúsculas** (`.ENV` no empata con `.env*`). El PATH del trabajador no trae entradas relativas ni de dentro del
+  proyecto (las mismas que chimp quita al auto-permitir un comando), y un `web_fetch:<host>` en `permissions.deny`
+  también niega el `webfetch` de opencode. Si retiras el consentimiento a media tarea (`/privacy consent opencode
+  off`), la tarea se interrumpe. `opencode` es un nombre reservado: no se acepta como proveedor propio.
+  **Los comandos del
   trabajador tienen red aunque `sandbox.network` sea `false`** (la jaula de opencode siempre la enciende). Esc
   lo interrumpe; una tarea se detiene a los 30 minutos, contando el tiempo en diálogos. `/undo` revierte lo que escribió
   junto con el turno del padre (el árbol del proyecto se respalda antes y después, como con `bash`) y después

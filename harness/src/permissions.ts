@@ -631,6 +631,11 @@ function pathEntryOutside(p: string, roots: string[]): boolean {
 export function autoAllowPath(cwd: string, extra?: GitEnv): string | null {
   const entries = absolutePathEntries(extra)
   if (!entries) return null
+  return keepOutsideEntries(entries, cwd)
+}
+
+/** Las entradas de PATH que quedan fuera de cwd (texto y ruta real), sin repetir; null si no queda ninguna. */
+function keepOutsideEntries(entries: string[], cwd: string): string | null {
   let real = cwd
   try {
     real = realpathSync(cwd)
@@ -639,6 +644,15 @@ export function autoAllowPath(cwd: string, extra?: GitEnv): string | null {
   }
   const kept = [...new Set(entries.filter((e) => pathEntryOutside(e, [cwd, real])))]
   return kept.length ? kept.join(":") : null
+}
+
+/**
+ * El PATH de un proceso que corre comandos que la política auto-permitió resolviendo con autoAllowPath (el trabajador
+ * opencode): la misma regla, pero quitando las entradas vacías o relativas (`.`, `node_modules/.bin`) en vez de
+ * rechazar todo el PATH. null si no queda ninguna.
+ */
+export function workerPath(path: string, cwd: string): string | null {
+  return keepOutsideEntries(path.split(":").filter((e) => e.startsWith("/")), cwd)
 }
 
 /** Variables del usuario que se conservan en un comando auto-permitido, si su valor no tiene `/` ni caracteres de control. */

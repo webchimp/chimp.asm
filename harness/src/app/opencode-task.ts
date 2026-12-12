@@ -48,6 +48,7 @@ import type { SubagentTranscript } from "../sessions"
 import { bash } from "../tools/bash"
 import { editFile, readFile, writeFile } from "../tools/fs"
 import { task } from "../tools/task"
+import { makeWebFetchTool } from "../tools/web-fetch"
 import { ToolError, type Args, type BashSandbox, type SubagentRequest, type SubagentResult, type Tool } from "../tools/types"
 
 /** Lo que lee opencode al final del prompt de la tarea. */
@@ -69,6 +70,13 @@ function rejectMessage(a: PermissionReply): string {
 /** "30 min" o "2 s" (el tope de la tarea en el resultado). */
 const shownMs = (ms: number) => (ms >= 60_000 ? `${Math.round(ms / 60_000)} min` : `${Math.max(1, Math.round(ms / 1000))} s`)
 
+/** web_fetch solo para la política (decide mira su nombre y la URL): opencode hace su propia petición, esta no se corre. */
+const webFetch: Tool = makeWebFetchTool({
+  egress: async () => {
+    throw new ToolError("web_fetch is only a policy stand-in for opencode's webfetch")
+  },
+})
+
 /** Lo que dice la política de chimp de un permiso de opencode: contestarlo sin diálogo (allow, deny) o preguntar. */
 export type OpencodePolicyVerdict = { kind: "allow"; reason: string } | { kind: "deny"; reason: string } | { kind: "ask" }
 
@@ -76,9 +84,10 @@ export type OpencodePolicyVerdict = { kind: "allow"; reason: string } | { kind: 
  * La política de chimp (permissions.deny/allow, los modos edits/auto) sobre un permiso de opencode, con las herramientas
  * de chimp equivalentes: `shell` → bash con el comando completo y cada subcomando (cwd: el proyecto); `edit` → edit_file y
  * write_file de cada archivo (relativo al proyecto); `read` (un archivo sensible, secretReadRules) → read_file, pero
- * solo para negar: si no hay deny, siempre pregunta. Un deny de cualquiera de ellas niega; allow solo si TODAS lo
+ * solo para negar: si no hay deny, siempre pregunta; `webfetch` → web_fetch con la URL (`web_fetch:<host>`), también solo para
+ * negar. Un deny de cualquiera de ellas niega; allow solo si TODAS lo
  * permiten. Un shell permitido que mostraría un archivo sensible o leería toda una carpeta (su salida va a Zen, como con
- * la guarda de archivos sensibles) pregunta. Lo demás (external_directory, webfetch, otras acciones) pregunta.
+ * la guarda de archivos sensibles) pregunta. Lo demás (external_directory, otras acciones) pregunta.
  */
 export async function opencodePolicy(p: OpencodePermission, project: string, decide: (tool: Tool, args: Args) => Promise<Decision>): Promise<OpencodePolicyVerdict> {
   const all = async (calls: [Tool, Args][]): Promise<OpencodePolicyVerdict> => {
@@ -112,6 +121,10 @@ export async function opencodePolicy(p: OpencodePermission, project: string, dec
     const v = await all(p.resources.map((f): [Tool, Args] => [readFile, { path: inProject(f) }]))
     return v.kind === "deny" ? v : { kind: "ask" }
   }
+  if (p.action === "webfetch") {
+    const v = await all(p.resources.map((url): [Tool, Args] => [webFetch, { url }]))
+    return v.kind === "deny" ? v : { kind: "ask" }
+  }
   return { kind: "ask" }
 }
 
@@ -130,6 +143,8 @@ export interface OpencodeTaskHost {
   /** ¿Hay consentimiento para OpenCode Zen (`opencode` en consent.json)? El guardado, o el diálogo de consentimiento si no
    * hay respuesta guardada (false: "no" o Esc). */
   consent: () => Promise<boolean>
+  /** El consentimiento guardado ahora (sin diálogo): false si ya no es "sí" (se retiró a media tarea), true o undefined si sigue o no se sabe. */
+  consentNow?: () => boolean | undefined
   /** El servidor de la sesión con el modelo listo (OpencodeWorker.ensure). */
   server: (model: string, signal: AbortSignal) => Promise<OpencodeServer>
   ask: (r: PermissionRequest, signal: AbortSignal) => Promise<PermissionReply>
@@ -232,10 +247,10 @@ export async function runOpencodeTask(h: OpencodeTaskHost, req: SubagentRequest,
     graceTimer = setTimeout(() => sse.abort(), h.graceMs ?? INTERRUPT_GRACE_MS)
   }
   const onAbort = () => interrupt()
-  /** A media tarea: si el nivel pasó a local, el pin a local o el modelo ya no vale, se interrumpe (nada más va a Zen). */
+  /** A media tarea: si el nivel pasó a local, el pin a local, el modelo ya no vale o se retiró el consentimiento, se interrumpe (nada más va a Zen). */
   const watch = () => {
     if (interrupted) return
-    const w = zenRefusal(h)
+    const w = zenRefusal(h) ?? (h.consentNow?.() === false ? `the consent for OpenCode Zen was withdrawn (/privacy consent ${OPENCODE_CONSENT} on)` : null)
     if (!w) return
     stopWhy = w
     interrupt()

@@ -97,7 +97,7 @@ export interface SubagentHost {
   saveTranscript?: (callId: string, t: SubagentTranscript) => void
   /** El trabajador opencode (SP9 A2, app/opencode-task.ts): el modelo, si está disponible, el consentimiento de OpenCode
    * Zen y el servidor de la sesión. Sin él, una llamada task de tipo opencode es un error. */
-  opencode?: Pick<OpencodeTaskHost, "model" | "unavailable" | "consent" | "server" | "taskMs" | "graceMs" | "watchMs">
+  opencode?: Pick<OpencodeTaskHost, "model" | "unavailable" | "consent" | "consentNow" | "server" | "taskMs" | "graceMs" | "watchMs">
 }
 
 /** Por qué no puede correr un subagente ahora, o null. */
