@@ -27,11 +27,19 @@ export interface CliArgs {
   setKey?: { provider: string; remove: boolean }
   /** --consent all|P [--remove]: da (o retira) el consentimiento global del proveedor P (o de todos) y sale. */
   consent?: { target: string; remove: boolean }
+  /** `chimp serve-api [--port N] [--host H] [--local]`: el endpoint compatible con OpenAI (spec SP9 §3), sin TUI. */
+  serveApi?: { port: number; host: string; local: boolean }
 }
+
+/** Puerto por omisión de `chimp serve-api`. */
+export const SERVE_API_PORT = 4141
+/** Los hosts que acepta `--host` de serve-api: solo loopback ("localhost" es 127.0.0.1). */
+const SERVE_API_HOSTS: Record<string, string> = { "127.0.0.1": "127.0.0.1", localhost: "127.0.0.1", "::1": "::1" }
 
 export const USAGE = `chimp — a coding agent on chimp.asm (Qwen3-30B-A3B on your CPU) or free cloud models
 
 usage: chimp [options]
+       chimp serve-api [--port N] [--host 127.0.0.1] [--local]
   --model PATH      .asmbin model (default: config modelPath or $ASMBIN)
   --engine PATH     asm-moe binary (default: build/asm-moe of the repo)
   -t, --threads N   engine threads
@@ -51,6 +59,11 @@ usage: chimp [options]
   --consent all|P [--remove]  give (or withdraw) consent to send project data to provider P (or all of them), once
                     for every project (~/.config/chimp/consent.json)
   -h, --help        this help
+
+serve-api: an OpenAI-compatible endpoint (/v1/models, /v1/chat/completions) on 127.0.0.1 (port 4141 by default,
+  loopback only) backed by chimp's router: chimp/auto, chimp/fast and chimp/vision (free cloud models with fallback;
+  saved consent only), plus chimp/local with --local (loads the local engine). No TUI. Key (Authorization: Bearer):
+  ~/.config/chimp/api-key, created on first run (mode 600).
 
 config: ~/.config/chimp/config.json · sessions: ~/.local/share/chimp/sessions/`
 
@@ -77,9 +90,38 @@ export function parseArgs(argv: string[]): CliArgs {
     const v = argv[i + 1]
     return v !== undefined && !v.startsWith("-") ? v : undefined
   }
-  for (let i = 0; i < argv.length; i++) {
+  // el subcomando va primero: `chimp serve-api …`
+  let start = 0
+  const serve = argv[0] === "serve-api" ? { port: SERVE_API_PORT, host: "127.0.0.1", local: false } : undefined
+  if (serve) {
+    a.serveApi = serve
+    start = 1
+  }
+  const onlyServe = (flag: string) => {
+    if (!serve) throw new CliError(`${flag} goes with chimp serve-api`)
+    return serve
+  }
+  for (let i = start; i < argv.length; i++) {
     const f = argv[i]!
     switch (f) {
+      case "--port": {
+        const s = onlyServe(f)
+        const v = need(i++, f)
+        const n = Number(v)
+        if (!/^\d+$/.test(v) || n < 1 || n > 65535) throw new CliError(`${f} must be a port from 1 to 65535`)
+        s.port = n
+        break
+      }
+      case "--host": {
+        const s = onlyServe(f)
+        const v = need(i++, f)
+        if (!Object.hasOwn(SERVE_API_HOSTS, v)) throw new CliError(`${f} must be a loopback address (127.0.0.1, localhost or ::1): serve-api never listens on the network`)
+        s.host = SERVE_API_HOSTS[v]!
+        break
+      }
+      case "--local":
+        onlyServe(f).local = true
+        break
       case "-h":
       case "--help":
         a.help = true
@@ -163,6 +205,8 @@ export function parseArgs(argv: string[]): CliArgs {
   }
   if (a.setKey && a.consent) throw new CliError("--set-key and --consent go in separate runs")
   if (a.probe && !a.doctor) throw new CliError("--probe goes with --doctor (chimp --doctor --probe [provider:model…])")
+  if (serve && (a.doctor || a.setKey || a.consent || a.resume !== undefined || a.skipPermissions))
+    throw new CliError("chimp serve-api takes only --port, --host, --local and the engine options (--model, --engine, -t, --ctx, --no-think, --ready-timeout, --fake)")
   return a
 }
 

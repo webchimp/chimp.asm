@@ -155,7 +155,8 @@ const ALLOWED: Record<string, string[]> = {
   "Bun.dns": ["net/url-safety.ts"],
   // WebSocket en ningún archivo: CDP va por el pipe del navegador (--remote-debugging-pipe), sin puerto ni conexión
   // Task 49: el servidor estático de screenshot (127.0.0.1, solo lectura) es el único que escucha un puerto
-  "Bun.serve": ["browser/static-server.ts"],
+  // SP9 B1: el servidor de `chimp serve-api` (compatible con OpenAI, solo loopback y con llave Bearer) es el segundo
+  "Bun.serve": ["browser/static-server.ts", "api/server.ts"],
 }
 
 /**
@@ -579,12 +580,15 @@ describe("architecture: the single HTTP egress (spec §3, §7.5)", () => {
       "const { serve } = Bun",
     ]
     for (const s of serve) expect([s, checkNetworkSource("browser/static-server.ts", s)]).toEqual([s, []])
-    for (const rel of ["sample.ts", "browser/launch.ts", "browser/page.ts", "tools/screenshot.ts", "browser/static-server.tsx", "net/static-server.ts"])
+    // SP9 B1: también el servidor de chimp serve-api (y solo ese archivo de api/)
+    for (const s of serve) expect([s, checkNetworkSource("api/server.ts", s)]).toEqual([s, []])
+    for (const rel of ["sample.ts", "browser/launch.ts", "browser/page.ts", "tools/screenshot.ts", "browser/static-server.tsx", "net/static-server.ts", "api/backend.ts", "api/translate.ts"])
       for (const s of serve) expect([rel, s, checkNetworkSource(rel, s)]).toEqual([rel, s, [`${rel}: Bun.serve`]])
     // y nada más se cuela con él: fetch, otra API de Bun o un módulo de red siguen marcados en static-server.ts
     expect(checkNetworkSource("browser/static-server.ts", "await fetch(u)")).toEqual(["browser/static-server.ts: fetch"])
     expect(checkNetworkSource("browser/static-server.ts", "Bun.listen({ port: 0, socket: {} })")).toEqual([`browser/static-server.ts: ${BUN_API}`])
     expect(checkNetworkSource("browser/static-server.ts", 'import { createServer } from "node:http"')).toEqual(["browser/static-server.ts: node network modules"])
     expect(checkNetworkSource("browser/static-server.ts", "const ws = new WebSocket(u)")).toEqual(["browser/static-server.ts: WebSocket"])
+    expect(checkNetworkSource("api/server.ts", "await fetch(u)")).toEqual(["api/server.ts: fetch"])
   })
 })

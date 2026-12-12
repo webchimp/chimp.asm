@@ -7,6 +7,7 @@ import { createRoot } from "@opentui/react"
 import { appendFileSync, existsSync, mkdirSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
+import { runServeApi } from "./api/backend"
 import { Controller, EXIT_SIGNALS, installProcessHandlers, readPersisted, readyTimeoutFor } from "./app/controller"
 import { rendererWriter } from "./app/notify"
 import { browserCacheDir, browserDoctor, findBrowser } from "./browser/launch"
@@ -129,6 +130,42 @@ async function doctor(cwd: string, config: ChimpConfig, secrets: Secrets, probe?
   return problems.length ? 1 : 0
 }
 
+/** chimp serve-api (spec SP9 §3): proveedores, ruteo y servidor en 127.0.0.1; el motor solo con --local. Sigue vivo
+ * hasta SIGINT/SIGTERM/SIGHUP (apaga el servidor y el motor). */
+async function serveApi(cwd: string, config: ChimpConfig, args: CliArgs, secrets: Secrets): Promise<void> {
+  const s = args.serveApi!
+  let engine: { command: string[]; cwd: string; timeoutMs: number } | undefined
+  if (s.local) {
+    if (args.fake !== undefined) {
+      const script = args.fake ? resolve(cwd, args.fake) : DEMO_SCRIPT
+      if (!existsSync(script)) fail(`no such script: ${script}`)
+      engine = { command: fakeEngineCommand(script), cwd: HARNESS, timeoutMs: 0 }
+    } else {
+      if (!existsSync(config.enginePath)) fail(`engine not found: ${config.enginePath} (run "make moe" in the repo or pass --engine)`)
+      if (!existsSync(config.modelPath)) fail(`model not found: ${config.modelPath} (set modelPath in ~/.config/chimp/config.json or pass --model)`)
+      const timeoutMs = readyTimeoutFor({ minMs: config.readyTimeoutMs, modelBytes: size(config.modelPath), lastLoadMs: readPersisted(join(dataDir(), "state.json")).lastLoadMs })
+      engine = { command: engineCommand(config), cwd: HARNESS, timeoutMs }
+    }
+  }
+  // una línea por petición en stderr y en el log de depuración (sin contenido de la conversación ni llaves)
+  const log = (line: string) => {
+    process.stderr.write(`${line}\n`)
+    try {
+      appendDebug(join(dataDir(), "debug.log"), `${new Date().toISOString()} ${line}`)
+    } catch {
+      // sin registro
+    }
+  }
+  let stop: () => Promise<void>
+  try {
+    ;({ stop } = await runServeApi({ config, secrets, cwd, harness: HARNESS, host: s.host, port: s.port, ...(engine ? { engine } : {}), log, say: (l) => process.stderr.write(`${l}\n`) }))
+  } catch (e) {
+    fail((e as Error).message)
+  }
+  const quit = () => void stop().finally(() => process.exit(0))
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.once(sig, quit)
+}
+
 async function main() {
   // lo primero: CLOUDFLARE_API_TOKEN (el token de DNS del usuario) sale del entorno sin leerse; ningún hijo lo hereda
   scrubEnv(process.env, CHILD_ENV_DENY)
@@ -190,6 +227,8 @@ async function main() {
   // las llaves quedan en memoria; los procesos hijos (motor, git, bash, hooks, scripts) ya no las heredan, ni
   // CLOUDFLARE_API_TOKEN. Antes de esto no se lanza ningún proceso.
   scrubEnv(process.env, childScrubNames(config.providers))
+  // chimp serve-api: el endpoint compatible con OpenAI, sin TUI y sin el motor (salvo --local)
+  if (args.serveApi) return serveApi(cwd, config, args, loaded.secrets)
   if (args.doctor) process.exit(await doctor(cwd, config, loaded.secrets, args.probe))
   let command: string[]
   const fake = args.fake !== undefined
