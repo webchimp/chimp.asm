@@ -154,7 +154,7 @@ export const CREDENTIAL_ENV_PATTERNS: RegExp[] = [
   /(^|_)(AUTH_?)?TOKEN$/i,
   /(^|_)SECRET(_|$)/i,
   /(^|_)PASS(WORD|WD)?$/i,
-  /_PRIVATE_KEY$/i,
+  /(^|_)PRIVATE_KEY(_[A-Z0-9]+)?$/i,
   /(^|_)API_?KEY$/i,
   /_ACCESS_KEY/i,
   /_DSN$/i,
@@ -169,11 +169,15 @@ export const CREDENTIAL_ENV_KEEP: string[] = ["AWS_REGION", "AWS_DEFAULT_REGION"
 export const CREDENTIAL_ENV_KEEP_PREFIX: string[] = ["AWS_ENDPOINT_URL"]
 
 /** Una URL con contraseña en la parte de usuario (`esquema://usuario:clave@host`): REDIS_URL, MONGODB_URI, AMQP_URL… */
-const URL_WITH_PASSWORD = /[a-z][a-z0-9+.-]*:\/\/[^\s/:@]*:[^\s/@]+@/i
+const URL_WITH_PASSWORD = /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^\s/:@]*:[^\s/@]+@/i
+
+/** Solo se revisan los primeros 8 KB del valor: el costo queda acotado aunque la variable sea enorme. */
+const URL_CHECK_MAX = 8192
 
 /** ¿El valor lleva una URL con contraseña? Se quita sin importar cómo se llame la variable (ni siquiera las de KEEP). */
 export function credentialEnvValue(value: string): boolean {
-  return URL_WITH_PASSWORD.test(value)
+  if (!value.includes("://")) return false
+  return URL_WITH_PASSWORD.test(value.length > URL_CHECK_MAX ? value.slice(0, URL_CHECK_MAX) : value)
 }
 
 /** ¿Esta variable parece una credencial (un token de GitHub, una llave de AWS, una contraseña…)? Se quita del entorno de

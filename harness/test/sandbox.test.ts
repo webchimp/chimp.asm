@@ -1068,7 +1068,6 @@ describe.skipIf(process.platform === "win32")("RepoRegistry: the report-only saf
     expect(m.notices).toEqual([{ level: "warn", text: "3 git repos found where chimp had not looked before (its first search stopped early): registered as they are, not checked as new (said again when the count grows)" }])
     // sin cambios no se repite; si la cuenta crece (otro repo donde no se había mirado), se dice otra vez con el total
     expect((await check(marked, r)).notices).toEqual([])
-    // si la cuenta crece (otro repo donde no se había mirado), se dice otra vez con el total
     const r2 = project()
     for (let i = 0; i < 400; i++) mkdirSync(join(r2, `d${i % 20}`, `e${i}`), { recursive: true })
     const part = new RepoRegistry({ maxDirs: 5 })

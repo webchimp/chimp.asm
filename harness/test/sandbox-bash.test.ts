@@ -231,6 +231,19 @@ describe("credentials and leftovers", () => {
     const noPw = { REDIS_HOST_URL: "redis://h:6379", HOMEPAGE: "https://example.com/a:b@c", AWS_ENDPOINT_URL_S3: "https://s3.local" }
     expect(sandboxEnv({ ...withPw, ...noPw, PATH: "/usr/bin" })).toEqual({ ...noPw, PATH: "/usr/bin" })
     for (const k of Object.keys(withPw)) expect(sandboxEnvDenied(k, withPw[k as keyof typeof withPw])).toBe(true)
+    // el chequeo del valor es lineal: un valor enorme no cuelga el arranque (antes ~15 s con 128 KB)
+    for (const big of ["a".repeat(128 * 1024), "a://".repeat(32 * 1024), "a:".repeat(64 * 1024) + "://"]) {
+      const t0 = performance.now()
+      sandboxEnvDenied("BIG", big)
+      expect(performance.now() - t0).toBeLessThan(50)
+    }
+    // la URL al inicio de un valor largo sí se ve
+    expect(sandboxEnvDenied("X", "redis://u:pw@h/" + "a".repeat(20000))).toBe(true)
+    // llaves privadas: el nombre pelón y las variantes con sufijo
+    for (const n of ["PRIVATE_KEY", "TLS_PRIVATE_KEY_PEM", "SIGNING_PRIVATE_KEY_BASE64", "private_key"])
+      expect([n, credentialEnvName(n)]).toEqual([n, true])
+    for (const n of ["PRIVATE_KEYBOARD", "MY_PRIVATE_KEY_FILE_PATH", "PUBLIC_KEY"])
+      expect([n, credentialEnvName(n)]).toEqual([n, false])
     // launch(): el entorno de un comando en la jaula sin ellas; sin jaula, como siempre
     const project = realpathSync(tempDir())
     const home = realpathSync(tempDir())
