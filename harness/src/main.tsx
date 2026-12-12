@@ -17,7 +17,7 @@ import { appendDebug, cacheDir, configPath, ConfigError, dataDir, loadConfig, sa
 import { privacyLine, probeLines, providerLines, searchLine } from "./doctor-providers"
 import { engineHasher, PrefixCache } from "./engine/prefix-cache"
 import { createEgress } from "./net/egress"
-import { ConsentStore, consentPath, consentProviders, PrivacyState, resolvePrivacy } from "./privacy"
+import { ConsentStore, consentPath, consentProviders, OPENCODE_CONSENT, PrivacyState, resolvePrivacy } from "./privacy"
 import { projectRoot } from "./project"
 import { ProviderSet } from "./providers/registry"
 import { doctorSandbox, jailSystem } from "./sandbox/runtime"
@@ -237,7 +237,8 @@ async function main() {
   if (args.consent) {
     const { target, remove } = args.consent
     try {
-      if (target !== "all") checkKnownProvider(target, config.providers)
+      // opencode no es un proveedor con llave (checkKnownProvider) pero sí un destino del consentimiento (OpenCode Zen)
+      if (target !== "all" && target !== OPENCODE_CONSENT) checkKnownProvider(target, config.providers)
       const ids = target === "all" ? consentProviders(config.providers) : [target]
       const store = new ConsentStore(consentPath())
       for (const p of ids) store.set(p, !remove)

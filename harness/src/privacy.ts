@@ -131,7 +131,15 @@ export const PROVIDER_TERMS: Record<string, { line: string; url: string }> = {
   gemini: { line: "The free Gemini API uses content to improve Google products; outside the EEA humans may review it.", url: "https://ai.google.dev/gemini-api/terms" },
   groq: { line: "Groq does not train on inputs or outputs; it keeps logs up to 30 days unless Zero Data Retention is on.", url: "https://console.groq.com/docs/your-data" },
   cloudflare: { line: "Cloudflare Workers AI does not train on customer content and keeps no data unless AI Gateway logging is on.", url: "https://developers.cloudflare.com/workers-ai/platform/data-usage/" },
+  // el trabajador opencode (SP9 A2): no es un proveedor de chimp, pero la tarea y los archivos que lee van a OpenCode Zen
+  opencode: {
+    line: "The opencode worker sends the task and the project files it reads to OpenCode Zen; its free models may retain data and use it to improve them, except the zero-retention ones (deepseek-v4.1-flash-free, hy4-flash-free).",
+    url: "https://opencode.ai/docs/zen/",
+  },
 }
+
+/** El consentimiento del trabajador opencode (task type opencode, SP9 A2): su id en consent.json. */
+export const OPENCODE_CONSENT = "opencode"
 
 export function providersAllowed(level: PrivacyLevel): string[] {
   if (level === "local") return []
@@ -139,11 +147,12 @@ export function providersAllowed(level: PrivacyLevel): string[] {
   return ["groq", "cloudflare", "openrouter", "nvidia", "gemini"]
 }
 
-/** Los proveedores que conoce una corrida: los cinco de chimp y los `custom` de config.json (destinos del
- * consentimiento con "all": /privacy consent all y chimp --consent all). */
+/** Los proveedores que conoce una corrida: los cinco de chimp, los `custom` de config.json y el trabajador opencode
+ * (OpenCode Zen) (destinos del consentimiento con "all": /privacy consent all y chimp --consent all). */
 export function consentProviders(providers: Record<string, unknown>): string[] {
   const known: string[] = [...KNOWN_PROVIDERS]
-  return [...known, ...Object.keys(providers).filter((p) => !known.includes(p))]
+  const all = [...known, ...Object.keys(providers).filter((p) => !known.includes(p))]
+  return all.includes(OPENCODE_CONSENT) ? all : [...all, OPENCODE_CONSENT]
 }
 
 export function consentPath(env: Record<string, string | undefined> = process.env): string {

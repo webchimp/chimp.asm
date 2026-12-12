@@ -5,7 +5,8 @@
 //   DESPUÉS de su filtro de entorno (el de la jaula quita OPENCODE_PASSWORD): la contraseña aleatoria (48 hex) y
 //   XDG_{DATA,CONFIG,CACHE,STATE}_HOME en una carpeta dada (opencode no ve ~/.config/opencode del usuario). `xdgDir` es la
 //   carpeta en este sistema (se crean las cuatro con 0700); `xdgInside`, la ruta que ve el proceso (en la jaula,
-//   /tmp/opencode-xdg).
+//   /tmp/opencode-xdg). También en `after`: OPENCODE_LOCKDOWN_ENV (sin la configuración del proyecto, sin la
+//   compatibilidad con Claude Code, sin actualizarse solo).
 // - Arranque: la primera línea de stdout es `{"url":"http://127.0.0.1:PUERTO"}` (tope `startTimeoutMs`, 10 s); después
 //   stdout se sigue drenando y stderr se guarda (solo el final, sin la contraseña). `GET /api/info` tiene que dar la versión
 //   fija (la API cambió en 2.0 y 2.4.4): si no, se apaga y se lanza un error claro.
@@ -57,6 +58,20 @@ export type OpencodeLauncher = (argv: string[], o: { cwd: string; env: Record<st
 
 /** El lanzador sin jaula (pruebas, `jail: false`): líder de su propio grupo, para poder matar el grupo al apagar. */
 export const directLauncher: OpencodeLauncher = (argv, o) => Bun.spawn(argv, { cwd: o.cwd, env: { ...o.env, ...o.after }, stdin: "pipe", stdout: "pipe", stderr: "pipe", detached: true })
+
+/**
+ * Lo que opencode NO lee (van en `after`: el filtro de entorno de la jaula no las ve): la configuración del proyecto
+ * (`opencode.json`, `.opencode/` desde cwd hacia arriba: plugins que corren al arrancar, MCP, permisos, un baseURL que
+ * desviaría la tarea; 2.5.1 lee `OPENCODE_CONFIG_PROJECT_DISABLE ?? OPENCODE_DISABLE_PROJECT_CONFIG`, por eso las dos), la
+ * compatibilidad con Claude Code (`~/.claude/CLAUDE.md` y sus skills irían a Zen) y la actualización sola (versión fija).
+ * Nombres verificados en el binario 2.5.1 (`strings`); "1" es verdadero para opencode.
+ */
+export const OPENCODE_LOCKDOWN_ENV: Readonly<Record<string, string>> = Object.freeze({
+  OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+  OPENCODE_CONFIG_PROJECT_DISABLE: "1",
+  OPENCODE_DISABLE_CLAUDE_CODE: "1",
+  OPENCODE_DISABLE_AUTOUPDATE: "1",
+})
 
 /** Las variables base de opencode desde un entorno: solo PATH, HOME, LANG, USER, LOGNAME, SHELL y TERM ("dumb"). */
 export function opencodeBaseEnv(env: Record<string, string | undefined>): Record<string, string> {
@@ -157,6 +172,7 @@ export async function startOpencode(o: StartOpencodeOptions): Promise<OpencodeSe
     chmodSync(dir, 0o700)
     after[`XDG_${d.toUpperCase()}_HOME`] = join(inside, d)
   }
+  Object.assign(after, OPENCODE_LOCKDOWN_ENV)
   after.OPENCODE_PASSWORD = password
   const env = { ...o.env }
   delete env.OPENCODE_PASSWORD

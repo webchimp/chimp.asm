@@ -9,7 +9,7 @@ import { createLoopbackEgress, EgressDenied, type LoopbackContext } from "../src
 import { MAX_SSE_EVENT } from "../src/providers/sse"
 import { OPENCODE_ASK_RULES, OpencodeClient, OpencodeError } from "../src/opencode/client"
 import { OpencodeMapper, opencodeDecision, toPermissionRequest, type OpencodeEnd, type OpencodePermission } from "../src/opencode/events"
-import { directLauncher, OPENCODE_VERSION, opencodeBaseEnv, parseModelRef, startOpencode, type OpencodeLauncher, type OpencodeServer } from "../src/opencode/server"
+import { directLauncher, OPENCODE_LOCKDOWN_ENV, OPENCODE_VERSION, opencodeBaseEnv, parseModelRef, startOpencode, type OpencodeLauncher, type OpencodeServer } from "../src/opencode/server"
 import { startFakeOpencode, type FakeOpencode, type FakeOpencodeOptions } from "./fixtures/fake-opencode"
 import { tempDir } from "./helpers"
 
@@ -88,12 +88,15 @@ describe("opencode client (fake server)", () => {
     expect(body.location).toEqual({ directory: "/proj" })
     expect(body.metadata).toEqual({ chimpToolId: "call_1" })
     // la acción de shell se llama `shell` en 2.5.1 (con `bash` la regla se guarda pero no aplica: spike §7.1)
-    expect(body.permissions).toEqual([
+    expect(body.permissions.slice(0, 4)).toEqual([
       { action: "shell", resource: "*", effect: "ask" },
       { action: "edit", resource: "*", effect: "ask" },
       { action: "external_directory", resource: "*", effect: "ask" },
       { action: "webfetch", resource: "*", effect: "ask" },
     ])
+    // después, las lecturas de archivos sensibles (revisión A2: `read` pregunta por .env*, *.pem, id_*…)
+    expect(body.permissions.slice(4).every((r: { action: string; effect: string }) => r.action === "read" && r.effect === "ask")).toBe(true)
+    expect(body.permissions.some((r: { action: string; resource: string }) => r.action === "read" && r.resource === "*/id_*")).toBe(true)
     expect(body.permissions.some((r: { action: string }) => r.action === "bash")).toBe(false)
     // un modelo que no es proveedor/id
     expect(() => parseModelRef("deepseek")).toThrow()
@@ -421,6 +424,9 @@ describe("opencode server (process)", () => {
     }
     const got = JSON.parse(readFileSync(envOut, "utf8"))
     expect(got.passwordLength).toBe(48)
+    // sin la configuración del proyecto ni la compatibilidad con Claude Code (en `after`: el filtro de la jaula no las ve)
+    for (const [k, v] of Object.entries(OPENCODE_LOCKDOWN_ENV)) expect([k, seen[0]!.after[k]]).toEqual([k, v])
+    expect(got.keys).toEqual(expect.arrayContaining(["OPENCODE_DISABLE_PROJECT_CONFIG", "OPENCODE_CONFIG_PROJECT_DISABLE", "OPENCODE_DISABLE_CLAUDE_CODE", "OPENCODE_DISABLE_AUTOUPDATE"]))
     expect(got.xdg).toEqual({ data: join(xdg, "data"), config: join(xdg, "config"), cache: join(xdg, "cache"), state: join(xdg, "state") })
     // el modelo tarda (models.dev): se sondea
     const t = performance.now()

@@ -16,7 +16,8 @@
 //   chocarían con los del padre y su turn-end, status, route o privacy pisarían los del padre).
 // - Esc del padre (la señal de la llamada) → interrupt() del hijo.
 // - `opencode` (SP9 A2) no es un Agent de chimp: va a app/opencode-task.ts (el servidor de opencode de la sesión, sus
-//   permisos por los diálogos de chimp, la misma tarjeta y el mismo /undo que un `general`).
+//   permisos por la política y los diálogos de chimp, la misma tarjeta y el mismo /undo que un `general`; el pin local
+//   y el nivel local lo niegan, como a los demás).
 // - Al terminar (como sea), sus mensajes se guardan junto a la sesión con el id de la llamada del proveedor (saveTranscript;
 //   /resume rehace la tarjeta con ellos). Una escritura que falla nunca cambia el resultado.
 import { Agent } from "../agent/agent"
@@ -94,9 +95,9 @@ export interface SubagentHost {
   sandbox?: BashSandbox
   /** Guarda la transcripción de un hijo que terminó (la llamada task `callId` del proveedor); avisa si no puede. */
   saveTranscript?: (callId: string, t: SubagentTranscript) => void
-  /** El trabajador opencode (SP9 A2, app/opencode-task.ts): el modelo, si está disponible y el servidor de la sesión. Sin
-   * él, una llamada task de tipo opencode es un error. */
-  opencode?: Pick<OpencodeTaskHost, "model" | "unavailable" | "server" | "taskMs" | "graceMs">
+  /** El trabajador opencode (SP9 A2, app/opencode-task.ts): el modelo, si está disponible, el consentimiento de OpenCode
+   * Zen y el servidor de la sesión. Sin él, una llamada task de tipo opencode es un error. */
+  opencode?: Pick<OpencodeTaskHost, "model" | "unavailable" | "consent" | "server" | "taskMs" | "graceMs" | "watchMs">
 }
 
 /** Por qué no puede correr un subagente ahora, o null. */
@@ -143,8 +144,12 @@ export function makeSubagentRunner(h: SubagentHost): (req: SubagentRequest, o: {
           project: h.project ?? h.cwd,
           cwd: h.cwd,
           level: h.level,
+          // el pin local del padre también lo niega (nada va a Zen), como a un subagente de la nube
+          pin: h.pin,
           mode: h.mode,
           ask: h.ask,
+          // la política de chimp (deny/allow, modos) sobre lo que pide opencode, antes del diálogo
+          decide: (tool, args) => h.policy.decide(tool, args),
           emit: h.emit,
           ...(h.snapshots ? { snapshots: h.snapshots } : {}),
           ...(h.sandbox ? { sandbox: h.sandbox } : {}),

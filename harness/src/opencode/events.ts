@@ -130,6 +130,8 @@ function describePermission(a: OpencodePermissionAsked, directory: string, comma
   }
   if (a.action === "external_directory") return { summary: cut(`access outside the project: ${res.join(", ")}`, MAX_SUMMARY), preview: { kind: "path", path: res.join(", ") } }
   if (a.action === "webfetch") return { summary: cut(`fetch ${res.join(", ")}`, MAX_SUMMARY), preview: { kind: "path", path: res.join(", ") } }
+  // un archivo sensible (las reglas read de chimp): su contenido iría a Zen
+  if (a.action === "read") return { summary: cut(`read the sensitive file ${res.join(", ")}`, MAX_SUMMARY), preview: { kind: "path", path: res.join(", ") } }
   return { summary: cut(`${a.action}: ${res.join(", ")}`, MAX_SUMMARY), preview: { kind: "path", path: res.join(", ") } }
 }
 

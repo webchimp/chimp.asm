@@ -1,27 +1,34 @@
 // SP9 A2: opencode como subagente trabajador (task type opencode) a través del controlador, con el servidor falso de A1
 // (test/fixtures/fake-opencode.ts) detrás de un lanzador falso: la tarjeta con su avance, permiso → diálogo de chimp →
 // respuesta con el id de opencode, bypass contesta "once", Esc → interrupt, /undo revierte lo que escribió opencode, el
-// servidor perezoso (uno por sesión) y apagado al salir, y los rechazos (nivel local, modo plan, modelo, no-train, jaula).
+// servidor perezoso (uno por sesión) y apagado al salir, y los rechazos (nivel local, pin local, modo plan, modelo,
+// no-train, jaula, sin consentimiento). Revisión A2: el consentimiento de OpenCode Zen, la política de chimp sobre los
+// permisos de opencode (deny sin diálogo también en bypass, allow y modos), las reglas read de los archivos sensibles,
+// los topes (taskMs, el cambio a local a media tarea, los diálogos que se cierran con el interrupt) y jailedLauncher.
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { AgentEvent, PermissionRequest } from "../src/agent/events"
-import { OPENCODE_NOTE, opencodeTaskRefusal, runOpencodeTask, type OpencodeTaskHost } from "../src/app/opencode-task"
+import { OPENCODE_NOTE, opencodePolicy, opencodeTaskRefusal, runOpencodeTask, zenRefusal, type OpencodeTaskHost } from "../src/app/opencode-task"
 import { Controller } from "../src/app/controller"
 import { Catalog } from "../src/catalog/models-dev"
 import { defaultConfig, loadConfig, type ChimpConfig } from "../src/config"
+import { SENSITIVE_GLOBS } from "../src/control/sensitive-names"
 import { createEgress } from "../src/net/egress"
-import { OPENCODE_ASK_RULES } from "../src/opencode/client"
-import type { OpencodeLauncher, OpencodeProcess, OpencodeServer } from "../src/opencode/server"
+import { OPENCODE_ASK_RULES, secretReadRules } from "../src/opencode/client"
+import type { OpencodePermission } from "../src/opencode/events"
+import { OPENCODE_LOCKDOWN_ENV, type OpencodeLauncher, type OpencodeProcess, type OpencodeServer } from "../src/opencode/server"
 import { checkOpencode, OPENCODE_ZERO_RETENTION, opencodeDoctorLine, opencodeRefusal, OpencodeWorker, parseOpencodeVersion, type OpencodeCheck } from "../src/opencode/worker"
-import type { PermissionAnswer } from "../src/permissions"
+import { PermissionPolicy, type PermissionAnswer } from "../src/permissions"
 import { ConsentStore, PrivacyState } from "../src/privacy"
 import { ProviderSet } from "../src/providers/registry"
 import type { PrivacyLevel } from "../src/providers/types"
+import { sandboxSeccompFile } from "../src/sandbox/bwrap"
+import { jailedLauncher } from "../src/sandbox/runtime"
 import { Secrets } from "../src/secrets"
 import { SessionStore } from "../src/sessions"
 import { taskTool } from "../src/tools/task"
-import { ToolError, type SubagentRun } from "../src/tools/types"
+import { ToolError, type JailInfo, type SubagentRun } from "../src/tools/types"
 import { initialState, UiStore, type UiAction } from "../src/ui/state"
 import { chunk, DONE, startFakeOpenAI, type FakeServer, type FakeStep } from "./fixtures/fake-openai"
 import { startFakeOpencode, type FakeOpencode, type FakeOpencodeOptions } from "./fixtures/fake-opencode"
@@ -99,6 +106,12 @@ function make(o: {
   files?: Record<string, string>
   onLaunch?: () => void
   noOpencode?: boolean
+  /** El consentimiento de opencode guardado (por omisión true; null: sin respuesta, la tarea abre el diálogo). */
+  consent?: boolean | null
+  permissions?: ChimpConfig["permissions"]
+  taskMs?: number
+  graceMs?: number
+  watchMs?: number
 }) {
   const parent = [...o.parent]
   const server = startFakeOpenAI(() => parent.shift() ?? { kind: "json", status: 500, body: "no more steps" })
@@ -109,7 +122,7 @@ function make(o: {
   writeFileSync(join(root, "README.md"), "hello from the readme\n")
   for (const [p, text] of Object.entries(o.files ?? {})) writeFileSync(join(root, p), text)
   const base = defaultConfig({ HOME: home })
-  const config: ChimpConfig = { ...base, ...o.config, opencode: { ...base.opencode, jail: false, ...o.opencode } }
+  const config: ChimpConfig = { ...base, ...o.config, ...(o.permissions ? { permissions: o.permissions } : {}), opencode: { ...base.opencode, jail: false, ...o.opencode } }
   const store = new UiStore(initialState({ cwd: root, model: "qwen3-30b-a3b-q4km", theme: "tokyo-night", think: true, expectedLoadMs: 4000, now: 0 }))
   const actions: UiAction[] = []
   const dispatch = store.dispatch
@@ -120,6 +133,7 @@ function make(o: {
   const { secrets } = Secrets.load({ env: { OPENROUTER_API_KEY: "sk-or-v1-" + "a7".repeat(32) }, path: join(home, "none.json"), providers: config.providers })
   const consent = new ConsentStore(join(home, ".config", "chimp", "consent.json"))
   consent.set("openrouter", true)
+  if (o.consent !== null) consent.set("opencode", o.consent ?? true)
   const privacy = new PrivacyState({ level: o.level ?? "any", source: "test" })
   const egress = createEgress({ level: () => privacy.level, consent: async (p) => consent.get(p) === true, secretValues: () => secrets.values(), webInLocal: false })
   const catalog = new Catalog({ bundledPath: join(home, "none.json"), cachePath: join(home, "cache.json"), level: () => privacy.level })
@@ -142,13 +156,27 @@ function make(o: {
     catalog,
     providers,
     ...(o.skipPermissions ? { skipPermissions: true } : {}),
-    ...(o.noOpencode ? {} : { opencode: { home, env: { PATH: "/usr/bin:/bin", HOME: home }, check: () => o.check ?? OK, launch: fl.launch, graceMs: 500 } }),
+    ...(o.noOpencode
+      ? {}
+      : {
+          opencode: {
+            home,
+            env: { PATH: "/usr/bin:/bin", HOME: home },
+            check: () => o.check ?? OK,
+            launch: fl.launch,
+            graceMs: o.graceMs ?? 500,
+            ...(o.taskMs !== undefined ? { taskMs: o.taskMs } : {}),
+            ...(o.watchMs !== undefined ? { watchMs: o.watchMs } : {}),
+          },
+        }),
     onExit: () => {},
   })
   controllers.push(c)
   const asked: PermissionRequest[] = []
-  /** Espera a que el turno termine; contesta cada diálogo de permiso ("una vez", o lo que diga `reply`) y los guarda. */
-  const settle = async (reply: (p: PermissionRequest) => PermissionAnswer = () => "once") => {
+  const chosen: string[] = []
+  /** Espera a que el turno termine; contesta cada diálogo de permiso ("una vez", o lo que diga `reply`) y los guarda; con
+   * `choice`, también los diálogos de elección (el de consentimiento) y guarda sus títulos. */
+  const settle = async (reply: (p: PermissionRequest) => PermissionAnswer = () => "once", choice?: (title: string) => string | null) => {
     const until = Date.now() + 15_000
     await Bun.sleep(20)
     while (Date.now() < until) {
@@ -157,14 +185,19 @@ function make(o: {
         asked.push(p)
         c.answerPermission(reply(p))
       }
-      if (!c.busy && !p) break
+      const ch = choice ? store.getState().choice : null
+      if (ch) {
+        chosen.push(ch.title)
+        c.answerChoice(ch.id, choice!(ch.title))
+      }
+      if (!c.busy && !p && !ch) break
       await Bun.sleep(10)
     }
   }
   const wrapped = () => actions.filter((a): a is Extract<AgentEvent, { type: "subagent" }> => a.type === "subagent")
   const toolResult = () => c.agent!.messages.filter((m) => m.role === "tool").map((m) => m.content).join("\n")
   const parentTools = (n = 0) => ((server.requests.filter((q) => q.method === "POST")[n]?.body.tools ?? []) as { function: { name: string; parameters: any } }[])
-  return { c, store, server, root, home, privacy, settle, asked, actions, wrapped, toolResult, parentTools, launches: fl.launches, sessions, config }
+  return { c, store, server, root, home, privacy, consent, settle, asked, chosen, actions, wrapped, toolResult, parentTools, launches: fl.launches, sessions, config }
 }
 
 /** El runner de subagentes del controlador. */
@@ -217,7 +250,10 @@ describe("opencode subagent: through the controller", () => {
     expect(readFileSync(join(r.root, "hello.txt"), "utf8")).toBe("hi")
     // el entorno del servidor: la contraseña y los XDG van DESPUÉS del filtro (`after`), nunca en el base
     expect(r.launches[0]!.envKeys).not.toContain("OPENCODE_PASSWORD")
-    expect(r.launches[0]!.afterKeys).toEqual(["OPENCODE_PASSWORD", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"])
+    expect(r.launches[0]!.afterKeys).toEqual([...Object.keys(OPENCODE_LOCKDOWN_ENV), "OPENCODE_PASSWORD", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"].sort())
+    expect(r.launches[0]!.afterKeys).toEqual(expect.arrayContaining(["OPENCODE_DISABLE_PROJECT_CONFIG", "OPENCODE_CONFIG_PROJECT_DISABLE", "OPENCODE_DISABLE_CLAUDE_CODE"]))
+    // nada del entorno base dice a opencode que lea otra configuración
+    expect(r.launches[0]!.envKeys.filter((k) => k.startsWith("OPENCODE_"))).toEqual([])
     expect(r.launches[0]!.argv.slice(1)).toEqual(["serve", "--stdio", "--port", "0"])
     // la transcripción (la tarea y el informe) junto a la sesión, como la de un subagente
     const t = r.sessions.loadSubagent((r.c as unknown as { sessionId: string }).sessionId, "call_oc")
@@ -372,6 +408,132 @@ describe("opencode subagent: through the controller", () => {
     expect(n.parentTools().find((x) => x.function.name === "task")!.function.parameters.properties.type.enum).toEqual(["explore", "general"])
   })
 
+  test("consent: the first opencode task opens the consent dialog for OpenCode Zen once (two tasks), and yes is saved", async () => {
+    const r = make({ parent: [ocCall("call_1"), ocCall("call_2"), answer("done")], consent: null })
+    await r.c.start()
+    r.c.submit("twice")
+    await r.settle(undefined, () => "y")
+    expect(r.chosen.length).toBe(1)
+    expect(r.chosen[0]).toContain("opencode")
+    expect(r.consent.get("opencode")).toBe(true)
+    expect(r.launches.length).toBe(1)
+    expect(r.launches[0]!.fake.requests.filter((q) => q.method === "POST" && q.path === "/api/session").length).toBe(2)
+  })
+
+  test("consent: no (also in bypass, also at the any level) refuses the task without launching anything and is saved", async () => {
+    const r = make({ parent: [ocCall("call_1"), ocCall("call_2"), answer("ok")], consent: null, skipPermissions: true })
+    await r.c.start()
+    r.c.submit("go")
+    await r.settle(undefined, () => "n")
+    expect(r.chosen.length).toBe(1)
+    expect(r.consent.get("opencode")).toBe(false)
+    expect(r.launches.length).toBe(0)
+    expect(r.toolResult()).toContain("no consent for opencode (/privacy consent opencode on)")
+    // un "no" guardado: la segunda tarea se niega sin diálogo
+    expect(r.toolResult().split("no consent for opencode").length - 1).toBe(2)
+  })
+
+  test("chimp's rules on opencode's permissions: a deny rule rejects without a dialog even in bypass, with the reason for the model", async () => {
+    const perms = [{ action: "shell", resources: ["git push origin main"] }]
+    const r = make({ parent: [ocCall(), answer("ok")], skipPermissions: true, permissions: { allow: [], deny: ["bash:git push"] }, fake: { script: "perms", perms } })
+    await r.c.start()
+    r.c.submit("push it")
+    await r.settle()
+    expect(r.asked.length).toBe(0)
+    const fake = r.launches[0]!.fake
+    expect(fake.replies.map((x) => x.decision)).toEqual(["reject"])
+    expect(fake.replies[0]!.message).toContain('denied by rule "bash:git push" in config.json')
+    expect(r.wrapped().some((e) => e.event.type === "notice" && e.event.text.includes("bash:git push"))).toBe(true)
+    expect(r.wrapped().some((e) => e.event.type === "tool-end" && e.event.denied)).toBe(true)
+  })
+
+  test("chimp's rules on opencode's permissions: edits mode allows an edit without a dialog; a command still asks; two permissions at once both reach the dialog queue", async () => {
+    const perms = [
+      { action: "edit", resources: ["a.txt"] },
+      { action: "shell", resources: ["npm test"] },
+      { action: "shell", resources: ["make build"] },
+    ]
+    const r = make({ parent: [ocCall(), answer("ok")], permissions: { allow: [], deny: [], mode: "edits" }, fake: { script: "perms", perms } })
+    await r.c.start()
+    r.c.submit("go")
+    await r.settle((p) => (p.summary.includes("make build") ? "deny" : "once"))
+    // las dos preguntas de shell (pedidas a la vez) pasaron por la cola, una tras otra, cada una con su id
+    expect(r.asked.map((a) => a.summary)).toEqual(["⑂ opencode · shell: npm test", "⑂ opencode · shell: make build"])
+    expect(new Set(r.asked.map((a) => a.id)).size).toBe(2)
+    const fake = r.launches[0]!.fake
+    expect(fake.replies.length).toBe(3)
+    expect(new Set(fake.replies.map((x) => x.requestID)).size).toBe(3)
+    // cada respuesta fue a SU permiso: el edit (sin diálogo, modo edits) once, npm test once, make build reject
+    const byOrder = fake.replies.map((x) => x.decision).sort()
+    expect(byOrder).toEqual(["once", "once", "reject"])
+    expect(r.toolResult()).toContain("Perms done.")
+  })
+
+  test("a sensitive file read (the read rules) asks in chimp's dialog", async () => {
+    const r = make({ parent: [ocCall(), answer("ok")], fake: { script: "perms", perms: [{ action: "read", resources: [".env"], tool: "read" }] } })
+    await r.c.start()
+    r.c.submit("read env")
+    await r.settle(() => "deny")
+    expect(r.asked.map((a) => a.summary)).toEqual(["⑂ opencode · read the sensitive file .env"])
+    expect(r.launches[0]!.fake.replies.map((x) => x.decision)).toEqual(["reject"])
+    const ses = r.launches[0]!.fake.requests.find((q) => q.method === "POST" && q.path === "/api/session")!
+    expect(ses.body.permissions).toEqual(expect.arrayContaining([{ action: "read", resource: ".env*", effect: "ask" }, { action: "read", resource: "*/.env*", effect: "ask" }]))
+  })
+
+  test("the time limit of a task (taskMs): interrupted, an error that says so", async () => {
+    const r = make({ parent: [ocCall(), answer("ok")], fake: { script: "hang" }, taskMs: 300 })
+    await r.c.start()
+    r.c.submit("go")
+    await r.settle()
+    expect(ocRequests(r).some((q) => q.method === "POST" && q.path.endsWith("/interrupt"))).toBe(true)
+    expect(r.toolResult()).toContain("stopped after 1 s (the time limit of an opencode task)")
+  })
+
+  test("the level turns local mid-task with no events coming: the watch interrupts within watchMs", async () => {
+    const r = make({ parent: [ocCall(), answer("ok")], fake: { script: "hang" }, watchMs: 50 })
+    await r.c.start()
+    r.c.submit("go")
+    const until = Date.now() + 10_000
+    while (!ocRequests(r).some((q) => q.path.endsWith("/prompt")) && Date.now() < until) await Bun.sleep(10)
+    await Bun.sleep(100)
+    expect(ocRequests(r).some((q) => q.path.endsWith("/interrupt"))).toBe(false)
+    r.privacy.set("local", "test")
+    await r.settle()
+    expect(ocRequests(r).some((q) => q.method === "POST" && q.path.endsWith("/interrupt"))).toBe(true)
+    expect(r.toolResult()).toContain("stopped: opencode sends the task to an OpenCode Zen model, and the privacy level is local (it changed while opencode worked)")
+  })
+
+  test("an interrupt (the time limit) closes the task's open dialogs at once, not after the grace wait", async () => {
+    const r = make({ parent: [ocCall(), answer("ok")], fake: { script: "perms", perms: [{ action: "shell", resources: ["npm test"] }], ignoreInterrupt: true }, taskMs: 400, graceMs: 4000 })
+    await r.c.start()
+    const t0 = Date.now()
+    r.c.submit("go")
+    let until = Date.now() + 10_000
+    while (!r.store.getState().permission && Date.now() < until) await Bun.sleep(10)
+    expect(r.store.getState().permission).not.toBeNull()
+    until = Date.now() + 10_000
+    while (r.store.getState().permission && Date.now() < until) await Bun.sleep(10)
+    expect(r.store.getState().permission).toBeNull()
+    expect(Date.now() - t0).toBeLessThan(2500)
+    await r.settle()
+    expect(r.launches[0]!.fake.replies.map((x) => x.decision)).toEqual(["reject"])
+    expect(r.launches[0]!.fake.replies[0]!.message).toContain("without an answer")
+    expect(r.toolResult()).toContain("stopped after 1 s")
+  })
+
+  test("the event stream fails mid-task: opencode's execution is interrupted too (it does not keep running alone)", async () => {
+    const r = make({ parent: [ocCall(), answer("ok")], fake: { script: "hang" } })
+    await r.c.start()
+    r.c.submit("go")
+    const until = Date.now() + 10_000
+    while (!ocRequests(r).some((q) => q.path.endsWith("/prompt")) && Date.now() < until) await Bun.sleep(10)
+    await Bun.sleep(50)
+    r.launches[0]!.fake.closeStreams()
+    await r.settle()
+    expect(ocRequests(r).some((q) => q.method === "POST" && q.path.endsWith("/interrupt"))).toBe(true)
+    expect(r.toolResult()).toContain("event stream closed")
+  })
+
   test("plan mode: a task call of type opencode is denied", async () => {
     const r = make({ parent: [ocCall(), answer("planned")] })
     await r.c.start()
@@ -393,6 +555,7 @@ describe("opencode subagent: pieces", () => {
       level: () => "any" as PrivacyLevel,
       mode: () => "build" as const,
       unavailable: () => null,
+      consent: async () => true,
       server: async (): Promise<OpencodeServer> => {
         h.started++
         throw new Error("not in this test")
@@ -414,11 +577,73 @@ describe("opencode subagent: pieces", () => {
     expect(opencodeRefusal("no-train", "opencode/big-pickle")).toContain("zero-retention")
     for (const m of OPENCODE_ZERO_RETENTION) expect(opencodeRefusal("no-train", `opencode/${m}`)).toBeNull()
     expect(opencodeRefusal("any", "opencode/big-pickle")).toBeNull()
-    for (const h of [host({ mode: () => "plan" }), host({ level: () => "local" }), host({ model: "chimp/auto" })]) {
+    // el pin local del padre (/model local): nada va a Zen
+    expect(zenRefusal(host({ pin: () => "local" }))).toContain("pinned to local")
+    expect(zenRefusal(host({ pin: () => "groq:llama" }))).toBeNull()
+    for (const h of [host({ mode: () => "plan" }), host({ level: () => "local" }), host({ model: "chimp/auto" }), host({ pin: () => "local" })]) {
       const e = await runOpencodeTask(h, req, { toolId: "t", signal: new AbortController().signal }).catch((x) => x)
       expect(e).toBeInstanceOf(ToolError)
       expect(h.started).toBe(0)
     }
+  })
+
+  test("no consent for OpenCode Zen: refused before anything starts", async () => {
+    const h = host({ consent: async () => false })
+    const e = await runOpencodeTask(h, req, { toolId: "t", signal: new AbortController().signal }).catch((x) => x)
+    expect(e).toBeInstanceOf(ToolError)
+    expect(String(e.message)).toBe("no consent for opencode (/privacy consent opencode on)")
+    expect(h.started).toBe(0)
+  })
+
+  test("the read rules for sensitive files: every SENSITIVE_GLOBS name, also in a subfolder or as an absolute path (opencode's `*` crosses /)", () => {
+    const rules = secretReadRules()
+    expect(rules.every((r) => r.action === "read" && r.effect === "ask")).toBe(true)
+    for (const g of SENSITIVE_GLOBS) expect(rules.some((r) => r.resource === g)).toBe(true)
+    // el emparejador de opencode 2.5.1 (GS en el binario): `*` → `.*`, anclado, distingue mayúsculas en Linux
+    const oc = (pattern: string, res: string) => new RegExp("^" + pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$", "s").test(res)
+    const asks = (res: string) => rules.some((r) => oc(r.resource, res))
+    for (const p of [".env", ".env.local", "config/.env", "/home/u/p/.env.production", "certs/server.pem", "/p/tls.key", "id_ed25519", "/home/u/.ssh/id_rsa", "app/client_secret.json", "credentials.json", "/p/aws/credentials", ".npmrc", "/p/.netrc", ".git-credentials", "db/.pgpass"])
+      expect([p, asks(p)]).toEqual([p, true])
+    for (const p of ["README.md", "src/index.ts", "/p/docs/guide.md", "environment.ts"]) expect([p, asks(p)]).toEqual([p, false])
+    // van en las reglas de cada sesión de chimp
+    expect(OPENCODE_ASK_RULES).toEqual(expect.arrayContaining(rules))
+  })
+
+  test("opencodePolicy: deny rules (shell, edit, read), allow rules and modes, a read-only command that shows a sensitive file asks", async () => {
+    const project = realpathSync(tempDir())
+    writeFileSync(join(project, ".env"), "TOKEN=x\n")
+    const perm = (action: string, resources: string[], command?: string): OpencodePermission => ({
+      requestID: "per_1",
+      sessionID: "ses_1",
+      action,
+      resources,
+      summary: action,
+      preview: command !== undefined ? { kind: "command", command, cwd: project } : { kind: "path", path: resources.join(", ") },
+    })
+    const policy = (cfg: { allow?: string[]; deny?: string[]; mode?: "ask" | "edits" | "auto" }) => {
+      const p = new PermissionPolicy({ allow: cfg.allow ?? [], deny: cfg.deny ?? [], ...(cfg.mode ? { mode: cfg.mode } : {}) }, project, { protectedDirs: [join(tempDir(), "cfg")] })
+      return (t: Parameters<PermissionPolicy["decide"]>[0], a: Parameters<PermissionPolicy["decide"]>[1]) => p.decide(t, a)
+    }
+    // shell: el comando completo y cada subcomando; un deny de cualquiera niega (con el motivo)
+    const push = await opencodePolicy(perm("shell", ["npm test", "git push origin main"], "npm test && git push origin main"), project, policy({ deny: ["bash:git push"] }))
+    expect(push).toEqual({ kind: "deny", reason: 'denied by rule "bash:git push" in config.json' })
+    expect((await opencodePolicy(perm("shell", ["npm test"], "npm test"), project, policy({ deny: ["bash:git push"] }))).kind).toBe("ask")
+    expect(await opencodePolicy(perm("shell", ["npm test"], "npm test"), project, policy({ allow: ["bash:npm test"] }))).toMatchObject({ kind: "allow" })
+    // solo lectura: permitido como a bash, salvo que muestre un archivo sensible (su salida iría a Zen)
+    expect((await opencodePolicy(perm("shell", ["ls"], "ls"), project, policy({}))).kind).toBe("allow")
+    expect((await opencodePolicy(perm("shell", ["cat .env"], "cat .env"), project, policy({}))).kind).toBe("ask")
+    // edit: edit_file y write_file del archivo dentro del proyecto
+    expect(await opencodePolicy(perm("edit", ["src/a.ts"]), project, policy({ deny: ["write_file"] }))).toMatchObject({ kind: "deny" })
+    expect(await opencodePolicy(perm("edit", ["src/a.ts"]), project, policy({ deny: ["edit_file"] }))).toMatchObject({ kind: "deny" })
+    expect((await opencodePolicy(perm("edit", ["src/a.ts"]), project, policy({}))).kind).toBe("ask")
+    expect((await opencodePolicy(perm("edit", ["src/a.ts"]), project, policy({ mode: "edits" }))).kind).toBe("allow")
+    // un archivo protegido (.git) pregunta aunque el modo permita escribir
+    expect((await opencodePolicy(perm("edit", [".git/config"]), project, policy({ mode: "edits" }))).kind).toBe("ask")
+    // read (un archivo sensible): un deny de read_file niega; si no, siempre pregunta (también en auto)
+    expect(await opencodePolicy(perm("read", [".env"]), project, policy({ deny: ["read_file"] }))).toMatchObject({ kind: "deny" })
+    expect((await opencodePolicy(perm("read", [".env"]), project, policy({ mode: "auto" }))).kind).toBe("ask")
+    // lo demás pregunta
+    expect((await opencodePolicy(perm("external_directory", ["/var/tmp/*"]), project, policy({ mode: "auto" }))).kind).toBe("ask")
   })
 
   test("a server that does not start is the task's error (no throw)", async () => {
@@ -474,6 +699,72 @@ describe("opencode subagent: pieces", () => {
     await w.stop()
     expect(fl.launches[1]!.stopped).toBe(true)
     await expect(w.ensure("opencode/hy4-flash-free")).rejects.toThrow("exiting")
+  })
+
+  test("jailedLauncher: bwrap with the network on (even with sandbox.network false), the filter on fd 3, the password, XDG and the lockdown after the env filter; the filter fd is closed in chimp", async () => {
+    if (process.platform !== "linux") return
+    const project = realpathSync(tempDir())
+    const home = realpathSync(tempDir())
+    const tmpBase = realpathSync(tempDir("chimp-sbx-base-"))
+    const out = join(realpathSync(tempDir()), "seen.txt")
+    // un bwrap falso: anota sus argumentos, lo que ve del entorno (nunca la contraseña: solo su largo) y si recibió el fd 3
+    const fakeBwrap = join(realpathSync(tempDir()), "bwrap")
+    const script = [
+      "#!/bin/sh",
+      "{",
+      `  for a in "$@"; do printf 'arg:%s\\n' "$a"; done`,
+      `  printf 'pwlen:%s\\n' "\${#OPENCODE_PASSWORD}"`,
+      `  printf 'xdg:%s\\n' "$XDG_DATA_HOME"`,
+      `  printf 'gh:%s\\n' "\${GITHUB_TOKEN:-none}"`,
+      `  printf 'lock:%s\\n' "\${OPENCODE_DISABLE_PROJECT_CONFIG:-none}"`,
+      "  if [ -e /proc/self/fd/3 ]; then echo fd3:open; else echo fd3:closed; fi",
+      `} > '${out}'`,
+      "",
+    ].join("\n")
+    writeFileSync(fakeBwrap, script, { mode: 0o755 })
+    const j: JailInfo = {
+      bin: fakeBwrap,
+      project,
+      home,
+      settings: { mode: "auto", network: false, writable: [], hidden: [] },
+      tmpDir: join(tmpBase, "chimp-sbx-oc"),
+      configDir: join(home, ".config", "chimp"),
+      runtimeDir: "/run/user/0",
+      cacheHome: join(home, ".cache"),
+      uid: process.getuid?.() ?? 0,
+      readonly: [],
+    }
+    const inner = ["/fake/opencode", "serve", "--stdio", "--port", "0"]
+    const p = jailedLauncher(j, project)(inner, {
+      cwd: project,
+      env: { PATH: "/usr/bin:/bin", HOME: home, GITHUB_TOKEN: "ghp_" + "x".repeat(36), OPENCODE_PASSWORD: "from-env" },
+      after: { OPENCODE_PASSWORD: "a".repeat(48), XDG_DATA_HOME: "/tmp/opencode-xdg/data", ...OPENCODE_LOCKDOWN_ENV },
+    })
+    // el fd del filtro ya está cerrado en chimp (el hijo tiene su copia)
+    const filter = sandboxSeccompFile(j.tmpDir)
+    const stillOpen = readdirSync("/proc/self/fd").filter((fd) => {
+      try {
+        return readlinkSync(`/proc/self/fd/${fd}`) === filter
+      } catch {
+        return false
+      }
+    })
+    expect(stillOpen).toEqual([])
+    p.stdin.end()
+    expect(await p.exited).toBe(0)
+    const seen = readFileSync(out, "utf8").split("\n")
+    const args = seen.filter((l) => l.startsWith("arg:")).map((l) => l.slice(4))
+    // la red encendida aunque sandbox.network sea false; el filtro en el fd 3; muere con chimp
+    expect(args).not.toContain("--unshare-net")
+    expect(args[args.indexOf("--seccomp") + 1]).toBe("3")
+    expect(args).toContain("--die-with-parent")
+    expect(args.slice(args.indexOf("--") + 1)).toEqual(inner)
+    // la contraseña del entorno base la quitó el filtro; la de `after` (48) llegó; las credenciales no
+    expect(seen).toContain("pwlen:48")
+    expect(seen).toContain("xdg:/tmp/opencode-xdg/data")
+    expect(seen).toContain("gh:none")
+    expect(seen).toContain("lock:1")
+    expect(seen).toContain("fd3:open")
   })
 
   test("taskTool: type opencode only when offered", () => {

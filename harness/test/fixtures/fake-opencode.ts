@@ -17,8 +17,17 @@ export interface FakeModel {
   providerID: string
 }
 
-/** Qué hace el servidor con un prompt: `task` (2 herramientas, 1 permiso, texto final), `hang` (hasta interrupt), `fail`. */
-export type FakeScript = "task" | "hang" | "fail"
+/** Qué hace el servidor con un prompt: `task` (2 herramientas, 1 permiso, texto final), `hang` (hasta interrupt), `fail`,
+ * `perms` (una herramienta por cada permiso de `perms`, todos pedidos a la vez; el texto final "Perms done."). */
+export type FakeScript = "task" | "hang" | "fail" | "perms"
+
+/** Un permiso del guion `perms`: la acción, sus recursos y la entrada de su herramienta (el `command` de shell). */
+export interface FakePerm {
+  action: string
+  resources: string[]
+  tool?: string
+  input?: Record<string, unknown>
+}
 
 export interface FakeOpencodeOptions {
   /** Sin contraseña, sin auth (como opencode sin OPENCODE_PASSWORD). */
@@ -32,6 +41,10 @@ export interface FakeOpencodeOptions {
   mute?: string[]
   /** El guion `task` escribe de verdad `hello.txt` ("hi") en la carpeta de la sesión cuando se aprueba el permiso edit. */
   writes?: boolean
+  /** Los permisos del guion `perms`. */
+  perms?: FakePerm[]
+  /** El interrupt contesta 200 pero la ejecución sigue (ni el fin ni los permisos pendientes se cierran). */
+  ignoreInterrupt?: boolean
 }
 
 export interface FakeRequest {
@@ -164,6 +177,37 @@ export function startFakeOpencode(o: FakeOpencodeOptions = {}): FakeOpencode {
     emit("session.execution.succeeded", { sessionID: sid })
   }
 
+  /** El guion `perms`: una herramienta por permiso, todos pedidos a la vez; cada una termina según su respuesta. */
+  async function runPerms(sid: string, model: FakeModel, interrupted: { v: boolean }) {
+    const s = sessions.get(sid)!
+    const m = { id: model.id, providerID: model.providerID, variant: "default" }
+    emit("session.execution.started", { sessionID: sid })
+    const aid = `msg_${hex(12)}`
+    emit("session.step.started", { sessionID: sid, agent: "build", model: m, assistantMessageID: aid, started: Date.now() })
+    const asked = (o.perms ?? []).map((p) => {
+      const call = `call_${hex(12)}`
+      const per = `per_${hex(12)}`
+      const name = p.tool ?? (p.action === "edit" ? "write" : p.action)
+      const input = p.input ?? (p.action === "shell" ? { command: p.resources.join(" && ") } : { path: p.resources[0] ?? "" })
+      emit("session.tool.input.started", { sessionID: sid, assistantMessageID: aid, id: call, name })
+      emit("session.tool.called", { sessionID: sid, assistantMessageID: aid, id: call, input, executed: false })
+      const answer = new Promise<{ decision: string; message?: string }>((resolve) => pending.set(per, { sessionID: sid, resolve }))
+      return { p, call, per, answer }
+    })
+    for (const a of asked) emit("permission.asked", { id: a.per, sessionID: sid, action: a.p.action, resources: a.p.resources, save: ["*"], metadata: {}, source: { type: "tool", messageID: aid, id: a.call } })
+    for (const a of asked) {
+      const r = await a.answer
+      if (interrupted.v) return
+      emit("permission.replied", { sessionID: sid, requestID: a.per, reply: r.decision })
+      if (r.decision === "reject") emit("session.tool.failed", { sessionID: sid, assistantMessageID: aid, id: a.call, error: { type: "permission.rejected", message: r.message ?? "rejected" }, executed: false })
+      else emit("session.tool.success", { sessionID: sid, assistantMessageID: aid, id: a.call, content: [{ type: "text", text: "ok" }], metadata: {}, executed: false })
+    }
+    emit("session.text.delta", { sessionID: sid, assistantMessageID: aid, ordinal: 0, delta: "Perms done." })
+    emit("session.step.ended", { sessionID: sid, assistantMessageID: aid, finish: "stop", rawFinish: "stop", tokens: { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0 })
+    s.messages.unshift({ id: aid, time: { created: t0 }, type: "assistant", agent: "build", model: m, content: [{ type: "text", text: "Perms done." }], finish: "stop" })
+    emit("session.execution.succeeded", { sessionID: sid })
+  }
+
   const prompt = (sid: string) => {
     const s = sessions.get(sid)!
     const interrupted = { v: false }
@@ -185,7 +229,8 @@ export function startFakeOpencode(o: FakeOpencodeOptions = {}): FakeOpencode {
         emit("session.execution.started", { sessionID: sid })
         step0(sid, s.model)
         return
-      } else await runTask(sid, s.model, interrupted)
+      } else if (script === "perms") await runPerms(sid, s.model, interrupted)
+      else await runTask(sid, s.model, interrupted)
       if (!interrupted.v) s.running = false
     })()
   }
@@ -249,6 +294,7 @@ export function startFakeOpencode(o: FakeOpencodeOptions = {}): FakeOpencode {
         }
         if (m[2] === "interrupt" && req.method === "POST") {
           const was = s.running
+          if (o.ignoreInterrupt) return json(200, { interrupted: was })
           if (was) s.interrupt?.()
           s.running = false
           return json(200, { interrupted: was })

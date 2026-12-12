@@ -61,6 +61,8 @@ describe.skipIf(!live || !existsSync(BIN))("live: the opencode worker inside chi
           level: () => "no-train",
           mode: () => "build",
           unavailable: () => null,
+          // CHIMP_LIVE=1 es el consentimiento de esta corrida (no lee ni escribe el consent.json del usuario)
+          consent: async () => true,
           server: (m, s) => worker!.ensure(m, s),
           ask: async (p) => {
             asked.push(p)

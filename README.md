@@ -665,16 +665,29 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   la tarea completa va a un trabajador opencode con un modelo gratis de OpenCode Zen (sin cuenta) y sus propias
   herramientas, y su informe final regresa como el de un subagente. Escribe en el proyecto: corre solo y no se
   permite en el modo plan. Se rechaza sin arrancar nada con el nivel `local`, con un modelo que no es
-  `opencode/…` (nunca `chimp/*`) y, en `no-train`, con uno que no es de retención cero
-  (`opencode/deepseek-v4.1-flash-free`, `opencode/hy4-flash-free`); el nivel se revisa otra vez antes de mandar
-  la tarea y, si pasa a `local` a media tarea, el trabajador se interrumpe. Un servidor por sesión de chimp, que
-  arranca la primera tarea opencode (~2 s) y se reutiliza: `opencode serve --stdio` dentro de la jaula de bash
-  (el mismo plan, con la red encendida: el trabajador necesita su gateway), con una contraseña al azar y sus
-  carpetas de datos en el `/tmp` privado de la sesión (no ve tu `~/.config/opencode`); al salir de chimp se
-  apaga. La tarjeta es la de los subagentes (`opencode` · descripción · `opencode · modelo` · usos · la
-  herramienta en curso). Cada edición, comando, acceso fuera del proyecto o descarga web que quiera abre el
-  diálogo de permisos de chimp (`⑂ opencode · edit hello.txt` con el diff, o el comando): esta vez o no; bypass
-  contesta esta vez. Esc lo interrumpe; una tarea se detiene a los 30 minutos. `/undo` revierte lo que escribió
+  `opencode/…` (nunca `chimp/*`), con el modelo fijado en local (`/model local`) y, en `no-train`, con uno que no
+  es de retención cero (`opencode/deepseek-v4.1-flash-free`, `opencode/hy4-flash-free`). OpenCode Zen es un
+  destino más del consentimiento: la primera tarea opencode abre el diálogo de consentimiento de `opencode` (en
+  cualquier nivel; "no" o Esc: la tarea no corre), y `/privacy consent opencode on|off` o
+  `chimp --consent opencode` lo fijan (`all` lo incluye). El nivel y el pin se revisan otra vez antes de mandar la
+  tarea y cada segundo mientras trabaja: si pasan a `local`, el trabajador se interrumpe. Un servidor por sesión de
+  chimp, que arranca la primera tarea opencode (~2 s) y se reutiliza: `opencode serve --stdio` dentro de la jaula
+  de bash (el mismo plan, con la red encendida: el trabajador necesita su gateway), con una contraseña al azar y
+  sus carpetas de datos en el `/tmp` privado de la sesión (no ve tu `~/.config/opencode`); no lee la
+  configuración del proyecto (`opencode.json`, `.opencode/`: plugins, MCP, permisos) ni la compatibilidad con
+  Claude Code (`~/.claude/CLAUDE.md`, sus skills), y no se actualiza solo. Al salir de chimp se apaga. La
+  tarjeta es la de los subagentes (`opencode` · descripción · `opencode · modelo` · usos · la herramienta en
+  curso). Cada edición, comando, acceso fuera del proyecto, descarga web o lectura de un archivo sensible (los
+  mismos nombres que chimp cuida: `.env*`, `*.pem`, `*.key`, `id_*`, `*secret*`, `credentials*`, `.npmrc`,
+  `.netrc`, `.git-credentials`, `.pgpass`; también si una carpeta se llama así) que quiera pasa primero por tus
+  reglas: un `deny` de `permissions` (`bash:git push`, `edit_file`, `write_file`, `read_file`) lo niega sin
+  diálogo, también en bypass; un `allow`, los modos `edits`/`auto` y los comandos de solo lectura lo permiten
+  como a bash (salvo un comando que mostraría un archivo sensible). Lo demás abre el diálogo de permisos de chimp
+  (`⑂ opencode · edit hello.txt` con el diff, o el comando): esta vez o no; bypass contesta esta vez. Lo que
+  queda abierto: el `grep` de opencode y sus comandos pueden mostrar el contenido de un archivo sensible sin
+  pedir `read` (los comandos sí preguntan, y un `cat .env` siempre abre el diálogo). **Los comandos del
+  trabajador tienen red aunque `sandbox.network` sea `false`** (la jaula de opencode siempre la enciende). Esc
+  lo interrumpe; una tarea se detiene a los 30 minutos, contando el tiempo en diálogos. `/undo` revierte lo que escribió
   junto con el turno del padre (el árbol del proyecto se respalda antes y después, como con `bash`) y después
   corre la red de seguridad de git. **Los permisos propios de opencode no son una barrera de seguridad:** un
   comando que corre el trabajador puede leer la contraseña del servidor en `/proc` y contestarse sus propios

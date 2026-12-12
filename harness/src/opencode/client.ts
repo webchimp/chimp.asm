@@ -8,6 +8,7 @@
 // largo por diseño) pero no termina en silencio: si el servidor lo cierra sin que quien lee lo haya abortado, o manda un
 // evento demasiado grande, la iteración lanza OpencodeError.
 import { randomBytes } from "node:crypto"
+import { SENSITIVE_GLOBS } from "../control/sensitive-names"
 import type { LoopbackEgress } from "../net/egress"
 import { sseData } from "../providers/sse"
 import type { OpencodeEvent } from "./events"
@@ -44,13 +45,28 @@ export interface PermissionRule {
   effect: "allow" | "ask" | "deny"
 }
 
-/** Las reglas de las sesiones de chimp (spec SP9 §2.4): preguntar antes de shell, escribir, salir del proyecto o ir a la web. */
+/**
+ * Las reglas `read` de los archivos sensibles (SENSITIVE_GLOBS de chimp, spec SP5 §7.5): leerlos pregunta (su contenido iría
+ * a Zen). En 2.5.1 un patrón de regla es una expresión anclada en la que `*` es `.*` (cruza `/`) y distingue mayúsculas
+ * en Linux; el recurso puede ser relativo al proyecto o absoluto. Un glob que empieza con `*` ya cubre cualquier carpeta;
+ * los demás van también como `*\/<glob>` (`id_*` → `*\/id_*`). Puede preguntar de más (`*secret*` también cuenta el
+ * nombre de una carpeta), nunca de menos por la ruta. Lo predeterminado de opencode solo pregunta por `*.env` y `*.env.*`.
+ */
+export function secretReadRules(globs: readonly string[] = SENSITIVE_GLOBS): PermissionRule[] {
+  return globs.flatMap((g) => (g.startsWith("*") ? [g] : [g, `*/${g}`])).map((resource) => ({ action: "read", resource, effect: "ask" as const }))
+}
+
+/**
+ * Las reglas de las sesiones de chimp (spec SP9 §2.4): preguntar antes de shell, escribir, salir del proyecto, ir a la web
+ * o leer un archivo sensible (secretReadRules). Van después de las de opencode (la última que coincide manda).
+ */
 export const OPENCODE_ASK_RULES: readonly PermissionRule[] = Object.freeze([
   { action: "shell", resource: "*", effect: "ask" },
   { action: "edit", resource: "*", effect: "ask" },
   { action: "external_directory", resource: "*", effect: "ask" },
   { action: "webfetch", resource: "*", effect: "ask" },
-] as const satisfies readonly PermissionRule[])
+  ...secretReadRules(),
+] satisfies readonly PermissionRule[])
 
 /** chimp nunca manda `always` (opencodeDecision): la API lo acepta, pero guardaría una regla en el trabajador. */
 export type PermissionDecision = "once" | "always" | "reject"

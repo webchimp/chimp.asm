@@ -60,7 +60,7 @@ import { REPEATED_CALL_RULE } from "../control/loop-detect"
 import { isPermissionMode, nextPermissionMode, PERMISSION_MODES, permissionModeLines, permissionModeNotice, type PermissionMode } from "../control/permission-modes"
 import { isSensitivePath, SensitiveReadGuard } from "../control/sensitive"
 import { commandDirs, commandsReport, discoverCommandsReport, expandCommand, type CustomCommand } from "../commands/custom"
-import { consentProviders, harden, PrivacyState, PROVIDER_TERMS, providersAllowed, readRepoLevel, resolvePrivacy, type ConsentStore, type PrivacyResolution } from "../privacy"
+import { consentProviders, harden, OPENCODE_CONSENT, PrivacyState, PROVIDER_TERMS, providersAllowed, readRepoLevel, resolvePrivacy, type ConsentStore, type PrivacyResolution } from "../privacy"
 import { projectRoot } from "../project"
 import { CloudSession } from "../providers/cloud"
 import { parseModelRef, profilesFor, ProviderSet } from "../providers/registry"
@@ -193,7 +193,7 @@ export interface ControllerOptions {
   /** El trabajador opencode (SP9 A2): HOME (el `~/` de opencode.bin) y el entorno base de su servidor. Sin ella (pruebas),
    * task no tiene el tipo opencode; main.tsx pasa la real. Pruebas: `check` (la comprobación del binario), `launch` (el
    * servidor falso, en lugar del lanzador directo; con `opencode.jail` true la jaula se exige igual), y los topes. */
-  opencode?: { home: string; env?: Record<string, string | undefined>; check?: () => OpencodeCheck; launch?: OpencodeLauncher; taskMs?: number; graceMs?: number }
+  opencode?: { home: string; env?: Record<string, string | undefined>; check?: () => OpencodeCheck; launch?: OpencodeLauncher; taskMs?: number; graceMs?: number; watchMs?: number }
   /** Al terminar: código 0 en una salida normal; 1 y el error tras un error fatal (fatal()). */
   onExit: (code: number, error?: unknown) => void
 }
@@ -1070,9 +1070,17 @@ export class Controller implements AppActions {
             opencode: {
               model: this.o.config.opencode.model,
               unavailable: () => (this.opencodeCheck?.ok ? null : (this.opencodeCheck?.why ?? "off")),
+              // OpenCode Zen recibe el proyecto: la respuesta guardada en consent.json (también la de /privacy consent o
+              // --consent) o el diálogo de consentimiento (las tareas simultáneas comparten uno; Esc no guarda nada)
+              consent: async () => {
+                const known = this.o.consent?.get(OPENCODE_CONSENT)
+                if (known !== undefined) return known
+                return (await this.askConsent(OPENCODE_CONSENT)) === true
+              },
               server: (model: string, signal: AbortSignal) => this.ensureOpencodeWorker().ensure(model, signal),
               ...(this.o.opencode?.taskMs !== undefined ? { taskMs: this.o.opencode.taskMs } : {}),
               ...(this.o.opencode?.graceMs !== undefined ? { graceMs: this.o.opencode.graceMs } : {}),
+              ...(this.o.opencode?.watchMs !== undefined ? { watchMs: this.o.opencode.watchMs } : {}),
             },
           }
         : {}),
