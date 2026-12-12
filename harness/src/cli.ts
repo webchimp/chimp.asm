@@ -31,6 +31,8 @@ export interface CliArgs {
   /** `chimp serve-api [--port N] [--host H] [--local] [--privacy L]`: el endpoint compatible con OpenAI (spec SP9 §3),
    * sin TUI. `privacy`: solo endurece el nivel (el más estricto de la config; api/backend.ts serveApiPrivacy). */
   serveApi?: { port: number; host: string; local: boolean; privacy?: PrivacyLevel }
+  /** `chimp --setup-opencode [--port N]`: registra chimp (serve-api en ese puerto) como proveedor de opencode y sale. */
+  setupOpencode?: { port: number }
 }
 
 /** Puerto por omisión de `chimp serve-api`. */
@@ -62,6 +64,8 @@ usage: chimp [options]
   --set-key P [--remove]  save (or remove) the API key of provider P in ~/.config/chimp/secrets.json, typed without echo
   --consent all|P [--remove]  give (or withdraw) consent to send project data to provider P (or all of them), once
                     for every project (~/.config/chimp/consent.json)
+  --setup-opencode [--port N]  register chimp serve-api (127.0.0.1, port 4141 by default) as the "chimp" provider in
+                    ~/.config/opencode/opencode.json (backup first; the key goes by reference, never copied)
   -h, --help        this help
 
 serve-api: an OpenAI-compatible endpoint (/v1/models, /v1/chat/completions) on 127.0.0.1 (port 4141 by default,
@@ -106,17 +110,21 @@ export function parseArgs(argv: string[]): CliArgs {
     if (!serve) throw new CliError(`${flag} goes with chimp serve-api`)
     return serve
   }
+  // --port vale para serve-api o --setup-opencode, el que venga (en cualquier orden)
+  let port: number | undefined
   for (let i = start; i < argv.length; i++) {
     const f = argv[i]!
     switch (f) {
       case "--port": {
-        const s = onlyServe(f)
         const v = need(i++, f)
         const n = Number(v)
         if (!/^\d+$/.test(v) || n < 1 || n > 65535) throw new CliError(`${f} must be a port from 1 to 65535`)
-        s.port = n
+        port = n
         break
       }
+      case "--setup-opencode":
+        a.setupOpencode = { port: SERVE_API_PORT }
+        break
       case "--host": {
         const s = onlyServe(f)
         const v = need(i++, f)
@@ -209,6 +217,18 @@ export function parseArgs(argv: string[]): CliArgs {
         throw new CliError(`unknown option ${f} (chimp --help)`)
     }
   }
+  if (port !== undefined) {
+    if (serve) serve.port = port
+    else if (a.setupOpencode) a.setupOpencode.port = port
+    else throw new CliError("--port goes with chimp serve-api or chimp --setup-opencode")
+  }
+  // --setup-opencode es una corrida aparte (solo con --port)
+  if (
+    a.setupOpencode &&
+    (serve || a.doctor || a.probe || a.setKey || a.consent || a.resume !== undefined || a.fake !== undefined || a.skipPermissions || a.theme !== undefined ||
+      a.model !== undefined || a.engine !== undefined || a.threads !== undefined || a.ctx !== undefined || a.noThink || a.readyTimeout !== undefined)
+  )
+    throw new CliError("chimp --setup-opencode takes only --port (the port of chimp serve-api)")
   // --remove vale para --set-key o --consent, el que venga (en cualquier orden)
   if (remove) {
     if (!a.setKey && !a.consent) throw new CliError("--remove goes with --set-key PROVIDER or --consent PROVIDER|all")

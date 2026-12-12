@@ -17,6 +17,7 @@ import { appendDebug, cacheDir, configPath, ConfigError, dataDir, loadConfig, sa
 import { privacyLine, probeLines, providerLines, searchLine } from "./doctor-providers"
 import { engineHasher, PrefixCache } from "./engine/prefix-cache"
 import { createEgress } from "./net/egress"
+import { runSetupOpencode } from "./opencode/setup"
 import { ConsentStore, consentPath, consentProviders, OPENCODE_CONSENT, PrivacyState, resolvePrivacy } from "./privacy"
 import { projectRoot } from "./project"
 import { ProviderSet } from "./providers/registry"
@@ -247,6 +248,16 @@ async function main() {
           ? `Consent withdrawn for: ${ids.join(", ")} (all projects; chimp asks no more and sends nothing to them).`
           : `Consent recorded for: ${ids.join(", ")} (all projects; chimp --consent <provider> --remove to withdraw).`,
       )
+    } catch (e) {
+      fail((e as Error).message)
+    }
+    return
+  }
+  // chimp --setup-opencode [--port N]: el proveedor chimp en el opencode.json del usuario (sin TUI, sin leer llaves de
+  // proveedores; la de serve-api va por referencia y nunca se imprime)
+  if (args.setupOpencode) {
+    try {
+      await runSetupOpencode({ port: args.setupOpencode.port, say: (l) => console.log(l) })
     } catch (e) {
       fail((e as Error).message)
     }

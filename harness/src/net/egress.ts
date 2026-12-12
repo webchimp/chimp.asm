@@ -43,7 +43,8 @@
 // El servidor local de opencode (SP9 A1) NO es un propósito de este Egress (que nunca abre una dirección loopback salvo
 // el http de un proveedor de modelos local o web_fetch con permiso): es una capacidad aparte, createLoopbackEgress(origen),
 // que solo crea src/opencode/server.ts con el origen EXACTO (esquema, dirección y puerto) de la línea {"url":…} del
-// servidor que arrancó (test/architecture.test.ts lo exige). Ver su comentario.
+// servidor que arrancó, y src/opencode/setup.ts (SP9 B2) con http://127.0.0.1:<puerto> de chimp serve-api para leer su
+// GET /v1/models (test/architecture.test.ts lo exige). Ver su comentario.
 import type { DataPolicy, PrivacyLevel } from "../providers/types"
 import { levelAllows } from "../providers/types"
 import { LOADED_FRAGMENT_CHARS, PROVIDER_LOADED_MIN_CHARS, redactProviderKeys, redactSecrets } from "../secrets"
@@ -462,7 +463,8 @@ export type LoopbackEgress = (url: string, init?: RequestInit) => Promise<Respon
 
 /**
  * La capacidad loopback (SP9 A1): una función atada al ORIGEN EXACTO `origin` (esquema + dirección + puerto) del servidor
- * de opencode que chimp arrancó; solo la crea src/opencode/server.ts, con la url de la línea {"url":…}. `origin` tiene que
+ * de opencode que chimp arrancó; solo la crean src/opencode/server.ts, con la url de la línea {"url":…}, y
+ * src/opencode/setup.ts, con 127.0.0.1:<puerto> de chimp serve-api (GET /v1/models). `origin` tiene que
  * ser http(s) a una dirección loopback LITERAL (127.0.0.0/8, ::1; nunca "localhost" ni otro nombre del DNS), sin
  * credenciales ni ruta: si no, lanza EgressDenied al crearla. Cada petición tiene que ir a ese mismo origen (otro puerto,
  * otra dirección loopback u otro esquema se niega), sin credenciales en la URL ni opciones de fetch fuera de INIT_KEYS, y
