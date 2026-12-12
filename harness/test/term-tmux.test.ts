@@ -1,4 +1,4 @@
-// SP10 tarea 1: el servidor de tmux propio de un proyecto (term/tmux.ts) contra tmux de verdad (se salta sin tmux ≥ 3.2).
+// SP10 tarea 1: el servidor de tmux propio de un proyecto (term/tmux.ts) contra tmux de verdad (se salta sin tmux ≥ 3.3).
 // Cada prueba usa su propio socket en una carpeta temporal de /var/tmp (nunca el servidor ni el HOME del usuario) y lo
 // apaga al final con `tmux -S <socket> kill-server`. Crear, nombre repetido, tope, enviar texto y teclas, leer la
 // pantalla, remain-on-exit con el código, matar (borra su carpeta), una instancia nueva ve las ventanas, el servidor sin
@@ -79,8 +79,8 @@ describe("tmux helpers", () => {
     expect(env).toEqual({ PATH: "/usr/bin", HOME: "/h", LANG: "C.UTF-8", USER: "u", SHELL: "/bin/zsh", TERM: "xterm-256color" })
     expect(SEND_KEYS).toEqual(["C-c", "C-d", "C-z", "C-l", "Enter", "Escape", "Tab", "Up", "Down", "Left", "Right", "BSpace"])
     expect(validSessionName("dev")).toBe(true)
-    expect(tmuxSupported({ major: 3, minor: 1 })).toBe(false)
-    expect(tmuxSupported({ major: 3, minor: 2 })).toBe(true)
+    expect(tmuxSupported({ major: 3, minor: 2 })).toBe(false)
+    expect(tmuxSupported({ major: 3, minor: 3 })).toBe(true)
     expect(tmuxSupported({ major: 4, minor: 0 })).toBe(true)
     expect(tmuxSupported(null)).toBe(false)
   })
@@ -180,6 +180,34 @@ describe.skipIf(!OK)("the project's own tmux server", () => {
       ["test", true],
     ])
   }, 10000)
+
+  test.skipIf(!existsSync("/usr/bin/script"))("allow-passthrough is off and a pane cannot write to the attached client's terminal: neither a DCS passthrough nor a direct OSC 52 reaches the client (positive control: with passthrough on it does)", async () => {
+    const w = world()
+    const s = server(w)
+    const MARK = "TUFSQ0E="
+    const tm = (...a: string[]) => Bun.spawnSync([TMUX!, "-S", s.socket, ...a], { env: { PATH: "/usr/bin:/bin" }, stdout: "pipe", stderr: "pipe" })
+    // un panel que imprime las dos secuencias cada vez que lee una línea (así se repite a voluntad)
+    const emit = `while IFS= read -r l; do printf '\\033Ptmux;\\033\\033]52;c;${MARK}\\007\\033\\\\'; printf '\\033]52;c;${MARK}\\007'; echo done; done`
+    await s.start("osc", sh(emit), w.project)
+    expect(tm("show", "-gv", "allow-passthrough").stdout.toString().trim()).toBe("off")
+    const out = join(w.root, "client.out")
+    const client = Bun.spawn(["/usr/bin/script", "-qfc", s.attachArgv().map(shQuote).join(" "), out], { env: { PATH: "/usr/bin:/bin", TERM: "xterm-256color", LANG: "C.UTF-8", HOME: w.home }, stdin: "pipe", stdout: "ignore", stderr: "ignore" })
+    try {
+      await until(async () => (await s.clients()) === 1)
+      await s.send("osc", { text: "go", enter: true })
+      await screenHas(s, "osc", "done")
+      await Bun.sleep(1000)
+      expect(readFileSync(out, "latin1")).not.toContain(MARK)
+      // control positivo: con el passthrough encendido la misma secuencia sí llega al cliente
+      tm("set", "-g", "allow-passthrough", "on")
+      await s.send("osc", { text: "go", enter: true })
+      await until(async () => readFileSync(out, "latin1").includes(MARK) && true)
+    } finally {
+      client.kill("SIGTERM")
+      await client.exited
+      tm("kill-server")
+    }
+  }, 15000)
 
   test("create, list (name, command, alive, since, pane pid), a repeated live name fails, bad names fail, the cap counts only live windows", async () => {
     const w = world()

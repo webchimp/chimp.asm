@@ -52,7 +52,7 @@ export const TMUX_SESSION = "chimp"
 /** La configuración propia del servidor (nunca ~/.tmux.conf). */
 export const TMUX_CONF = join(import.meta.dir, "..", "..", "assets", "tmux.conf")
 /** La versión mínima de tmux. */
-export const TMUX_MIN = { major: 3, minor: 2 }
+export const TMUX_MIN = { major: 3, minor: 3 }
 
 /** Tope de espera de cada llamada a tmux. */
 const TMUX_TIMEOUT_MS = 5000
@@ -116,7 +116,7 @@ export function tmuxVersion(bin: string): { major: number; minor: number; text: 
   }
 }
 
-/** ¿Esta versión alcanza (≥ 3.2)? */
+/** ¿Esta versión alcanza (≥ 3.3: allow-passthrough)? */
 export function tmuxSupported(v: { major: number; minor: number } | null): boolean {
   return !!v && (v.major > TMUX_MIN.major || (v.major === TMUX_MIN.major && v.minor >= TMUX_MIN.minor))
 }
@@ -162,9 +162,9 @@ export function tmuxStartDir(cwd: string): string {
 }
 
 /** Lo que tmux devuelve como texto libre (un nombre de ventana, el proceso de un panel) para mostrarlo: los caracteres
- * de control se vuelven `?`. */
+ * de control y de formato (Cc y Cf, p. ej. bidi y ancho cero) se vuelven `?`. */
 function printable(s: string): string {
-  return s.replace(/\p{Cc}/gu, "?")
+  return s.replace(/[\p{Cc}\p{Cf}]/gu, "?")
 }
 
 /** Parte un texto en trozos de a lo más `n` caracteres sin partir un carácter (los pares sustitutos van juntos). */
@@ -281,7 +281,7 @@ export class TermServer {
   /** Corre `tmux -S <socket> -f <conf> <args>` con el entorno explícito, desde `/` (el servidor que arranca no se queda
    * con la carpeta del proyecto) y con tope de tiempo. */
   private async run(args: string[]): Promise<{ code: number; out: string; err: string }> {
-    if (!this.bin) throw new ToolError("tmux is not installed (sudo apt install tmux); terminal sessions need tmux 3.2 or newer")
+    if (!this.bin) throw new ToolError("tmux is not installed (sudo apt install tmux); terminal sessions need tmux 3.3 or newer")
     try {
       privateDir(this.stateDir)
     } catch (e) {

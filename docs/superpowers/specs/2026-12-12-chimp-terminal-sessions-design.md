@@ -99,7 +99,7 @@ Fuera de alcance: la página compañera en el navegador (diffs, vistas previas, 
   prefiere).
 - Fila de estado: `⧉ 2 sessions · :5173` cuando hay sesiones vivas del proyecto.
 - Configuración (solo la del usuario): `sessions: { enabled: "auto" | boolean, autoSplit: true, max: 8, splitSize: 0.45 }`.
-  `auto` = si hay tmux ≥ 3.2.
+  `auto` = si hay tmux ≥ 3.3.
 
 ## 6. Pruebas
 
