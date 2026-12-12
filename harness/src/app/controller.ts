@@ -93,6 +93,7 @@ import { isInside } from "../tools/util"
 import { makeScreenshotTool } from "../tools/screenshot"
 import { JOB_TOOLS } from "../tools/job-tools"
 import { makeSessionTools, sessionState, sessionTable, startSession } from "../tools/session-tools"
+import { attachCommandText, attachEnv, SidePane, type PaneOutcome, type SidePaneOptions } from "../term/pane"
 import { checkTmux, TerminalSessions, type TmuxCheck } from "../term/sessions"
 import { validSessionName } from "../term/window-command"
 import { fmtUptime, JobManager } from "../tools/jobs"
@@ -201,9 +202,21 @@ export interface ControllerOptions {
    * Las sesiones de terminal (SP10, term/): la carpeta de los sockets y las ventanas (chimpTmuxDir()) y el entorno de chimp
    * (por omisión process.env). Sin ella (pruebas), no hay sesiones de terminal; main.tsx pasa la real. Pruebas: `tmuxBin`
    * (el tmux a usar; null = no instalado), `pollMs` (el sondeo de la fila de estado; 0 = sin sondeo) y las esperas de las
-   * herramientas.
+   * herramientas. `pane`: el panel lateral de Windows Terminal (term/pane.ts: su entorno y el lanzador de wt.exe; sin él
+   * no hay panel: /split lo dice y autoSplit no hace nada; las pruebas pasan uno falso, nunca wt.exe). `attach`: corre
+   * `tmux attach` con la interfaz suspendida (ui/suspend.ts) y devuelve su código; sin él, /attach muestra el comando
+   * para otra terminal.
    */
-  terminal?: { stateDir: string; env?: Record<string, string | undefined>; tmuxBin?: string | null; pollMs?: number; startWaitMs?: number; sendWaitMs?: number }
+  terminal?: {
+    stateDir: string
+    env?: Record<string, string | undefined>
+    tmuxBin?: string | null
+    pollMs?: number
+    startWaitMs?: number
+    sendWaitMs?: number
+    pane?: Omit<SidePaneOptions, "avoid">
+    attach?: (argv: string[], env: Record<string, string>) => Promise<number>
+  }
   /** Al terminar: código 0 en una salida normal; 1 y el error tras un error fatal (fatal()). */
   onExit: (code: number, error?: unknown) => void
 }
@@ -502,6 +515,10 @@ export class Controller implements AppActions {
   readonly terminal: TerminalSessions | null
   /** El sondeo de la fila de estado de las sesiones (puertos, ventanas que terminaron). */
   private sessionPoll: ReturnType<typeof setInterval> | null = null
+  /** El panel lateral de Windows Terminal (null sin sesiones de terminal o sin ControllerOptions.terminal.pane). */
+  readonly pane: SidePane | null
+  /** autoSplit ya avisó una vez en esta corrida por qué no hay panel. */
+  private paneNoticed = false
 
   constructor(private o: ControllerOptions) {
     this.now = o.now ?? (() => performance.now())
@@ -570,8 +587,12 @@ export class Controller implements AppActions {
             project: () => this.memoryRoot ?? o.cwd,
             jail: () => this.jail,
             onChange: (s) => this.store.dispatch({ type: "sessions", count: s.count, ports: s.ports }),
+            // el panel lateral de Windows Terminal al crear una sesión (sessions.autoSplit, sin clientes adjuntos)
+            onStarted: (name) => this.autoSplit(name),
           })
         : null
+    // el panel lateral (SP10 §4): wt.exe nunca de dentro de la carpeta de trabajo ni de la raíz del proyecto
+    this.pane = this.terminal && term?.pane ? new SidePane({ ...term.pane, avoid: () => [...new Set([o.cwd, projectRootGuess(o.cwd), this.memoryRoot ?? o.cwd])] }) : null
     const sessionTools = this.terminal
       ? makeSessionTools({
           sessions: () => this.terminal,
@@ -2970,6 +2991,12 @@ export class Controller implements AppActions {
       case "sessions":
         await this.sessionsCommand(arg)
         return
+      case "split":
+        await this.splitCommand(arg)
+        return
+      case "attach":
+        await this.attachCommand(arg)
+        return
       case "resume":
         if (arg.toLowerCase() === "list") {
           this.info(this.savedSessionsReport())
@@ -3321,7 +3348,7 @@ export class Controller implements AppActions {
     const live = ws.filter((w) => w.own && w.alive).length
     let attach = ""
     try {
-      attach = `\nWatch them in another terminal: ${t.server().attachArgv().map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replaceAll("'", "'\\''")}'`)).join(" ")}`
+      attach = `\nWatch them: /split (a pane on the right, in Windows Terminal) or /attach [name] (here; C-b d comes back). In another terminal: ${attachCommandText(t.server().attachArgv())}`
     } catch {
       // sin la línea
     }
@@ -3440,6 +3467,146 @@ export class Controller implements AppActions {
     }
     if (stopped.length) this.info(`Stopped terminal session${stopped.length === 1 ? "" : "s"}: ${stopped.join(", ")}.`)
     if (failed.length) this.info(failed.join("\n"), "warn")
+  }
+
+  /** El comando para adjuntarse desde otra terminal (o "" si no se puede armar). */
+  private attachHint(t: TerminalSessions): string {
+    try {
+      return attachCommandText(t.server().attachArgv())
+    } catch {
+      return ""
+    }
+  }
+
+  /** Lo que dice chimp de un panel pedido: `explicit` (/split) siempre; autoSplit, solo al abrirlo o una vez por qué no. */
+  private reportPane(t: TerminalSessions, r: PaneOutcome, explicit: boolean): void {
+    if (r.kind === "attached") return
+    if (r.kind === "opened") {
+      this.info(`Terminal sessions in a pane on the right ("${r.title}"); closing the pane only detaches, the sessions keep running. /split opens it again.`)
+      return
+    }
+    if (!explicit && this.paneNoticed) return
+    this.paneNoticed = true
+    const cmd = this.attachHint(t)
+    const elsewhere = cmd ? `, or run in another terminal: ${cmd}` : ""
+    if (r.kind === "unavailable" && r.outside && !explicit) {
+      this.info(`Not inside Windows Terminal, so no side pane: /attach shows the terminal sessions here (C-b d comes back)${elsewhere}.`)
+      return
+    }
+    this.info(`No side pane: ${r.why}. /attach shows the terminal sessions here (C-b d comes back)${elsewhere}.`, "warn")
+  }
+
+  /**
+   * sessions.autoSplit (SP10 §4): al crear una sesión (el modelo o /sessions new), el panel lateral si no hay ningún
+   * cliente adjunto al servidor; muestra esa ventana. Nunca lanza (la sesión ya está creada).
+   */
+  private async autoSplit(name: string): Promise<void> {
+    const t = this.terminal
+    if (!t || !this.pane || !t.settings.autoSplit) return
+    try {
+      const r = await this.pane.open(t.server(), { project: t.project, size: t.settings.splitSize, force: false, select: name })
+      this.reportPane(t, r, false)
+    } catch (e) {
+      if (!this.paneNoticed) this.info(`No side pane: ${errMsg(e)}`, "warn")
+      this.paneNoticed = true
+    }
+  }
+
+  /** /split: abre el panel lateral de Windows Terminal con las sesiones del proyecto (aunque ya haya otro cliente). */
+  private async splitCommand(arg: string): Promise<void> {
+    if (arg) {
+      this.info("Usage: /split (opens the project's terminal sessions in a pane on the right, in Windows Terminal).", "warn")
+      return
+    }
+    const t = this.terminal
+    if (!t) {
+      const check = this.terminalCheck
+      this.info(`Terminal sessions are not available${check && !check.ok ? `: ${check.why}` : " in this run"}.`, "warn")
+      return
+    }
+    let ws
+    try {
+      ws = await t.list()
+    } catch (e) {
+      this.info(`Terminal sessions: ${errMsg(e)}`, "warn")
+      return
+    }
+    if (!ws.length) {
+      this.info("No terminal sessions in this project yet: /sessions new <name> <command> starts one (the model starts them with session_start).")
+      return
+    }
+    if (!this.pane) {
+      const cmd = this.attachHint(t)
+      this.info(`No side pane in this run. /attach shows the terminal sessions here (C-b d comes back)${cmd ? `, or run in another terminal: ${cmd}` : ""}.`, "warn")
+      return
+    }
+    try {
+      this.reportPane(t, await this.pane.open(t.server(), { project: t.project, size: t.settings.splitSize, force: true }), true)
+    } catch (e) {
+      this.info(`No side pane: ${errMsg(e)}`, "warn")
+    }
+  }
+
+  /**
+   * /attach [nombre] (SP10 §4): adjunta esta terminal al servidor de tmux del proyecto (en la pestaña `nombre`, si se da)
+   * con la interfaz de chimp suspendida; al desconectarse (C-b d) la restaura. Sin forma de suspender
+   * (ControllerOptions.terminal.attach), muestra el comando para otra terminal. Con el modelo trabajando, no.
+   */
+  private async attachCommand(arg: string): Promise<void> {
+    const t = this.terminal
+    if (!t) {
+      const check = this.terminalCheck
+      this.info(`Terminal sessions are not available${check && !check.ok ? `: ${check.why}` : " in this run"}.`, "warn")
+      return
+    }
+    const name = arg.trim()
+    if (name && !validSessionName(name)) {
+      this.info(`No terminal session "${looksSecret(name) ? "<argument hidden>" : name}". /sessions lists them.`, "warn")
+      return
+    }
+    if (this.busy) {
+      this.info("/attach needs the model to be idle (Esc interrupts it).", "warn")
+      return
+    }
+    let ws
+    try {
+      ws = await t.list()
+    } catch (e) {
+      this.info(`Terminal sessions: ${errMsg(e)}`, "warn")
+      return
+    }
+    if (!ws.length) {
+      this.info("No terminal sessions in this project yet: /sessions new <name> <command> starts one (the model starts them with session_start).")
+      return
+    }
+    if (name) {
+      const w = ws.find((x) => x.name === name)
+      if (!w || !w.own) {
+        this.info(w ? `The terminal session "${name}" was not started by chimp; /attach without a name shows all of them.` : `No terminal session "${name}". /sessions lists them.`, "warn")
+        return
+      }
+      try {
+        await t.server().select(name)
+      } catch (e) {
+        this.info(`Terminal sessions: ${errMsg(e)}`, "warn")
+        return
+      }
+    }
+    const argv = t.server().attachArgv()
+    const run = this.o.terminal?.attach
+    if (!run) {
+      this.info(`chimp can not hand this terminal over in this run. Run in another terminal: ${attachCommandText(argv)} (C-b d detaches).`)
+      return
+    }
+    let code: number
+    try {
+      code = await run(argv, attachEnv(this.o.terminal?.env ?? process.env))
+    } catch (e) {
+      this.info(`Could not attach: ${errMsg(e)}. Run in another terminal: ${attachCommandText(argv)}`, "warn")
+      return
+    }
+    void t.refresh()
+    this.info(`Back in chimp${code ? ` (tmux ended with code ${code})` : ""}. The terminal sessions keep running: /sessions lists them, /attach goes back.`)
   }
 
   /** /undo y /redo: el diálogo de cada archivo, el resumen, la transcripción al día y la sesión guardada. */

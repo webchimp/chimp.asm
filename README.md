@@ -455,6 +455,19 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   una ventana en la jaula; a una fuera de ella, con la jaula configurada, todo pregunta, una vez (sin jaula configurada las teclas de señal también preguntan, con la opción de confiar en la ventana). El diálogo dibuja el texto en una sola línea (cada salto de línea como ⏎ y cada tabulación como ⇥) y sus propias marcas («then Enter» o «without Enter», y las teclas) aparte, en otro color: el texto no puede imitarlas. Las últimas líneas son lo que el programa dibuja y pueden no mostrar dónde está el cursor (`stty -echo`, un cursor guardado y restaurado). Las reglas deny `bash:` revisan el texto como
   mejor esfuerzo (no son garantía en una terminal); lo que el usuario escribe a mano en la ventana es suyo. `session_read`
   no pregunta; `session_stop` solo pregunta por las que el modelo no creó en esta corrida. `/sessions` las lista.
+  Cada sesión es una ventana (pestaña) de un servidor de tmux propio de chimp por proyecto (`tmux -S <socket> -f
+  <config de chimp>`, nunca el tuyo ni tu `~/.tmux.conf`; socket en `~/.local/state/chimp/tmux/`, que la jaula tapa
+  completa); siguen vivas al cerrar chimp y Windows Terminal (el siguiente chimp avisa `2 terminal sessions still running
+  (dev, test) — /sessions`) y la fila de estado muestra `⧉ 2 sessions · :5173`. **Panel lateral:** dentro de Windows
+  Terminal, al crear una sesión (tú o el modelo) chimp abre un panel a la derecha con `tmux attach` (solo si no hay
+  ningún cliente adjunto: cerrarlo solo lo desconecta y no reaparece mientras otro mire); `/split` lo abre cuando quieras.
+  Lo lanza chimp, fuera de la jaula y con solo `PATH`, `WSL_DISTRO_NAME` y `WSL_INTEROP`: `wt.exe -w 0 split-pane -V
+  --size 0.45 --title "chimp · <proyecto>" wsl.exe -d <distro> --cd <proyecto> -- tmux -S <socket> -f <config>
+  attach-session -t =chimp` (título saneado; una carpeta con `;`, comillas, `%` o `$` abre en `/`; un socket con
+  caracteres raros: sin panel y el comando a mano). Fuera de Windows Terminal, `/attach [nombre]` suspende la interfaz,
+  corre `tmux attach` en la misma terminal y la restaura al desconectarte con `C-b d`. `chimp --doctor` dice el tmux y
+  el `wt.exe` encontrados. Configuración (solo la tuya): `sessions.enabled` (`"auto"`: si hay tmux ≥ 3.3; `false` las
+  apaga), `sessions.autoSplit` (`true`), `sessions.max` (8) y `sessions.splitSize` (0.45).
 - **La jaula de bash:** con bubblewrap instalado (`sudo apt install bubblewrap`), todo comando de `bash`
   (normal, trabajo en segundo plano y las líneas `!` de skills y comandos), el verificador después de
   editar (el `tsc` del proyecto, `cargo check` con sus `build.rs`…) y el formateador corren en una jaula. Protege lo
@@ -503,7 +516,7 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   Ctrl+C dos veces sale, Tab alterna los modos `build` y `plan` y Shift+Tab los modos de permiso (sin
   una lista abierta). Lo que se
   escribe mientras el modelo trabaja queda en cola. `/` abre la paleta de comandos (`/help`,
-  `/clear`, `/compact`, `/think`, `/no_think`, `/theme`, `/permissions`, `/sessions`, `/resume`,
+  `/clear`, `/compact`, `/think`, `/no_think`, `/theme`, `/permissions`, `/sessions`, `/split`, `/attach`, `/resume`,
   `/undo`, `/redo`, `/memory`, `/init`, `/model`, `/usage`, `/privacy`, `/plan`, `/build`, `/skills`,
   `/jobs`, `/hooks`, `/exit`, más las skills y los comandos propios); un `/algo` que no es comando, `/` solo o
   `/ texto` nunca se mandan al modelo (con un espacio antes, sí). `@ruta` adjunta un archivo (con

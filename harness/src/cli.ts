@@ -350,6 +350,16 @@ export function sessionsDoctorLine(s: { enabled: "auto" | boolean; max: number }
   return `  sessions  not available: ${c.why}${s.enabled === true ? " (sessions.enabled is true)" : ""}; the session_* tools are not offered`
 }
 
+/**
+ * La línea del panel lateral (SP10 §4) de `chimp --doctor`: wt.exe ya resuelto (dentro de Windows Terminal), el tamaño y
+ * si se abre solo (sessions.autoSplit); fuera de Windows Terminal o sin wt.exe, por qué y la alternativa (/attach).
+ * `c` es checkPane (term/pane.ts); nunca lanza wt.exe.
+ */
+export function paneDoctorLine(s: { autoSplit: boolean; splitSize: number }, c: { ok: true; wt: string; distro: string } | { ok: false; why: string; outside?: true }): string {
+  if (c.ok) return `  pane      Windows Terminal ✓ (${c.wt}) · split-pane on the right at ${s.splitSize} · ${s.autoSplit ? "opens with the first session (autoSplit)" : "/split opens it (autoSplit off)"} · wsl.exe -d ${c.distro}`
+  return `  pane      ${c.outside ? c.why : `not available: ${c.why}`}; /attach shows the sessions in this terminal`
+}
+
 /** La línea de la caché de prefijo de `chimp --doctor`. */
 export function prefixLine(cfg: ChimpConfig, dir: string): string {
   if (!cfg.prefixCache) return `  prefix    ${dir} (off)`

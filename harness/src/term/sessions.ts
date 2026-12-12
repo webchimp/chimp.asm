@@ -95,6 +95,8 @@ export interface TerminalSessionsOptions {
   jail: () => BashJail | null
   /** La fila de estado cambió. */
   onChange?: (s: SessionStatus) => void
+  /** Se creó la ventana `name` (el panel lateral de sessions.autoSplit, term/pane.ts). Nunca hace fallar el arranque. */
+  onStarted?: (name: string) => Promise<void>
 }
 
 /** ¿p es root o queda debajo? (léxico, ya resueltas). */
@@ -249,6 +251,8 @@ export class TerminalSessions {
     const w = await this.server().start(name, build, cwd, label)
     this.views.set(name, { pid: w.panePid, started: w.startedAt, jailed: w.jailed, agent: origin === "agent", at: ++this.epoch })
     this.count = Math.max(this.count, 1)
+    // el panel lateral (autoSplit): si no se puede, la sesión sigue creada
+    if (this.o.onStarted) await this.o.onStarted(name).catch(() => {})
     void this.refresh()
     return w
   }

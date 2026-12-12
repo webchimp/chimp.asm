@@ -12,7 +12,8 @@ import { Controller, EXIT_SIGNALS, installProcessHandlers, readPersisted, readyT
 import { rendererWriter } from "./app/notify"
 import { browserCacheDir, browserDoctor, findBrowser } from "./browser/launch"
 import { Catalog, catalogCacheDir } from "./catalog/models-dev"
-import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, parseArgs, prefixLine, sessionsDoctorLine, USAGE, type Check, type CliArgs } from "./cli"
+import { applyArgs, checkEngine, checkModel, CliError, DEMO_SCRIPT, engineCommand, fakeEngineCommand, paneDoctorLine, parseArgs, prefixLine, sessionsDoctorLine, USAGE, type Check, type CliArgs } from "./cli"
+import { checkPane, launchWt } from "./term/pane"
 import { checkTmux } from "./term/sessions"
 import { chimpTmuxDir } from "./xdg"
 import { appendDebug, cacheDir, configPath, ConfigError, dataDir, loadConfig, saveConfigPatch, type ChimpConfig } from "./config"
@@ -32,6 +33,7 @@ import { App } from "./ui/App"
 import { HistoryFile } from "./ui/history-store"
 import { GRAMMAR_DIR, GRAMMARS, registerGrammars, availableGrammars } from "./ui/parsers"
 import { initialState, UiStore } from "./ui/state"
+import { runSuspended } from "./ui/suspend"
 
 const HARNESS = dirname(import.meta.dir)
 
@@ -126,7 +128,10 @@ async function doctor(cwd: string, config: ChimpConfig, secrets: Secrets, probe?
   // el trabajador opencode (SP9 A2): el binario y su versión fija
   lines.push(opencodeDoctorLine(config.opencode, checkOpencode(config.opencode, process.env.HOME || homedir())))
   // las sesiones de terminal (SP10): tmux ≥ 3.3 de confianza (sin él, las herramientas session_* no se ofrecen)
-  lines.push(sessionsDoctorLine(config.sessions, checkTmux(config.sessions, { path: process.env.PATH, avoid: [project, cwd] }), chimpTmuxDir()))
+  const tmux = checkTmux(config.sessions, { path: process.env.PATH, avoid: [project, cwd] })
+  lines.push(sessionsDoctorLine(config.sessions, tmux, chimpTmuxDir()))
+  // el panel lateral (SP10 §4): wt.exe resuelto (sin lanzarlo); sin sesiones no hay panel
+  if (tmux.ok) lines.push(paneDoctorLine(config.sessions, checkPane(process.env, { avoid: [project, cwd] })))
   // el navegador de screenshot (spec §13.2): cuál, su versión y si arranca (lo lanza una vez y lo cierra)
   lines.push(await browserDoctor({ configured: config.browser.path, env: process.env, cacheDir: browserCacheDir(), cwd, allowWindows: config.browser.allowWindows, noSandbox: config.browser.noSandbox }))
   const problems = [
@@ -414,7 +419,13 @@ async function main() {
     opencode: { home: process.env.HOME || homedir() },
     // las sesiones de terminal (SP10): el servidor de tmux propio del proyecto, con los sockets en la carpeta de estado
     // (que la jaula tapa)
-    terminal: { stateDir: chimpTmuxDir() },
+    terminal: {
+      stateDir: chimpTmuxDir(),
+      // el panel lateral de Windows Terminal (wt.exe, fuera de la jaula, con su entorno mínimo)
+      pane: { env: process.env, launch: launchWt },
+      // /attach: tmux attach en esta terminal con la interfaz suspendida (OpenTUI suspend/resume)
+      attach: (argv, env) => runSuspended(renderer, argv, env),
+    },
     onExit: (code, error) => exitNow(code, error),
   })
   // señales de salida (también SIGINT: OpenTUI solo restaura la terminal con él) y errores no atrapados

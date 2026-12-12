@@ -31,6 +31,8 @@ export const COMMANDS: CommandDef[] = [
   { name: "build", help: "Build mode: change files and run commands (the default)" },
   { name: "skills", args: "[reload]", help: "List the skills (scope, license, warnings, name collisions); reload looks for new ones" },
   { name: "jobs", args: "[kill <id>]", help: "List the background jobs (id, status, uptime, ports, command); kill stops one" },
+  { name: "split", help: "Open the terminal sessions in a pane on the right (Windows Terminal); closing the pane only detaches" },
+  { name: "attach", args: "[name]", help: "Show the terminal sessions in this terminal (tmux attach; C-b d comes back to chimp)" },
   { name: "hooks", args: "[trust | impeccable on|off]", help: "List the hooks (source, state, built-ins); trust runs the project and Claude Code ones after review; impeccable turns its detector on or off" },
   { name: "exit", help: "Quit chimp" },
 ]

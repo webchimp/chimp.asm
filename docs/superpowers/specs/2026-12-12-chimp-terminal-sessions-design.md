@@ -134,13 +134,40 @@ here-doc o un `if` dejan a la shell esperando la continuación del comando anter
   `tmux attach` en la misma terminal y al desconectarse (`C-b d`) la restaura. Si la suspensión no es posible, chimp
   muestra el comando para correrlo en otra terminal.
 - **Pruebas:** el lanzador del panel es inyectable; las pruebas nunca abren paneles reales.
+- **Lo decidido al implementarlo (tarea 3, `term/pane.ts`, `ui/suspend.ts`):**
+  - El comando de tmux del panel es `TermServer.attachArgv()` (`<tmux de confianza> -S <sock> -f <conf> attach-session
+    -t =chimp`), no un `tmux` del PATH de la sesión nueva: el mismo binario y la misma config que el servidor, y `=chimp`
+    es la sesión exacta.
+  - `wt.exe` se busca una vez (al primer uso): `trustedBinary("wt.exe")` en el PATH (nunca dentro de la carpeta ni de la
+    raíz del proyecto) o, si no, el alias de `/mnt/c/Users/<u>/AppData/Local/Microsoft/WindowsApps/wt.exe` si hay un solo
+    usuario con él. Se lanza desde `/`, con `env` = `PATH`, `WSL_DISTRO_NAME` y `WSL_INTEROP` (el interop funciona sin
+    este último, pero lo usa si está), con tope de 10 s; su código distinto de 0 se avisa.
+  - La línea de comandos de Windows (el citado del interop, probado con `powershell.exe` imprimiendo su línea; el corte de
+    wt.exe, según su código: nunca se lanzó wt.exe): WSL cita con `"` los argumentos con
+    espacios y escapa `"` como `\"`; wt.exe parte subcomandos en todo `;` sin `\` (también dentro de un argumento), arma
+    de nuevo la línea del panel sin escapar comillas, y wsl.exe pasa lo que sigue a `--` a la shell de Linux. Por eso la
+    distro va solo con `^[A-Za-z0-9][A-Za-z0-9._-]*$`, el título se sanea (letras, números, marcas, espacio y `._+@-`,
+    40 a lo más), `--cd` lleva el proyecto solo si es `^/[\p{L}\p{N}\p{M} ._+@=:,~#()[]{}/-]*$` (si no, `/`: tmux attach no
+    necesita carpeta) y cada argumento del comando de tmux tiene que ser `[A-Za-z0-9._/+@=:,-]+` (si no, no hay panel y
+    chimp muestra el comando para otra terminal). Se niega en vez de escapar `\;`.
+  - autoSplit no abre otro panel mientras uno se está abriendo ni en los 10 s siguientes (el cliente nuevo tarda en
+    adjuntarse); al abrirlo elige la ventana recién creada (con clientes adjuntos nunca cambia la que miran). Cuenta
+    también lo que crea `/sessions new`. Fuera de Windows Terminal, una sola pista por corrida (`/attach`); `/split`
+    siempre dice por qué no.
+  - `/attach`: OpenTUI tiene `renderer.suspend()`/`resume()` (pantalla alternativa, modo crudo, ratón y lectura de la
+    entrada); `tmux attach` corre con la entrada y la salida heredadas y `env` = el del servidor (`tmuxServerEnv`: sin
+    llaves ni `TMUX`, así funciona aunque chimp corra dentro de otro tmux) con el `TERM` real. Probado en un pty: el hijo
+    recibe toda la entrada y chimp la vuelve a recibir al restaurarse. Solo con el modelo quieto. Sin la opción (pruebas),
+    muestra el comando.
+  - `--doctor`: una línea `pane` (el wt.exe encontrado, el tamaño y si se abre solo; o por qué no y `/attach`), sin
+    lanzarlo.
 
 ## 5. Comandos y fila de estado
 
 - `/sessions` lista (nombre, comando, vivo o `exit N`, puertos, desde cuándo). `/sessions new <nombre> <comando>` crea una
   (pasa por la misma política que `session_start`, con el usuario como autor: pregunta solo lo que preguntaría `!`).
   `/sessions kill <nombre>|all`. `/split` abre el panel. `/attach [nombre]` (fuera de Windows Terminal, o si el usuario lo
-  prefiere).
+  prefiere). La lista de `/sessions` termina con cómo verlas: `/split`, `/attach` y el comando para otra terminal.
 - `/sessions` ya listaba las conversaciones guardadas: ahora eso es `/resume list` (y `/sessions` sin tmux, o con
   `sessions.enabled` false, sigue mostrándolas).
 - Fila de estado: `⧉ 2 sessions · :5173` cuando hay sesiones vivas del proyecto (se pone al día tras cada herramienta o

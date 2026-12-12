@@ -624,4 +624,21 @@ describe("architecture: chimp's own tmux servers (SP10 §2)", () => {
     // las ventanas de tmux tapan además la carpeta de estado que reciben (window-command.ts)
     expect(readFileSync(join(SRC, "term", "window-command.ts"), "utf8")).toMatch(/hidden: \[\.\.\.\(j\.hidden \?\? \[\]\), state\]/)
   })
+
+  test("the side pane (SP10 §4): wt.exe is launched only by launchWt (term/pane.ts, with the env given), only main.tsx hands it to the controller, and the controller only opens a pane through SidePane", () => {
+    const users: string[] = []
+    for (const f of files(SRC)) {
+      const rel = relative(SRC, f).replaceAll("\\", "/")
+      const src = readFileSync(f, "utf8")
+      if (rel !== "term/pane.ts" && /\blaunchWt\b/.test(src)) users.push(rel)
+      // nadie lanza un wt.exe literal
+      expect(/spawn(?:Sync)?\(\s*\[\s*["'`][^"'`]*wt\.exe["'`]/.test(src)).toBe(false)
+    }
+    expect(users).toEqual(["main.tsx"])
+    const pane = readFileSync(join(SRC, "term", "pane.ts"), "utf8")
+    expect(pane.match(/Bun\.spawn(?:Sync)?\(/g)).toHaveLength(1)
+    expect(pane).toMatch(/Bun\.spawn\(argv, \{ cwd: "\/", env: env, stdin: "ignore"/)
+    // /attach corre tmux solo por el argv de TermServer (su socket y su config)
+    expect(readFileSync(join(SRC, "app", "controller.ts"), "utf8")).toMatch(/const argv = t\.server\(\)\.attachArgv\(\)/)
+  })
 })
