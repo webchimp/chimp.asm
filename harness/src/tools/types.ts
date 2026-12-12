@@ -66,11 +66,11 @@ export interface BashSandbox {
   ranOutside(command: string): void
 }
 
-/** Lo que pide la herramienta task (spec SP6 §4.1). */
+/** Lo que pide la herramienta task (spec SP6 §4.1; `opencode`: el trabajador opencode, SP9 A2). */
 export interface SubagentRequest {
   description: string
   prompt: string
-  type: "explore" | "general"
+  type: "explore" | "general" | "opencode"
 }
 
 /** Cómo terminó un subagente: su último texto, sus llamadas a herramientas, el modelo y el tiempo. */

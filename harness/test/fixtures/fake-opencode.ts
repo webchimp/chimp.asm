@@ -10,6 +10,7 @@
 // stderr), FAKE_OC_MUTE (rutas separadas por comas que aceptan la petición y nunca contestan) y FAKE_OC_ENV_OUT (escribe ahí los nombres de las variables y los XDG que recibió; nunca la contraseña).
 import { randomBytes } from "node:crypto"
 import { writeFileSync } from "node:fs"
+import { join } from "node:path"
 
 export interface FakeModel {
   id: string
@@ -29,6 +30,8 @@ export interface FakeOpencodeOptions {
   script?: FakeScript
   /** Rutas que aceptan la petición y nunca contestan (para los topes de tiempo del cliente). */
   mute?: string[]
+  /** El guion `task` escribe de verdad `hello.txt` ("hi") en la carpeta de la sesión cuando se aprueba el permiso edit. */
+  writes?: boolean
 }
 
 export interface FakeRequest {
@@ -124,7 +127,10 @@ export function startFakeOpencode(o: FakeOpencodeOptions = {}): FakeOpencode {
     emit("permission.replied", { sessionID: sid, requestID: per, reply: a.decision })
     if (a.decision === "reject")
       emit("session.tool.failed", { sessionID: sid, assistantMessageID: m1, id: c1, error: { type: "permission.rejected", message: a.message ?? "rejected" }, executed: false })
-    else emit("session.tool.success", { sessionID: sid, assistantMessageID: m1, id: c1, content: [{ type: "text", text: "Created file successfully: hello.txt" }], metadata: { truncated: false }, executed: false })
+    else {
+      if (o.writes) writeFileSync(join(s.directory, "hello.txt"), "hi")
+      emit("session.tool.success", { sessionID: sid, assistantMessageID: m1, id: c1, content: [{ type: "text", text: "Created file successfully: hello.txt" }], metadata: { truncated: false }, executed: false })
+    }
     emit("session.step.streamed", { sessionID: sid, assistantMessageID: m1 })
     emit("session.step.ended", { sessionID: sid, assistantMessageID: m1, finish: "tool-calls", rawFinish: "tool_calls", tokens, cost: 0 })
     emit("session.usage.updated", { sessionID: sid, cost: 0, tokens })

@@ -11,6 +11,8 @@
 // - Salida idempotente: interrumpe, espera un poco a que el agente cierre el turno, guarda la sesión
 //   (escritura atómica de SessionStore) y manda QUIT (el cliente mata el motor si no sale en 3 s).
 //   Las señales de EXIT_SIGNALS hacen lo mismo; un error no atrapado guarda, mata el motor y sale con 1.
+// - opencode (SP9 A2): si está disponible, task ofrece el tipo opencode; su servidor (uno por sesión, en la jaula de bash)
+//   lo arranca el primer task opencode y exit()/fatal() lo apagan antes de borrar la carpeta /tmp de la jaula.
 // - Sesiones: si para volver a leer la conversación (/resume, o tras una caída del motor) el agente tuvo que
 //   resumirla, se sigue en una sesión nueva y el archivo original conserva la transcripción completa.
 import { createHash } from "node:crypto"
@@ -68,7 +70,7 @@ import { abortableSleep, Router, type RouteDeps } from "../router/router"
 import { expandChain } from "../router/select"
 import { RouterState, routerStatePath } from "../router/state"
 import { groupItems, LOCAL_ITEM_MODEL, pickerItems, quotaLine, usageText, type KeyInfo, type PickerItem, type SessionUsage } from "../router/usage"
-import { BashJail, USER_HOOKS_OUTSIDE, type JailOptions } from "../sandbox/runtime"
+import { BashJail, jailedLauncher, OPENCODE_XDG_INSIDE, USER_HOOKS_OUTSIDE, type JailOptions } from "../sandbox/runtime"
 import { redactSecrets, type Secrets } from "../secrets"
 import { newSessionId, titleOf, type SessionStore, type SubagentTranscript } from "../sessions"
 
@@ -83,7 +85,9 @@ import { CLOUD_LISTING_TOKENS, fitLocalSkills, LOCAL_LISTING_TOKENS, skillsListi
 import { skillAllowRules, skillPrepare } from "../skills/prepare"
 import { ALL_TOOLS, ToolRegistry } from "../tools/registry"
 import { makeSkillTool } from "../tools/skill"
-import { task } from "../tools/task"
+import { taskTool } from "../tools/task"
+import { directLauncher, opencodeBaseEnv, type OpencodeLauncher } from "../opencode/server"
+import { checkOpencode, OpencodeWorker, privateXdg, type OpencodeCheck, type OpencodeLaunch } from "../opencode/worker"
 import type { SubagentRun, Tool, ToolContext } from "../tools/types"
 import { isInside } from "../tools/util"
 import { makeScreenshotTool } from "../tools/screenshot"
@@ -186,6 +190,10 @@ export interface ControllerOptions {
    * configuración de chimp); el modo y la red salen de `config.sandbox`. Sin ella (pruebas), bash corre sin jaula como
    * antes; main.tsx pasa la real. `probe`, `probePlan`, `version` y `registry`: para pruebas. */
   sandbox?: Omit<JailOptions, "settings" | "project" | "cwd" | "notice" | "notify" | "bypass">
+  /** El trabajador opencode (SP9 A2): HOME (el `~/` de opencode.bin) y el entorno base de su servidor. Sin ella (pruebas),
+   * task no tiene el tipo opencode; main.tsx pasa la real. Pruebas: `check` (la comprobación del binario), `launch` (el
+   * servidor falso, en lugar del lanzador directo; con `opencode.jail` true la jaula se exige igual), y los topes. */
+  opencode?: { home: string; env?: Record<string, string | undefined>; check?: () => OpencodeCheck; launch?: OpencodeLauncher; taskMs?: number; graceMs?: number }
   /** Al terminar: código 0 en una salida normal; 1 y el error tras un error fatal (fatal()). */
   onExit: (code: number, error?: unknown) => void
 }
@@ -470,6 +478,12 @@ export class Controller implements AppActions {
   private notifier: Notifier
   /** La jaula de bash (SP8): se resuelve en start() con la raíz del proyecto; null sin ControllerOptions.sandbox. */
   jail: BashJail | null = null
+  /** opencode (SP9 A2): la comprobación del binario (null: apagado o sin ControllerOptions.opencode) y si task ofrece el
+   * tipo opencode. */
+  private readonly opencodeCheck: OpencodeCheck | null
+  private readonly opencodeOffered: boolean
+  /** El servidor de opencode de la sesión (perezoso: lo arranca el primer task opencode; exit() y fatal() lo apagan). */
+  opencodeWorker: OpencodeWorker | null = null
 
   constructor(private o: ControllerOptions) {
     this.now = o.now ?? (() => performance.now())
@@ -513,8 +527,13 @@ export class Controller implements AppActions {
     // view_image (Task 50): solo para la nube (el motor local no ve: nunca en su prompt ni en sus herramientas)
     const view = makeViewImageTool({ imagesDir: imagesDir(), project: () => this.memoryRoot ?? o.cwd })
     this.jobs = new JobManager({ onChange: (n) => this.store.dispatch({ type: "jobs", running: n }) })
+    // el trabajador opencode (SP9 A2): con "auto", solo si el binario existe y es la versión fija; con true, siempre (la
+    // tarea dice por qué no corre); una vez al crear el controlador (`--version`: ~0.1 s)
+    const oc = o.config.opencode
+    this.opencodeCheck = o.opencode && o.config.subagents.enabled && oc.enabled !== false ? (o.opencode.check?.() ?? checkOpencode(oc, o.opencode.home)) : null
+    this.opencodeOffered = this.opencodeCheck !== null && (this.opencodeCheck.ok || oc.enabled === true)
     // task (spec SP6 §4): los subagentes corren en la nube; subagents.enabled false la quita
-    const sub = o.config.subagents.enabled ? [task] : []
+    const sub = o.config.subagents.enabled ? [taskTool({ opencode: this.opencodeOffered })] : []
     this.baseTools = [...ALL_TOOLS, ...web, ...shot, view, ...JOB_TOOLS, ...sub]
     // job_output y job_kill no caben en el preámbulo local (1,500 tokens): solo la nube; el local tiene run_in_background y
     // lee el registro o detiene el grupo con bash (el resultado del trabajo lo dice)
@@ -806,6 +825,8 @@ export class Controller implements AppActions {
     await this.loadProjectMemory(snapshots?.project)
     // la jaula de bash, con la raíz del proyecto ya resuelta (una prueba de bwrap; la siembra de git va en segundo plano)
     this.startJail()
+    // opencode.enabled true sin opencode que sirva: se dice una vez (cada task opencode dirá por qué no corre)
+    if (this.opencodeOffered && this.opencodeCheck && !this.opencodeCheck.ok) this.info(`opencode.enabled is true, but opencode is not available: ${this.opencodeCheck.why}`, "warn")
     // los comandos propios y las skills (con la raíz del proyecto ya resuelta): la herramienta skill y las listas de los
     // prompts de sistema; los comandos antes, para que el aviso de choques de nombres de las skills ya los vea
     const cmds = this.discoverCommandsAll()
@@ -1043,7 +1064,54 @@ export class Controller implements AppActions {
       ...(this.jail ? { sandbox: this.jail } : {}),
       // junto a la sesión de ahora (spec SP6 §4.5): /resume y /undo rehacen la tarjeta con ella
       saveTranscript: (callId, t) => this.saveSubagentTranscript(callId, t),
+      // el trabajador opencode (SP9 A2): el servidor de la sesión, perezoso
+      ...(this.opencodeOffered
+        ? {
+            opencode: {
+              model: this.o.config.opencode.model,
+              unavailable: () => (this.opencodeCheck?.ok ? null : (this.opencodeCheck?.why ?? "off")),
+              server: (model: string, signal: AbortSignal) => this.ensureOpencodeWorker().ensure(model, signal),
+              ...(this.o.opencode?.taskMs !== undefined ? { taskMs: this.o.opencode.taskMs } : {}),
+              ...(this.o.opencode?.graceMs !== undefined ? { graceMs: this.o.opencode.graceMs } : {}),
+            },
+          }
+        : {}),
     })
+  }
+
+  /** El servidor de opencode de la sesión (se crea la primera vez; el proceso lo arranca ensure()). */
+  private ensureOpencodeWorker(): OpencodeWorker {
+    if (this.opencodeWorker) return this.opencodeWorker
+    const oc = this.o.opencode!
+    const project = this.memoryRoot ?? this.o.cwd
+    this.opencodeWorker = new OpencodeWorker({
+      settings: this.o.config.opencode,
+      bin: this.opencodeCheck!.path,
+      project,
+      env: opencodeBaseEnv(oc.env ?? process.env),
+      prepare: () => this.opencodeLaunch(project),
+      // la capacidad loopback redacta las llaves cargadas en los cuerpos (el trabajador reenvía los prompts a Zen)
+      loopback: { secretValues: () => this.o.secrets?.values() ?? [], ...(this.o.debugLog ? { log: this.o.debugLog } : {}) },
+    })
+    return this.opencodeWorker
+  }
+
+  /**
+   * Cómo se lanza el servidor de opencode (spec §2.3): con `opencode.jail` (por omisión), dentro de la jaula de bash (el
+   * mismo plan, con la red encendida) y su XDG en la carpeta /tmp de la sesión de la jaula; si la jaula no está activa, no
+   * se lanza (el motivo vuelve como el error de la tarea). Con `jail: false`, directo, con una carpeta XDG propia.
+   */
+  private opencodeLaunch(project: string): OpencodeLaunch {
+    if (this.o.config.opencode.jail) {
+      const st = this.jail?.status()
+      if (!this.jail || st?.kind !== "jailed") {
+        const why = st && st.kind !== "jailed" && st.why ? ` (${st.why})` : ""
+        throw new Error(`opencode runs inside chimp's sandbox, and the sandbox is not active${why}; install bubblewrap (sudo apt install bubblewrap), or set opencode.jail to false in config.json to run it without the sandbox`)
+      }
+      const j = this.jail.jail()
+      return { launch: this.o.opencode?.launch ?? jailedLauncher(j, project), xdgDir: join(j.tmpDir, "opencode-xdg"), xdgInside: OPENCODE_XDG_INSIDE }
+    }
+    return { launch: this.o.opencode?.launch ?? directLauncher, ...privateXdg() }
   }
 
   /** Guarda la transcripción de un subagente junto a la sesión; si no se puede, solo avisa (el turno sigue). */
@@ -3456,6 +3524,12 @@ export class Controller implements AppActions {
         } catch {
           // salir siempre
         }
+        // el servidor de opencode (cierra su stdin; antes de borrar la carpeta /tmp de la jaula, donde vive su XDG)
+        try {
+          await this.opencodeWorker?.stop()
+        } catch {
+          // salir siempre
+        }
         // la carpeta /tmp de la sesión de la jaula (después de los trabajos, que la usaban)
         try {
           this.jail?.dispose()
@@ -3517,6 +3591,12 @@ export class Controller implements AppActions {
     }
     try {
       this.jobs.dispose()
+    } catch {
+      // seguir
+    }
+    try {
+      // el primer paso de stop() es síncrono: cierra el stdin de opencode (y la jaula lo mata con chimp)
+      void this.opencodeWorker?.stop().catch(() => {})
     } catch {
       // seguir
     }

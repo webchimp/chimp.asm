@@ -357,7 +357,7 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   `~/.local/share/chimp/history` no se lee ni se escribe) y `permissions`. Una clave desconocida, un
   valor del tipo equivocado o fuera de rango es un error al arrancar. `/theme` guarda el tema elegido.
   Las secciones `providers`, `privacy`, `routing`, `engine`, `skills`, `hooks`, `web`, `browser`,
-  `modes`, `memory`, `snapshots`, `loopDetect`, `subagents` y `notify` se describen abajo (`subagents` en "Subagentes", `notify` en "Hooks"), cada una con sus valores por
+  `modes`, `memory`, `snapshots`, `loopDetect`, `subagents`, `notify` y `opencode` se describen abajo (`subagents` en "Subagentes", `notify` en "Hooks", `opencode` en "opencode como trabajador"), cada una con sus valores por
   omisión; una clave que parezca una llave (`apiKey`, `token`, `secret`…) es un error que dice dónde
   ponerla.
 
@@ -660,6 +660,30 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   Las transcripciones se guardan junto a la sesión y `/resume` las recupera. Los hijos corren los hooks
   `PostToolUse`, no los `Stop`. Sección `subagents`: `enabled` (`true`; `false` quita la herramienta),
   `maxParallel` (3, de 1 a 8), `maxSteps` (200, de 1 a 100,000) y `resultMaxChars` (12,000, de 1,000 a 200,000).
+- **opencode como trabajador:** con [opencode](https://opencode.ai) 2.5.1 instalado
+  (`curl -fsSL https://opencode.ai/v2/install | bash -s -- --version 2.5.1`), `task` gana `type: "opencode"`:
+  la tarea completa va a un trabajador opencode con un modelo gratis de OpenCode Zen (sin cuenta) y sus propias
+  herramientas, y su informe final regresa como el de un subagente. Escribe en el proyecto: corre solo y no se
+  permite en el modo plan. Se rechaza sin arrancar nada con el nivel `local`, con un modelo que no es
+  `opencode/…` (nunca `chimp/*`) y, en `no-train`, con uno que no es de retención cero
+  (`opencode/deepseek-v4.1-flash-free`, `opencode/hy4-flash-free`); el nivel se revisa otra vez antes de mandar
+  la tarea y, si pasa a `local` a media tarea, el trabajador se interrumpe. Un servidor por sesión de chimp, que
+  arranca la primera tarea opencode (~2 s) y se reutiliza: `opencode serve --stdio` dentro de la jaula de bash
+  (el mismo plan, con la red encendida: el trabajador necesita su gateway), con una contraseña al azar y sus
+  carpetas de datos en el `/tmp` privado de la sesión (no ve tu `~/.config/opencode`); al salir de chimp se
+  apaga. La tarjeta es la de los subagentes (`opencode` · descripción · `opencode · modelo` · usos · la
+  herramienta en curso). Cada edición, comando, acceso fuera del proyecto o descarga web que quiera abre el
+  diálogo de permisos de chimp (`⑂ opencode · edit hello.txt` con el diff, o el comando): esta vez o no; bypass
+  contesta esta vez. Esc lo interrumpe; una tarea se detiene a los 30 minutos. `/undo` revierte lo que escribió
+  junto con el turno del padre (el árbol del proyecto se respalda antes y después, como con `bash`) y después
+  corre la red de seguridad de git. **Los permisos propios de opencode no son una barrera de seguridad:** un
+  comando que corre el trabajador puede leer la contraseña del servidor en `/proc` y contestarse sus propios
+  permisos; la barrera es la jaula, por eso sin jaula activa el trabajador no arranca (`opencode.jail: false` lo
+  corre sin ella, solo si tú lo pides). Sección `opencode` (solo la configuración del usuario): `enabled`
+  (`"auto"`: si `bin` existe y su `--version` es `version`; `true`; `false`), `bin`
+  (`~/.opencode/bin/opencode`), `version` (`2.5.1`: la API de su servidor cambia entre versiones), `model`
+  (`opencode/deepseek-v4.1-flash-free`) y `jail` (`true`). `chimp --doctor` muestra
+  `opencode  2.5.1 ✓ (~/.opencode/bin/opencode)`.
 - **Memoria:** `AGENTS.md` (o, si no hay, `CLAUDE.md` o `.claude/CLAUDE.md`) de cada carpeta desde la
   raíz del proyecto hasta la actual, más el global `~/.config/chimp/AGENTS.md` (o `~/.claude/CLAUDE.md`
   si no existe), van con tu primer mensaje como instrucciones del proyecto (nunca cambian permisos

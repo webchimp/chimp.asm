@@ -228,10 +228,11 @@ function readHeader(path: string, expectedId: string): SessionInfo | null {
 /**
  * La transcripción de un subagente (la llamada task, spec SP6 §4.5): su tipo y descripción (para comprobar que es la de
  * esa llamada), el modelo que lo atendió al final ("proveedor · modelo"), sus llamadas a herramientas y sus mensajes (sin
- * el prompt de sistema). Solo se muestra (la tarjeta de /resume): nunca vuelve a un modelo.
+ * el prompt de sistema). Solo se muestra (la tarjeta de /resume): nunca vuelve a un modelo. La de un trabajador opencode
+ * (SP9 A2) es solo la tarea y su informe final (lo demás vive en el opencode.db de su servidor).
  */
 export interface SubagentTranscript {
-  type: "explore" | "general"
+  type: "explore" | "general" | "opencode"
   description: string
   model?: string
   toolUses: number
@@ -253,7 +254,7 @@ export function subagentFileName(callId: string): string {
   return SAFE_CALL_FILE.test(callId) && !WIN_DEVICE.test(callId) ? `${callId}.json` : `~${createHash("sha256").update(callId, "utf8").digest("hex")}.json`
 }
 
-const SUB_TYPES: readonly string[] = ["explore", "general"]
+const SUB_TYPES: readonly string[] = ["explore", "general", "opencode"]
 
 export class SessionStore {
   /** Avisos de los archivos que se saltaron en el último list() (dañados, formato desconocido, demasiado grandes). */

@@ -14,12 +14,15 @@
 //   un hallazgo de nivel "warn" o "error", también al hook Notification (kind "git").
 // - El verificador y el formateador (hooks/verify.ts, hooks/format-on-edit.ts) corren en la misma jaula que bash
 //   (jailedCommand). Los hooks del USUARIO (PostToolUse, Stop, Notification) no: los escribió él y corren fuera.
+// - El servidor de opencode (SP9 A2, jailedLauncher) también corre en la jaula, con el mismo plan y la red encendida; su
+//   XDG vive en la carpeta /tmp de la sesión (el controlador lo apaga antes de dispose).
 // - Al salir (dispose): se borra la carpeta /tmp de la sesión (y sus dos archivos). Los trabajos en segundo plano mueren
 //   antes (JobManager.dispose): con `--die-with-parent` y `--unshare-pid` nada de la jaula sobrevive a su bwrap.
 import { randomBytes } from "node:crypto"
-import { chmodSync, existsSync, lstatSync, readdirSync, rmSync } from "node:fs"
+import { chmodSync, closeSync, existsSync, lstatSync, readdirSync, rmSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import type { OpencodeLauncher, OpencodeProcess } from "../opencode/server"
 import type { BashSandbox, JailInfo, SandboxStatus } from "../tools/types"
 import { chimpConfigDir, chimpDataDir } from "../xdg"
 import {
@@ -30,6 +33,7 @@ import {
   probeBwrap,
   probeSandbox,
   realPath,
+  SECCOMP_FD,
   sandboxCacheHome,
   sandboxEmptyFile,
   sandboxEnv,
@@ -423,6 +427,30 @@ export function jailedCommand(j: JailInfo, sessionCwd: string, chdir: string, in
     throw new Error(`the sandbox's seccomp filter can not be opened: ${(e as Error).message}`)
   }
   return { argv: wrapArgv(j.bin, args, inner), env: out, fd, writable }
+}
+
+/** Dentro de la jaula, la carpeta XDG del servidor de opencode (la carpeta /tmp de la sesión se monta como /tmp). */
+export const OPENCODE_XDG_INSIDE = "/tmp/opencode-xdg"
+
+/**
+ * El lanzador del servidor de opencode (SP9 A2, spec §2.3) dentro de la jaula: el mismo plan que bash (jailedCommand) con
+ * `project` escribible y la red ENCENDIDA aunque `sandbox.network` sea false (opencode habla con su gateway); `after` (la
+ * contraseña y los XDG) va DESPUÉS del filtro de entorno de la jaula (que quita OPENCODE_PASSWORD); el filtro seccomp en
+ * stdio[SECCOMP_FD] (se cierra aquí tras lanzar). stdin, stdout y stderr en pipe; líder de su grupo (el apagado mata el
+ * grupo si no sale) y `--die-with-parent` de bwrap: nada de opencode sobrevive a chimp.
+ */
+export function jailedLauncher(j: JailInfo, project: string): OpencodeLauncher {
+  return (argv, o) => {
+    const net: JailInfo = { ...j, settings: { ...j.settings, network: true } }
+    const c = jailedCommand(net, project, o.cwd, argv, o.env)
+    try {
+      const stdio: ("pipe" | number)[] = ["pipe", "pipe", "pipe"]
+      stdio[SECCOMP_FD] = c.fd
+      return Bun.spawn(c.argv, { cwd: o.cwd, env: { ...c.env, ...o.after }, stdio: stdio as ["pipe", "pipe", "pipe"], detached: true }) as unknown as OpencodeProcess
+    } finally {
+      closeSync(c.fd)
+    }
+  }
 }
 
 /** La línea de `chimp --doctor`: "  sandbox   bubblewrap 0.9.0 · auto · network on" (o por qué no hay jaula). */

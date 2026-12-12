@@ -15,6 +15,8 @@
 // - TODO evento del hijo sale envuelto en `{ type: "subagent", toolId, event }`: nunca llega crudo al store (sus ids
 //   chocarían con los del padre y su turn-end, status, route o privacy pisarían los del padre).
 // - Esc del padre (la señal de la llamada) → interrupt() del hijo.
+// - `opencode` (SP9 A2) no es un Agent de chimp: va a app/opencode-task.ts (el servidor de opencode de la sesión, sus
+//   permisos por los diálogos de chimp, la misma tarjeta y el mismo /undo que un `general`).
 // - Al terminar (como sea), sus mensajes se guardan junto a la sesión con el id de la llamada del proveedor (saveTranscript;
 //   /resume rehace la tarjeta con ellos). Una escritura que falla nunca cambia el resultado.
 import { Agent } from "../agent/agent"
@@ -34,6 +36,7 @@ import type { JobManager } from "../tools/jobs"
 import type { BashSandbox } from "../tools/types"
 import { ToolRegistry } from "../tools/registry"
 import { ToolError, type SubagentRequest, type SubagentResult, type Tool } from "../tools/types"
+import { runOpencodeTask, type OpencodeTaskHost } from "./opencode-task"
 
 /** Lo que el hijo lee al final de su prompt de sistema (el de la nube). */
 export const SUBAGENT_NOTE =
@@ -91,6 +94,9 @@ export interface SubagentHost {
   sandbox?: BashSandbox
   /** Guarda la transcripción de un hijo que terminó (la llamada task `callId` del proveedor); avisa si no puede. */
   saveTranscript?: (callId: string, t: SubagentTranscript) => void
+  /** El trabajador opencode (SP9 A2, app/opencode-task.ts): el modelo, si está disponible y el servidor de la sesión. Sin
+   * él, una llamada task de tipo opencode es un error. */
+  opencode?: Pick<OpencodeTaskHost, "model" | "unavailable" | "server" | "taskMs" | "graceMs">
 }
 
 /** Por qué no puede correr un subagente ahora, o null. */
@@ -128,6 +134,26 @@ function saveTranscript(h: SubagentHost, req: SubagentRequest, callId: string | 
 /** La función que la herramienta task recibe como ToolContext.subagent. */
 export function makeSubagentRunner(h: SubagentHost): (req: SubagentRequest, o: { toolId: string; callId?: string; signal: AbortSignal }) => Promise<SubagentResult> {
   return async (req, o) => {
+    // el trabajador opencode no es un Agent de chimp: su propio servidor, sus permisos por los diálogos de chimp
+    if (req.type === "opencode") {
+      if (!h.opencode) throw new ToolError("opencode is not available in this session")
+      return runOpencodeTask(
+        {
+          ...h.opencode,
+          project: h.project ?? h.cwd,
+          cwd: h.cwd,
+          level: h.level,
+          mode: h.mode,
+          ask: h.ask,
+          emit: h.emit,
+          ...(h.snapshots ? { snapshots: h.snapshots } : {}),
+          ...(h.sandbox ? { sandbox: h.sandbox } : {}),
+          ...(h.saveTranscript ? { saveTranscript: h.saveTranscript } : {}),
+        },
+        req,
+        o,
+      )
+    }
     const why = refusal(h, req)
     if (why) throw new ToolError(why)
     const t0 = performance.now()

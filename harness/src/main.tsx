@@ -21,6 +21,7 @@ import { ConsentStore, consentPath, consentProviders, PrivacyState, resolvePriva
 import { projectRoot } from "./project"
 import { ProviderSet } from "./providers/registry"
 import { doctorSandbox, jailSystem } from "./sandbox/runtime"
+import { checkOpencode, opencodeDoctorLine } from "./opencode/worker"
 import type { PrivacyLevel } from "./providers/types"
 import { CHILD_ENV_DENY, checkKnownProvider, childScrubNames, readSecretInput, readSecretsFile, redactSecrets, removeKey, scrubEnv, Secrets, secretsPath, setKey } from "./secrets"
 import { SessionStore } from "./sessions"
@@ -119,6 +120,8 @@ async function doctor(cwd: string, config: ChimpConfig, secrets: Secrets, probe?
   lines.push(privacyLine(resolved, project), searchLine({ secrets, config, level }))
   // la jaula de bash (SP8): bwrap, su versión, el modo y la red, probada con el plan real del proyecto
   lines.push(doctorSandbox(config.sandbox, project, cwd))
+  // el trabajador opencode (SP9 A2): el binario y su versión fija
+  lines.push(opencodeDoctorLine(config.opencode, checkOpencode(config.opencode, process.env.HOME || homedir())))
   // el navegador de screenshot (spec §13.2): cuál, su versión y si arranca (lo lanza una vez y lo cierra)
   lines.push(await browserDoctor({ configured: config.browser.path, env: process.env, cacheDir: browserCacheDir(), cwd, allowWindows: config.browser.allowWindows, noSandbox: config.browser.noSandbox }))
   const problems = [
@@ -391,6 +394,8 @@ async function main() {
     terminalProgress: Boolean(process.env.WT_SESSION),
     // la jaula de bash (SP8): el modo y la red salen de config.sandbox
     sandbox: jailSystem(),
+    // el trabajador opencode (SP9 A2): task type opencode si opencode.bin es la versión fija
+    opencode: { home: process.env.HOME || homedir() },
     onExit: (code, error) => exitNow(code, error),
   })
   // señales de salida (también SIGINT: OpenTUI solo restaura la terminal con él) y errores no atrapados

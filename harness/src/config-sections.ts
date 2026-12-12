@@ -68,10 +68,14 @@ export interface Sections {
    * red y las rutas que también se escriben o se tapan (absolutas o `~/…`). Solo de la configuración del usuario: un
    * <proyecto>/.chimp/config.json nunca la fija ni la afloja (de ese archivo solo se leen privacy y hooks). */
   sandbox: { mode: "auto" | "on" | "off"; network: boolean; writable: string[]; hidden: string[] }
+  /** opencode como trabajador (SP9 A2, la herramienta task de tipo "opencode"): "auto" = si `bin` existe y su --version
+   * es `version`; el binario (absoluto o `~/…`), la versión fija, el modelo (`opencode/<modelo>` de Zen) y si corre en la
+   * jaula de bash. Solo de la configuración del usuario (como sandbox). */
+  opencode: { enabled: "auto" | boolean; bin: string; version: string; model: string; jail: boolean }
 }
 
 export const KNOWN_PROVIDERS = ["openrouter", "nvidia", "gemini", "groq", "cloudflare"] as const
-export const SECTION_NAMES = ["providers", "privacy", "routing", "engine", "skills", "hooks", "web", "browser", "modes", "memory", "snapshots", "loopDetect", "subagents", "notify", "sandbox"] as const
+export const SECTION_NAMES = ["providers", "privacy", "routing", "engine", "skills", "hooks", "web", "browser", "modes", "memory", "snapshots", "loopDetect", "subagents", "notify", "sandbox", "opencode"] as const
 
 export function defaultSections(): Sections {
   return {
@@ -90,6 +94,7 @@ export function defaultSections(): Sections {
     subagents: { enabled: true, maxParallel: 3, maxSteps: 200, resultMaxChars: 12000 },
     notify: { bell: true, desktop: true, minTurnSeconds: 20, onWaiting: true },
     sandbox: { mode: "auto", network: true, writable: [], hidden: [] },
+    opencode: { enabled: "auto", bin: "~/.opencode/bin/opencode", version: "2.5.1", model: "opencode/deepseek-v4.1-flash-free", jail: true },
   }
 }
 
@@ -211,6 +216,10 @@ const SPECS: Record<(typeof SECTION_NAMES)[number], S> = {
   subagents: { k: "obj", f: { enabled: bool, maxParallel: int(1, 8), maxSteps: int(1, 100000), resultMaxChars: int(1000, 200000) } },
   notify: { k: "obj", f: { bell: bool, desktop: bool, minTurnSeconds: int(0, 86400), onWaiting: bool } },
   sandbox: { k: "obj", f: { mode: one("auto", "on", "off"), network: bool, writable: homeStrs, hidden: homeStrs } },
+  opencode: {
+    k: "obj",
+    f: { enabled: { k: "or", what: '"auto", true or false', of: [{ k: "lit", v: "auto" }, bool] }, bin: { k: "str", home: true }, version: { k: "str" }, model: { k: "str" }, jail: bool },
+  },
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
@@ -319,6 +328,13 @@ export function searxngBaseOk(v: string): boolean {
 
 /** Reglas que dependen de varios campos (después de mezclar). */
 function crossCheck(name: string, sec: Sections, file: string) {
+  if (name === "opencode") {
+    const o = sec.opencode
+    if (!/^\d+\.\d+\.\d+$/.test(o.version)) throw new ConfigError(`${file}: "opencode.version" must be a version such as "2.5.1"`)
+    // solo los modelos del gateway de opencode (Zen): nunca chimp/* (chimp como proveedor de opencode sería un bucle)
+    if (!/^opencode\/[^/\s]+$/.test(o.model)) throw new ConfigError(`${file}: "opencode.model" must be an OpenCode Zen model such as "opencode/deepseek-v4.1-flash-free" (never chimp/*)`)
+    return
+  }
   if (name === "loopDetect" && sec.loopDetect.askAt <= sec.loopDetect.warnAt)
     throw new ConfigError(`${file}: "loopDetect.askAt" must be greater than "loopDetect.warnAt"`)
   if (name === "web") {
