@@ -94,13 +94,14 @@ import { makeScreenshotTool } from "../tools/screenshot"
 import { JOB_TOOLS } from "../tools/job-tools"
 import { makeSessionTools, sessionState, sessionTable, startSession } from "../tools/session-tools"
 import { attachCommandText, attachEnv, SidePane, type PaneOutcome, type SidePaneOptions } from "../term/pane"
-import { checkTmux, TerminalSessions, type TmuxCheck } from "../term/sessions"
+import { checkTmux, TerminalSessions, type SessionOrigin, type TmuxCheck } from "../term/sessions"
 import { validSessionName } from "../term/window-command"
 import { fmtUptime, JobManager } from "../tools/jobs"
 import { makeViewImageTool, readImageFile } from "../tools/view-image"
 import { makeWebFetchTool } from "../tools/web-fetch"
 import { makeWebSearchTool, SEARCH_DEFAULTS } from "../tools/web-search"
 import type { AppActions } from "../ui/App"
+import { ResumeError } from "../ui/suspend"
 import type { FileMatches, PastedImage } from "../ui/components/InputBar"
 import type { InputHistory } from "../ui/history-store"
 import type { ChoiceRequest, UiStore } from "../ui/state"
@@ -519,6 +520,10 @@ export class Controller implements AppActions {
   readonly pane: SidePane | null
   /** autoSplit ya avisó una vez en esta corrida por qué no hay panel. */
   private paneNoticed = false
+  /** autoSplit ya avisó que llegó al tope de paneles de la corrida. */
+  private paneCapNoticed = false
+  /** Ya se creó alguna sesión de terminal en esta corrida (autoSplit: del modelo, solo la primera abre el panel). */
+  private sessionStarted = false
 
   constructor(private o: ControllerOptions) {
     this.now = o.now ?? (() => performance.now())
@@ -588,7 +593,7 @@ export class Controller implements AppActions {
             jail: () => this.jail,
             onChange: (s) => this.store.dispatch({ type: "sessions", count: s.count, ports: s.ports }),
             // el panel lateral de Windows Terminal al crear una sesión (sessions.autoSplit, sin clientes adjuntos)
-            onStarted: (name) => this.autoSplit(name),
+            onStarted: (name, origin) => this.autoSplit(name, origin),
           })
         : null
     // el panel lateral (SP10 §4): wt.exe nunca de dentro de la carpeta de trabajo ni de la raíz del proyecto
@@ -3480,7 +3485,12 @@ export class Controller implements AppActions {
 
   /** Lo que dice chimp de un panel pedido: `explicit` (/split) siempre; autoSplit, solo al abrirlo o una vez por qué no. */
   private reportPane(t: TerminalSessions, r: PaneOutcome, explicit: boolean): void {
-    if (r.kind === "attached") return
+    if (r.kind === "attached" || r.kind === "off") return
+    if (r.kind === "capped") {
+      if (!this.paneCapNoticed) this.info(`chimp already opened ${r.max} side panes by itself in this run, so it opens no more; /split opens one.`)
+      this.paneCapNoticed = true
+      return
+    }
     if (r.kind === "opened") {
       this.info(`Terminal sessions in a pane on the right ("${r.title}"); closing the pane only detaches, the sessions keep running. /split opens it again.`)
       return
@@ -3497,19 +3507,50 @@ export class Controller implements AppActions {
   }
 
   /**
-   * sessions.autoSplit (SP10 §4): al crear una sesión (el modelo o /sessions new), el panel lateral si no hay ningún
-   * cliente adjunto al servidor; muestra esa ventana. Nunca lanza (la sesión ya está creada).
+   * sessions.autoSplit (SP10 §4): al crear la primera sesión de la corrida o una del usuario (/sessions new), el panel
+   * lateral si no hay ningún cliente adjunto al servidor; muestra esa ventana. Las siguientes del modelo no abren panel:
+   * `wt.exe -w 0` parte la ventana y el panel enfocados, que pueden ser la shell del usuario en otra pestaña. Nunca lanza
+   * (la sesión ya está creada).
    */
-  private async autoSplit(name: string): Promise<void> {
+  private async autoSplit(name: string, origin: SessionOrigin): Promise<void> {
+    const first = !this.sessionStarted
+    this.sessionStarted = true
     const t = this.terminal
     if (!t || !this.pane || !t.settings.autoSplit) return
+    if (origin === "agent" && !first) return
     try {
-      const r = await this.pane.open(t.server(), { project: t.project, size: t.settings.splitSize, force: false, select: name })
+      const srv = t.server()
+      const r = await this.pane.open(srv, { project: t.project, size: t.settings.splitSize, force: false, select: name })
       this.reportPane(t, r, false)
+      if (r.kind === "opened") this.verifyPane(t, srv)
     } catch (e) {
       if (!this.paneNoticed) this.info(`No side pane: ${errMsg(e)}`, "warn")
       this.paneNoticed = true
     }
+  }
+
+  /**
+   * Unos segundos después de abrir un panel solo, ¿se adjuntó su cliente? Si no (wsl.exe o tmux fallaron: Windows
+   * Terminal deja "[process exited with code 1]"), autoSplit se apaga en la corrida (si no, cada sesión nueva partiría
+   * otra vez el panel enfocado) y se avisa una vez con /split y el comando manual.
+   */
+  private verifyPane(t: TerminalSessions, srv: { clients(): Promise<number> }): void {
+    const pane = this.pane
+    if (!pane || pane.verifyMs <= 0) return
+    const timer = setTimeout(() => {
+      void (async () => {
+        if (this.exiting || !pane.auto) return
+        const n = await srv.clients().catch(() => 0)
+        if (n > 0 || this.exiting || !pane.auto) return
+        pane.stopAuto()
+        const cmd = this.attachHint(t)
+        this.info(
+          `The side pane did not attach to the terminal sessions (Windows Terminal may show "[process exited with code 1]" in it), so chimp opens no more panes by itself in this run. /split tries again${cmd ? `, or run in another terminal: ${cmd}` : ""}.`,
+          "warn",
+        )
+      })()
+    }, pane.verifyMs)
+    timer.unref?.()
   }
 
   /** /split: abre el panel lateral de Windows Terminal con las sesiones del proyecto (aunque ya haya otro cliente). */
@@ -3602,6 +3643,11 @@ export class Controller implements AppActions {
     try {
       code = await run(argv, attachEnv(this.o.terminal?.env ?? process.env))
     } catch (e) {
+      // la interfaz no volvió (ya no lee la entrada): fatal() restaura la terminal y sale con el error
+      if (e instanceof ResumeError) {
+        this.fatal(e)
+        return
+      }
       this.info(`Could not attach: ${errMsg(e)}. Run in another terminal: ${attachCommandText(argv)}`, "warn")
       return
     }

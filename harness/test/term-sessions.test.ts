@@ -682,7 +682,7 @@ describe.skipIf(!OK)("through the controller, with tmux for real", () => {
       expect(f).toMatch(/dev\s+running/)
       expect(f).toMatch(/test\s+exit 3/)
       expect(f).toMatch(/mine\s+running.*\[not started by chimp: listed only\]/)
-      expect(infos(u)).toContain("attach-session -t =chimp")
+      expect(infos(u)).toContain("attach-session -t '=chimp'")
       u.controller.submit("/sessions new mine echo hi")
       await u.until((x) => x.includes("close that tmux window or pick another name"), "foreign name")
       u.controller.submit("/sessions kill nope")

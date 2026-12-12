@@ -355,8 +355,9 @@ export function sessionsDoctorLine(s: { enabled: "auto" | boolean; max: number }
  * si se abre solo (sessions.autoSplit); fuera de Windows Terminal o sin wt.exe, por qué y la alternativa (/attach).
  * `c` es checkPane (term/pane.ts); nunca lanza wt.exe.
  */
-export function paneDoctorLine(s: { autoSplit: boolean; splitSize: number }, c: { ok: true; wt: string; distro: string } | { ok: false; why: string; outside?: true }): string {
-  if (c.ok) return `  pane      Windows Terminal ✓ (${c.wt}) · split-pane on the right at ${s.splitSize} · ${s.autoSplit ? "opens with the first session (autoSplit)" : "/split opens it (autoSplit off)"} · wsl.exe -d ${c.distro}`
+export function paneDoctorLine(s: { autoSplit: boolean; splitSize: number }, c: { ok: true; wt: string; distro: string; user: string } | { ok: false; why: string; outside?: true }): string {
+  if (c.ok)
+    return `  pane      Windows Terminal ✓ (${c.wt}) · split-pane on the right at ${s.splitSize} · ${s.autoSplit ? "opens with the first session and /sessions new (autoSplit)" : "/split opens it (autoSplit off)"} · wsl.exe -d ${c.distro} -u ${c.user}`
   return `  pane      ${c.outside ? c.why : `not available: ${c.why}`}; /attach shows the sessions in this terminal`
 }
 

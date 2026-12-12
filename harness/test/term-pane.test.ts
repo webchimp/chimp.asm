@@ -10,7 +10,9 @@ import type { PermissionRequest } from "../src/agent/events"
 import { COMMANDS, helpText } from "../src/app/commands"
 import { paneDoctorLine } from "../src/cli"
 import { probeBwrap } from "../src/sandbox/bwrap"
-import { attachCommandText, attachEnv, checkPane, findWt, paneDir, paneEnv, PaneError, paneSize, paneTitle, SidePane, splitArgv, type PaneServer } from "../src/term/pane"
+import { attachCommandText, attachEnv, AUTO_PANES_MAX, checkPane, currentUser, findWt, paneDir, paneEnv, PaneError, paneSize, paneTitle, SidePane, splitArgv, windowsHome, type PaneServer } from "../src/term/pane"
+import { ignoreSignals, ResumeError, runSuspended, SUSPEND_IGNORED } from "../src/ui/suspend"
+import { EventEmitter } from "node:events"
 import { findTmux, TermServer, TMUX_CONF, tmuxServerEnv, tmuxSupported, tmuxVersion } from "../src/term/tmux"
 import { shQuote } from "../src/term/window-command"
 import { reply } from "./agent-helpers"
@@ -22,6 +24,7 @@ const OK = !!TMUX && tmuxSupported(tmuxVersion(TMUX))
 const BWRAP = probeBwrap().ok
 const SCRIPT = existsSync("/usr/bin/script")
 const LIVE = process.env.CHIMP_LIVE === "1"
+const WSLPATH = existsSync("/usr/bin/wslpath") || existsSync("/bin/wslpath")
 const UID = process.getuid?.() ?? 0
 /** Un wt.exe inventado: nunca existe ni se ejecuta (el lanzador de las pruebas es falso). */
 const FAKE_WT = "/mnt/c/Users/nobody/AppData/Local/Microsoft/WindowsApps/wt.exe"
@@ -86,16 +89,20 @@ function wtSubcommands(args: string[]): number {
 }
 
 describe("the pane: Windows Terminal detection and wt.exe", () => {
-  test("only inside Windows Terminal (WT_SESSION), in WSL with a valid distribution name, with wt.exe found", () => {
+  test("only inside Windows Terminal (WT_SESSION), in WSL with a valid distribution name and Linux user name, with wt.exe found", () => {
     const find = () => FAKE_WT
     expect(checkPane({ WSL_DISTRO_NAME: "Ubuntu" }, { find })).toEqual({ ok: false, outside: true, why: "not inside Windows Terminal (WT_SESSION is not set)" })
     expect(checkPane({ WT_SESSION: "x" }, { find })).toEqual({ ok: false, why: "not running in WSL (WSL_DISTRO_NAME is not set)" })
-    for (const d of ["Ubuntu;calc", "-x", "a b", 'U"x', "Ubuntu\n", "%PATH%"]) expect(checkPane({ WT_SESSION: "x", WSL_DISTRO_NAME: d }, { find }).ok).toBe(false)
-    expect(checkPane({ WT_SESSION: "x", WSL_DISTRO_NAME: "Ubuntu-24.04" }, { find: () => null })).toMatchObject({ ok: false, why: expect.stringContaining("wt.exe was not found") })
-    expect(checkPane({ WT_SESSION: "x", WSL_DISTRO_NAME: "Ubuntu-24.04" }, { find })).toEqual({ ok: true, wt: FAKE_WT, distro: "Ubuntu-24.04" })
+    for (const d of ["Ubuntu;calc", "-x", "a b", 'U"x', "Ubuntu\n", "%PATH%"]) expect(checkPane({ WT_SESSION: "x", WSL_DISTRO_NAME: d }, { find, user: "me" }).ok).toBe(false)
+    for (const u of ["", "-root", "a b", "a;b", 'a"b', "%U%", "x".repeat(40), "a\n"])
+      expect(checkPane({ WT_SESSION: "x", WSL_DISTRO_NAME: "Ubuntu" }, { find, user: u })).toMatchObject({ ok: false, why: expect.stringContaining("wsl.exe -u") })
+    expect(checkPane({ WT_SESSION: "x", WSL_DISTRO_NAME: "Ubuntu-24.04" }, { find: () => null, user: "me" })).toMatchObject({ ok: false, why: expect.stringContaining("wt.exe was not found") })
+    expect(checkPane({ WT_SESSION: "x", WSL_DISTRO_NAME: "Ubuntu-24.04" }, { find, user: "chimp_2.dev" })).toEqual({ ok: true, wt: FAKE_WT, distro: "Ubuntu-24.04", user: "chimp_2.dev" })
+    // por omisión, el usuario con el que corre chimp
+    expect(checkPane({ WT_SESSION: "x", WSL_DISTRO_NAME: "Ubuntu" }, { find })).toMatchObject({ user: currentUser() })
   })
 
-  test("findWt: an executable wt.exe in the PATH (never one inside the project), or the only user's WindowsApps alias", () => {
+  test("findWt: an executable wt.exe in the PATH (never one inside the project), or the WindowsApps alias of this session's Windows user (never a guess among several)", () => {
     const root = tempDir()
     const bin = join(root, "bin")
     const proj = join(root, "proj")
@@ -103,10 +110,11 @@ describe("the pane: Windows Terminal detection and wt.exe", () => {
     mkdirSync(proj)
     writeFileSync(join(bin, "wt.exe"), "MZ", { mode: 0o755 })
     writeFileSync(join(proj, "wt.exe"), "MZ", { mode: 0o755 })
+    const nobody = { home: () => null }
+    expect(findWt({ PATH: `${proj}:${bin}` }, [proj], nobody)).toBe(join(bin, "wt.exe"))
+    expect(findWt({ PATH: `relative:${proj}` }, [proj], nobody)).toBeNull()
+    // sin PATH: el alias de WindowsApps de la carpeta del usuario de Windows de esta sesión
     const users = join(root, "Users")
-    expect(findWt({ PATH: `${proj}:${bin}` }, [proj], users)).toBe(join(bin, "wt.exe"))
-    expect(findWt({ PATH: `relative:${proj}` }, [proj], users)).toBeNull()
-    // sin PATH: el alias de WindowsApps de /mnt/c/Users/<usuario> si hay uno solo (Public y Default no cuentan)
     const alias = (u: string, mode = 0o555) => {
       const d = join(users, u, "AppData", "Local", "Microsoft", "WindowsApps")
       mkdirSync(d, { recursive: true })
@@ -114,25 +122,56 @@ describe("the pane: Windows Terminal detection and wt.exe", () => {
       return join(d, "wt.exe")
     }
     const me = alias("Me")
-    alias("Public")
-    alias("Default")
-    expect(findWt({ PATH: "/usr/bin" }, [], users)).toBe(me)
-    const other = alias("Other", 0o444)
-    expect(findWt({ PATH: "/usr/bin" }, [], users)).toBe(me)
-    chmodSync(other, 0o555)
-    expect(findWt({ PATH: "/usr/bin" }, [], users)).toBeNull()
-    expect(findWt({ PATH: "/usr/bin" }, [], join(root, "nope"))).toBeNull()
+    const other = alias("Other")
+    expect(findWt({ PATH: "/usr/bin" }, [], { home: () => join(users, "Me") })).toBe(me)
+    expect(findWt({ PATH: "/usr/bin" }, [], { home: () => join(users, "Other") })).toBe(other)
+    // sin saber quién: nada (nunca uno de los que haya en /mnt/c/Users)
+    expect(findWt({ PATH: "/usr/bin" }, [], nobody)).toBeNull()
+    chmodSync(me, 0o444)
+    expect(findWt({ PATH: "/usr/bin" }, [], { home: () => join(users, "Me") })).toBeNull()
+    expect(findWt({ PATH: "/usr/bin" }, [join(users, "Other")], { home: () => join(users, "Other") })).toBeNull()
   })
 
-  test("the exact argv of wt.exe: split-pane on the right, the size, the title, the distribution, the project and tmux attach to the project's own server", () => {
+  test("windowsHome: USERPROFILE shared through WSLENV (Linux path or C:\\ path through wslpath -u), else wslvar USERPROFILE; nothing when unknown", () => {
+    const root = tempDir()
+    const home = join(root, "Users", "Me")
+    mkdirSync(home, { recursive: true })
+    const calls: string[][] = []
+    const run = (answers: Record<string, string | null>) => (argv: string[]) => {
+      calls.push(argv)
+      return answers[basename(argv[0]!)] ?? null
+    }
+    expect(windowsHome({ USERPROFILE: home }, [], run({}))).toBe(home)
+    expect(calls).toEqual([])
+    if (WSLPATH) {
+      expect(windowsHome({ USERPROFILE: "C:\\Users\\Me" }, [], run({ wslpath: home }))).toBe(home)
+      expect(calls.at(-1)!.slice(1)).toEqual(["-u", "C:\\Users\\Me"])
+    }
+    // sin USERPROFILE: wslvar (si wslu está instalado)
+    calls.length = 0
+    const viaWslvar = windowsHome({}, [], run({ wslvar: "C:\\Users\\Me", wslpath: home }))
+    if (calls.some((c) => basename(c[0]!) === "wslvar")) {
+      expect(viaWslvar).toBe(home)
+      expect(calls[0]!.slice(1)).toEqual(["USERPROFILE"])
+    } else expect(viaWslvar).toBeNull()
+    // lo que no es una carpeta, o lleva controles o comillas, no cuenta
+    expect(windowsHome({ USERPROFILE: join(root, "nope") }, [], run({}))).toBeNull()
+    expect(windowsHome({ USERPROFILE: 'C:\\Users\\"x' }, [], run({ wslpath: home, wslvar: null }))).toBeNull()
+    expect(windowsHome({ USERPROFILE: "C:\\Users\\Me" }, [], run({ wslpath: home + "\n/x", wslvar: null }))).toBeNull()
+    expect(windowsHome({}, [], run({ wslvar: null }))).toBeNull()
+  })
+
+  test("the exact argv of wt.exe: split-pane on the right, the size, the title, the distribution, chimp's Linux user, the project and tmux attach to the project's own server without the user's shell (-e)", () => {
     const s = new TermServer({ project: "/home/me/web-app", stateDir: "/home/me/.local/state/chimp/tmux", conf: TMUX_CONF, env: { PATH: "/usr/bin:/bin" }, tmuxBin: "/usr/bin/tmux" })
-    const argv = splitArgv({ wt: FAKE_WT, distro: "Ubuntu", size: 0.45, project: "/home/me/web-app", attach: s.attachArgv() })
+    const argv = splitArgv({ wt: FAKE_WT, distro: "Ubuntu", user: "me", size: 0.45, project: "/home/me/web-app", attach: s.attachArgv() })
     expect(argv).toEqual([
       FAKE_WT,
       ...["-w", "0", "split-pane", "-V", "--size", "0.45", "--title", "chimp · web-app"],
-      ...["wsl.exe", "-d", "Ubuntu", "--cd", "/home/me/web-app", "--"],
+      ...["wsl.exe", "-d", "Ubuntu", "-u", "me", "--cd", "/home/me/web-app", "-e"],
       ...["/usr/bin/tmux", "-S", s.socket, "-f", TMUX_CONF, "attach-session", "-t", "=chimp"],
     ])
+    // nunca `--` (pasaría el comando por la shell del usuario)
+    expect(argv).not.toContain("--")
     expect(wtSubcommands(argv.slice(1))).toBe(1)
     expect(paneSize(0.3)).toBe("0.3")
     expect(paneSize(0.333333)).toBe("0.33")
@@ -150,13 +189,14 @@ describe("the pane: Windows Terminal detection and wt.exe", () => {
     expect(paneDir("/mnt/d/My Project (2)")).toBe("/mnt/d/My Project (2)")
     for (const p of ["/x/a;calc", '/x/a"b', "/x/%PATH%", "/x/$HOME", "/x/a\\b", "/x/`id`", "/x/a'b", "/x/a\nb", "/x/a!b", "/x/a&b"]) expect(paneDir(p)).toBe("/")
     const nasty = '/tmp/p;wt.exe new-tab cmd "x" %USERPROFILE%'
-    const argv = splitArgv({ wt: FAKE_WT, distro: "Ubuntu", size: 0.45, project: nasty, attach: ["/usr/bin/tmux", "-S", "/s/x.sock", "attach-session", "-t", "=chimp"] })
+    const argv = splitArgv({ wt: FAKE_WT, distro: "Ubuntu", user: "me", size: 0.45, project: nasty, attach: ["/usr/bin/tmux", "-S", "/s/x.sock", "attach-session", "-t", "=chimp"] })
     expect(wtSubcommands(argv.slice(1))).toBe(1)
     for (const a of argv) expect(a).not.toMatch(/[;"%\\$`\u0000-\u001f]/)
     expect(argv[argv.indexOf("--cd") + 1]).toBe("/")
     for (const bad of ["/home/my dir/x.sock", "/s/x;calc.sock", "/s/$(id).sock", "/s/x%PATH%.sock", "/s/a\\b", "/s/x'y", ""])
-      expect(() => splitArgv({ wt: FAKE_WT, distro: "Ubuntu", size: 0.45, project: "/p", attach: ["/usr/bin/tmux", "-S", bad, "attach-session", "-t", "=chimp"] })).toThrow(PaneError)
-    expect(() => splitArgv({ wt: FAKE_WT, distro: "Ubuntu;x", size: 0.45, project: "/p", attach: ["/usr/bin/tmux"] })).toThrow(PaneError)
+      expect(() => splitArgv({ wt: FAKE_WT, distro: "Ubuntu", user: "me", size: 0.45, project: "/p", attach: ["/usr/bin/tmux", "-S", bad, "attach-session", "-t", "=chimp"] })).toThrow(PaneError)
+    expect(() => splitArgv({ wt: FAKE_WT, distro: "Ubuntu;x", user: "me", size: 0.45, project: "/p", attach: ["/usr/bin/tmux"] })).toThrow(PaneError)
+    for (const u of ["-e", "a;b", "a b", ""]) expect(() => splitArgv({ wt: FAKE_WT, distro: "Ubuntu", user: u, size: 0.45, project: "/p", attach: ["/usr/bin/tmux"] })).toThrow(PaneError)
   })
 
   test("wt.exe gets only PATH, WSL_DISTRO_NAME and WSL_INTEROP; /attach's tmux client gets the server's environment with the real TERM (no keys, no TMUX)", () => {
@@ -165,14 +205,16 @@ describe("the pane: Windows Terminal detection and wt.exe", () => {
     const a = attachEnv({ ...WT_ENV, TERM: "xterm-256color", COLORTERM: "truecolor", LANG: "C.UTF-8", AWS_SECRET_ACCESS_KEY: "s3cr3t" })
     expect(a).toEqual({ PATH: "/usr/bin:/bin", HOME: "/home/someone", LANG: "C.UTF-8", TERM: "xterm-256color", COLORTERM: "truecolor" })
     expect(attachEnv({ TERM: "x;y" }).TERM).toBe("xterm-256color")
-    expect(attachCommandText(["/usr/bin/tmux", "-S", "/a b/s.sock", "attach-session", "-t", "=chimp"])).toBe("/usr/bin/tmux -S '/a b/s.sock' attach-session -t =chimp")
+    // citado para cualquier shell: `=x` (zsh lo expande a una ruta) y `~x` (bash y zsh) van entre comillas
+    expect(attachCommandText(["/usr/bin/tmux", "-S", "/a b/s.sock", "attach-session", "-t", "=chimp"])).toBe("/usr/bin/tmux -S '/a b/s.sock' attach-session -t '=chimp'")
+    expect(attachCommandText(["~x", "a=b", "x'y"])).toBe("'~x' a=b 'x'\\''y'")
   })
 
   test("--doctor: wt.exe and the pane's settings, or why there is no pane and the alternative", () => {
-    expect(paneDoctorLine({ autoSplit: true, splitSize: 0.45 }, { ok: true, wt: FAKE_WT, distro: "Ubuntu" })).toBe(
-      `  pane      Windows Terminal ✓ (${FAKE_WT}) · split-pane on the right at 0.45 · opens with the first session (autoSplit) · wsl.exe -d Ubuntu`,
+    expect(paneDoctorLine({ autoSplit: true, splitSize: 0.45 }, { ok: true, wt: FAKE_WT, distro: "Ubuntu", user: "me" })).toBe(
+      `  pane      Windows Terminal ✓ (${FAKE_WT}) · split-pane on the right at 0.45 · opens with the first session and /sessions new (autoSplit) · wsl.exe -d Ubuntu -u me`,
     )
-    expect(paneDoctorLine({ autoSplit: false, splitSize: 0.3 }, { ok: true, wt: FAKE_WT, distro: "Ubuntu" })).toContain("at 0.3 · /split opens it (autoSplit off)")
+    expect(paneDoctorLine({ autoSplit: false, splitSize: 0.3 }, { ok: true, wt: FAKE_WT, distro: "Ubuntu", user: "me" })).toContain("at 0.3 · /split opens it (autoSplit off)")
     expect(paneDoctorLine({ autoSplit: true, splitSize: 0.45 }, checkPane({}))).toBe("  pane      not inside Windows Terminal (WT_SESSION is not set); /attach shows the sessions in this terminal")
     expect(paneDoctorLine({ autoSplit: true, splitSize: 0.45 }, checkPane({ WT_SESSION: "x", WSL_DISTRO_NAME: "U" }, { find: () => null }))).toContain("  pane      not available: wt.exe was not found")
   })
@@ -223,6 +265,28 @@ describe("SidePane: when the pane opens", () => {
     expect(one.selected).toEqual([])
   })
 
+  test("autoSplit opens at most 3 panes in a run and nothing after stopAuto(); /split still does; wt.exe is resolved when the SidePane is made", async () => {
+    let finds = 0
+    const l = fakeLauncher()
+    const p = new SidePane({ env: WT_ENV, launch: l.launch, find: () => (finds++, FAKE_WT), user: "me", graceMs: 0 })
+    // resuelto al crearlo (no al primer open), una sola vez
+    expect(finds).toBe(1)
+    expect(p.check()).toEqual({ ok: true, wt: FAKE_WT, distro: "Ubuntu", user: "me" })
+    const none = server(0)
+    for (let i = 0; i < AUTO_PANES_MAX; i++) expect(await p.open(none, { project: "/p", size: 0.45, force: false })).toMatchObject({ kind: "opened" })
+    expect(await p.open(none, { project: "/p", size: 0.45, force: false })).toEqual({ kind: "capped", max: AUTO_PANES_MAX })
+    expect(l.calls).toHaveLength(AUTO_PANES_MAX)
+    expect(await p.open(none, { project: "/p", size: 0.45, force: true })).toMatchObject({ kind: "opened" })
+    expect(l.calls[0]!.argv.slice(9)).toEqual(["wsl.exe", "-d", "Ubuntu", "-u", "me", "--cd", "/p", "-e", ...none.attachArgv()])
+    const q = new SidePane({ env: WT_ENV, launch: l.launch, find: () => FAKE_WT, user: "me", graceMs: 0 })
+    expect(q.auto).toBe(true)
+    q.stopAuto()
+    expect(q.auto).toBe(false)
+    expect(await q.open(none, { project: "/p", size: 0.45, force: false })).toEqual({ kind: "off" })
+    expect(await q.open(none, { project: "/p", size: 0.45, force: true })).toMatchObject({ kind: "opened" })
+    expect(finds).toBe(1)
+  })
+
   test("a launcher that fails and a tmux command that would not survive the command line are reported, not thrown", async () => {
     const bad = fakeLauncher("wt.exe exit code 1")
     const p = new SidePane({ env: WT_ENV, launch: bad.launch, find: () => FAKE_WT })
@@ -246,7 +310,7 @@ describe.skipIf(!OK)("through the controller, with tmux for real (the pane's lau
     const u = await startUi({
       dir,
       skipPermissions: true,
-      terminal: { ...term(stateDir), pane: { env: WT_ENV, launch: l.launch, find: () => FAKE_WT, graceMs: 0 } },
+      terminal: { ...term(stateDir), pane: { env: WT_ENV, launch: l.launch, find: () => FAKE_WT, user: "me", graceMs: 0, verifyMs: 0 } },
       height: 50,
       responses: [reply({ calls: [{ name: "session_start", arguments: { name: "dev", command: "exec cat" } }] }), reply({ text: "Done." })],
     })
@@ -257,7 +321,7 @@ describe.skipIf(!OK)("through the controller, with tmux for real (the pane's lau
       await u.until((f) => f.includes("Done.") && f.includes("Ask chimp anything"), "answer")
       const srv = u.controller.terminal!.server()
       expect(l.calls).toHaveLength(1)
-      expect(l.calls[0]!.argv).toEqual([FAKE_WT, "-w", "0", "split-pane", "-V", "--size", "0.45", "--title", `chimp · ${basename(dir)}`, "wsl.exe", "-d", "Ubuntu", "--cd", dir, "--", ...srv.attachArgv()])
+      expect(l.calls[0]!.argv).toEqual([FAKE_WT, "-w", "0", "split-pane", "-V", "--size", "0.45", "--title", `chimp · ${basename(dir)}`, "wsl.exe", "-d", "Ubuntu", "-u", "me", "--cd", dir, "-e", ...srv.attachArgv()])
       expect(l.calls[0]!.env).toEqual({ PATH: "/usr/bin:/bin", WSL_DISTRO_NAME: "Ubuntu", WSL_INTEROP: "/run/WSL/123_interop" })
       await u.until((f) => f.includes("Terminal sessions in a pane on the right"), "opened notice")
       // un cliente de verdad (el panel, en un pty de script): otra sesión ya no abre otro panel
@@ -289,6 +353,89 @@ describe.skipIf(!OK)("through the controller, with tmux for real (the pane's lau
       await u.close()
     }
   }, 30_000)
+
+  test("autoSplit: only the run's first session among the model's opens a pane; a pane whose client never attaches turns autoSplit off for the run (one warning), /split still opens", async () => {
+    const { stateDir } = stateRoot()
+    const l = fakeLauncher()
+    const u = await startUi({
+      skipPermissions: true,
+      terminal: { ...term(stateDir), pane: { env: WT_ENV, launch: l.launch, find: () => FAKE_WT, user: "me", graceMs: 0, verifyMs: 300 } },
+      height: 50,
+      responses: [
+        reply({ calls: [{ name: "session_start", arguments: { name: "dev", command: "exec cat" } }] }),
+        reply({ calls: [{ name: "session_start", arguments: { name: "db", command: "exec cat" } }] }),
+        reply({ text: "Done." }),
+      ],
+    })
+    sockets.add(u.controller.terminal!.socket)
+    try {
+      await u.ready()
+      u.controller.submit("go")
+      await u.until((f) => f.includes("Done.") && f.includes("Ask chimp anything"), "answer")
+      // dev (la primera de la corrida) abre; db (otra del modelo) no, aunque no haya clientes
+      expect(l.calls).toHaveLength(1)
+      // el lanzador falso no adjunta a nadie: a los 300 ms autoSplit se apaga y se avisa con /split y el comando
+      await u.until((f) => f.includes("The side pane did not attach"), "dead pane")
+      u.controller.submit("/sessions new web exec cat")
+      await u.until((f) => f.includes('Terminal session "web" started'), "web")
+      await Bun.sleep(400)
+      expect(l.calls).toHaveLength(1)
+      expect(infos(u).match(/The side pane did not attach/g)).toHaveLength(1)
+      expect(infos(u)).toContain("attach-session -t '=chimp'")
+      u.controller.submit("/split")
+      for (let i = 0; i < 50 && l.calls.length < 2; i++) await Bun.sleep(40)
+      expect(l.calls).toHaveLength(2)
+    } finally {
+      await u.close()
+    }
+  }, 30_000)
+
+  test("autoSplit: a session the user starts opens the pane even when it is not the run's first", async () => {
+    const { stateDir } = stateRoot()
+    const l = fakeLauncher()
+    const u = await startUi({
+      skipPermissions: true,
+      terminal: { ...term(stateDir), pane: { env: WT_ENV, launch: l.launch, find: () => FAKE_WT, user: "me", graceMs: 0, verifyMs: 0 } },
+      height: 50,
+      responses: [reply({ calls: [{ name: "session_start", arguments: { name: "db", command: "exec cat" } }] }), reply({ text: "Done." })],
+    })
+    sockets.add(u.controller.terminal!.socket)
+    try {
+      await u.ready()
+      u.controller.submit("/sessions new dev exec cat")
+      await u.until((f) => f.includes('Terminal session "dev" started'), "dev")
+      expect(l.calls).toHaveLength(1)
+      u.controller.submit("go")
+      await u.until((f) => f.includes("Done.") && f.includes("Ask chimp anything"), "answer")
+      expect(l.calls).toHaveLength(1)
+      u.controller.submit("/sessions new web exec cat")
+      await u.until((f) => f.includes('Terminal session "web" started'), "web")
+      expect(l.calls).toHaveLength(2)
+    } finally {
+      await u.close()
+    }
+  }, 30_000)
+
+  test("/attach: when chimp's interface can not come back (ResumeError) chimp exits through fatal(), which restores the terminal", async () => {
+    const { stateDir } = stateRoot()
+    const u = await startUi({
+      skipPermissions: true,
+      terminal: { ...term(stateDir), attach: async () => Promise.reject(new ResumeError(new Error("setRawMode failed"))) },
+      height: 50,
+      responses: [],
+    })
+    sockets.add(u.controller.terminal!.socket)
+    try {
+      await u.ready()
+      u.controller.submit("/sessions new dev exec cat")
+      await u.until((f) => f.includes('Terminal session "dev" started'), "dev")
+      u.controller.submit("/attach")
+      for (let i = 0; i < 100 && !u.exited(); i++) await Bun.sleep(30)
+      expect(u.exitArgs()).toEqual([{ code: 1, error: expect.any(ResumeError) }])
+    } finally {
+      await u.close()
+    }
+  }, 20_000)
 
   test("sessions.autoSplit false: creating a session opens nothing; /split still does", async () => {
     const { stateDir } = stateRoot()
@@ -386,11 +533,75 @@ describe.skipIf(!OK)("through the controller, with tmux for real (the pane's lau
       await v.until((f) => f.includes("No side pane in this run"), "no pane option")
       v.controller.submit("/attach")
       await v.until((f) => f.includes("chimp can not hand this terminal over in this run. Run in another terminal:"), "command shown")
-      expect(infos(v)).toContain("attach-session -t =chimp (C-b d detaches)")
+      expect(infos(v)).toContain("attach-session -t '=chimp' (C-b d detaches)")
     } finally {
       await v.close()
     }
   }, 30_000)
+})
+
+describe("runSuspended: Ctrl+C while the terminal is tmux's, and an interface that does not come back", () => {
+  /** Un proceso falso (sus señales) con los oyentes de siempre de chimp. */
+  const fakeProc = () => {
+    const proc = new EventEmitter()
+    const hits: string[] = []
+    proc.on("SIGINT", () => hits.push("opentui"))
+    proc.once("SIGINT", () => hits.push("controller-once"))
+    proc.on("SIGQUIT", () => hits.push("quit"))
+    proc.on("SIGTERM", () => hits.push("term"))
+    return { proc, hits }
+  }
+
+  test("SIGINT and SIGQUIT are ignored from before suspend() until after resume(), then the same listeners come back in order (SIGTERM untouched)", async () => {
+    const { proc, hits } = fakeProc()
+    const steps: string[] = []
+    const renderer = {
+      suspend: async () => {
+        proc.emit("SIGINT")
+        steps.push("suspend")
+      },
+      resume: async () => {
+        proc.emit("SIGINT")
+        proc.emit("SIGQUIT")
+        steps.push("resume")
+      },
+    }
+    const code = await runSuspended(renderer, ["/bin/sh", "-c", "exit 3"], { PATH: "/usr/bin:/bin" }, proc)
+    expect(code).toBe(3)
+    expect(steps).toEqual(["suspend", "resume"])
+    expect(hits).toEqual([])
+    proc.emit("SIGTERM")
+    proc.emit("SIGINT")
+    proc.emit("SIGINT")
+    proc.emit("SIGQUIT")
+    expect(hits).toEqual(["term", "opentui", "controller-once", "opentui", "quit"])
+    // el proceso de verdad tiene lo que hace falta
+    expect(typeof process.rawListeners).toBe("function")
+    expect(SUSPEND_IGNORED).toEqual(["SIGINT", "SIGQUIT"])
+    const restore = ignoreSignals(proc, ["SIGHUP"])
+    expect(proc.listenerCount("SIGHUP")).toBe(1)
+    restore()
+    expect(proc.listenerCount("SIGHUP")).toBe(0)
+  })
+
+  test("a resume() that fails is a ResumeError (the controller exits through fatal()); a command that can not start is a plain error after resuming", async () => {
+    const { proc, hits } = fakeProc()
+    const bad = { suspend: async () => {}, resume: async () => Promise.reject(new Error("setRawMode failed")) }
+    const e = await runSuspended(bad, ["/bin/true"], { PATH: "/usr/bin:/bin" }, proc).catch((x: unknown) => x)
+    expect(e).toBeInstanceOf(ResumeError)
+    expect((e as Error).message).toContain("setRawMode failed")
+    let resumed = 0
+    const ok = { suspend: async () => {}, resume: async () => void resumed++ }
+    const f = await runSuspended(ok, ["/nonexistent/chimp-no-such-binary"], { PATH: "/usr/bin:/bin" }, proc).catch((x: unknown) => x)
+    expect(f).toBeInstanceOf(Error)
+    expect(f).not.toBeInstanceOf(ResumeError)
+    expect(resumed).toBe(1)
+    // suspend() a medias: se intenta volver; si tampoco, ResumeError
+    const half = { suspend: async () => Promise.reject(new Error("no tty")), resume: async () => Promise.reject(new Error("still no tty")) }
+    expect(await runSuspended(half, ["/bin/true"], { PATH: "/usr/bin:/bin" }, proc).catch((x: unknown) => x)).toBeInstanceOf(ResumeError)
+    proc.emit("SIGINT")
+    expect(hits).toEqual(["opentui", "controller-once"])
+  })
 })
 
 describe.skipIf(!SCRIPT)("/attach with a real OpenTUI renderer (in a pty from script)", () => {

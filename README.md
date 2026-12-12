@@ -459,14 +459,19 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   <config de chimp>`, nunca el tuyo ni tu `~/.tmux.conf`; socket en `~/.local/state/chimp/tmux/`, que la jaula tapa
   completa); siguen vivas al cerrar chimp y Windows Terminal (el siguiente chimp avisa `2 terminal sessions still running
   (dev, test) — /sessions`) y la fila de estado muestra `⧉ 2 sessions · :5173`. **Panel lateral:** dentro de Windows
-  Terminal, al crear una sesión (tú o el modelo) chimp abre un panel a la derecha con `tmux attach` (solo si no hay
-  ningún cliente adjunto: cerrarlo solo lo desconecta y no reaparece mientras otro mire); `/split` lo abre cuando quieras.
-  Lo lanza chimp, fuera de la jaula y con solo `PATH`, `WSL_DISTRO_NAME` y `WSL_INTEROP`: `wt.exe -w 0 split-pane -V
-  --size 0.45 --title "chimp · <proyecto>" wsl.exe -d <distro> --cd <proyecto> -- tmux -S <socket> -f <config>
-  attach-session -t =chimp` (título saneado; una carpeta con `;`, comillas, `%` o `$` abre en `/`; un socket con
-  caracteres raros: sin panel y el comando a mano). Fuera de Windows Terminal, `/attach [nombre]` suspende la interfaz,
-  corre `tmux attach` en la misma terminal y la restaura al desconectarte con `C-b d`. `chimp --doctor` dice el tmux y
-  el `wt.exe` encontrados. Configuración (solo la tuya): `sessions.enabled` (`"auto"`: si hay tmux ≥ 3.3; `false` las
+  Terminal, al crear la primera sesión de la corrida (tú o el modelo) y con cada `/sessions new`, chimp abre un panel a
+  la derecha con `tmux attach` (solo si no hay ningún cliente adjunto: cerrarlo solo lo desconecta y no reaparece
+  mientras otro mire). Las siguientes del modelo no abren panel (`-w 0` parte el panel enfocado de la ventana usada más
+  recientemente, que podría ser tu shell en otra pestaña): salen como pestañas en el que ya está. A lo más 3 paneles
+  solos por corrida, y si uno no se adjunta (Windows Terminal deja `[process exited with code 1]`) chimp deja de
+  abrirlos en la corrida y lo avisa una vez; `/split` abre uno cuando quieras. Lo lanza chimp, fuera de la jaula y con
+  solo `PATH`, `WSL_DISTRO_NAME` y `WSL_INTEROP`: `wt.exe -w 0 split-pane -V --size 0.45 --title "chimp · <proyecto>"
+  wsl.exe -d <distro> -u <tu usuario> --cd <proyecto> -e tmux -S <socket> -f <config> attach-session -t =chimp` (`-e`:
+  sin pasar por tu shell; `-u`: como el usuario de chimp, dueño del socket; título saneado; una carpeta con `;`,
+  comillas, `%` o `$` abre en `/`; un socket o un usuario con caracteres raros: sin panel y el comando a mano). Fuera de
+  Windows Terminal, `/attach [nombre]` suspende la interfaz, corre `tmux attach` en la misma terminal y la restaura al
+  desconectarte con `C-b d` (mientras tanto Ctrl+C no cierra chimp). `chimp --doctor` dice el tmux y el `wt.exe`
+  encontrados al arrancar (en el `PATH` o en el WindowsApps de tu usuario de Windows, de `USERPROFILE` o `wslvar`). Configuración (solo la tuya): `sessions.enabled` (`"auto"`: si hay tmux ≥ 3.3; `false` las
   apaga), `sessions.autoSplit` (`true`), `sessions.max` (8) y `sessions.splitSize` (0.45).
 - **La jaula de bash:** con bubblewrap instalado (`sudo apt install bubblewrap`), todo comando de `bash`
   (normal, trabajo en segundo plano y las líneas `!` de skills y comandos), el verificador después de

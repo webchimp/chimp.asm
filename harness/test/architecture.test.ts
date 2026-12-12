@@ -636,8 +636,15 @@ describe("architecture: chimp's own tmux servers (SP10 §2)", () => {
     }
     expect(users).toEqual(["main.tsx"])
     const pane = readFileSync(join(SRC, "term", "pane.ts"), "utf8")
-    expect(pane.match(/Bun\.spawn(?:Sync)?\(/g)).toHaveLength(1)
+    // un spawn (launchWt) y un spawnSync (wslvar y wslpath de confianza, con un PATH fijo y nada más en el entorno)
+    expect(pane.match(/Bun\.spawn\(/g)).toHaveLength(1)
     expect(pane).toMatch(/Bun\.spawn\(argv, \{ cwd: "\/", env: env, stdin: "ignore"/)
+    expect(pane.match(/Bun\.spawnSync\(/g)).toHaveLength(1)
+    expect(pane).toMatch(/Bun\.spawnSync\(argv, \{ cwd: "\/", env: \{ PATH: "\/usr\/bin:\/bin" \}, stdin: "ignore"/)
+    expect(pane).toMatch(/trustedBinary\("wslvar", avoid, "\/usr\/bin:\/bin"\)/)
+    expect(pane).toMatch(/trustedBinary\("wslpath", avoid, "\/usr\/bin:\/bin"\)/)
+    // el panel nunca pasa el comando por la shell del usuario: `-e`, no `--`
+    expect(pane).toMatch(/"--cd", paneDir\(o\.project\), "-e", \.\.\.o\.attach\]/)
     // /attach corre tmux solo por el argv de TermServer (su socket y su config)
     expect(readFileSync(join(SRC, "app", "controller.ts"), "utf8")).toMatch(/const argv = t\.server\(\)\.attachArgv\(\)/)
   })

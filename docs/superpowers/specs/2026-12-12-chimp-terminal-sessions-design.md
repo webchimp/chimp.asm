@@ -123,12 +123,13 @@ here-doc o un `if` dejan a la shell esperando la continuación del comando anter
 
 - **Dentro de Windows Terminal** (`WT_SESSION` definido y `wt.exe` encontrado por interop): chimp abre un panel a la
   derecha en la ventana actual:
-  `wt.exe -w 0 split-pane -V --size 0.45 --title "chimp · <proyecto>" wsl.exe -d <WSL_DISTRO_NAME> --cd <proyecto> --
-  tmux -S <sock> attach -t chimp` (lanzado con `env` explícito; la ruta de `wt.exe` se resuelve una vez y se muestra en
-  `--doctor`).
-- **Cuándo se abre:** `/split` (siempre), o solo al crear una sesión (el usuario o el agente) si `sessions.autoSplit` (true
-  por omisión) y NO hay ningún cliente adjunto al servidor (`tmux list-clients`): cerrar el panel no lo hace reaparecer
-  mientras haya otro cliente, y no se abren paneles de más. Cerrar el panel solo desconecta el cliente; las sesiones
+  `wt.exe -w 0 split-pane -V --size 0.45 --title "chimp · <proyecto>" wsl.exe -d <WSL_DISTRO_NAME> -u <usuario> --cd
+  <proyecto> -e tmux -S <sock> -f <conf> attach-session -t =chimp` (lanzado con `env` explícito; la ruta de `wt.exe` se
+  resuelve una vez y se muestra en `--doctor`; el detalle, abajo).
+- **Cuándo se abre:** `/split` (siempre), o solo si `sessions.autoSplit` (true por omisión) al crear la primera sesión
+  de la corrida o una del usuario (`/sessions new`), y NO hay ningún cliente adjunto al servidor (`tmux list-clients`):
+  cerrar el panel no lo hace reaparecer mientras haya otro cliente, y no se abren paneles de más (tope de 3 por corrida;
+  si uno no se adjunta, autoSplit se apaga en la corrida). Cerrar el panel solo desconecta el cliente; las sesiones
   siguen.
 - **Fuera de Windows Terminal** (SSH, otra terminal): sin panel. `/attach [nombre]` suspende la interfaz de chimp, corre
   `tmux attach` en la misma terminal y al desconectarse (`C-b d`) la restaura. Si la suspensión no es posible, chimp
@@ -138,27 +139,50 @@ here-doc o un `if` dejan a la shell esperando la continuación del comando anter
   - El comando de tmux del panel es `TermServer.attachArgv()` (`<tmux de confianza> -S <sock> -f <conf> attach-session
     -t =chimp`), no un `tmux` del PATH de la sesión nueva: el mismo binario y la misma config que el servidor, y `=chimp`
     es la sesión exacta.
-  - `wt.exe` se busca una vez (al primer uso): `trustedBinary("wt.exe")` en el PATH (nunca dentro de la carpeta ni de la
-    raíz del proyecto) o, si no, el alias de `/mnt/c/Users/<u>/AppData/Local/Microsoft/WindowsApps/wt.exe` si hay un solo
-    usuario con él. Se lanza desde `/`, con `env` = `PATH`, `WSL_DISTRO_NAME` y `WSL_INTEROP` (el interop funciona sin
-    este último, pero lo usa si está), con tope de 10 s; su código distinto de 0 se avisa.
+  - **El argv final** (revisión de la tarea 3): `wt.exe -w 0 split-pane -V --size <splitSize> --title "chimp ·
+    <proyecto>" wsl.exe -d <WSL_DISTRO_NAME> -u <usuario de chimp> --cd <proyecto> -e <tmux> -S <sock> -f <conf>
+    attach-session -t =chimp`. Con `wsl.exe --` el comando pasa por la shell por omisión del usuario (probado: `wsl.exe
+    -- echo '$0' 'x=$((1+1))'` imprime `/bin/bash x=2`; con zsh, `=chimp` se expandiría como ruta); con `-e` llega
+    literal (probado: `$0 x=$((1+1)) =chimp`). `-u` (el usuario de `os.userInfo()`, validado con
+    `^[A-Za-z_][A-Za-z0-9._-]{0,31}$`; si no cuadra, no hay panel) hace que el panel corra como el usuario de chimp, dueño
+    de la carpeta 0700 del socket, aunque el usuario por omisión de la distro sea otro (probado: `wsl.exe -d Ubuntu -u
+    chimp --cd /tmp -e …` corre como `chimp` en `/tmp`).
+  - `wt.exe` se busca una vez, al crear el panel (con el controlador, como checkTmux): `trustedBinary("wt.exe")` en el
+    PATH (nunca dentro de la carpeta ni de la raíz del proyecto) o, si no, el alias
+    `<USERPROFILE>/AppData/Local/Microsoft/WindowsApps/wt.exe` del usuario de Windows de esta sesión: `USERPROFILE` si
+    WSLENV la comparte o, si no, `wslvar USERPROFILE` (wslu, por el interop; ~0.5 s, solo dentro de Windows Terminal y sin
+    wt.exe en el PATH), las dos por `wslpath -u` (de confianza, entorno con solo `PATH=/usr/bin:/bin`, tope de 5 s). Si no
+    se sabe con certeza, no hay panel: nunca se adivina entre los usuarios de `/mnt/c/Users`. Se lanza desde `/`, con
+    `env` = `PATH`, `WSL_DISTRO_NAME` y `WSL_INTEROP` (el interop funciona sin este último, pero lo usa si está), con tope
+    de 10 s; su código distinto de 0 se avisa.
   - La línea de comandos de Windows (el citado del interop, probado con `powershell.exe` imprimiendo su línea; el corte de
     wt.exe, según su código: nunca se lanzó wt.exe): WSL cita con `"` los argumentos con
-    espacios y escapa `"` como `\"`; wt.exe parte subcomandos en todo `;` sin `\` (también dentro de un argumento), arma
-    de nuevo la línea del panel sin escapar comillas, y wsl.exe pasa lo que sigue a `--` a la shell de Linux. Por eso la
-    distro va solo con `^[A-Za-z0-9][A-Za-z0-9._-]*$`, el título se sanea (letras, números, marcas, espacio y `._+@-`,
-    40 a lo más), `--cd` lleva el proyecto solo si es `^/[\p{L}\p{N}\p{M} ._+@=:,~#()[]{}/-]*$` (si no, `/`: tmux attach no
-    necesita carpeta) y cada argumento del comando de tmux tiene que ser `[A-Za-z0-9._/+@=:,-]+` (si no, no hay panel y
-    chimp muestra el comando para otra terminal). Se niega en vez de escapar `\;`.
-  - autoSplit no abre otro panel mientras uno se está abriendo ni en los 10 s siguientes (el cliente nuevo tarda en
-    adjuntarse); al abrirlo elige la ventana recién creada (con clientes adjuntos nunca cambia la que miran). Cuenta
-    también lo que crea `/sessions new`. Fuera de Windows Terminal, una sola pista por corrida (`/attach`); `/split`
-    siempre dice por qué no.
+    espacios y escapa `"` como `\"`; wt.exe parte subcomandos en todo `;` sin `\` (también dentro de un argumento) y arma
+    de nuevo la línea del panel sin escapar comillas. Por eso la distro va solo con `^[A-Za-z0-9][A-Za-z0-9._-]*$`, el
+    usuario como arriba, el título se sanea (letras, números, marcas, espacio y `._+@-`, 40 a lo más), `--cd` lleva el
+    proyecto solo si es `^/[\p{L}\p{N}\p{M} ._+@=:,~#()[]{}/-]*$` (si no, `/`: tmux attach no necesita carpeta) y cada
+    argumento del comando de tmux tiene que ser `[A-Za-z0-9._/+@=:,-]+` (defensa extra: con `-e` ninguna shell lo ve; si
+    no cuadra, no hay panel y chimp muestra el comando para otra terminal). Se niega en vez de escapar `\;`.
+  - **Regla de autoSplit** (revisión de la tarea 3): abre panel la primera sesión de la corrida (del modelo o del
+    usuario) y las que crea el usuario (`/sessions new`); las siguientes del modelo no (`-w 0` parte la ventana usada más
+    recientemente y su panel enfocado: si el usuario está en otra pestaña o ventana, partiría su shell; salen como
+    pestañas del panel que ya está). Además: solo sin clientes adjuntos; no mientras uno se está abriendo ni en los 10 s
+    siguientes (el cliente nuevo tarda en adjuntarse); **tope de 3 paneles abiertos solos por corrida** (`/split` no
+    cuenta; al llegar, un aviso); y 4 s después de abrir uno solo, si `clients()` sigue en 0 (wsl.exe o tmux fallaron:
+    WT deja `[process exited with code 1]`), autoSplit se apaga en la corrida y se avisa una vez con `/split` y el
+    comando manual (si no, cada sesión nueva partiría otra vez el panel enfocado, el de chimp). Al abrirlo elige la
+    ventana recién creada (con clientes adjuntos nunca cambia la que miran). Fuera de Windows Terminal, una sola pista
+    por corrida (`/attach`); `/split` siempre dice por qué no.
+  - El comando para otra terminal (`attachCommandText`) cita también los argumentos que empiezan con `=` o `~`
+    (`-t '=chimp'`: zsh expande `=palabra`).
   - `/attach`: OpenTUI tiene `renderer.suspend()`/`resume()` (pantalla alternativa, modo crudo, ratón y lectura de la
     entrada); `tmux attach` corre con la entrada y la salida heredadas y `env` = el del servidor (`tmuxServerEnv`: sin
     llaves ni `TMUX`, así funciona aunque chimp corra dentro de otro tmux) con el `TERM` real. Probado en un pty: el hijo
     recibe toda la entrada y chimp la vuelve a recibir al restaurarse. Solo con el modelo quieto. Sin la opción (pruebas),
-    muestra el comando.
+    muestra el comando. Desde antes de `suspend()` hasta después de `resume()` chimp ignora SIGINT y SIGQUIT (quita sus
+    oyentes y los pone de nuevo, en orden): fuera del modo crudo un Ctrl+C antes de que tmux tome la terminal, o si tmux
+    falla, cerraría chimp a media suspensión. Si `resume()` falla (p. ej. `setRawMode`), la interfaz ya no lee la
+    entrada: `ResumeError` y el controlador sale por `fatal()`, que restaura la terminal (no un "Could not attach").
   - `--doctor`: una línea `pane` (el wt.exe encontrado, el tamaño y si se abre solo; o por qué no y `/attach`), sin
     lanzarlo.
 
