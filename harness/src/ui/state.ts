@@ -187,6 +187,8 @@ export interface UiState {
   engine: { loaded: boolean; loading: boolean; startedAt: number }
   /** Los trabajos en segundo plano vivos (bash con run_in_background): la fila de estado muestra "⚙ 1 job". */
   jobs: number
+  /** Las sesiones de terminal vivas del proyecto (SP10) y sus puertos: la fila de estado muestra "⧉ 2 sessions · :5173". */
+  sessions: { count: number; ports: number[] }
 }
 
 export type UiAction =
@@ -214,6 +216,8 @@ export type UiAction =
   | { type: "engine"; loaded: boolean; loading: boolean; startedAt?: number }
   /** Cuántos trabajos en segundo plano siguen vivos. */
   | { type: "jobs"; running: number }
+  /** Cuántas sesiones de terminal del proyecto siguen vivas y en qué puertos escuchan. */
+  | { type: "sessions"; count: number; ports: number[] }
   /** La cabecera vuelve a un modelo y una insignia anteriores (o a ninguno): un /resume que falló deshace su pin. */
   | { type: "set-header"; route: UiState["route"]; privacy: UiState["privacy"] }
 
@@ -260,6 +264,7 @@ export function initialState(o: {
     wait: null,
     engine: { loaded: true, loading: false, startedAt: 0 },
     jobs: 0,
+    sessions: { count: 0, ports: [] },
   }
 }
 
@@ -590,6 +595,8 @@ export function reduce(s: UiState, a: UiAction): UiState {
       return a.mode === s.permissionMode ? s : { ...s, permissionMode: a.mode }
     case "jobs":
       return a.running === s.jobs ? s : { ...s, jobs: a.running }
+    case "sessions":
+      return a.count === s.sessions.count && a.ports.join(",") === s.sessions.ports.join(",") ? s : { ...s, sessions: { count: a.count, ports: [...a.ports] } }
     case "toggle-expanded":
       return { ...s, expanded: !s.expanded }
     case "exit-armed":

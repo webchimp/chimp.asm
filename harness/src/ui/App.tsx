@@ -227,6 +227,7 @@ export function App({
                 wait={s.wait}
                 quota={s.quotas["*"] ?? ""}
                 jobs={s.jobs}
+                sessions={s.sessions}
               />
               {s.permission ? (
                 <PermissionDialog key={permissionKey} req={s.permission} onAnswer={(a) => actions.answerPermission(a, permissionKey)} apiRef={dialogRef} armMs={permissionArmMs} clock={armClock} />

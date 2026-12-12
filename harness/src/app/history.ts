@@ -10,6 +10,7 @@ import type { Egress } from "../net/egress"
 import { JOB_TOOLS } from "../tools/job-tools"
 import { ALL_TOOLS } from "../tools/registry"
 import { makeScreenshotTool } from "../tools/screenshot"
+import { makeSessionTools } from "../tools/session-tools"
 import { task } from "../tools/task"
 import type { Tool } from "../tools/types"
 import { makeViewImageTool } from "../tools/view-image"
@@ -32,6 +33,7 @@ function byName(): Map<string, Tool> {
       makeWebFetchTool({ egress: noEgress }),
       makeWebSearchTool({ egress: noEgress, braveKey: () => undefined, settings: () => SEARCH_DEFAULTS }),
       makeScreenshotTool({ browser: async () => null, level: () => "local", imagesDir: "" }),
+      ...makeSessionTools({ sessions: () => null }),
     ].map((t) => [t.spec.name, t]),
   )
   return tools

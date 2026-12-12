@@ -1290,8 +1290,23 @@ function webLoopback(args: Args): boolean {
  */
 export function ruleFor(tool: Tool, args: Args): string {
   if (tool.spec.name === "web_fetch") return webRule(args) ?? "web_fetch"
+  // las sesiones de terminal (SP10): las reglas de bash sobre el comando de session_start o el texto de session_send
+  if (SESSION_SHELL.has(tool.spec.name)) return bashRuleFor(shellText(tool.spec.name, args))
   if (tool.spec.name !== "bash") return tool.spec.name
-  const cmd = String(args.command ?? "").trim()
+  return bashRuleFor(String(args.command ?? ""))
+}
+
+/** Las herramientas de las sesiones de terminal que la política trata como bash (su comando o su texto). */
+const SESSION_SHELL = new Set(["session_start", "session_send"])
+
+/** Lo que la política trata como el comando de bash: `command` de bash y de session_start, `text` de session_send. */
+function shellText(name: string, args: Args): string {
+  return String((name === "session_send" ? args.text : args.command) ?? "")
+}
+
+/** La regla de "siempre en esta sesión" de un comando de bash (ver ruleFor). */
+function bashRuleFor(command: string): string {
+  const cmd = command.trim()
   const exact = "bash=" + cmd
   const parsed = parseCommand(cmd)
   if (!parsed) return exact
@@ -1511,10 +1526,18 @@ export interface PolicyOptions {
    * pregunta (OUTSIDE_SANDBOX_NOTE). Sin jaula, ese parámetro no cambia nada (como antes).
    */
   sandboxed?: () => boolean
+  /**
+   * Las sesiones de terminal (SP10): ¿la ventana `name` de chimp corre en la jaula? (el último listado o arranque;
+   * undefined si no se sabe). Con la jaula configurada, escribir texto en una que no (o en una que no se conoce) pregunta
+   * siempre, como `sandbox: false`. Con ella, /permissions describe las reglas de las sesiones.
+   */
+  sessionJailed?: (name: string) => boolean | undefined
 }
 
 /** La nota (y el porqué de la pregunta fija) de un bash con `sandbox: false`. */
 export const OUTSIDE_SANDBOX_NOTE = "⚠ outside the sandbox: this command runs outside chimp's sandbox (keys and ~/.ssh visible, can write anywhere)"
+/** La nota de un texto para una sesión de terminal que corre fuera de la jaula (o que no se sabe si corre en ella). */
+export const OUTSIDE_SESSION_NOTE = "⚠ outside the sandbox: this terminal session runs outside chimp's sandbox (keys and ~/.ssh visible, can write anywhere), so what is typed into it runs there"
 
 /** Resultado intermedio: un git de solo lectura que falta verificar (gitRepoTrusted). */
 type Pending = { kind: "git"; dir: string; rule: string; env: GitEnv }
@@ -1546,6 +1569,7 @@ export class PermissionPolicy {
   private readRoots: () => string[]
   private projectRoot: () => string | null
   private sandboxed: () => boolean
+  private sessionJailed: ((name: string) => boolean | undefined) | null
   /**
    * El modo de permiso de esta sesión (control/permission-modes.ts): empieza en `permissions.mode` de la configuración del
    * usuario ("ask" si falta o no es válido) y lo cambian Shift+Tab y /permissions. Nunca se guarda en la sesión.
@@ -1560,6 +1584,7 @@ export class PermissionPolicy {
     this.readRoots = opts.readRoots ?? (() => [])
     this.projectRoot = opts.projectRoot ?? (() => null)
     this.sandboxed = opts.sandboxed ?? (() => false)
+    this.sessionJailed = opts.sessionJailed ?? null
     this.mode = isPermissionMode(cfg.mode) ? cfg.mode : "ask"
   }
 
@@ -1608,8 +1633,9 @@ export class PermissionPolicy {
       const out = paths.find((p) => !this.writeInside(p, roots, m === "auto"))
       return out === undefined ? allow : { ...r, note: outside(out) }
     }
-    if (tool.spec.name === "bash") {
-      const cmd = String(args.command ?? "")
+    if (tool.spec.name === "bash" || SESSION_SHELL.has(tool.spec.name)) {
+      // las sesiones de terminal: los mismos rieles sobre su comando o su texto
+      const cmd = shellText(tool.spec.name, args)
       const why = bashRail(cmd, paths[0] ?? this.cwd, roots)
       // la regla exacta: "esta sesión" en este diálogo no debe permitir otros comandos con el mismo prefijo
       return why === null ? allow : { kind: "ask", rule: "bash=" + cmd.trim(), note: stillAsksNote(m, why) }
@@ -1652,28 +1678,43 @@ export class PermissionPolicy {
     for (const r of this.cfg.deny) if (r === name) return { kind: "deny", reason: `denied by rule "${r}" in config.json` }
     // job_kill solo detiene un trabajo que chimp lanzó en esta corrida (por id): no pregunta (el modo plan lo niega aparte)
     if (name === "job_kill") return { kind: "allow", reason: "stops a background job chimp started" }
+    // las sesiones de terminal (SP10): leer no pregunta; detener solo toca las que chimp creó (como job_kill); unas teclas
+    // de control (C-c, Up…) sin texto tampoco preguntan (el modo plan niega todo menos session_read aparte)
+    if (name === "session_read") return { kind: "allow", reason: "reads chimp's terminal sessions" }
+    if (name === "session_stop") return { kind: "allow", reason: "stops a terminal session chimp started" }
+    if (name === "session_send" && shellText(name, args) === "") return { kind: "allow", reason: "control keys only" }
     const paths = tool.paths(args, this.cwd)
     const inCwd = paths.every((p) => isInside(p, this.cwd))
     // las reglas de skills (allowed-tools de este turno y skills.allow) valen como las de sesión, y solo dentro del directorio
     // de trabajo. Nunca saltan una guardia: el modo plan, los archivos sensibles y egress van después, en el ToolRunner.
     const skillScoped: [string, string][] = inCwd ? this.skillRuleEntries() : []
     const rules: [string, string][] = [...this.cfg.allow.map((r): [string, string] => [r, "config"]), ...[...this.sessionRules].map((r): [string, string] => [r, "session"]), ...skillScoped]
-    if (name === "bash") {
-      const cmd = String(args.command ?? "")
+    // session_start (su comando) y session_send (su texto) van como bash (SP10 §3): las reglas `bash:` deny/allow, los
+    // modos y los rieles de auto; nunca el auto-permiso de los comandos de solo lectura (una sesión no tiene el tope de
+    // tiempo ni el entorno mínimo de esos comandos: lo que se escribe en ella sigue corriendo)
+    if (name === "bash" || SESSION_SHELL.has(name)) {
+      const session = name !== "bash"
+      const cmd = shellText(name, args)
+      const asBash: Args = { command: cmd }
       const d = bashDeny(this.cfg.deny, cmd)
       if (d.kind === "deny") return { kind: "deny", reason: `denied by rule "${d.rule}" in config.json` }
       // fuera de la jaula: siempre pregunta (ni las reglas allow, ni los comandos de solo lectura, ni edits/auto la aflojan;
-      // en bypass el controlador contesta como a todo lo demás)
-      if (args.sandbox === false && this.sandboxed()) return { kind: "ask", rule: "bash=" + cmd.trim(), sticky: OUTSIDE_SANDBOX_NOTE, note: OUTSIDE_SANDBOX_NOTE, once: true }
+      // en bypass el controlador contesta como a todo lo demás). Escribir en una sesión que corre fuera de la jaula (o de
+      // la que no se sabe) es un comando nuevo fuera de ella: igual
+      if (this.sandboxed()) {
+        if (name === "session_send" && this.sessionJailed?.(String(args.name ?? "")) !== true)
+          return { kind: "ask", rule: "bash=" + cmd.trim(), sticky: OUTSIDE_SESSION_NOTE, note: OUTSIDE_SESSION_NOTE, once: true }
+        if (name !== "session_send" && args.sandbox === false) return { kind: "ask", rule: "bash=" + cmd.trim(), sticky: OUTSIDE_SANDBOX_NOTE, note: OUTSIDE_SANDBOX_NOTE, once: true }
+      }
       if (d.kind === "uncertain") {
         // Solo una regla exacta aprobada por el usuario permite un comando que podría esquivar una regla deny.
-        if (inCwd) for (const [r, src] of rules) if (r.startsWith("bash=") && matchesBashRule(r, args)) return { kind: "allow", reason: `rule "${r}" (${src})` }
+        if (inCwd) for (const [r, src] of rules) if (r.startsWith("bash=") && matchesBashRule(r, asBash)) return { kind: "allow", reason: `rule "${r}" (${src})` }
         return { kind: "ask", rule: "bash=" + cmd.trim(), sticky: "the command may run something a deny rule in your config blocks" }
       }
       for (const [r, src] of rules) if (r === "bash") return { kind: "allow", reason: `rule "${r}" (${src})` }
       // Las reglas de prefijo o exactas valen solo si la llamada corre dentro del directorio de trabajo.
-      if (inCwd) for (const [r, src] of rules) if (matchesBashRule(r, args)) return { kind: "allow", reason: `rule "${r}" (${src})` }
-      if (inCwd && !hasDotDot(String(args.cwd ?? ""))) {
+      if (inCwd) for (const [r, src] of rules) if (matchesBashRule(r, asBash)) return { kind: "allow", reason: `rule "${r}" (${src})` }
+      if (!session && inCwd && !hasDotDot(String(args.cwd ?? ""))) {
         const dir = paths[0] ?? this.cwd
         // I-B/ronda 4: solo con el entorno de lista blanca y si bash encontraría el programa (y setsid y bash) con
         // ESE PATH fuera de cwd. La decisión lleva el entorno y el tope de tiempo.
@@ -1800,6 +1841,12 @@ export class PermissionPolicy {
       'web_fetch: asks per domain (rules "web_fetch" or "web_fetch:<host>"); localhost only with its own rule or your explicit approval',
       'web_search: asks (rule "web_search"); only the query leaves the machine',
       "bash with run_in_background follows the decision of the command itself; job_output (read) and job_kill (only jobs chimp started) do not ask",
+      // solo con las sesiones de terminal (así no cambia la lista de siempre)
+      ...(this.sessionJailed
+        ? [
+            `terminal sessions: session_start (its command) and session_send (its text) follow the bash rules and modes, never the read-only auto-allow${this.sandboxed() ? "; session_start with sandbox: false and text for a session outside the sandbox always ask" : ""}; control keys only, session_read and session_stop (only sessions chimp started) do not ask`,
+          ]
+        : []),
       // solo con skills (así no cambia la lista de siempre)
       ...(this.readRoots().length > 0 ? [`skill folders (${this.readRoots().length}): reads inside do not ask; writes inside always ask`] : []),
     ]

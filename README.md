@@ -508,7 +508,8 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   que la compactación llegue antes de `routing.cloudCompactAtTokens` (96,000 por omisión). Ahí los
   resultados de las herramientas llegan hasta 40,000 caracteres (12,000 en local).
 - **Sesiones** en `~/.local/share/chimp/sessions/` (archivos 0600, escritos de forma atómica después
-  de cada turno y al salir; `/sessions`, `/resume`, `chimp --resume`). Una sesión demasiado larga
+  de cada turno y al salir; `/resume list`, `/resume`, `chimp --resume`; con tmux, `/sessions` lista las
+  sesiones de terminal: `session_start`/`session_send`/`session_read`/`session_stop`). Una sesión demasiado larga
   para volver a leerla (al retomarla o al reiniciar el motor tras una caída) sigue como resumen en
   una sesión nueva: el archivo original conserva la transcripción completa. `/resume ID` solo
   retoma sesiones de la carpeta actual (una de otra carpeta se rechaza con un aviso que dice cuál

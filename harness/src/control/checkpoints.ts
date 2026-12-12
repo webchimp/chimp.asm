@@ -528,6 +528,13 @@ export class SnapshotGuard implements ToolGuard {
       }
       return
     }
+    // las sesiones de terminal (SP10): lo que corre en una ventana sigue después de la llamada (y de chimp): /undo no lo
+    // cubre; el punto de control lo dice (parcial, con el comando)
+    if ((c.name === "session_start" || c.name === "session_send") && rec.active) {
+      const what = String((c.name === "session_send" ? c.args.text : c.args.command) ?? "").split("\n")[0]!
+      if (what) this.bashGap(`${what} (terminal session "${String(c.args.name ?? "")}": /undo does not cover what runs in a terminal session)`)
+      return
+    }
     if (c.name !== "bash" || this.readOnly.has(c.id) || !rec.active) return
     const cmd = String(c.args.command ?? "")
     if (!this.o.tree) {

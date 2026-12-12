@@ -36,7 +36,9 @@ export class SensitiveReadGuard implements ToolGuard {
    * Con el motor local no cambia nada.
    */
   private checkBash(c: GuardCall, t: string, d?: Decision): GuardCheck | void {
-    const cmd = String(c.args.command ?? "")
+    // las sesiones de terminal (SP10): el comando de session_start y el texto de session_send, como bash (su pantalla
+    // vuelve al modelo con session_start, session_send y session_read)
+    const cmd = String((c.name === "session_send" ? c.args.text : c.args.command) ?? "")
     const dir = c.tool.paths(c.args, this.o.cwd)[0] ?? this.o.cwd
     // un comando que permitió el modo auto puede ser cualquiera (tuberías, $(…), sh -c): se revisan todas sus palabras
     const r = cloudReadRisk(cmd, dir, isSensitivePath) ?? (d && isModeAllow(d) ? autoCloudRisk(cmd, dir, isSensitivePath) : null)
@@ -55,7 +57,7 @@ export class SensitiveReadGuard implements ToolGuard {
     return { skipSensitive: true }
   }
   async check(c: GuardCall, d?: Decision): Promise<GuardCheck | void> {
-    if (c.name === "bash") {
+    if (c.name === "bash" || c.name === "session_start" || c.name === "session_send") {
       const t = this.o.target()
       return t ? this.checkBash(c, t, d) : undefined
     }

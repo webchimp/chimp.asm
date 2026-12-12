@@ -72,10 +72,14 @@ export interface Sections {
    * es `version`; el binario (absoluto o `~/…`), la versión fija, el modelo (`opencode/<modelo>` de Zen) y si corre en la
    * jaula de bash. Solo de la configuración del usuario (como sandbox). */
   opencode: { enabled: "auto" | boolean; bin: string; version: string; model: string; jail: boolean }
+  /** Las sesiones de terminal (SP10, term/): "auto" = si hay tmux ≥ 3.3; el panel lateral se abre solo al crear una si no
+   * hay ningún cliente adjunto (autoSplit, tarea 3); a lo más `max` vivas por proyecto; el ancho del panel (splitSize,
+   * fracción de la ventana). Solo de la configuración del usuario (como sandbox). */
+  sessions: { enabled: "auto" | boolean; autoSplit: boolean; max: number; splitSize: number }
 }
 
 export const KNOWN_PROVIDERS = ["openrouter", "nvidia", "gemini", "groq", "cloudflare"] as const
-export const SECTION_NAMES = ["providers", "privacy", "routing", "engine", "skills", "hooks", "web", "browser", "modes", "memory", "snapshots", "loopDetect", "subagents", "notify", "sandbox", "opencode"] as const
+export const SECTION_NAMES = ["providers", "privacy", "routing", "engine", "skills", "hooks", "web", "browser", "modes", "memory", "snapshots", "loopDetect", "subagents", "notify", "sandbox", "opencode", "sessions"] as const
 
 export function defaultSections(): Sections {
   return {
@@ -95,6 +99,7 @@ export function defaultSections(): Sections {
     notify: { bell: true, desktop: true, minTurnSeconds: 20, onWaiting: true },
     sandbox: { mode: "auto", network: true, writable: [], hidden: [] },
     opencode: { enabled: "auto", bin: "~/.opencode/bin/opencode", version: "2.5.1", model: "opencode/deepseek-v4.1-flash-free", jail: true },
+    sessions: { enabled: "auto", autoSplit: true, max: 8, splitSize: 0.45 },
   }
 }
 
@@ -124,6 +129,8 @@ export function reservedKeyEnv(name: string): boolean {
 type S =
   | { k: "bool" }
   | { k: "int"; min: number; max: number }
+  // un número (con decimales) en el rango
+  | { k: "num"; min: number; max: number }
   // home: una ruta absoluta o que empieza con `~/` (se resuelve contra HOME al usarla)
   | { k: "str"; one?: readonly string[]; abs?: boolean; home?: boolean; re?: boolean; env?: boolean; emptyOk?: boolean }
   | { k: "list"; of: S }
@@ -220,6 +227,10 @@ const SPECS: Record<(typeof SECTION_NAMES)[number], S> = {
     k: "obj",
     f: { enabled: { k: "or", what: '"auto", true or false', of: [{ k: "lit", v: "auto" }, bool] }, bin: { k: "str", home: true }, version: { k: "str" }, model: { k: "str" }, jail: bool },
   },
+  sessions: {
+    k: "obj",
+    f: { enabled: { k: "or", what: '"auto", true or false', of: [{ k: "lit", v: "auto" }, bool] }, autoSplit: bool, max: int(1, 32), splitSize: { k: "num", min: 0.1, max: 0.9 } },
+  },
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
@@ -234,6 +245,9 @@ function check(s: S, v: unknown, at: string, file: string): unknown {
       return v
     case "int":
       if (typeof v !== "number" || !Number.isInteger(v) || v < s.min || v > s.max) throw bad(`an integer from ${s.min} to ${s.max}`)
+      return v
+    case "num":
+      if (typeof v !== "number" || !Number.isFinite(v) || v < s.min || v > s.max) throw bad(`a number from ${s.min} to ${s.max}`)
       return v
     case "null":
       if (v !== null) throw bad("null")

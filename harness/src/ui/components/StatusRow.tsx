@@ -105,6 +105,13 @@ export function jobsLabel(n: number): string {
   return n > 0 ? `⚙ ${n} job${n === 1 ? "" : "s"}` : ""
 }
 
+/** "⧉ 1 session" / "⧉ 2 sessions · :5173 :8080" (las sesiones de terminal vivas, SP10); "" sin ninguna. */
+export function sessionsLabel(s: { count: number; ports: number[] } | undefined): string {
+  if (!s || s.count <= 0) return ""
+  const ports = s.ports.length ? ` · ${s.ports.map((p) => `:${p}`).join(" ")}` : ""
+  return `⧉ ${s.count} session${s.count === 1 ? "" : "s"}${ports}`
+}
+
 /** Una espera del ruteo (evento provider-wait): el proveedor, el modelo y hasta cuándo (Date.now()). */
 export interface ProviderWait {
   provider: string
@@ -204,6 +211,7 @@ export const StatusRow = memo(function StatusRow({
   wait = null,
   quota = "",
   jobs = 0,
+  sessions,
 }: {
   status: AgentStatus
   busySince: number
@@ -219,9 +227,12 @@ export const StatusRow = memo(function StatusRow({
   quota?: string
   /** Los trabajos en segundo plano vivos: "⚙ 1 job" (en reposo, solo; ocupado, después del tiempo). */
   jobs?: number
+  /** Las sesiones de terminal vivas y sus puertos: "⧉ 2 sessions · :5173" (junto a los trabajos). */
+  sessions?: { count: number; ports: number[] }
 }) {
   const { theme: t } = useUi()
-  const jobsText = jobsLabel(jobs)
+  // lo que corre aparte de la conversación: trabajos en segundo plano y sesiones de terminal
+  const jobsText = [jobsLabel(jobs), sessionsLabel(sessions)].filter(Boolean).join(" · ")
   const asking = status === "asking"
   const now = useCountdownNow(wait)
   const waiting = wait !== null && wait.untilMs > now

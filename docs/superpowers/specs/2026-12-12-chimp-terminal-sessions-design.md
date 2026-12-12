@@ -74,6 +74,15 @@ Fuera de alcance: la página compañera en el navegador (diffs, vistas previas, 
 - En modo plan: `session_start` y `session_send` no están permitidos; `session_read` sí.
 - Subagentes `explore`: solo `session_read`; `general`: todas.
 - Sin tmux (no instalado) las herramientas no se ofrecen y `--doctor` explica cómo instalarlo.
+- Las cuatro solo van a la nube (no caben en el preámbulo local de 1,500 tokens). Nunca el auto-permiso de los comandos de
+  solo lectura (una sesión no tiene su tope de tiempo ni su entorno mínimo). `session_send` con texto hacia una ventana que
+  corre fuera de la jaula (o que no se sabe) pregunta siempre, como `sandbox: false`. Con la nube activa, un comando o texto
+  que mostraría un archivo sensible pregunta (como bash). /undo no cubre lo que corre en una sesión (el punto de control
+  queda parcial, con el comando).
+- Con la jaula activa, nada de tmux corre si la carpeta de los sockets no queda tapada por ella o si la carpeta de estado
+  se borró y se creó otra vez desde que se levantó la jaula (BashJail guarda un descriptor de cada carpeta tapada: el
+  inode viejo no se reusa): las jaulas vivas taparían la vieja. chimp lo dice y las sesiones quedan apagadas hasta
+  reiniciar.
 
 ## 4. El panel lateral
 
@@ -97,7 +106,10 @@ Fuera de alcance: la página compañera en el navegador (diffs, vistas previas, 
   (pasa por la misma política que `session_start`, con el usuario como autor: pregunta solo lo que preguntaría `!`).
   `/sessions kill <nombre>|all`. `/split` abre el panel. `/attach [nombre]` (fuera de Windows Terminal, o si el usuario lo
   prefiere).
-- Fila de estado: `⧉ 2 sessions · :5173` cuando hay sesiones vivas del proyecto.
+- `/sessions` ya listaba las conversaciones guardadas: ahora eso es `/resume list` (y `/sessions` sin sesiones de terminal
+  sigue mostrándolas).
+- Fila de estado: `⧉ 2 sessions · :5173` cuando hay sesiones vivas del proyecto (se pone al día tras cada herramienta o
+  comando y con un sondeo de 5 s mientras el último listado tenga ventanas).
 - Configuración (solo la del usuario): `sessions: { enabled: "auto" | boolean, autoSplit: true, max: 8, splitSize: 0.45 }`.
   `auto` = si hay tmux ≥ 3.3.
 

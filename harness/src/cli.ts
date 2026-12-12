@@ -339,6 +339,17 @@ export function checkModel(path: string): Check {
   }
 }
 
+/**
+ * La línea de las sesiones de terminal (SP10) de `chimp --doctor`: el tmux de confianza y su versión, el tope por proyecto
+ * y dónde viven los sockets; apagadas (sessions.enabled false); o sin tmux ≥ 3.3, por qué y cómo instalarlo (sin él las
+ * herramientas session_* no se ofrecen). `c` es checkTmux (term/sessions.ts).
+ */
+export function sessionsDoctorLine(s: { enabled: "auto" | boolean; max: number }, c: { ok: true; bin: string; version: string } | { ok: false; why: string; off?: true }, stateDir: string): string {
+  if (c.ok) return `  sessions  ${c.version} ✓ (${c.bin}) · up to ${s.max} per project · sockets in ${stateDir}`
+  if (c.off) return "  sessions  off (sessions.enabled)"
+  return `  sessions  not available: ${c.why}${s.enabled === true ? " (sessions.enabled is true)" : ""}; the session_* tools are not offered`
+}
+
 /** La línea de la caché de prefijo de `chimp --doctor`. */
 export function prefixLine(cfg: ChimpConfig, dir: string): string {
   if (!cfg.prefixCache) return `  prefix    ${dir} (off)`

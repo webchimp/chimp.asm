@@ -71,7 +71,7 @@ import { expandChain } from "../router/select"
 import { RouterState, routerStatePath } from "../router/state"
 import { groupItems, LOCAL_ITEM_MODEL, pickerItems, quotaLine, usageText, type KeyInfo, type PickerItem, type SessionUsage } from "../router/usage"
 import { BashJail, jailedLauncher, OPENCODE_XDG_INSIDE, USER_HOOKS_OUTSIDE, type JailOptions } from "../sandbox/runtime"
-import { redactSecrets, type Secrets } from "../secrets"
+import { childScrubNames, redactSecrets, type Secrets } from "../secrets"
 import { newSessionId, titleOf, type SessionStore, type SubagentTranscript } from "../sessions"
 
 /** La fecha de HOY en el calendario local (AAAA-MM-DD), no la UTC: de noche en México ya sería "mañana". */
@@ -92,6 +92,9 @@ import type { SubagentRun, Tool, ToolContext } from "../tools/types"
 import { isInside } from "../tools/util"
 import { makeScreenshotTool } from "../tools/screenshot"
 import { JOB_TOOLS } from "../tools/job-tools"
+import { makeSessionTools, sessionState, sessionTable, startSession } from "../tools/session-tools"
+import { checkTmux, TerminalSessions, type TmuxCheck } from "../term/sessions"
+import { validSessionName } from "../term/window-command"
 import { fmtUptime, JobManager } from "../tools/jobs"
 import { makeViewImageTool, readImageFile } from "../tools/view-image"
 import { makeWebFetchTool } from "../tools/web-fetch"
@@ -194,6 +197,13 @@ export interface ControllerOptions {
    * task no tiene el tipo opencode; main.tsx pasa la real. Pruebas: `check` (la comprobación del binario), `launch` (el
    * servidor falso, en lugar del lanzador directo; con `opencode.jail` true la jaula se exige igual), y los topes. */
   opencode?: { home: string; env?: Record<string, string | undefined>; check?: () => OpencodeCheck; launch?: OpencodeLauncher; taskMs?: number; graceMs?: number; watchMs?: number }
+  /**
+   * Las sesiones de terminal (SP10, term/): la carpeta de los sockets y las ventanas (chimpTmuxDir()) y el entorno de chimp
+   * (por omisión process.env). Sin ella (pruebas), no hay sesiones de terminal; main.tsx pasa la real. Pruebas: `tmuxBin`
+   * (el tmux a usar; null = no instalado), `pollMs` (el sondeo de la fila de estado; 0 = sin sondeo) y las esperas de las
+   * herramientas.
+   */
+  terminal?: { stateDir: string; env?: Record<string, string | undefined>; tmuxBin?: string | null; pollMs?: number; startWaitMs?: number; sendWaitMs?: number }
   /** Al terminar: código 0 en una salida normal; 1 y el error tras un error fatal (fatal()). */
   onExit: (code: number, error?: unknown) => void
 }
@@ -289,6 +299,8 @@ const CHECKPOINT_NOT_SAVED = "Could not save the /undo checkpoint of the turn in
 const IMAGES_NOT_RESTORED = "The pasted images were not restored; paste them again."
 /** El mensaje del usuario llevaba imágenes pegadas (alt "Image #n"; las de @ llevan su ruta). */
 const hasPastedImages = (m: Msg | undefined) => m?.role === "user" && (m.parts ?? []).some((p) => p.type === "image" && /^Image #\d+$/.test(p.alt ?? ""))
+/** Cada cuánto se pone al día la fila de estado de las sesiones de terminal (puertos, ventanas que terminaron). */
+const SESSION_POLL_MS = 5000
 /** Espera mínima del READY por omisión (config readyTimeoutMs). */
 export const MIN_READY_TIMEOUT_MS = 120_000
 /** Lectura del modelo que se supone en el peor caso (un disco lento): 40 MB/s. 18.6 GB → 465 s. */
@@ -484,6 +496,12 @@ export class Controller implements AppActions {
   private readonly opencodeOffered: boolean
   /** El servidor de opencode de la sesión (perezoso: lo arranca el primer task opencode; exit() y fatal() lo apagan). */
   opencodeWorker: OpencodeWorker | null = null
+  /** Las sesiones de terminal (SP10): si hay tmux ≥ 3.3 (null sin ControllerOptions.terminal) y el servidor de tmux del
+   * proyecto, perezoso (null si no hay sesiones). Sobreviven a chimp: exit() y fatal() solo paran el sondeo. */
+  private readonly terminalCheck: TmuxCheck | null
+  readonly terminal: TerminalSessions | null
+  /** El sondeo de la fila de estado de las sesiones (puertos, ventanas que terminaron). */
+  private sessionPoll: ReturnType<typeof setInterval> | null = null
 
   constructor(private o: ControllerOptions) {
     this.now = o.now ?? (() => performance.now())
@@ -534,13 +552,41 @@ export class Controller implements AppActions {
     this.opencodeOffered = this.opencodeCheck !== null && (this.opencodeCheck.ok || oc.enabled === true)
     // task (spec SP6 §4): los subagentes corren en la nube; subagents.enabled false la quita
     const sub = o.config.subagents.enabled ? [taskTool({ opencode: this.opencodeOffered })] : []
-    this.baseTools = [...ALL_TOOLS, ...web, ...shot, view, ...JOB_TOOLS, ...sub]
+    // las sesiones de terminal (SP10): solo con tmux ≥ 3.3 de confianza y sessions.enabled distinto de false
+    const term = o.terminal
+    const sessions = o.config.sessions
+    this.terminalCheck = term
+      ? checkTmux(sessions, { path: (term.env ?? process.env).PATH, avoid: [o.cwd], ...(term.tmuxBin !== undefined ? { bin: term.tmuxBin } : {}) })
+      : null
+    this.terminal =
+      term && this.terminalCheck?.ok
+        ? new TerminalSessions({
+            settings: sessions,
+            bin: this.terminalCheck.bin,
+            stateDir: term.stateDir,
+            env: term.env ?? process.env,
+            project: () => this.memoryRoot ?? o.cwd,
+            jail: () => this.jail,
+            onChange: (s) => this.store.dispatch({ type: "sessions", count: s.count, ports: s.ports }),
+          })
+        : null
+    const sessionTools = this.terminal
+      ? makeSessionTools({
+          sessions: () => this.terminal,
+          secretValues: () => o.secrets?.values() ?? [],
+          ...(term?.startWaitMs !== undefined ? { startWaitMs: term.startWaitMs } : {}),
+          ...(term?.sendWaitMs !== undefined ? { sendWaitMs: term.sendWaitMs } : {}),
+        })
+      : []
+    this.baseTools = [...ALL_TOOLS, ...web, ...shot, view, ...JOB_TOOLS, ...sessionTools, ...sub]
     // job_output y job_kill no caben en el preámbulo local (1,500 tokens): solo la nube; el local tiene run_in_background y
-    // lee el registro o detiene el grupo con bash (el resultado del trabajo lo dice)
+    // lee el registro o detiene el grupo con bash (el resultado del trabajo lo dice). Las cuatro de las sesiones de terminal
+    // tampoco caben: solo la nube (el usuario las maneja con /sessions)
     this.baseCloudOnly = [
       ...(o.config.web?.inLocal === true ? [] : ["web_fetch", "web_search"]),
       "view_image",
       ...JOB_TOOLS.map((t) => t.spec.name),
+      ...sessionTools.map((t) => t.spec.name),
       ...sub.map((t) => t.spec.name),
     ]
     // screenshot en el local solo si el preámbulo sigue cabiendo en 1,500 tokens (con web.inLocal no cabe: solo la nube)
@@ -556,6 +602,8 @@ export class Controller implements AppActions {
       projectRoot: () => this.memoryRoot,
       // con la jaula configurada (activa, o "on" sin servir), `sandbox: false` siempre pregunta
       sandboxed: () => (this.jail?.status().kind ?? "off") !== "off",
+      // escribir en una sesión de terminal que corre fuera de la jaula pregunta como sandbox: false
+      ...(this.terminal ? { sessionJailed: (name: string) => this.terminal?.cachedJailed(name) } : {}),
     })
     if (o.skipPermissions) this.policy.mode = "bypass"
     if (this.policy.mode !== "ask") o.store.dispatch({ type: "permission-mode", mode: this.policy.mode })
@@ -827,6 +875,8 @@ export class Controller implements AppActions {
     this.startJail()
     // opencode.enabled true sin opencode que sirva: se dice una vez (cada task opencode dirá por qué no corre)
     if (this.opencodeOffered && this.opencodeCheck && !this.opencodeCheck.ok) this.info(`opencode.enabled is true, but opencode is not available: ${this.opencodeCheck.why}`, "warn")
+    // sessions.enabled true sin tmux que sirva: se dice una vez ("auto" sin tmux: nada, solo --doctor lo explica)
+    if (this.terminalCheck && !this.terminalCheck.ok && this.o.config.sessions.enabled === true) this.info(`sessions.enabled is true, but terminal sessions are not available: ${this.terminalCheck.why}`, "warn")
     // los comandos propios y las skills (con la raíz del proyecto ya resuelta): la herramienta skill y las listas de los
     // prompts de sistema; los comandos antes, para que el aviso de choques de nombres de las skills ya los vea
     const cmds = this.discoverCommandsAll()
@@ -938,7 +988,48 @@ export class Controller implements AppActions {
     else if (!this.engine && !router?.hasCloud()) this.info(`The local engine is off (engine.start "never"): /model local loads it.`)
     this.snapshots = snapshots
     if (snapshots) this.pruneInBackground(snapshots)
+    // las sesiones de terminal que siguen de una corrida anterior (aviso) y el sondeo de la fila de estado
+    this.sessionsStarting = this.startSessions()
     if (this.o.resume !== undefined) await this.withAgent(() => this.doResume(this.o.resume!))
+  }
+
+  /** El aviso de las sesiones de terminal al arrancar (pruebas: esperarlo). */
+  sessionsStarting: Promise<void> = Promise.resolve()
+
+  /**
+   * Al arrancar (SP10 §2): si el servidor de tmux del proyecto sigue vivo (su socket existe; sin él no se lanza tmux), el
+   * aviso `2 terminal sessions still running (dev, test) — /sessions`; luego el sondeo de la fila de estado (puertos y
+   * ventanas que terminan solas), que solo llama a tmux mientras el último listado tenga ventanas (sin ninguna, el
+   * servidor ya se apagó: tmux deja el archivo del socket).
+   */
+  private async startSessions(): Promise<void> {
+    const t = this.terminal
+    if (!t || this.exiting) return
+    if (t.exists()) {
+      try {
+        const ws = await t.list()
+        const live = ws.filter((w) => w.own && w.alive).map((w) => w.name)
+        const ended = ws.filter((w) => w.own && !w.alive).map((w) => w.name)
+        if (live.length)
+          this.info(`${live.length} terminal session${live.length === 1 ? "" : "s"} still running (${live.join(", ")}) — /sessions${ended.length ? `; ended: ${ended.join(", ")}` : ""}`)
+        else if (ended.length) this.info(`Terminal session${ended.length === 1 ? "" : "s"} of this project that ended: ${ended.join(", ")} — /sessions kill all closes them`)
+      } catch (e) {
+        this.info(`Terminal sessions: ${errMsg(e)}`, "warn")
+      }
+    }
+    const every = this.o.terminal?.pollMs ?? SESSION_POLL_MS
+    if (every > 0 && !this.exiting) {
+      this.sessionPoll = setInterval(() => {
+        if (t.windows > 0) void t.refresh()
+      }, every)
+      this.sessionPoll.unref?.()
+    }
+  }
+
+  /** Para el sondeo de las sesiones de terminal (las sesiones siguen: sobreviven a chimp). */
+  private stopSessionPoll(): void {
+    if (this.sessionPoll) clearInterval(this.sessionPoll)
+    this.sessionPoll = null
   }
 
   /**
@@ -2773,8 +2864,8 @@ export class Controller implements AppActions {
       return
     }
     const needIdle = ["clear", "compact", "resume", "undo", "redo"]
-    // /undo list solo lee
-    if (needIdle.includes(name) && !(name === "undo" && arg.toLowerCase() === "list")) {
+    // /undo list y /resume list solo leen
+    if (needIdle.includes(name) && !((name === "undo" || name === "resume") && arg.toLowerCase() === "list")) {
       if (!this.agent || this.store.getState().phase !== "ready") {
         this.info(`/${name} needs the engine to be ready.`, "warn")
         return
@@ -2874,21 +2965,14 @@ export class Controller implements AppActions {
           this.save()
         })
         return
-      case "sessions": {
-        const here = this.o.sessions.list(this.o.cwd)
-        const warnings = this.o.sessions.warnings.length
-        const total = this.o.sessions.list().length
-        const skipped = warnings ? ` (${warnings} damaged session file${warnings === 1 ? "" : "s"} skipped)` : ""
-        if (!here.length) {
-          this.info(`No saved sessions for ${this.o.cwd} (${total} in other folders).${skipped}`)
+      case "sessions":
+        await this.sessionsCommand(arg)
+        return
+      case "resume":
+        if (arg.toLowerCase() === "list") {
+          this.info(this.savedSessionsReport())
           return
         }
-        const lines = here.slice(0, 20).map((s) => `  ${s.id}  ${s.updatedAt.slice(0, 16).replace("T", " ")}  ${String(s.turns).padStart(3)} turns  ${s.title}`)
-        const more = here.length > 20 ? [`  … ${here.length - 20} more`] : []
-        this.info([`Sessions in ${this.o.cwd} (/resume <id>):${skipped}`, ...lines, ...more].join("\n"))
-        return
-      }
-      case "resume":
         await this.withAgent(() => this.doResume(arg || "latest"))
         return
       case "undo":
@@ -3182,6 +3266,176 @@ export class Controller implements AppActions {
     const redo = this.agent?.redoStack.length ?? 0
     if (redo) lines.push(`/redo can redo ${redo} undone turn${redo === 1 ? "" : "s"}.`)
     return lines.join("\n")
+  }
+
+  /** Las conversaciones guardadas de esta carpeta (/resume list; /sessions sin sesiones de terminal). */
+  private savedSessionsReport(): string {
+    const here = this.o.sessions.list(this.o.cwd)
+    const warnings = this.o.sessions.warnings.length
+    const total = this.o.sessions.list().length
+    const skipped = warnings ? ` (${warnings} damaged session file${warnings === 1 ? "" : "s"} skipped)` : ""
+    if (!here.length) return `No saved sessions for ${this.o.cwd} (${total} in other folders).${skipped}`
+    const lines = here.slice(0, 20).map((s) => `  ${s.id}  ${s.updatedAt.slice(0, 16).replace("T", " ")}  ${String(s.turns).padStart(3)} turns  ${s.title}`)
+    const more = here.length > 20 ? [`  … ${here.length - 20} more`] : []
+    return [`Sessions in ${this.o.cwd} (/resume <id>):${skipped}`, ...lines, ...more].join("\n")
+  }
+
+  /**
+   * /sessions (SP10 §5): las sesiones de terminal del proyecto (nombre, estado o `exit N`, tiempo, puertos, comando);
+   * `new <nombre> <comando>` crea una; `kill <nombre>|all` detiene una o todas las de chimp. Sin sesiones de terminal (sin
+   * tmux o sin ControllerOptions.terminal), las conversaciones guardadas, como antes (también con /resume list).
+   */
+  private async sessionsCommand(arg: string): Promise<void> {
+    const t = this.terminal
+    const m = /^(\S+)(?:\s+([\s\S]*))?$/.exec(arg.trim())
+    const sub = m?.[1]?.toLowerCase() ?? ""
+    const rest = (m?.[2] ?? "").trim()
+    const check = this.terminalCheck
+    if (!t) {
+      if (sub) {
+        this.info(`Terminal sessions are not available${check && !check.ok ? `: ${check.why}` : " in this run"}. /sessions lists the saved conversations.`, "warn")
+        return
+      }
+      this.info(this.savedSessionsReport() + (check && !check.ok && !check.off ? `\nTerminal sessions are not available: ${check.why}.` : ""))
+      return
+    }
+    if (sub === "new") return this.sessionsNew(t, rest)
+    if (sub === "kill") return this.sessionsKill(t, rest)
+    if (sub) {
+      this.info(`Unknown argument "${looksSecret(arg) ? "<argument hidden>" : arg}". Use /sessions, /sessions new <name> <command> or /sessions kill <name>|all.`, "warn")
+      return
+    }
+    let ws
+    try {
+      ws = await t.list()
+    } catch (e) {
+      this.info(`Terminal sessions: ${errMsg(e)}`, "warn")
+      return
+    }
+    if (!ws.length) {
+      this.info("No terminal sessions in this project. The model starts one with session_start, or start one yourself with /sessions new <name> <command>; they keep running after chimp exits. Saved conversations: /resume list.")
+      return
+    }
+    const live = ws.filter((w) => w.own && w.alive).length
+    let attach = ""
+    try {
+      attach = `\nWatch them in another terminal: ${t.server().attachArgv().map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replaceAll("'", "'\\''")}'`)).join(" ")}`
+    } catch {
+      // sin la línea
+    }
+    this.info([`Terminal sessions of this project (${live} running; /sessions kill <name>|all stops them; they keep running after chimp exits):`, ...sessionTable(ws)].join("\n") + attach + "\nSaved conversations: /resume list.")
+  }
+
+  /** Lo que la creación de una sesión de terminal necesita (el de las herramientas, con las esperas de las pruebas). */
+  private sessionToolsHost() {
+    const term = this.o.terminal
+    return {
+      sessions: () => this.terminal,
+      secretValues: () => this.o.secrets?.values() ?? [],
+      ...(term?.startWaitMs !== undefined ? { startWaitMs: term.startWaitMs } : {}),
+    }
+  }
+
+  /**
+   * /sessions new <nombre> <comando>: la misma política que session_start (reglas `bash:` deny/allow, modos de permiso;
+   * siempre en la jaula, si está activa), con el usuario como autor: el diálogo lo dice; pregunta lo mismo que una línea
+   * `!` de un comando propio.
+   */
+  private async sessionsNew(t: TerminalSessions, rest: string): Promise<void> {
+    const mm = /^(\S+)\s+([\s\S]+)$/.exec(rest)
+    if (!mm) {
+      this.info("Usage: /sessions new <name> <command> (for example /sessions new dev npm run dev).", "warn")
+      return
+    }
+    const name = mm[1]!
+    const command = mm[2]!.trim()
+    if (!validSessionName(name)) {
+      this.info(`Invalid session name "${looksSecret(name) ? "<hidden>" : name}": use 1 to 24 lowercase letters, digits, "-" or "_", starting with a letter or digit.`, "warn")
+      return
+    }
+    const tool = this.tools.get("session_start")
+    if (!tool) return
+    const args = { name, command }
+    const d = await this.policy.decide(tool, args)
+    if (d.kind === "deny") {
+      this.info(`Terminal session "${name}" not started: ${d.reason}.`, "warn")
+      return
+    }
+    if (d.kind === "ask") {
+      const reply = await this.ask(
+        {
+          id: `sessions-new-${Date.now()}`,
+          tool: "session_start",
+          icon: tool.icon,
+          summary: tool.summary(args),
+          preview: { kind: "command", command, cwd: this.o.cwd },
+          note: ["requested by you with /sessions new", ...(d.note ? [d.note] : [])].join("\n"),
+          rule: d.rule,
+          ...(d.once ? { once: true } : {}),
+        },
+        NEVER_ABORTED,
+      )
+      if (reply === "session") this.policy.remember(d.rule)
+      if (reply !== "once" && reply !== "session") {
+        this.info(`Terminal session "${name}" not started.`)
+        return
+      }
+    }
+    const ctx: ToolContext = {
+      cwd: this.o.cwd,
+      signal: NEVER_ABORTED,
+      maxOutputChars: this.o.config.toolOutputMaxChars,
+      bashTimeoutMs: this.o.config.bashTimeoutMs,
+      childEnvDeny: childScrubNames(this.o.config.providers ?? {}),
+      ...(this.jail ? { sandbox: this.jail } : {}),
+    }
+    try {
+      const r = await startSession(this.sessionToolsHost(), args, ctx)
+      const w = r.window
+      const jailed = w.jailed ? " in the sandbox" : (this.jail?.status().kind ?? "off") !== "off" ? " outside the sandbox" : ""
+      if (w.alive) this.info(`Terminal session "${name}" started${jailed}${w.ports.length ? `, listening on ${w.ports.map((p) => `:${p}`).join(" ")}` : ""}. /sessions lists it; it keeps running after chimp exits.`)
+      else this.info(`Terminal session "${name}" ended right away (${sessionState(w)})${r.screen ? `:\n${r.screen}` : "."} /sessions kill ${name} closes it.`, "warn")
+    } catch (e) {
+      this.info(`Terminal session "${name}" not started: ${errMsg(e)}`, "warn")
+    }
+  }
+
+  /** /sessions kill <nombre>|all: detiene una (o todas las de chimp, también las que ya terminaron). */
+  private async sessionsKill(t: TerminalSessions, rest: string): Promise<void> {
+    if (!rest || /\s/.test(rest)) {
+      this.info("Usage: /sessions kill <name>|all (for example /sessions kill dev).", "warn")
+      return
+    }
+    const all = rest.toLowerCase() === "all"
+    if (!all && !validSessionName(rest)) {
+      this.info(`No terminal session "${looksSecret(rest) ? "<argument hidden>" : rest}". /sessions lists them.`, "warn")
+      return
+    }
+    let targets: string[] = [rest]
+    if (all) {
+      try {
+        targets = (await t.list()).filter((w) => w.own).map((w) => w.name)
+      } catch (e) {
+        this.info(`Terminal sessions: ${errMsg(e)}`, "warn")
+        return
+      }
+      if (!targets.length) {
+        this.info("No terminal sessions started by chimp in this project.")
+        return
+      }
+    }
+    const stopped: string[] = []
+    const failed: string[] = []
+    for (const n of targets) {
+      try {
+        await t.stop(n)
+        stopped.push(n)
+      } catch (e) {
+        failed.push(`${n}: ${errMsg(e)}`)
+      }
+    }
+    if (stopped.length) this.info(`Stopped terminal session${stopped.length === 1 ? "" : "s"}: ${stopped.join(", ")}.`)
+    if (failed.length) this.info(failed.join("\n"), "warn")
   }
 
   /** /undo y /redo: el diálogo de cada archivo, el resumen, la transcripción al día y la sesión guardada. */
@@ -3523,12 +3777,15 @@ export class Controller implements AppActions {
           while (agent.busy && Date.now() < until) await Bun.sleep(20)
         }
         this.save()
+        // las sesiones de terminal NO mueren con chimp (es su objetivo): solo se deja de sondearlas
+        this.stopSessionPoll()
         // los trabajos en segundo plano mueren con chimp
         this.jobs.dispose()
         await Promise.all([this.engine?.quit(), this.closeBrowser().catch(() => {})])
       } catch {
         // salir siempre
       } finally {
+        this.stopSessionPoll()
         try {
           this.jobs.dispose()
         } catch {
@@ -3604,6 +3861,7 @@ export class Controller implements AppActions {
     } catch {
       // seguir
     }
+    this.stopSessionPoll()
     try {
       // el primer paso de stop() es síncrono: cierra el stdin de opencode (y la jaula lo mata con chimp)
       void this.opencodeWorker?.stop().catch(() => {})

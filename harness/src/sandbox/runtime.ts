@@ -19,7 +19,7 @@
 // - Al salir (dispose): se borra la carpeta /tmp de la sesión (y sus dos archivos). Los trabajos en segundo plano mueren
 //   antes (JobManager.dispose): con `--die-with-parent` y `--unshare-pid` nada de la jaula sobrevive a su bwrap.
 import { randomBytes } from "node:crypto"
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs"
+import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { isAbsolute, join, resolve } from "node:path"
 import type { OpencodeLauncher, OpencodeProcess } from "../opencode/server"
@@ -263,6 +263,11 @@ export class BashJail implements BashSandbox {
   private disposed = false
   /** Los avisos de git que todavía corren (pruebas: settle()). */
   private pending = new Set<Promise<void>>()
+  /** Las carpetas de estado tapadas (prepareHiddenState), cada una con un descriptor abierto al levantar la jaula: si
+   * alguna se borra y se vuelve a crear con jaulas vivas, la montura de esas jaulas sigue en la vieja y la nueva queda a la
+   * vista (stateMoved). El descriptor mantiene vivo el inode viejo: su número no se puede reusar (borrar y crear en
+   * seguida da el MISMO inode en ext4, y la misma fecha de creación al segundo). */
+  private stateFds = new Map<string, number>()
 
   constructor(private o: JailOptions) {
     this.tmpDir = join(resolve(o.tmpBase), `chimp-sbx-${process.pid}-${randomBytes(6).toString("hex")}`)
@@ -312,7 +317,7 @@ export class BashJail implements BashSandbox {
     const info = this.info(p.bin)
     // la carpeta de estado de chimp existe (y se tapa) antes de la primera jaula, también la de la prueba
     try {
-      prepareHiddenState(info)
+      for (const d of prepareHiddenState(info)) if (!this.stateFds.has(d)) this.stateFds.set(d, openSync(d, "r"))
     } catch (e) {
       return fail(`chimp's state folder can not be prepared: ${(e as Error).message}`)
     }
@@ -389,6 +394,27 @@ export class BashJail implements BashSandbox {
     while (this.pending.size > 0) await Promise.all([...this.pending])
   }
 
+  /**
+   * ¿Alguna carpeta de estado tapada (la de los sockets de tmux) dejó de ser la que había cuando se levantó la jaula?
+   * (borrada, o borrada y creada otra vez: otro dispositivo o inode). Devuelve su ruta, o null si siguen todas (o si la
+   * jaula no se levantó: sin jaula no hay nada que esquivar). Las jaulas vivas (trabajos, el servidor de opencode,
+   * ventanas de tmux) tapan la carpeta VIEJA: la nueva, con un socket de tmux, quedaría a su alcance.
+   */
+  stateMoved(): string | null {
+    if (this.st.kind !== "jailed") return null
+    for (const [d, fd] of this.stateFds) {
+      try {
+        const held = fstatSync(fd)
+        const now = statSync(d)
+        // borrada (sin enlaces) o reemplazada (otra carpeta en esa ruta)
+        if (held.nlink === 0 || !now.isDirectory() || held.dev !== now.dev || held.ino !== now.ino) return d
+      } catch {
+        return d
+      }
+    }
+    return null
+  }
+
   /** En bypass, un comando que corrió fuera con la jaula configurada (activa, o "on" sin servir: el modo no es "off")
    * deja su línea en la transcripción (nadie lo aprobó en un diálogo). */
   ranOutside(command: string): void {
@@ -406,6 +432,13 @@ export class BashJail implements BashSandbox {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    for (const fd of this.stateFds.values())
+      try {
+        closeSync(fd)
+      } catch {
+        // ya cerrado
+      }
+    this.stateFds.clear()
     if (!this.started) return
     try {
       this.cleanup()

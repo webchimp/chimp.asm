@@ -164,6 +164,8 @@ export async function startUi(o: {
   now?: () => number
   /** ControllerOptions.sandbox (la jaula de bash); por omisión ninguna (bash sin jaula, como antes). */
   sandbox?: ControllerOptions["sandbox"]
+  /** ControllerOptions.terminal (las sesiones de terminal, SP10); por omisión ninguna (sin sesiones, como antes). */
+  terminal?: ControllerOptions["terminal"]
 }): Promise<UiRig> {
   const clipboard = o.clipboard ?? fakeClipboard()
   const dir = o.dir ?? tempDir()
@@ -203,6 +205,7 @@ export async function startUi(o: {
     ...(o.terminalProgress ? { terminalProgress: true } : {}),
     ...(o.now ? { now: o.now } : {}),
     ...(o.sandbox ? { sandbox: o.sandbox } : {}),
+    ...(o.terminal ? { terminal: o.terminal } : {}),
     onExit: (code, error) => {
       exits.push(error === undefined ? { code } : { code, error })
     },

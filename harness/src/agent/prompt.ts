@@ -62,6 +62,10 @@ export function systemPrompt(o: PromptOptions = { kind: "local" }, skills = ""):
     o.kind === "local"
       ? "- Use bash for tests, builds and git (run_in_background: true for servers; check before saying one runs); no interactive commands."
       : `- Use bash for tests, builds and git; avoid interactive commands. To keep a server or watcher running, use bash with run_in_background: true${tools.includes("job_output") ? "; check it with job_output" : ""}; never claim something is running without checking.`,
+    // SP10: las sesiones de terminal (solo en la nube: no caben en el preámbulo local)
+    ...(tools.includes("session_start")
+      ? ["- For something the user should watch or use while you work (a dev server, a watcher, a REPL), start a terminal session with session_start; it keeps running after the conversation. Read it with session_read before saying it works."]
+      : []),
     "- The user approves writes and commands. If a call is denied, do not repeat it: ask or try another way.",
     "- When a tool fails, read the error and fix the call instead of repeating it.",
     // tarea WS: con web_search, la regla de las URLs inventadas dice cómo encontrar las reales (una sola regla, no dos)

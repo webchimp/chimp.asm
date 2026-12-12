@@ -43,8 +43,8 @@ import { runOpencodeTask, type OpencodeTaskHost } from "./opencode-task"
 export const SUBAGENT_NOTE =
   "\n\n# Subagent\nYou are a subagent started by another agent for one task. Work on your own: never ask the user anything. Use your tools, then end with a concise final report for the parent agent: what you found or did, the exact files and lines involved, and anything left undone. The parent only sees that final report."
 
-/** Las herramientas de un hijo `explore`: solo lectura (spec SP6 §4.1). */
-export const EXPLORE_TOOLS = ["read_file", "list_dir", "glob", "grep", "web_search", "web_fetch", "view_image"]
+/** Las herramientas de un hijo `explore`: solo lectura (spec SP6 §4.1; de las sesiones de terminal, solo session_read). */
+export const EXPLORE_TOOLS = ["read_file", "list_dir", "glob", "grep", "web_search", "web_fetch", "view_image", "session_read"]
 
 /** Lo que la fábrica de guardias del controlador recibe para un hijo. */
 export interface ChildGuardOptions {
