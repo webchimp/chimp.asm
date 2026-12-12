@@ -1,0 +1,97 @@
+# Sesiones de terminal tipo tmux, en un panel lateral (sub-proyecto 10)
+
+**Fecha:** 2026-12-12
+**Estado:** diseño aprobado por dirección (Rodrigo: "me gustaría que se pueda abrir como esta ventana lateral, división de
+dos pantallas para correr cosas fuera de la conversación"; "venga")
+**Base:** roadmap del 10 dic (sandbox → sesiones tipo tmux → opencode); `.superpowers/research/2026-12-10-feature-gaps.md`
+(#9 sesiones que sobreviven al cierre de Windows Terminal). Entorno de Rodrigo: WSL Ubuntu 24.04 (`WSL_DISTRO_NAME=Ubuntu`),
+tmux 3.4, Windows Terminal 1.25, `wt.exe` accesible por interop.
+
+## 1. Objetivo
+
+Terminales con nombre (un servidor de desarrollo, un watcher, un REPL, pruebas largas) que corren FUERA de la conversación:
+el usuario las ve y las usa en un panel a la derecha de chimp (panel dividido de Windows Terminal) con una pestaña por
+sesión; el agente las abre, les escribe y lee su pantalla con herramientas. Sobreviven al cierre de chimp y de Windows
+Terminal. `run_in_background` y `/jobs` se quedan como están (comandos sin interacción).
+
+Fuera de alcance: la página compañera en el navegador (diffs, vistas previas, opencode) — sub-proyecto aparte.
+
+## 2. Backend: un servidor de tmux por proyecto
+
+- **Servidor propio**, nunca el del usuario: `tmux -S <sock> -f <conf>`, con `<sock>` =
+  `$XDG_STATE_HOME/chimp/tmux/<hash del proyecto>.sock` (por omisión `~/.local/state/chimp/tmux/`, carpetas 0700; el hash
+  es el mismo esquema que las cachés por proyecto de la jaula). Un servidor por proyecto: listar, matar y adjuntarse no
+  necesitan filtrar.
+- **Una sesión de tmux `chimp`** por servidor; cada sesión de chimp es una **ventana** con su nombre (`dev`, `test`…): la
+  barra de estado de tmux son las pestañas. Nombres `^[a-z0-9][a-z0-9_-]{0,23}$`, únicos por proyecto. Tope: 8 vivas por
+  proyecto (config).
+- **Config propia** (`harness/assets/tmux.conf`, nunca `~/.tmux.conf`): barra de estado arriba con las pestañas (colores
+  del tema por omisión de chimp), `mouse on` (clic en pestañas, scroll), prefijo `C-b` sin cambios, `remain-on-exit on`
+  (una ventana cuyo comando terminó se queda con su salida y el código; se cierra con `/sessions kill` o `session_stop`),
+  `history-limit 10000`, `set-titles on` (título del panel = `chimp · <proyecto>`), sin `default-command` de login.
+- **El servidor arranca** con `spawn` y `env` explícito (PATH, HOME, LANG, TERM `xterm-256color`, USER, SHELL), sin las
+  variables de llaves (mismo filtro que bash: `scrubEnv`/`CHILD_ENV_DENY`) y sin `TMUX`.
+- **Cada ventana corre en la jaula de chimp** (mismo plan que bash: `jailedCommand`; `sandbox.network` manda). Como tmux
+  lanza el comando por su cuenta (sin heredar descriptores), la ventana corre un argv preparado:
+  `env -i <entorno filtrado> bwrap … --seccomp 3 … -- bash -c -- <comando> 3< <filtro>` con el filtro seccomp guardado
+  0600 en la carpeta de la sesión, y con su propia carpeta `/tmp` (no la de la sesión de chimp, que se borra al salir):
+  `~/.local/state/chimp/tmux/<hash>/<nombre>/tmp`, que se borra al matar la ventana. `sandbox: false` → pregunta siempre
+  (bypass la aprueba marcada ⚠), como bash.
+- **La jaula tapa `~/.local/state/chimp` completa.** Un socket de tmux en una montura de solo lectura se puede seguir
+  usando (connect no respeta el solo lectura en sockets): un comando enjaulado que alcanzara el socket podría pedirle a
+  tmux una ventana FUERA de la jaula. Prueba de arquitectura/seguridad que lo fija.
+- **Vida:** las ventanas no mueren con chimp (es el objetivo). Al arrancar, chimp ve si el servidor del proyecto vive y
+  avisa: `2 terminal sessions still running (dev, test) — /sessions`. Un servidor sin ventanas se apaga solo (tmux).
+  `--die-with-parent` de bwrap queda atado al proceso de la ventana (hijo del servidor de tmux), no a chimp.
+- **Puertos:** los de cada ventana salen de su pid de panel con `procs.ts` (`sessionPorts`), como en los trabajos.
+
+## 3. Herramientas del agente
+
+| Herramienta | Qué hace | Permiso |
+|---|---|---|
+| `session_start {name, command, cwd?, sandbox?}` | crea la ventana (o error si el nombre existe y vive) y devuelve las primeras líneas tras ~1 s | como `bash` con `command` (reglas `bash:` deny/allow, modos, rieles de auto, `sandbox:false` pide) |
+| `session_send {name, text?, keys?, enter?}` | escribe `text` (literal, `send-keys -l`) y/o teclas (`C-c`, `C-d`, `Enter`, `Up`… lista cerrada); `enter` por omisión true con `text` | `text`: como `bash` con ese texto; solo teclas de control: sin preguntar |
+| `session_read {name?, lines?}` | sin `name`: lista (nombre, comando, vivo/código de salida, puertos); con `name`: pantalla + últimas `lines` (por omisión 60, tope 400) con `capture-pane -p -J`, recortado a `toolOutputMaxChars` | lectura (sin preguntar) |
+| `session_stop {name}` | mata la ventana (y su jaula) y borra su `/tmp` | como `job_kill` |
+
+- Lo que pasa en el panel no entra a la conversación salvo por `session_read`. La salida leída pasa por `redactSecrets`.
+- En modo plan: `session_start` y `session_send` no están permitidos; `session_read` sí.
+- Subagentes `explore`: solo `session_read`; `general`: todas.
+- Sin tmux (no instalado) las herramientas no se ofrecen y `--doctor` explica cómo instalarlo.
+
+## 4. El panel lateral
+
+- **Dentro de Windows Terminal** (`WT_SESSION` definido y `wt.exe` encontrado por interop): chimp abre un panel a la
+  derecha en la ventana actual:
+  `wt.exe -w 0 split-pane -V --size 0.45 --title "chimp · <proyecto>" wsl.exe -d <WSL_DISTRO_NAME> --cd <proyecto> --
+  tmux -S <sock> attach -t chimp` (lanzado con `env` explícito; la ruta de `wt.exe` se resuelve una vez y se muestra en
+  `--doctor`).
+- **Cuándo se abre:** `/split` (siempre), o solo al crear una sesión (el usuario o el agente) si `sessions.autoSplit` (true
+  por omisión) y NO hay ningún cliente adjunto al servidor (`tmux list-clients`): cerrar el panel no lo hace reaparecer
+  mientras haya otro cliente, y no se abren paneles de más. Cerrar el panel solo desconecta el cliente; las sesiones
+  siguen.
+- **Fuera de Windows Terminal** (SSH, otra terminal): sin panel. `/attach [nombre]` suspende la interfaz de chimp, corre
+  `tmux attach` en la misma terminal y al desconectarse (`C-b d`) la restaura. Si la suspensión no es posible, chimp
+  muestra el comando para correrlo en otra terminal.
+- **Pruebas:** el lanzador del panel es inyectable; las pruebas nunca abren paneles reales.
+
+## 5. Comandos y fila de estado
+
+- `/sessions` lista (nombre, comando, vivo o `exit N`, puertos, desde cuándo). `/sessions new <nombre> <comando>` crea una
+  (pasa por la misma política que `session_start`, con el usuario como autor: pregunta solo lo que preguntaría `!`).
+  `/sessions kill <nombre>|all`. `/split` abre el panel. `/attach [nombre]` (fuera de Windows Terminal, o si el usuario lo
+  prefiere).
+- Fila de estado: `⧉ 2 sessions · :5173` cuando hay sesiones vivas del proyecto.
+- Configuración (solo la del usuario): `sessions: { enabled: "auto" | boolean, autoSplit: true, max: 8, splitSize: 0.45 }`.
+  `auto` = si hay tmux ≥ 3.2.
+
+## 6. Pruebas
+
+- Backend contra tmux real con sockets en carpetas temporales (nunca el HOME real): crear, nombre repetido, enviar texto y
+  teclas, leer pantalla, `remain-on-exit` con código de salida, matar, puertos, servidor que sigue tras "cerrar chimp"
+  (nueva instancia del backend lo encuentra), tope de 8.
+- Jaula: el comando de la ventana corre enjaulado (no escribe fuera del proyecto, no ve `~/.ssh`) y NO alcanza el socket
+  de tmux; seccomp por descriptor 3 activo.
+- Herramientas a través del controlador: permisos (deny, ask, bypass, plan), redacción, lista.
+- Panel: el argv de `wt.exe` (lanzador falso), autoSplit con y sin clientes, fuera de Windows Terminal.
+- En vivo opcional (`CHIMP_LIVE=1`): sesión real enjaulada con un servidor HTTP, `session_read` ve el puerto.
