@@ -66,9 +66,41 @@ Fuera de alcance: la página compañera en el navegador (diffs, vistas previas, 
 | Herramienta | Qué hace | Permiso |
 |---|---|---|
 | `session_start {name, command, cwd?, sandbox?}` | crea la ventana (o error si el nombre existe y vive) y devuelve las primeras líneas tras ~1 s | como `bash` con `command` (reglas `bash:` deny/allow, modos, rieles de auto, `sandbox:false` pide) |
-| `session_send {name, text?, keys?, enter?}` | escribe `text` (literal, `send-keys -l`) y/o teclas (`C-c`, `C-d`, `Enter`, `Up`… lista cerrada); `enter` por omisión true con `text` | `text`: como `bash` con ese texto; solo teclas de control: sin preguntar |
+| `session_send {name, text?, keys?, enter?}` | escribe `text` (literal, `send-keys -l`) y/o teclas (`C-c`, `C-d`, `Enter`, `Up`… lista cerrada); `enter` por omisión true con `text` | como `bash` con **la línea que la terminal va a correr** (abajo); `C-c`, `C-d`, `C-z`, `C-l`, `Escape`: sin preguntar |
 | `session_read {name?, lines?}` | sin `name`: lista (nombre, comando, vivo/código de salida, puertos); con `name`: pantalla + últimas `lines` (por omisión 60, tope 400) con `capture-pane -p -J`, recortado a `toolOutputMaxChars` | lectura (sin preguntar) |
-| `session_stop {name}` | mata la ventana (y su jaula) y borra su `/tmp` | como `job_kill` |
+| `session_stop {name}` | mata la ventana (y su jaula) y borra su `/tmp` | como `job_kill` para las que el modelo creó en esta corrida; las de una corrida anterior o de `/sessions new` preguntan (regla `session_stop`) |
+
+**La línea que corre (session_send).** La política evalúa exactamente lo que la terminal va a ejecutar, no el pedazo de
+cada llamada (`term/send-plan.ts`):
+
+- Por ventana, chimp recuerda lo que escribió sin Enter (el *pendiente*: vacío al arrancar; desconocido para una ventana
+  de otra corrida o tras una tecla que edita). El texto nuevo se evalúa junto con el pendiente: con Enter (o `\n`/`\r` en
+  el texto) es la línea que corre; con `enter: false`, la que queda escrita (en un programa que lee tecla por tecla, como
+  `read -n1` o vim, el texto actúa sin Enter: por eso también se evalúa). Así `r` sin Enter y luego `m -rf build` es
+  `rm -rf build` (lo niega `bash:rm`).
+- Preguntan siempre, una vez (nota "edits or re-runs a line chimp can not see", también en auto y sobre cualquier regla
+  allow): `Up`, `Down`, `Tab`, `Left`, `Right`, `BSpace`; `Enter` sin texto (y un Enter sobre una línea vacía, que contesta
+  lo que el programa pregunte); texto con caracteres de control (`\t` completa, `\x1b[A` es Up, `\x10` el historial…);
+  texto escrito sobre un pendiente desconocido (se limpia con `C-c`); la expansión del historial (`!!`, `!rm`, `^a^b`,
+  `fc`). Lo que se ve de la línea sigue pasando antes por las reglas deny.
+- Sin preguntar solo las teclas que no pueden ejecutar una línea nueva: `C-c` (vacía el pendiente), `C-d`, `C-z`, `C-l`,
+  `Escape`. `C-d`/`C-z` sobre una línea con texto y `Escape` (prefijo Meta de readline: `Esc .` inserta el último
+  argumento) dejan el pendiente desconocido.
+- Lo que cambia la shell para las líneas siguientes (`alias`, funciones, `trap`, `bind`, `PROMPT_COMMAND`, `PS1`,
+  `source`/`.`, `enable`, `complete`) pregunta siempre (se puede recordar exacta): después, una línea inocente correría lo
+  que esconde.
+- **Carpeta:** la de las reglas de prefijo y los modos es la carpeta con la que arrancó la ventana (`@chimp_cwd`, escrita
+  por chimp); una línea con `cd`/`pushd`/`popd`, un `source` o una línea que chimp no ve la olvidan (también en tmux, para
+  otra corrida) y desde ahí todo texto pregunta en auto y las reglas de prefijo no valen. Fuera del proyecto, como bash.
+- **REPL y otros programas:** chimp no sabe qué programa lee la línea (una shell, un REPL, un servidor, vim), así que
+  siempre la evalúa como un comando de bash: en un REPL casi nada coincide con una regla `bash:` y pregunta (el lado
+  seguro); una regla deny `bash:rm` niega también una línea de REPL que empiece con `rm` (sin daño). La jaula de la ventana
+  encierra lo que el programa haga. Lo que el usuario escribe a mano en la ventana (adjuntado) no lo ve chimp: es suyo.
+- **Decisión y ejecución:** la decisión lleva lo que la política supo de la ventana (pid, jaula, carpeta, pendiente,
+  origen; también en una pregunta aprobada) y la herramienta no escribe ni detiene nada si cambió desde entonces (otra
+  instancia la creó otra vez, el sondeo la vio fuera de la jaula…): el error pide repetir la llamada para volver a decidir.
+- Solo cuentan las reglas `bash:` para `session_start` y `session_send`: una regla allow `session_start` no permite nada;
+  una deny con el nombre de la herramienta la niega.
 
 - Lo que pasa en el panel no entra a la conversación salvo por `session_read`. La salida leída pasa por `redactSecrets`.
 - En modo plan: `session_start` y `session_send` no están permitidos; `session_read` sí.
@@ -76,9 +108,12 @@ Fuera de alcance: la página compañera en el navegador (diffs, vistas previas, 
 - Sin tmux (no instalado) las herramientas no se ofrecen y `--doctor` explica cómo instalarlo.
 - Las cuatro solo van a la nube (no caben en el preámbulo local de 1,500 tokens). Nunca el auto-permiso de los comandos de
   solo lectura (una sesión no tiene su tope de tiempo ni su entorno mínimo). `session_send` con texto hacia una ventana que
-  corre fuera de la jaula (o que no se sabe) pregunta siempre, como `sandbox: false`. Con la nube activa, un comando o texto
-  que mostraría un archivo sensible pregunta (como bash). /undo no cubre lo que corre en una sesión (el punto de control
-  queda parcial, con el comando).
+  corre fuera de la jaula (o que no se sabe) pregunta siempre, como `sandbox: false`. Con la nube activa, un comando o una
+  línea (la completa, con el pendiente) que mostraría un archivo sensible pregunta (como bash). /undo no cubre lo que corre
+  en una sesión (el punto de control queda parcial, con el comando). La lista (session_read sin nombre y `/sessions`) pasa
+  por `redactSecrets` como la pantalla: el comando de una fila puede llevar una llave.
+- tmux nunca se toma de dentro del proyecto: al arrancar se evita la carpeta y la raíz más amplia posible sin correr git (la
+  carpeta con `.git` más cercana); con la raíz ya resuelta, el servidor se niega si el tmux elegido queda dentro.
 - Con la jaula activa, nada de tmux corre si la carpeta de los sockets no queda tapada por ella o si la carpeta de estado
   se borró y se creó otra vez desde que se levantó la jaula (BashJail guarda un descriptor de cada carpeta tapada: el
   inode viejo no se reusa): las jaulas vivas taparían la vieja. chimp lo dice y las sesiones quedan apagadas hasta
@@ -106,8 +141,8 @@ Fuera de alcance: la página compañera en el navegador (diffs, vistas previas, 
   (pasa por la misma política que `session_start`, con el usuario como autor: pregunta solo lo que preguntaría `!`).
   `/sessions kill <nombre>|all`. `/split` abre el panel. `/attach [nombre]` (fuera de Windows Terminal, o si el usuario lo
   prefiere).
-- `/sessions` ya listaba las conversaciones guardadas: ahora eso es `/resume list` (y `/sessions` sin sesiones de terminal
-  sigue mostrándolas).
+- `/sessions` ya listaba las conversaciones guardadas: ahora eso es `/resume list` (y `/sessions` sin tmux, o con
+  `sessions.enabled` false, sigue mostrándolas).
 - Fila de estado: `⧉ 2 sessions · :5173` cuando hay sesiones vivas del proyecto (se pone al día tras cada herramienta o
   comando y con un sondeo de 5 s mientras el último listado tenga ventanas).
 - Configuración (solo la del usuario): `sessions: { enabled: "auto" | boolean, autoSplit: true, max: 8, splitSize: 0.45 }`.

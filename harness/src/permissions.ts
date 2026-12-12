@@ -48,6 +48,7 @@ import { childScrubNames, inheritEnv } from "./secrets"
 import { isProcPath, rgIgnoreFilesRegular, rgIgnoreProblem } from "./tools/fsguard"
 import { isLoopbackHost } from "./net/url-safety"
 import { bashRail, inTmp, insideRoots, isPermissionMode, MODE_ALLOW_REASON, stillAsksNote, type PermissionMode } from "./control/permission-modes"
+import { planSend, sendInput, type SendPlan, type SessionView } from "./term/send-plan"
 export { isProcPath, rgIgnoreFilesRegular, rgIgnoreProblem }
 
 export type GitEnv = Record<string, string | undefined>
@@ -57,14 +58,16 @@ export type GitEnv = Record<string, string | undefined>
  * (RunOptions.timeoutMs). El agente debe pasar las dos tal cual (runOptionsFor(d)). Un comando auto-permitido
  * las trae siempre; uno permitido por una regla no trae ninguna (entorno completo del usuario).
  */
-export type AllowDecision = { kind: "allow"; reason: string; env?: GitEnv; timeoutMs?: number }
+/** `session` (session_send y session_stop): lo que la política supo de la ventana al decidir (term/send-plan.ts); la
+ * herramienta se niega a correr si la ventana cambió desde entonces (staleView). */
+export type AllowDecision = { kind: "allow"; reason: string; env?: GitEnv; timeoutMs?: number; session?: SessionView }
 /** Git de solo lectura auto-permitido: SIEMPRE trae el entorno de lista blanca con el endurecimiento (gitHardeningEnv()). */
 export type GitAllowDecision = { kind: "allow"; reason: "read-only git command"; env: GitEnv; timeoutMs: number; hardenedGit: true }
 
 /** `note`: por qué pregunta aunque el modo de permiso permitiría (una línea para el diálogo; ver control/permission-modes.ts).
  * `once`: el diálogo solo ofrece "esta vez" o "no" (un "siempre en esta sesión" no cubriría la llamada: `sandbox: false`
  * pregunta siempre). */
-export type AskDecision = { kind: "ask"; rule: string; note?: string; once?: true }
+export type AskDecision = { kind: "ask"; rule: string; note?: string; once?: true; session?: SessionView }
 export type Decision = AllowDecision | GitAllowDecision | { kind: "deny"; reason: string } | AskDecision
 
 export type PermissionAnswer = "once" | "session" | "deny"
@@ -72,10 +75,12 @@ export type PermissionAnswer = "once" | "session" | "deny"
 /** Tope de tiempo de un comando auto-permitido (un FIFO o un archivo enorme que el programa abre solo lo cuelga a lo más esto). */
 export const AUTO_ALLOW_TIMEOUT_MS = 30_000
 
-/** Opciones de ejecución que corresponden a una decisión: el entorno y el tope de tiempo. Usar en el agente. */
-export function runOptionsFor(d: Decision): { env?: GitEnv; timeoutMs?: number } {
-  if (d.kind !== "allow") return {}
-  return { ...(d.env ? { env: d.env } : {}), ...(d.timeoutMs !== undefined ? { timeoutMs: d.timeoutMs } : {}) }
+/** Opciones de ejecución que corresponden a una decisión: el entorno, el tope de tiempo y lo que la política supo de una
+ * sesión de terminal (también en una pregunta aprobada). Usar en el agente. */
+export function runOptionsFor(d: Decision): { env?: GitEnv; timeoutMs?: number; session?: SessionView } {
+  const session = (d.kind === "allow" || d.kind === "ask") && "session" in d && d.session ? { session: d.session } : {}
+  if (d.kind !== "allow") return session
+  return { ...(d.env ? { env: d.env } : {}), ...(d.timeoutMs !== undefined ? { timeoutMs: d.timeoutMs } : {}), ...session }
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1527,17 +1532,28 @@ export interface PolicyOptions {
    */
   sandboxed?: () => boolean
   /**
-   * Las sesiones de terminal (SP10): ¿la ventana `name` de chimp corre en la jaula? (el último listado o arranque;
-   * undefined si no se sabe). Con la jaula configurada, escribir texto en una que no (o en una que no se conoce) pregunta
-   * siempre, como `sandbox: false`. Con ella, /permissions describe las reglas de las sesiones.
+   * Las sesiones de terminal (SP10): lo que se sabe de la ventana `name` de chimp (TerminalSessions.view; undefined si no se
+   * sabe): si corre en la jaula (con la jaula configurada, escribir en una que no, o que no se conoce, pregunta siempre,
+   * como `sandbox: false`), su carpeta (la de las reglas y los modos; sin ella pregunta), lo escrito sin Enter (el texto
+   * nuevo se evalúa junto con eso: term/send-plan.ts) y si la creó el modelo en esta corrida (session_stop). Con ella,
+   * /permissions describe las reglas de las sesiones.
    */
-  sessionJailed?: (name: string) => boolean | undefined
+  sessionWindow?: (name: string) => SessionView | undefined
 }
 
 /** La nota (y el porqué de la pregunta fija) de un bash con `sandbox: false`. */
 export const OUTSIDE_SANDBOX_NOTE = "⚠ outside the sandbox: this command runs outside chimp's sandbox (keys and ~/.ssh visible, can write anywhere)"
 /** La nota de un texto para una sesión de terminal que corre fuera de la jaula (o que no se sabe si corre en ella). */
 export const OUTSIDE_SESSION_NOTE = "⚠ outside the sandbox: this terminal session runs outside chimp's sandbox (keys and ~/.ssh visible, can write anywhere), so what is typed into it runs there"
+/** La nota (y el porqué de la pregunta fija, una vez) de un session_send que edita o vuelve a correr una línea que chimp no
+ * ve (term/send-plan.ts). */
+export function unseenNote(why: string): string {
+  return `edits or re-runs a line chimp can not see: ${why}`
+}
+/** La nota de un session_stop de una sesión que el modelo no creó en esta corrida. */
+export const NOT_MODEL_SESSION_NOTE = "the model did not start this terminal session in this run (an earlier run, or you with /sessions new)"
+/** La nota de un session_send a una ventana cuya carpeta no se sabe. */
+export const UNKNOWN_SESSION_DIR = "the folder of this terminal session is not known (a line may have changed it)"
 
 /** Resultado intermedio: un git de solo lectura que falta verificar (gitRepoTrusted). */
 type Pending = { kind: "git"; dir: string; rule: string; env: GitEnv }
@@ -1569,7 +1585,7 @@ export class PermissionPolicy {
   private readRoots: () => string[]
   private projectRoot: () => string | null
   private sandboxed: () => boolean
-  private sessionJailed: ((name: string) => boolean | undefined) | null
+  private sessionWindow: ((name: string) => SessionView | undefined) | null
   /**
    * El modo de permiso de esta sesión (control/permission-modes.ts): empieza en `permissions.mode` de la configuración del
    * usuario ("ask" si falta o no es válido) y lo cambian Shift+Tab y /permissions. Nunca se guarda en la sesión.
@@ -1584,7 +1600,7 @@ export class PermissionPolicy {
     this.readRoots = opts.readRoots ?? (() => [])
     this.projectRoot = opts.projectRoot ?? (() => null)
     this.sandboxed = opts.sandboxed ?? (() => false)
-    this.sessionJailed = opts.sessionJailed ?? null
+    this.sessionWindow = opts.sessionWindow ?? null
     this.mode = isPermissionMode(cfg.mode) ? cfg.mode : "ask"
   }
 
@@ -1634,9 +1650,16 @@ export class PermissionPolicy {
       return out === undefined ? allow : { ...r, note: outside(out) }
     }
     if (tool.spec.name === "bash" || SESSION_SHELL.has(tool.spec.name)) {
-      // las sesiones de terminal: los mismos rieles sobre su comando o su texto
-      const cmd = shellText(tool.spec.name, args)
-      const why = bashRail(cmd, paths[0] ?? this.cwd, roots)
+      // las sesiones de terminal: los mismos rieles sobre su comando o la línea que corre; session_send en la carpeta de
+      // la ventana (sin ella, pregunta)
+      const cmd = this.shellLine(tool.spec.name, args)
+      let dir = paths[0] ?? this.cwd
+      if (tool.spec.name === "session_send") {
+        const w = this.sendDir(args)
+        if (w === null) return { kind: "ask", rule: "bash=" + cmd.trim(), note: stillAsksNote(m, UNKNOWN_SESSION_DIR) }
+        dir = w
+      }
+      const why = bashRail(cmd, dir, roots)
       // la regla exacta: "esta sesión" en este diálogo no debe permitir otros comandos con el mismo prefijo
       return why === null ? allow : { kind: "ask", rule: "bash=" + cmd.trim(), note: stillAsksNote(m, why) }
     }
@@ -1678,33 +1701,52 @@ export class PermissionPolicy {
     for (const r of this.cfg.deny) if (r === name) return { kind: "deny", reason: `denied by rule "${r}" in config.json` }
     // job_kill solo detiene un trabajo que chimp lanzó en esta corrida (por id): no pregunta (el modo plan lo niega aparte)
     if (name === "job_kill") return { kind: "allow", reason: "stops a background job chimp started" }
-    // las sesiones de terminal (SP10): leer no pregunta; detener solo toca las que chimp creó (como job_kill); unas teclas
-    // de control (C-c, Up…) sin texto tampoco preguntan (el modo plan niega todo menos session_read aparte)
+    // las sesiones de terminal (SP10): leer no pregunta; las teclas que no pueden correr una línea (C-c, C-d, C-z, C-l,
+    // Escape) tampoco (el modo plan niega todo menos session_read aparte)
     if (name === "session_read") return { kind: "allow", reason: "reads chimp's terminal sessions" }
-    if (name === "session_stop") return { kind: "allow", reason: "stops a terminal session chimp started" }
-    if (name === "session_send" && shellText(name, args) === "") return { kind: "allow", reason: "control keys only" }
-    const paths = tool.paths(args, this.cwd)
-    const inCwd = paths.every((p) => isInside(p, this.cwd))
+    const plan = name === "session_send" ? this.sendPlan(args) : null
+    if (plan && plan.line === "" && !plan.unseen) return { kind: "allow", reason: "control keys only" }
+    // session_send: la carpeta de la ventana (sin ella, nada cuenta como dentro del directorio de trabajo)
+    const sendDir = name === "session_send" ? this.sendDir(args) : null
+    const paths = name === "session_send" ? (sendDir === null ? [] : [sendDir]) : tool.paths(args, this.cwd)
+    const inCwd = name === "session_send" ? sendDir !== null && isInside(sendDir, this.cwd) : paths.every((p) => isInside(p, this.cwd))
     // las reglas de skills (allowed-tools de este turno y skills.allow) valen como las de sesión, y solo dentro del directorio
     // de trabajo. Nunca saltan una guardia: el modo plan, los archivos sensibles y egress van después, en el ToolRunner.
     const skillScoped: [string, string][] = inCwd ? this.skillRuleEntries() : []
     const rules: [string, string][] = [...this.cfg.allow.map((r): [string, string] => [r, "config"]), ...[...this.sessionRules].map((r): [string, string] => [r, "session"]), ...skillScoped]
+    if (name === "session_stop") {
+      // como job_kill, solo las que el modelo creó en esta corrida; las de una corrida anterior o las que creó el usuario
+      // (/sessions new) preguntan (una regla "session_stop" las permite)
+      if (this.sessionWindow?.(String(args.name ?? ""))?.agent === true) return { kind: "allow", reason: "stops a terminal session the model started in this run" }
+      for (const [r, src] of rules) if (r === name) return { kind: "allow", reason: `rule "${r}" (${src})` }
+      return { kind: "ask", rule: name, note: NOT_MODEL_SESSION_NOTE }
+    }
     // session_start (su comando) y session_send (su texto) van como bash (SP10 §3): las reglas `bash:` deny/allow, los
     // modos y los rieles de auto; nunca el auto-permiso de los comandos de solo lectura (una sesión no tiene el tope de
     // tiempo ni el entorno mínimo de esos comandos: lo que se escribe en ella sigue corriendo)
     if (name === "bash" || SESSION_SHELL.has(name)) {
       const session = name !== "bash"
-      const cmd = shellText(name, args)
+      // session_send: la línea que la terminal va a correr (lo escrito antes sin Enter más el texto), no solo el texto
+      const cmd = plan ? plan.line : shellText(name, args)
       const asBash: Args = { command: cmd }
-      const d = bashDeny(this.cfg.deny, cmd)
+      const exact = cmd.trim() === "" ? name : "bash=" + cmd.trim()
+      const d: DenyResult = cmd.trim() === "" ? (this.cfg.deny.includes("bash") ? { kind: "deny", rule: "bash" } : { kind: "none" }) : bashDeny(this.cfg.deny, cmd)
       if (d.kind === "deny") return { kind: "deny", reason: `denied by rule "${d.rule}" in config.json` }
       // fuera de la jaula: siempre pregunta (ni las reglas allow, ni los comandos de solo lectura, ni edits/auto la aflojan;
       // en bypass el controlador contesta como a todo lo demás). Escribir en una sesión que corre fuera de la jaula (o de
-      // la que no se sabe) es un comando nuevo fuera de ella: igual
+      // la que no se sabe) es un comando nuevo fuera de ella: igual. Lo que chimp no ve (teclas que editan o recorren el
+      // historial, un Enter suelto…) también, una vez
+      const once: string[] = []
       if (this.sandboxed()) {
-        if (name === "session_send" && this.sessionJailed?.(String(args.name ?? "")) !== true)
-          return { kind: "ask", rule: "bash=" + cmd.trim(), sticky: OUTSIDE_SESSION_NOTE, note: OUTSIDE_SESSION_NOTE, once: true }
-        if (name !== "session_send" && args.sandbox === false) return { kind: "ask", rule: "bash=" + cmd.trim(), sticky: OUTSIDE_SANDBOX_NOTE, note: OUTSIDE_SANDBOX_NOTE, once: true }
+        if (name === "session_send" && this.sessionWindow?.(String(args.name ?? ""))?.jailed !== true) once.push(OUTSIDE_SESSION_NOTE)
+        if (name !== "session_send" && args.sandbox === false) return { kind: "ask", rule: exact, sticky: OUTSIDE_SANDBOX_NOTE, note: OUTSIDE_SANDBOX_NOTE, once: true }
+      }
+      if (plan?.unseen) once.push(unseenNote(plan.unseen))
+      if (once.length) return { kind: "ask", rule: exact, sticky: once.join("\n"), note: once.join("\n"), once: true }
+      // lo que cambia la shell para las líneas siguientes (alias, trap, bind, PROMPT_COMMAND…) siempre pregunta
+      if (plan?.hooks) {
+        const why = `${plan.hooks}, which chimp can not check`
+        return { kind: "ask", rule: exact, sticky: why, note: why }
       }
       if (d.kind === "uncertain") {
         // Solo una regla exacta aprobada por el usuario permite un comando que podría esquivar una regla deny.
@@ -1724,7 +1766,7 @@ export class PermissionPolicy {
             ? { kind: "git", dir, rule: ruleFor(tool, args), env: auto.env }
             : { kind: "allow", reason: "read-only command", env: auto.env, timeoutMs: AUTO_ALLOW_TIMEOUT_MS }
       }
-      return { kind: "ask", rule: ruleFor(tool, args) }
+      return { kind: "ask", rule: session ? bashRuleFor(cmd) : ruleFor(tool, args) }
     }
     if (name === "web_fetch") {
       // por dominio (Task 42): "web_fetch:<host>" permite o niega ese host; "web_fetch" permite todos salvo localhost, que
@@ -1776,7 +1818,7 @@ export class PermissionPolicy {
    */
   async decide(tool: Tool, args: Args): Promise<Decision> {
     const r = this.evaluate(tool, args)
-    if (r.kind !== "git") return this.withMode(tool, args, r)
+    if (r.kind !== "git") return this.carry(tool, args, this.withMode(tool, args, r))
     if (await gitRepoTrusted(r.dir, this.cwd)) return { kind: "allow", reason: "read-only git command", env: r.env, timeoutMs: AUTO_ALLOW_TIMEOUT_MS, hardenedGit: true }
     return this.withMode(tool, args, { kind: "ask", rule: r.rule })
   }
@@ -1787,7 +1829,36 @@ export class PermissionPolicy {
    */
   check(tool: Tool, args: Args): Decision {
     const r = this.evaluate(tool, args)
-    return this.withMode(tool, args, r.kind === "git" ? { kind: "ask", rule: r.rule } : r)
+    return this.carry(tool, args, this.withMode(tool, args, r.kind === "git" ? { kind: "ask", rule: r.rule } : r))
+  }
+
+  /** session_send y session_stop: la decisión lleva lo que se supo de la ventana (la herramienta revisa que siga igual). */
+  private carry(tool: Tool, args: Args, d: Decision): Decision {
+    const n = tool.spec.name
+    if ((n !== "session_send" && n !== "session_stop") || d.kind === "deny") return d
+    const v = this.sessionWindow?.(String(args.name ?? ""))
+    return v ? ({ ...d, session: v } as Decision) : d
+  }
+
+  /** Lo que una llamada a session_send hace correr, sobre lo que chimp escribió antes en esa ventana sin Enter. */
+  private sendPlan(args: Args): SendPlan {
+    const v = this.sessionWindow?.(String(args.name ?? ""))
+    return planSend(v ? v.pending : null, sendInput(args))
+  }
+
+  /** La carpeta de la ventana de un session_send (la de su arranque mientras ninguna línea pudo cambiarla), o null. */
+  private sendDir(args: Args): string | null {
+    return this.sessionWindow?.(String(args.name ?? ""))?.cwd ?? null
+  }
+
+  /** El comando que la política evalúa: el de bash y session_start, la línea de session_send. */
+  private shellLine(name: string, args: Args): string {
+    return name === "session_send" ? this.sendPlan(args).line : shellText(name, args)
+  }
+
+  /** Lo que la guarda de archivos sensibles revisa de un session_send: la línea que corre (o, si chimp no la ve, el texto). */
+  sessionLine(args: Args): string {
+    return this.sendPlan(args).line || sendInput(args).text
   }
 
   remember(rule: string): void {
@@ -1842,9 +1913,11 @@ export class PermissionPolicy {
       'web_search: asks (rule "web_search"); only the query leaves the machine',
       "bash with run_in_background follows the decision of the command itself; job_output (read) and job_kill (only jobs chimp started) do not ask",
       // solo con las sesiones de terminal (así no cambia la lista de siempre)
-      ...(this.sessionJailed
+      ...(this.sessionWindow
         ? [
-            `terminal sessions: session_start (its command) and session_send (its text) follow the bash rules and modes, never the read-only auto-allow${this.sandboxed() ? "; session_start with sandbox: false and text for a session outside the sandbox always ask" : ""}; control keys only, session_read and session_stop (only sessions chimp started) do not ask`,
+            `terminal sessions: session_start (its command) and session_send (the line the terminal runs: what chimp typed before without Enter plus the new text, in the session's starting folder) follow the bash rules and modes, never the read-only auto-allow${this.sandboxed() ? "; session_start with sandbox: false and text for a session outside the sandbox always ask" : ""}`,
+            "terminal sessions: keys that edit, complete or recall a line (Up, Down, Tab, Left, Right, BSpace), Enter without text, text over a line chimp can not see, history expansion (!) and lines that change the shell for later lines (alias, trap, bind, PROMPT_COMMAND…) always ask; C-c, C-d, C-z, C-l and Escape do not; session_read does not; session_stop asks for sessions the model did not start in this run",
+            'terminal sessions: only bash: rules count for session_start and session_send (an allow rule "session_start" allows nothing; a deny rule with the tool name denies it)',
           ]
         : []),
       // solo con skills (así no cambia la lista de siempre)

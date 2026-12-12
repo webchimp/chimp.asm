@@ -380,7 +380,7 @@
       <p>El pensamiento está activado por omisión con los valores de Qwen (temperatura 0.6, top-p 0.95); <code>/no_think</code> lo apaga (0.7 y 0.8). Como la plantilla de chat, el agente quita el razonamiento del turno anterior cuando llega una pregunta nueva, pero solo si volver a leer lo que le siguió cuesta 256 tokens o menos; si no, se queda en la caché. En la primera sesión real se quitó una vez (190 tokens por releer) y se quedó otra, cuando después venía la salida de las pruebas (más sobre la plantilla en <a href="chat.html#template">Chat y pensamiento</a>).</p>
 
       <h2 id="sessions">Sesiones<a class="anchor" href="#sessions" aria-label="Enlace a esta sección">#</a></h2>
-      <p>Cada sesión se guarda en <code>~/.local/share/chimp/sessions/</code> como JSON, después de cada turno y al salir. <code>/sessions</code> lista las sesiones de la carpeta actual y <code>/resume</code> (o <code>chimp --resume</code>) retoma la más reciente, o la del id que le pases; una sesión de otra carpeta se rechaza. Retomar implica volver a leer la conversación; si pasa de 8,192 tokens, en su lugar se resume y sigue como una sesión nueva, mientras el archivo original conserva la transcripción completa.</p>
+      <p>Cada sesión se guarda en <code>~/.local/share/chimp/sessions/</code> como JSON, después de cada turno y al salir. <code>/resume list</code> lista las sesiones de la carpeta actual y <code>/resume</code> (o <code>chimp --resume</code>) retoma la más reciente, o la del id que le pases; una sesión de otra carpeta se rechaza. Retomar implica volver a leer la conversación; si pasa de 8,192 tokens, en su lugar se resume y sigue como una sesión nueva, mientras el archivo original conserva la transcripción completa.</p>
       <p>Si el motor se detiene de forma inesperada, el agente lo reinicia y recupera la conversación de la misma manera, hasta tres veces en cinco minutos. Cerrar la terminal o un <code>SIGTERM</code> guardan la sesión y detienen el motor, igual que <code>/exit</code>.</p>
 
       <h2 id="commands">Comandos y teclas<a class="anchor" href="#commands" aria-label="Enlace a esta sección">#</a></h2>
@@ -394,7 +394,8 @@
             <tr><td><code>/think</code>, <code>/no_think</code></td><td>Pensamiento sí o no</td></tr>
             <tr><td><code>/theme [nombre]</code></td><td>El siguiente tema, o el indicado</td></tr>
             <tr><td><code>/permissions [ask|edits|auto]</code></td><td>El modo de permiso y las reglas vigentes, o fijar el modo</td></tr>
-            <tr><td><code>/sessions</code>, <code>/resume [id]</code></td><td>Listar y retomar sesiones de esta carpeta</td></tr>
+            <tr><td><code>/resume list</code>, <code>/resume [id]</code></td><td>Listar y retomar sesiones de esta carpeta</td></tr>
+            <tr><td><code>/sessions [new &lt;nombre&gt; &lt;comando&gt; | kill &lt;nombre&gt;|all]</code></td><td>Las sesiones de terminal del proyecto (con tmux 3.3 o más nuevo): listarlas, crear una o detenerlas; sin tmux, las conversaciones guardadas</td></tr>
             <tr><td><code>/undo [list]</code>, <code>/redo</code></td><td>Deshacer el último turno (o ver los puntos guardados) y rehacerlo</td></tr>
             <tr><td><code>/memory</code>, <code>/init</code></td><td>Ver la memoria del proyecto y a quién va; pedir un <code>AGENTS.md</code></td></tr>
             <tr><td><code>/model [proveedor:modelo | local | auto]</code></td><td>El selector de modelos, o fijar uno sin selector</td></tr>

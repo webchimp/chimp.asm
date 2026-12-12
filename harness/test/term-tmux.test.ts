@@ -85,16 +85,17 @@ describe("tmux helpers", () => {
     expect(tmuxSupported(null)).toBe(false)
   })
 
-  test("a list-panes row only parses EXACT: 14 fields, ids @N/%N, numbers, 0/1, base64, a valid name and a pane pid above 1 (no free text from tmux)", () => {
-    const ok = "@3\t%7\t4242\t0\t\t\t1\t1700000000\t%7\t4242\t1\t1700000000123\tbnBtIHJ1biBkZXY=\tdev"
-    expect(parsePaneLine(ok)).toMatchObject({ win: "@3", pane: "%7", pid: 4242, dead: false, active: true, chimpPane: "%7", chimpPid: "4242", chimpJailed: "1", chimpName: "dev" })
+  test("a list-panes row only parses EXACT: 15 fields, ids @N/%N, numbers, 0/1, base64, a valid name and a pane pid above 1 (no free text from tmux)", () => {
+    // la carpeta de arranque (@chimp_cwd) en base64: "/p"
+    const ok = "@3\t%7\t4242\t0\t\t\t1\t1700000000\t%7\t4242\t1\t1700000000123\tbnBtIHJ1biBkZXY=\tdev\tL3A="
+    expect(parsePaneLine(ok)).toMatchObject({ win: "@3", pane: "%7", pid: 4242, dead: false, active: true, chimpPane: "%7", chimpPid: "4242", chimpJailed: "1", chimpName: "dev", cwd: "L3A=" })
     // una ventana ajena (sin marcas) y un panel muerto con su código
-    expect(parsePaneLine("@4\t%9\t77\t1\t3\t\t0\t5\t\t\t\t\t\t")).toMatchObject({ dead: true, status: "3", chimpName: "" })
+    expect(parsePaneLine("@4\t%9\t77\t1\t3\t\t0\t5\t\t\t\t\t\t\t")).toMatchObject({ dead: true, status: "3", chimpName: "" })
     const f = ok.split("\t")
     const bad = (i: number, v: string) => f.map((x, j) => (j === i ? v : x)).join("\t")
     for (const line of [
       `${ok}\tevil`, // un campo de más (el formato de antes, con el nombre de tmux)
-      f.slice(0, 13).join("\t"), // uno de menos
+      f.slice(0, 14).join("\t"), // uno de menos
       bad(0, "@3x"),
       bad(0, "x\n@3"),
       bad(1, "7"),
@@ -107,6 +108,7 @@ describe("tmux helpers", () => {
       bad(12, "a b"),
       bad(13, "Evil"),
       bad(13, "b#[fg=red]"),
+      bad(14, "a b"),
     ])
       expect(parsePaneLine(line)).toBeNull()
   })

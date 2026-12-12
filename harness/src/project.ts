@@ -42,12 +42,9 @@ function nearestGitParent(dir: string): string | null {
   }
 }
 
-/**
- * La raíz del proyecto de `cwd`. Sin repositorio, sin git confiable, con error, con una respuesta de git que no es la
- * carpeta con `.git` más cercana, con `/` o $HOME, o pasado el tope de tiempo: la carpeta misma (fuera de `.git`, salvo
- * que la carpeta que contiene a `.git` sea `/` o $HOME: entonces cwd).
- */
-export async function projectRoot(cwd: string, o: { timeoutMs?: number } = {}): Promise<string> {
+/** La carpeta de partida de projectRoot y la carpeta con `.git` más cercana que git tendría que confirmar (null: ninguna,
+ * o `/` o $HOME, que nunca son la raíz). */
+function rootCandidates(cwd: string): { base: string; candidate: string | null } {
   const real = realpathSync(cwd)
   const home = realOrNull(process.env.HOME) ?? realOrNull(homedir())
   // Dentro de una carpeta .git: se parte de la carpeta que la contiene, salvo que esa sea `/` o $HOME (cwd en
@@ -57,8 +54,30 @@ export async function projectRoot(cwd: string, o: { timeoutMs?: number } = {}): 
   let base = g > 0 ? parts.slice(0, g).join("/") || "/" : real
   if (base !== real && (base === "/" || base === home)) base = real
   const candidate = nearestGitParent(base)
+  return { base, candidate: candidate === null || candidate === "/" || candidate === home ? null : candidate }
+}
+
+/**
+ * Sin correr git: la raíz más amplia que projectRoot podría dar (la carpeta con `.git` más cercana, salvo `/` y $HOME;
+ * si no, la carpeta). Para evitar programas plantados en el proyecto antes de que la raíz se resuelva (tmux al arrancar).
+ */
+export function projectRootGuess(cwd: string): string {
+  try {
+    const { base, candidate } = rootCandidates(cwd)
+    return candidate ?? base
+  } catch {
+    return cwd
+  }
+}
+
+/**
+ * La raíz del proyecto de `cwd`. Sin repositorio, sin git confiable, con error, con una respuesta de git que no es la
+ * carpeta con `.git` más cercana, con `/` o $HOME, o pasado el tope de tiempo: la carpeta misma (fuera de `.git`, salvo
+ * que la carpeta que contiene a `.git` sea `/` o $HOME: entonces cwd).
+ */
+export async function projectRoot(cwd: string, o: { timeoutMs?: number } = {}): Promise<string> {
+  const { base, candidate } = rootCandidates(cwd)
   if (candidate === null) return base
-  if (candidate === "/" || candidate === home) return base
   const git = trustedProgram("git", base)
   if (!git) return base
   const gitReal = realOrNull(git)

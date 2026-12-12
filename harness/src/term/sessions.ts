@@ -9,14 +9,20 @@
 //   (`~/.local/state/chimp` o una de sus `hidden`), y la carpeta de estado tiene que ser LA MISMA que cuando se levantó la
 //   jaula (BashJail.stateMoved: si se borró y se creó otra vez, las jaulas vivas tapan la vieja y un socket nuevo quedaría
 //   a su alcance; desde ahí se pediría a tmux una ventana fuera de la jaula). Si no, nada de tmux corre.
-// - Lo que la política necesita saber sin esperar a tmux (cachedJailed): si cada ventana propia corre en la jaula, según
-//   el último listado o arranque. Escribir en una ventana fuera de la jaula pregunta como `sandbox: false`.
+// - Lo que la política necesita saber sin esperar a tmux (view: SessionView): de cada ventana propia, el pid de su panel,
+//   si corre en la jaula, la carpeta con la que arrancó (mientras ninguna línea pudo cambiarla), lo que chimp escribió en
+//   ella sin Enter (el pendiente, term/send-plan.ts) y si la creó el modelo en esta corrida. Sale del último listado y de
+//   lo que esta corrida hizo (arrancar, escribir); una ventana que se creó otra vez (otro pid) vuelve a "no se sabe".
+//   Escribir en una ventana fuera de la jaula pregunta como `sandbox: false`.
+// - Con la jaula o sin ella, tmux nunca corre desde dentro del proyecto (un `tmux` plantado en él): checkTmux evita la
+//   carpeta de trabajo y la raíz que se adivina sin git; server() revisa la raíz ya resuelta.
 // - La fila de estado (onChange): cuántas ventanas propias viven y los puertos en los que escuchan; refresh() la pone al
 //   día (después de cada herramienta o comando y con el sondeo del controlador).
-import { existsSync } from "node:fs"
+import { existsSync, realpathSync } from "node:fs"
 import { isAbsolute, join, relative, resolve } from "node:path"
 import { CHIMP_STATE_REL, type BashJail } from "../sandbox/runtime"
 import { ToolError } from "../tools/types"
+import type { SendPlan, SessionView } from "./send-plan"
 import { findTmux, TermServer, TMUX_CONF, tmuxServerEnv, tmuxSocket, tmuxSupported, tmuxVersion, type TermWindow, type WindowSpec } from "./tmux"
 
 /** La sección `sessions` de config.json (config-sections.ts). */
@@ -72,10 +78,24 @@ function within(p: string, root: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel))
 }
 
+/** Quién creó una ventana en esta corrida: el modelo (session_start) o el usuario (/sessions new). */
+export type SessionOrigin = "agent" | "user"
+
+/** La ruta real (o la misma, si no existe). */
+function real(p: string): string {
+  try {
+    return realpathSync(p)
+  } catch {
+    return resolve(p)
+  }
+}
+
 export class TerminalSessions {
   private srv: TermServer | null = null
-  /** Si cada ventana propia corre en la jaula (último listado o arranque). */
-  private jailed = new Map<string, boolean>()
+  /** Lo que se sabe de cada ventana propia (`at`: el turno de `epoch` en que esta corrida la tocó). */
+  private views = new Map<string, SessionView & { at: number }>()
+  /** Sube con cada arranque y cada envío: un listado que empezó antes no borra lo que pasó mientras tanto. */
+  private epoch = 0
   private status: SessionStatus = { count: 0, ports: [] }
   private refreshing: Promise<SessionStatus> | null = null
 
@@ -125,6 +145,8 @@ export class TerminalSessions {
   server(): TermServer {
     this.guard()
     const project = this.project
+    // un tmux de dentro del proyecto (plantado en él) nunca corre: checkTmux solo pudo evitar la raíz adivinada
+    if (within(real(this.o.bin), real(project))) throw new ToolError(`${this.o.bin} is inside the project; terminal sessions only use a tmux installed outside it (sudo apt install tmux)`)
     if (!this.srv || this.srv.project !== project)
       this.srv = new TermServer({ project, stateDir: this.stateDir, conf: TMUX_CONF, env: tmuxServerEnv(this.o.env), tmuxBin: this.o.bin, max: this.o.settings.max })
     return this.srv
@@ -137,19 +159,24 @@ export class TerminalSessions {
 
   /** Las ventanas del proyecto (sin servidor: ninguna, sin lanzar tmux). Pone al día la caché y la fila de estado. */
   async list(): Promise<TermWindow[]> {
+    const e0 = this.epoch
     if (!this.exists()) {
-      this.remember([])
+      this.remember([], e0)
       return []
     }
     const ws = await this.server().list()
-    this.remember(ws)
+    this.remember(ws, e0)
     return ws
   }
 
-  /** ¿La ventana propia `name` corre en la jaula? (último listado o arranque; undefined si no se sabe). */
-  cachedJailed(name: string): boolean | undefined {
-    return this.jailed.get(name)
+  /** Lo que se sabe de la ventana propia `name` (último listado y lo que hizo esta corrida; undefined si no se sabe). */
+  view(name: string): SessionView | undefined {
+    const v = this.views.get(name)
+    if (!v) return undefined
+    const { at: _at, ...out } = v
+    return out
   }
+
 
   /** Cuántas ventanas (vivas o no, propias o ajenas) dio el último listado: sin ninguna, el sondeo no llama a tmux (el
    * servidor ya se apagó; tmux deja el archivo del socket). */
@@ -158,9 +185,28 @@ export class TerminalSessions {
   }
   private count = 0
 
-  private remember(ws: TermWindow[]): void {
+  /** Pone al día lo que se sabe de las ventanas con un listado que empezó en el turno `e0`. Una ventana con el mismo pid
+   * conserva su pendiente, su carpeta (la olvidada sigue olvidada) y su origen; una nueva u otra con ese nombre (otro pid)
+   * empieza sin pendiente conocido, con la carpeta de @chimp_cwd y sin origen. Lo que esta corrida tocó después de `e0`
+   * se queda aunque el listado no lo traiga. */
+  private remember(ws: TermWindow[], e0: number): void {
     this.count = ws.length
-    this.jailed = new Map(ws.filter((w) => w.own).map((w) => [w.name, w.jailed]))
+    const views = new Map<string, SessionView & { at: number }>()
+    for (const w of ws) {
+      if (!w.own) continue
+      const prev = this.views.get(w.name)
+      const same = !!prev && prev.pid === w.panePid
+      views.set(w.name, {
+        pid: w.panePid,
+        jailed: w.jailed,
+        cwd: same ? prev.cwd : (w.cwd ?? null),
+        pending: same ? prev.pending : null,
+        agent: same ? prev.agent : false,
+        at: same ? prev.at : e0,
+      })
+    }
+    for (const [n, v] of this.views) if (v.at > e0 && !views.has(n)) views.set(n, v)
+    this.views = views
     const live = ws.filter((w) => w.own && w.alive)
     const next: SessionStatus = { count: live.length, ports: [...new Set(live.flatMap((w) => w.ports))].sort((a, b) => a - b) }
     if (next.count === this.status.count && next.ports.join(",") === this.status.ports.join(",")) return
@@ -181,17 +227,37 @@ export class TerminalSessions {
     return p
   }
 
-  /** Crea la ventana (TermServer.start: revisa nombre, duplicado, ajena y tope antes de `build`). */
-  async start(name: string, build: () => WindowSpec, cwd: string, label: string): Promise<TermWindow> {
+  /** Crea la ventana (TermServer.start: revisa nombre, duplicado, ajena y tope antes de `build`): sin nada escrito, en
+   * `cwd`, con su origen. */
+  async start(name: string, build: () => WindowSpec, cwd: string, label: string, origin: SessionOrigin = "user"): Promise<TermWindow> {
     const w = await this.server().start(name, build, cwd, label)
-    this.jailed.set(name, w.jailed)
+    this.views.set(name, { pid: w.panePid, jailed: w.jailed, cwd: w.cwd ?? resolve(cwd), pending: "", agent: origin === "agent", at: ++this.epoch })
     this.count = Math.max(this.count, 1)
     void this.refresh()
     return w
   }
 
-  async send(name: string, o: { text?: string; keys?: string[]; enter?: boolean }): Promise<void> {
+  /**
+   * Escribe en la ventana lo que la herramienta ya decidió (`plan`, term/send-plan.ts). Mientras se escribe el pendiente
+   * no se sabe (si tmux falla a medias, sigue sin saberse); al terminar queda el del plan, y si una línea pudo cambiar de
+   * carpeta, la carpeta se olvida (también en tmux: @chimp_cwd).
+   */
+  async send(name: string, o: { text?: string; keys?: string[]; enter?: boolean }, plan?: SendPlan): Promise<void> {
+    const v = this.views.get(name)
+    if (v) {
+      v.pending = null
+      v.at = ++this.epoch
+    }
     await this.server().send(name, o)
+    if (!v || !plan) return
+    v.pending = plan.after
+    v.at = ++this.epoch
+    if (plan.moves && v.cwd !== null) {
+      v.cwd = null
+      await this.server()
+        .forgetCwd(name)
+        .catch(() => {})
+    }
   }
 
   async capture(name: string, lines: number): Promise<string> {
@@ -203,7 +269,7 @@ export class TerminalSessions {
     try {
       await this.server().stop(name)
     } finally {
-      this.jailed.delete(name)
+      this.views.delete(name)
       await this.refresh()
     }
   }

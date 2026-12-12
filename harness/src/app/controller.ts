@@ -61,7 +61,7 @@ import { isPermissionMode, nextPermissionMode, PERMISSION_MODES, permissionModeL
 import { isSensitivePath, SensitiveReadGuard } from "../control/sensitive"
 import { commandDirs, commandsReport, discoverCommandsReport, expandCommand, type CustomCommand } from "../commands/custom"
 import { consentProviders, harden, OPENCODE_CONSENT, PrivacyState, PROVIDER_TERMS, providersAllowed, readRepoLevel, resolvePrivacy, type ConsentStore, type PrivacyResolution } from "../privacy"
-import { projectRoot } from "../project"
+import { projectRoot, projectRootGuess } from "../project"
 import { CloudSession } from "../providers/cloud"
 import { parseModelRef, profilesFor, ProviderSet } from "../providers/registry"
 import { levelAllows, type DataPolicy, type PrivacyLevel, type TaskClass } from "../providers/types"
@@ -552,11 +552,13 @@ export class Controller implements AppActions {
     this.opencodeOffered = this.opencodeCheck !== null && (this.opencodeCheck.ok || oc.enabled === true)
     // task (spec SP6 §4): los subagentes corren en la nube; subagents.enabled false la quita
     const sub = o.config.subagents.enabled ? [taskTool({ opencode: this.opencodeOffered })] : []
-    // las sesiones de terminal (SP10): solo con tmux ≥ 3.3 de confianza y sessions.enabled distinto de false
+    // las sesiones de terminal (SP10): solo con tmux ≥ 3.3 de confianza y sessions.enabled distinto de false. Nunca un
+    // tmux de dentro del proyecto: la raíz todavía no se resolvió (git), así que se evita la más amplia posible (como
+    // --doctor); TerminalSessions.server() revisa además la ya resuelta
     const term = o.terminal
     const sessions = o.config.sessions
     this.terminalCheck = term
-      ? checkTmux(sessions, { path: (term.env ?? process.env).PATH, avoid: [o.cwd], ...(term.tmuxBin !== undefined ? { bin: term.tmuxBin } : {}) })
+      ? checkTmux(sessions, { path: (term.env ?? process.env).PATH, avoid: [...new Set([o.cwd, projectRootGuess(o.cwd)])], ...(term.tmuxBin !== undefined ? { bin: term.tmuxBin } : {}) })
       : null
     this.terminal =
       term && this.terminalCheck?.ok
@@ -602,8 +604,8 @@ export class Controller implements AppActions {
       projectRoot: () => this.memoryRoot,
       // con la jaula configurada (activa, o "on" sin servir), `sandbox: false` siempre pregunta
       sandboxed: () => (this.jail?.status().kind ?? "off") !== "off",
-      // escribir en una sesión de terminal que corre fuera de la jaula pregunta como sandbox: false
-      ...(this.terminal ? { sessionJailed: (name: string) => this.terminal?.cachedJailed(name) } : {}),
+      // las sesiones de terminal: lo que se sabe de cada ventana (jaula, carpeta, lo escrito sin Enter, quién la creó)
+      ...(this.terminal ? { sessionWindow: (name: string) => this.terminal?.view(name) } : {}),
     })
     if (o.skipPermissions) this.policy.mode = "bypass"
     if (this.policy.mode !== "ask") o.store.dispatch({ type: "permission-mode", mode: this.policy.mode })
@@ -1056,7 +1058,7 @@ export class Controller implements AppActions {
     if (o.parent) this.impeccable = impeccable
     return [
       // leer un archivo sensible con la nube pregunta (su contenido iría al proveedor)
-      new SensitiveReadGuard({ cwd: this.o.cwd, target: o.target }),
+      new SensitiveReadGuard({ cwd: this.o.cwd, target: o.target, sessionLine: (a) => this.policy.sessionLine(a) }),
       // formateador al editar (Task 45, apagado por omisión): antes de link-check y de la verificación; el permiso es el
       // de la verificación (regla format:<comando>, solo de la configuración del usuario)
       new FormatGuard({
@@ -3323,7 +3325,9 @@ export class Controller implements AppActions {
     } catch {
       // sin la línea
     }
-    this.info([`Terminal sessions of this project (${live} running; /sessions kill <name>|all stops them; they keep running after chimp exits):`, ...sessionTable(ws)].join("\n") + attach + "\nSaved conversations: /resume list.")
+    // el comando de cada fila puede llevar una llave (`/sessions new db PGPASSWORD=… psql`): la lista entra al historial
+    const table = redactSecrets([`Terminal sessions of this project (${live} running; /sessions kill <name>|all stops them; they keep running after chimp exits):`, ...sessionTable(ws)].join("\n"), this.o.secrets?.values() ?? []).text
+    this.info(table + attach + "\nSaved conversations: /resume list.")
   }
 
   /** Lo que la creación de una sesión de terminal necesita (el de las herramientas, con las esperas de las pruebas). */

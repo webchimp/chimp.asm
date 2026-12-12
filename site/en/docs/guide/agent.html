@@ -380,7 +380,7 @@
       <p>Thinking is on by default with Qwen's values (temperature 0.6, top-p 0.95); <code>/no_think</code> turns it off (0.7 and 0.8). Like the chat template, the agent removes the previous turn's reasoning when a new question arrives, but only if re-reading what came after it costs 256 tokens or less; otherwise it stays in the cache. In the first real session it was removed once (190 tokens to re-read) and kept once, when the test output came after it (more about the template in <a href="chat.html#template">Chat and thinking</a>).</p>
 
       <h2 id="sessions">Sessions<a class="anchor" href="#sessions" aria-label="Link to this section">#</a></h2>
-      <p>Every session is saved in <code>~/.local/share/chimp/sessions/</code> as JSON, after each turn and on exit. <code>/sessions</code> lists the sessions of the current folder, and <code>/resume</code> (or <code>chimp --resume</code>) brings back the latest one, or the one whose id you give; a session from another folder is refused. Resuming means reading the conversation again; when it is longer than 8,192 tokens it is summarized instead and continues as a new session, while the original file keeps the whole transcript.</p>
+      <p>Every session is saved in <code>~/.local/share/chimp/sessions/</code> as JSON, after each turn and on exit. <code>/resume list</code> lists the sessions of the current folder, and <code>/resume</code> (or <code>chimp --resume</code>) brings back the latest one, or the one whose id you give; a session from another folder is refused. Resuming means reading the conversation again; when it is longer than 8,192 tokens it is summarized instead and continues as a new session, while the original file keeps the whole transcript.</p>
       <p>If the engine stops unexpectedly, the agent restarts it and restores the conversation the same way, up to three times in five minutes. Closing the terminal or a <code>SIGTERM</code> saves the session and stops the engine, like <code>/exit</code>.</p>
 
       <h2 id="commands">Commands and keys<a class="anchor" href="#commands" aria-label="Link to this section">#</a></h2>
@@ -394,7 +394,8 @@
             <tr><td><code>/think</code>, <code>/no_think</code></td><td>Thinking on or off</td></tr>
             <tr><td><code>/theme [name]</code></td><td>Next theme, or the named one</td></tr>
             <tr><td><code>/permissions [ask|edits|auto]</code></td><td>The permission mode and the rules in force, or set the mode</td></tr>
-            <tr><td><code>/sessions</code>, <code>/resume [id]</code></td><td>List and resume sessions of this folder</td></tr>
+            <tr><td><code>/resume list</code>, <code>/resume [id]</code></td><td>List and resume sessions of this folder</td></tr>
+            <tr><td><code>/sessions [new &lt;name&gt; &lt;command&gt; | kill &lt;name&gt;|all]</code></td><td>The project's terminal sessions (with tmux 3.3 or newer): list them, start one or stop them; without tmux, the saved conversations</td></tr>
             <tr><td><code>/undo [list]</code>, <code>/redo</code></td><td>Undo the last turn (or list the saved points) and redo it</td></tr>
             <tr><td><code>/memory</code>, <code>/init</code></td><td>Show the project memory and who gets it; ask for an <code>AGENTS.md</code></td></tr>
             <tr><td><code>/model [provider:model | local | auto]</code></td><td>The model picker, or pin one without it</td></tr>

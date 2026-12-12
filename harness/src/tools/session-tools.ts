@@ -8,20 +8,25 @@
 //   `sandbox: false`; sin jaula configurada (o "auto" sin bwrap), sin ella, como bash. El entorno es el de bash sin llaves.
 //   Devuelve las primeras líneas de su pantalla tras ~1 s.
 // - session_send: `text` literal (send-keys -l) y/o teclas de una lista cerrada (SEND_KEYS); `enter` por omisión true con
-//   `text`. La política trata `text` como un comando de bash; solo teclas: sin preguntar. Escribir en una ventana que corre
-//   fuera de la jaula es un comando nuevo fuera de ella: pregunta como `sandbox: false`.
+//   `text`. La política evalúa la línea que la terminal va a correr (lo escrito antes sin Enter más el texto, en la carpeta
+//   con la que arrancó la ventana: term/send-plan.ts) como un comando de bash; las teclas que editan o recorren el
+//   historial y un Enter suelto preguntan siempre; C-c, C-d, C-z, C-l y Escape no. Escribir en una ventana que corre fuera
+//   de la jaula es un comando nuevo fuera de ella: pregunta como `sandbox: false`. Si la ventana cambió entre la decisión
+//   y la ejecución (otro pid, fuera de la jaula, otra carpeta u otro pendiente), no se escribe nada (staleView).
 // - session_read: sin `name`, la lista; con `name`, la pantalla y las últimas `lines` líneas, con redactSecrets y el tope
 //   de la salida de las herramientas (se conserva el final, lo más nuevo). Lectura: no pregunta.
-// - session_stop: como job_kill (solo las ventanas que chimp creó): no pregunta; el modo plan lo niega.
+// - session_stop: como job_kill para las que el modelo creó en esta corrida (no pregunta); las de una corrida anterior o
+//   las que el usuario creó con /sessions new preguntan. Solo las ventanas de chimp; el modo plan lo niega.
 // - Lo que pasa en el panel no entra a la conversación salvo por session_read.
 import { statSync } from "node:fs"
 import { brokenJailError } from "../sandbox/runtime"
 import { childScrubNames, inheritEnv, redactSecrets } from "../secrets"
-import type { TerminalSessions } from "../term/sessions"
+import { planSend, sendInput, staleView } from "../term/send-plan"
+import type { SessionOrigin, TerminalSessions } from "../term/sessions"
 import { SEND_KEYS, type TermWindow } from "../term/tmux"
 import { badNameError, validSessionName, windowCommand } from "../term/window-command"
 import { fmtUptime } from "./jobs"
-import { ToolError, type Args, type JailInfo, type Tool, type ToolContext } from "./types"
+import { ToolError, type Args, type JailInfo, type RunOptions, type Tool, type ToolContext } from "./types"
 import { int, resolvePath, str, userPath } from "./util"
 
 /** Cuánto espera session_start antes de leer la pantalla (o menos si la ventana termina o con Esc). */
@@ -150,8 +155,9 @@ export interface StartedSession {
 /**
  * Crea la ventana `name` con `command` (en `cwd`, relativo a la carpeta de trabajo; en la jaula salvo `sandbox: false`),
  * espera ~1 s (o hasta que termine, o Esc) y lee su pantalla. La política ya decidió (la herramienta o /sessions new).
+ * `origin`: quién la pidió (session_stop no pregunta solo para las del modelo en esta corrida).
  */
-export async function startSession(h: SessionToolsHost, a: Args, ctx: ToolContext): Promise<StartedSession> {
+export async function startSession(h: SessionToolsHost, a: Args, ctx: ToolContext, origin: SessionOrigin = "user"): Promise<StartedSession> {
   const m = manager(h)
   const name = str(a, "name")
   if (!validSessionName(name)) throw new ToolError(badNameError(name))
@@ -167,7 +173,7 @@ export async function startSession(h: SessionToolsHost, a: Args, ctx: ToolContex
   if (!st.isDirectory()) throw new ToolError(`${cwd} is not a directory`)
   const jail = await jailFor(a, ctx)
   const env = sessionEnv(ctx)
-  const w0 = await m.start(name, () => windowCommand(jail, m.project, name, command, env, { sandbox: jail !== null, stateDir: m.stateDir, cwd }), cwd, command)
+  const w0 = await m.start(name, () => windowCommand(jail, m.project, name, command, env, { sandbox: jail !== null, stateDir: m.stateDir, cwd }), cwd, command, origin)
   // en bypass, un comando que corre fuera de la jaula deja su línea en la transcripción (nadie lo aprobó en un diálogo)
   if (!jail && outside(a, ctx)) ctx.sandbox!.ranOutside(command)
   const find = async () => (await m.list()).find((x) => x.name === name && x.own)
@@ -179,6 +185,13 @@ export async function startSession(h: SessionToolsHost, a: Args, ctx: ToolContex
     w = (await find().catch(() => undefined)) ?? w
   }
   return { window: w, screen: lastLines(await screen(h, m, name, START_LINES), START_LINES), cwd }
+}
+
+/** Se niega si la ventana cambió desde que la política decidió (lo que la decisión dio por sabido: RunOptions.session). */
+function checkStale(m: TerminalSessions, name: string, opts: RunOptions | undefined, what: string): void {
+  if (!opts?.session) return
+  const why = staleView(opts.session, m.view(name))
+  if (why) throw new ToolError(`the terminal session "${name}" changed since this was decided (${why}); nothing was ${what}: ${what === "sent" ? "send it again" : "stop it again"} to be asked`)
 }
 
 /** "in the sandbox" / "outside the sandbox" / "" (sin jaula configurada). */
@@ -213,7 +226,7 @@ export function makeSessionTools(h: SessionToolsHost): Tool[] {
       return { kind: "command", command: str(a, "command"), cwd: resolvePath(str(a, "cwd", "."), ctx.cwd) }
     },
     async run(a, ctx) {
-      const r = await startSession(h, a, ctx)
+      const r = await startSession(h, a, ctx, "agent")
       const w = r.window
       const at = where(ctx, w.jailed)
       const head = w.alive
@@ -231,7 +244,7 @@ export function makeSessionTools(h: SessionToolsHost): Tool[] {
   const send: Tool = {
     spec: {
       name: "session_send",
-      description: `Type into a terminal session started with session_start: text is typed literally (then Enter, unless enter is false), keys sends special keys after it (${SEND_KEYS.join(", ")}). Returns the last lines of its screen.`,
+      description: `Type into a terminal session started with session_start: text is typed literally (then Enter, unless enter is false), keys sends special keys after it (${SEND_KEYS.join(", ")}). Returns the last lines of its screen. Send whole lines as text: keys that edit or recall a line (Up, Down, Tab, Left, Right, BSpace) and Enter without text always ask the user; C-c clears the line.`,
       parameters: {
         type: "object",
         properties: {
@@ -250,12 +263,17 @@ export function makeSessionTools(h: SessionToolsHost): Tool[] {
       const keys = Array.isArray(a.keys) ? a.keys.filter((k): k is string => typeof k === "string") : []
       return `${str(a, "name")} ← ${[str(a, "text").split("\n")[0]!, ...keys].filter(Boolean).join(" ")}`
     },
-    paths: () => [],
+    // la carpeta con la que arrancó la ventana, mientras ninguna línea pudo cambiarla (sin ella: ninguna, y la política
+    // pregunta)
+    paths: (a) => {
+      const cwd = h.sessions()?.view(str(a, "name"))?.cwd
+      return cwd ? [cwd] : []
+    },
     async preview(a, ctx) {
       const keys = Array.isArray(a.keys) ? a.keys.filter((k): k is string => typeof k === "string") : []
       return { kind: "command", command: [str(a, "text"), ...(keys.length ? [`[keys: ${keys.join(" ")}]`] : [])].filter(Boolean).join("\n"), cwd: ctx.cwd }
     },
-    async run(a, ctx) {
+    async run(a, ctx, opts) {
       const m = manager(h)
       const name = str(a, "name")
       if (!validSessionName(name)) throw new ToolError(badNameError(name))
@@ -263,15 +281,15 @@ export function makeSessionTools(h: SessionToolsHost): Tool[] {
       const keys = (a.keys as string[] | undefined) ?? []
       const bad = keys.filter((k) => !(SEND_KEYS as readonly string[]).includes(k))
       if (bad.length) throw new ToolError(`unknown key${bad.length > 1 ? "s" : ""} ${bad.map((k) => JSON.stringify(k)).join(", ")}: use ${SEND_KEYS.join(", ")}`)
-      const text = str(a, "text")
+      const input = sendInput(a)
+      const { text, enter } = input
       if (!text && !keys.length) throw new ToolError("nothing to send: give text, keys or both")
-      const enter = typeof a.enter === "boolean" ? a.enter : text !== ""
-      // la política decidió con lo que se sabía de la ventana (en la jaula o no); si ahora corre fuera de ella (otra
-      // instancia de chimp la volvió a crear con sandbox: false), el texto no va: la siguiente llamada pregunta
-      const assumed = m.cachedJailed(name)
+      // la política decidió con lo que se sabía de la ventana (pid, jaula, carpeta, lo escrito sin Enter); si cambió (otra
+      // instancia de chimp la volvió a crear, el sondeo vio otra cosa), nada va: la siguiente llamada vuelve a decidir
       const w = (await m.list()).find((x) => x.name === name && x.own)
-      if (text && w && !w.jailed && assumed === true) throw new ToolError(`the terminal session "${name}" now runs outside the sandbox (it was started again); send the text again to be asked`)
-      await m.send(name, { ...(text ? { text } : {}), ...(keys.length ? { keys } : {}), enter })
+      checkStale(m, name, opts, "sent")
+      const plan = planSend(m.view(name)?.pending ?? null, input)
+      await m.send(name, { ...(text ? { text } : {}), ...(keys.length ? { keys } : {}), enter }, plan)
       const jailed = w?.jailed ?? false
       if (text && !jailed && ctx.sandbox && ctx.sandbox.status().kind !== "off") ctx.sandbox.ranOutside(text)
       await wait(h.sendWaitMs ?? SEND_WAIT_MS, ctx.signal)
@@ -303,7 +321,9 @@ export function makeSessionTools(h: SessionToolsHost): Tool[] {
       const ws = await m.list()
       if (!name) {
         if (!ws.length) return { ok: true, output: "No terminal sessions in this project. Start one with session_start." }
-        return { ok: true, output: [`Terminal sessions (${ws.filter((w) => w.own && w.alive).length} running):`, ...sessionTable(ws)].join("\n") }
+        // el comando de cada fila puede llevar una llave (`PGPASSWORD=… psql`): sin llaves, como la pantalla
+        const table = [`Terminal sessions (${ws.filter((w) => w.own && w.alive).length} running):`, ...sessionTable(ws)].join("\n")
+        return { ok: true, output: redactSecrets(table, h.secretValues?.() ?? []).text }
       }
       if (!validSessionName(name)) throw new ToolError(badNameError(name))
       const n = Math.min(READ_MAX_LINES, Math.max(0, int(a, "lines", READ_DEFAULT_LINES)))
@@ -318,7 +338,7 @@ export function makeSessionTools(h: SessionToolsHost): Tool[] {
   const stop: Tool = {
     spec: {
       name: "session_stop",
-      description: "Stop a terminal session started with session_start: its process (and children), its sandbox and its /tmp. Also closes one that already exited.",
+      description: "Stop a terminal session started with session_start: its process (and children), its sandbox and its /tmp. Also closes one that already exited. Sessions you did not start in this run ask the user first.",
       parameters: { type: "object", properties: { name: { type: "string", description: "The session name." } }, required: ["name"] },
     },
     short: { description: "Stop a terminal session.", params: { name: "Session name." } },
@@ -326,10 +346,11 @@ export function makeSessionTools(h: SessionToolsHost): Tool[] {
     icon: "⧉",
     summary: (a) => str(a, "name"),
     paths: () => [],
-    async run(a) {
+    async run(a, _ctx, opts) {
       const m = manager(h)
       const name = str(a, "name")
       const w = (await m.list()).find((x) => x.name === name && x.own)
+      checkStale(m, name, opts, "stopped")
       await m.stop(name)
       return { ok: true, output: `Terminal session "${name}" stopped${w?.ports.length ? `; ${portsText(w.ports)} no longer listening` : ""}.` }
     },

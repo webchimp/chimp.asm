@@ -27,8 +27,9 @@ export class SensitiveReadGuard implements ToolGuard {
   readonly name = "sensitive-read"
   /** También revisa los comandos `!` de skills y comandos: su salida va en el prompt que viaja a la nube. */
   readonly exec = true
-  /** `target()`: "<proveedor> · <modelo>" cuando la sesión activa es la de la nube; null con el motor local. */
-  constructor(private o: { cwd: string; target: () => string | null }) {}
+  /** `target()`: "<proveedor> · <modelo>" cuando la sesión activa es la de la nube; null con el motor local.
+   * `sessionLine`: la línea que un session_send hace correr (lo escrito antes sin Enter más el texto: PermissionPolicy). */
+  constructor(private o: { cwd: string; target: () => string | null; sessionLine?: (args: Record<string, unknown>) => string }) {}
 
   /**
    * bash con la nube activa (I1): un comando de solo lectura que mostraría un archivo sensible (`cat .env`) o leería
@@ -36,9 +37,10 @@ export class SensitiveReadGuard implements ToolGuard {
    * Con el motor local no cambia nada.
    */
   private checkBash(c: GuardCall, t: string, d?: Decision): GuardCheck | void {
-    // las sesiones de terminal (SP10): el comando de session_start y el texto de session_send, como bash (su pantalla
-    // vuelve al modelo con session_start, session_send y session_read)
-    const cmd = String((c.name === "session_send" ? c.args.text : c.args.command) ?? "")
+    // las sesiones de terminal (SP10): el comando de session_start y la línea que corre session_send (no solo su texto:
+    // `cat .e` sin Enter y luego `nv` es `cat .env`), como bash (su pantalla vuelve al modelo con session_start,
+    // session_send y session_read)
+    const cmd = c.name === "session_send" ? (this.o.sessionLine?.(c.args) ?? String(c.args.text ?? "")) : String(c.args.command ?? "")
     const dir = c.tool.paths(c.args, this.o.cwd)[0] ?? this.o.cwd
     // un comando que permitió el modo auto puede ser cualquiera (tuberías, $(…), sh -c): se revisan todas sus palabras
     const r = cloudReadRisk(cmd, dir, isSensitivePath) ?? (d && isModeAllow(d) ? autoCloudRisk(cmd, dir, isSensitivePath) : null)

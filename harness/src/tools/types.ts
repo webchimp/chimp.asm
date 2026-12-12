@@ -1,6 +1,7 @@
 import type { ToolSpec } from "../agent/template"
 import type { ContentPart } from "../core/conversation"
 import type { SandboxSettings } from "../sandbox/bwrap"
+import type { SessionView } from "../term/send-plan"
 import type { JobManager } from "./jobs"
 
 export interface ToolContext {
@@ -136,9 +137,12 @@ export class ToolError extends Error {}
  * permisos la manda en sus decisiones "allow" (p. ej. el endurecimiento de git); el agente la pasa tal cual.
  * `timeoutMs`: tope de tiempo de bash que el modelo no puede subir (se usa min(timeout_ms, timeoutMs)); la
  * política lo manda para los comandos auto-permitidos.
+ * `session`: session_send y session_stop, lo que la política supo de la ventana al decidir (también en una pregunta
+ * aprobada); la herramienta no hace nada si la ventana cambió desde entonces (term/send-plan.ts, staleView).
  */
 export interface RunOptions {
   expectedHash?: string
   env?: Record<string, string | undefined>
   timeoutMs?: number
+  session?: SessionView
 }
