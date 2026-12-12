@@ -44,6 +44,11 @@ export { validSessionName } from "./window-command"
 /** Las teclas que se pueden mandar a una ventana (session_send `keys`): una lista cerrada. */
 export const SEND_KEYS = ["C-c", "C-d", "C-z", "C-l", "Enter", "Escape", "Tab", "Up", "Down", "Left", "Right", "BSpace"] as const
 export type SendKey = (typeof SEND_KEYS)[number]
+/**
+ * Las teclas de señal: las únicas que session_send manda sin preguntar, y solo a una ventana en la jaula (fuera de ella
+ * un `bind -x` del .bashrc del usuario podría correr con ellas). C-l no: `stty erase ^L` la vuelve una tecla que borra.
+ */
+export const SIGNAL_KEYS: readonly string[] = ["C-c", "C-d", "C-z", "Escape"]
 
 /** Tope de sesiones de terminal vivas por proyecto (config `sessions.max`). */
 export const MAX_SESSIONS = 8
@@ -511,10 +516,14 @@ export class TermServer {
 
   /** Escribe en el panel de chimp de una ventana viva: `text` literal (send-keys -l), luego `keys` (solo SEND_KEYS) y,
    * con `enter`, Enter. Nunca a la ventana (su panel activo puede ser uno del usuario). */
-  async send(name: string, o: { text?: string; keys?: string[]; enter?: boolean }): Promise<void> {
+  async send(name: string, o: { text?: string; keys?: string[]; enter?: boolean }, expect?: { pid: number | null; started: number }): Promise<void> {
     const bad = (o.keys ?? []).filter((k) => !(SEND_KEYS as readonly string[]).includes(k))
     if (bad.length) throw new ToolError(`unknown key${bad.length > 1 ? "s" : ""} ${bad.map((k) => JSON.stringify(k)).join(", ")}: use ${SEND_KEYS.join(", ")}`)
     const w = await this.own(name)
+    // la identidad que la política dio por buena (pid del panel y hora de arranque): si la ventana se creó otra vez entre
+    // la decisión y este momento, nada se escribe (own() ya re-verificó el panel con tmux)
+    if (expect && expect.pid !== null && (w.panePid !== expect.pid || w.startedAt !== expect.started))
+      throw new ToolError(`the terminal session "${name}" changed since this was decided (it was started again); nothing was sent: send it again to be asked`)
     if (!w.alive) throw new ToolError(`the terminal session "${name}" has exited (${w.signal ? `signal ${w.signal}` : `exit code ${w.exitCode ?? "?"}`}); stop it or start it again`)
     // cada send-keys, justo después de re-verificar el panel (own() ya verificó para el primero)
     let first = true

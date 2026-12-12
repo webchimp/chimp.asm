@@ -82,11 +82,12 @@ here-doc o un `if` dejan a la shell esperando la continuación del comando anter
   ventana corre fuera de la jaula).
 - El diálogo ofrece, además de "una vez", **"Allow sends to <name> for this run"**: confianza explícita en ESA ventana,
   solo en memoria (nunca en `config.json`), atada a la identidad de su panel (pid y hora de arranque): se pierde al salir
-  de chimp y si la ventana deja de ser la misma (se creó otra vez con ese nombre). No cubre una ventana fuera de la jaula.
+  de chimp y si la ventana deja de ser la misma (se creó otra vez con ese nombre). No cubre una ventana fuera de la jaula con la jaula configurada (ahí pregunta una vez, sin la opción de confiar); sin jaula configurada sí se ofrece.
 - **Sin preguntar** solo las teclas de señal (`C-c`, `C-d`, `C-z`, `Escape`) a una ventana **en la jaula**. `C-l` no es
   de señal (`stty erase ^L` la vuelve una tecla que borra). En una ventana sin jaula también las de señal preguntan (un
   `bind -x` del `.bashrc` del usuario podría correr con ellas fuera de la jaula); con la jaula configurada y la ventana
   fuera de ella (o sin conocerla), todo pregunta una vez, como `sandbox: false` (sin la opción de confiar).
+- **El diálogo no se deja falsificar:** texto, Enter y teclas son campos aparte de la vista previa. El texto va en una sola línea (cada `\n`/`\r` se ve como ⏎, cada `\t` como ⇥, el resto de los controles neutralizados) y las marcas (`then Enter`/`without Enter`, `keys: …`) las dibuja el diálogo en su propia fila y otro color; el texto no puede imitarlas. Las últimas líneas del panel son lo que el programa dibuja: pueden no mostrar dónde está el cursor (`stty -echo`, cursor guardado y restaurado).
 - **Reglas deny:** las `bash:` revisan el texto como mejor esfuerzo (niegan si coincide: `deny bash:rm` niega `rm -rf x`
   enviado); no son garantía en una terminal (un texto partido en dos llamadas, una tecla remapeada o un REPL las
   esquivan: por eso todo lo demás pregunta). Un texto que podría correr algo que una deny bloquea pregunta una vez. La

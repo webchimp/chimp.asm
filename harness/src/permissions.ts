@@ -48,7 +48,8 @@ import { childScrubNames, inheritEnv } from "./secrets"
 import { isProcPath, rgIgnoreFilesRegular, rgIgnoreProblem } from "./tools/fsguard"
 import { isLoopbackHost } from "./net/url-safety"
 import { bashRail, inTmp, insideRoots, isPermissionMode, MODE_ALLOW_REASON, stillAsksNote, type PermissionMode } from "./control/permission-modes"
-import { SIGNAL_KEYS, sessionIdentity, type SessionView } from "./term/sessions"
+import { sessionIdentity, type SessionView } from "./term/sessions"
+import { SIGNAL_KEYS } from "./term/tmux"
 export { isProcPath, rgIgnoreFilesRegular, rgIgnoreProblem }
 
 export type GitEnv = Record<string, string | undefined>
@@ -1881,7 +1882,7 @@ export class PermissionPolicy {
     return [
       `config allow: ${this.cfg.allow.join(", ") || "(none)"}`,
       `config deny: ${this.cfg.deny.join(", ") || "(none)"}`,
-      `session: ${[...this.sessionRules].join(", ") || "(none)"}`,
+      `session: ${[...this.sessionRules].map((r) => (r.startsWith("session_send:") ? `sends to "${r.slice(13).split("@")[0]}" (this window)` : r)).join(", ") || "(none)"}`,
       // solo con reglas de skills activas (así no cambia la lista de siempre)
       ...(this.turnRules.size > 0 ? [`skill allowed-tools (this turn only): ${[...this.turnRules].join(", ")}`] : []),
       ...(skillAllow.length > 0 ? [`skills.allow (active skills): ${skillAllow.join("; ")}`] : []),

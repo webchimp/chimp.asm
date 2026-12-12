@@ -135,7 +135,15 @@ export function previewLines(req: { summary: string; preview: Preview; note?: st
     const note = req.note ?? p.note
     if (note) add([{ text: note, fg: t.warn }])
   } else if (p.kind === "command") {
-    lines(p.command).forEach((l, i) => add(i === 0 ? [{ text: "$ ", fg: t.muted }, { text: l, fg: t.fg }] : [{ text: l, fg: t.fg }]))
+    if (p.send) {
+      // session_send: el texto va en UNA línea lógica (cada salto de línea y tabulación se ve como ⏎ y ⇥, el resto de los
+      // controles ya neutralizados) con el relleno de continuación "  ", y las marcas (Enter y teclas) se dibujan fuera
+      // de ese texto, en otro color y siempre en su propia fila desde la columna 0: el texto no puede imitarlas
+      if (p.command) add([{ text: "$ ", fg: t.muted }, { text: showControls(p.command.replace(/[\r\n]/g, "⏎").replace(/\t/g, "⇥")), fg: t.fg }], undefined, [{ text: "  ", fg: t.muted }])
+      if (p.command) add([{ text: p.send.enter ? "» then Enter" : "» without Enter", fg: t.warn }])
+      const keys = [...p.send.keys, ...(!p.command && p.send.enter ? ["Enter"] : [])]
+      if (keys.length) add([{ text: `» keys: ${keys.map(showControls).join(" ")}`, fg: t.warn }])
+    } else lines(p.command).forEach((l, i) => add(i === 0 ? [{ text: "$ ", fg: t.muted }, { text: l, fg: t.fg }] : [{ text: l, fg: t.fg }]))
     add([{ text: `in ${showControls(p.cwd)}`, fg: t.muted }])
     // session_send: las últimas líneas reales del panel (ahí cae lo que se escribe: una línea a medio escribir, un REPL)
     if (p.screen) {

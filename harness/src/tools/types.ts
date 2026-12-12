@@ -89,11 +89,19 @@ export interface SubagentResult {
 /** La capacidad de lanzar un subagente (la arma el controlador; `tools/` nunca importa `core/loop`). */
 export type SubagentRun = (req: SubagentRequest, o: { toolId: string; callId?: string; signal: AbortSignal }) => Promise<SubagentResult>
 
+/** session_send: lo que se escribe, en campos aparte (el texto del modelo nunca comparte cadena con las marcas del diálogo:
+ * "then Enter"/"without Enter" y las teclas las dibuja el diálogo fuera del texto, que es `command`). */
+export interface SendPreview {
+  /** Se pulsa Enter al final (con texto o sin él). */
+  enter: boolean
+  keys: string[]
+}
+
 /** Lo que se muestra en el diálogo de permisos y en la tarjeta de la herramienta. `screen` (session_send): las últimas
  * líneas reales del panel, sin llaves, para ver dónde cae lo que se va a escribir. */
 export type Preview =
   | { kind: "diff"; path: string; diff: string; filetype?: string; note?: string; baseHash?: string }
-  | { kind: "command"; command: string; cwd: string; screen?: string }
+  | { kind: "command"; command: string; cwd: string; screen?: string; send?: SendPreview }
   | { kind: "path"; path: string }
   | { kind: "error"; message: string }
 

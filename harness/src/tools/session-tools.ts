@@ -21,7 +21,7 @@ import { statSync } from "node:fs"
 import { brokenJailError } from "../sandbox/runtime"
 import { childScrubNames, inheritEnv, redactSecrets } from "../secrets"
 import { staleView, type SessionOrigin, type TerminalSessions } from "../term/sessions"
-import { SEND_KEYS, type TermWindow } from "../term/tmux"
+import { SEND_KEYS, SIGNAL_KEYS, type TermWindow } from "../term/tmux"
 import { badNameError, validSessionName, windowCommand } from "../term/window-command"
 import { fmtUptime } from "./jobs"
 import { ToolError, type Args, type JailInfo, type RunOptions, type Tool, type ToolContext } from "./types"
@@ -270,11 +270,12 @@ export function makeSessionTools(h: SessionToolsHost): Tool[] {
       const name = str(a, "name")
       const keys = Array.isArray(a.keys) ? a.keys.filter((k): k is string => typeof k === "string") : []
       const text = str(a, "text")
-      const noEnter = text !== "" && a.enter === false
-      const command = [text, ...(noEnter ? ["[without Enter]"] : []), ...(keys.length ? [`[keys: ${keys.join(" ")}]`] : [])].filter(Boolean).join("\n")
+      const enter = typeof a.enter === "boolean" ? a.enter : text !== ""
       const m = validSessionName(name) ? h.sessions() : null
       const s = m ? await screen(h, m, name, PREVIEW_LINES) : ""
-      return { kind: "command", command, cwd: `terminal session "${name}"`, ...(s ? { screen: lastLines(s, PREVIEW_LINES) } : {}) }
+      // el texto, el Enter y las teclas van en campos aparte: el diálogo dibuja las marcas fuera del texto (que no puede
+      // falsificarlas con un salto de línea)
+      return { kind: "command", command: text, cwd: `terminal session "${name}"`, send: { enter, keys }, ...(s ? { screen: lastLines(s, PREVIEW_LINES) } : {}) }
     },
     async run(a, ctx, opts) {
       const m = manager(h)
@@ -291,9 +292,18 @@ export function makeSessionTools(h: SessionToolsHost): Tool[] {
       // volvió a crear, el sondeo la vio fuera de la jaula), nada va: la siguiente llamada vuelve a decidir
       const w = (await m.list()).find((x) => x.name === name && x.own)
       checkStale(m, name, opts, "sent")
-      await m.send(name, { ...(text ? { text } : {}), ...(keys.length ? { keys } : {}), enter })
+      // la identidad que la política dio por buena (o, sin ella, la del listado de arriba): TermServer.send la compara
+      // con la del panel justo antes de escribir
+      const expect = opts?.session && opts.session.pid !== null ? { pid: opts.session.pid, started: opts.session.started } : w ? { pid: w.panePid, started: w.startedAt } : undefined
+      await m.send(name, { ...(text ? { text } : {}), ...(keys.length ? { keys } : {}), enter }, expect)
       const jailed = w?.jailed ?? false
-      if (text && !jailed && ctx.sandbox && ctx.sandbox.status().kind !== "off") ctx.sandbox.ranOutside(text)
+      // en bypass, lo que se escribe fuera de la jaula deja su línea en la transcripción: el texto o, sin él, las teclas que
+      // no son de señal (Up y Enter vuelven a correr la línea anterior)
+      if (!jailed && ctx.sandbox && ctx.sandbox.status().kind !== "off") {
+        const loud = [...keys, ...(enter ? ["Enter"] : [])].filter((k) => !SIGNAL_KEYS.includes(k))
+        if (text) ctx.sandbox.ranOutside(text)
+        else if (loud.length) ctx.sandbox.ranOutside(`[keys: ${loud.join(" ")}] to terminal session "${name}"`)
+      }
       await wait(h.sendWaitMs ?? SEND_WAIT_MS, ctx.signal)
       const s = lastLines(await screen(h, m, name, SEND_LINES), SEND_LINES)
       return { ok: true, output: `Sent to "${name}".${s ? `\nScreen now (last lines):\n${s}` : ""}`, ...mark(ctx, jailed) }

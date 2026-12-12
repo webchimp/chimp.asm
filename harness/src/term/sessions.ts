@@ -21,13 +21,10 @@ import { existsSync, realpathSync } from "node:fs"
 import { isAbsolute, join, relative, resolve } from "node:path"
 import { CHIMP_STATE_REL, type BashJail } from "../sandbox/runtime"
 import { ToolError } from "../tools/types"
-import { findTmux, TermServer, TMUX_CONF, tmuxServerEnv, tmuxSocket, tmuxSupported, tmuxVersion, type TermWindow, type WindowSpec } from "./tmux"
+import { findTmux, SIGNAL_KEYS, TermServer, TMUX_CONF, tmuxServerEnv, tmuxSocket, tmuxSupported, tmuxVersion, type TermWindow, type WindowSpec } from "./tmux"
 
-/**
- * Las teclas de señal: las únicas que session_send manda sin preguntar, y solo a una ventana en la jaula (fuera de ella
- * un `bind -x` del .bashrc del usuario podría correr con ellas). C-l no: `stty erase ^L` la vuelve una tecla que borra.
- */
-export const SIGNAL_KEYS: readonly string[] = ["C-c", "C-d", "C-z", "Escape"]
+// (SIGNAL_KEYS vive en term/tmux.ts, junto a SEND_KEYS; se reexporta aquí)
+export { SIGNAL_KEYS }
 
 /** Lo que chimp sabe de una ventana propia (la política decide con esto y la ejecución revisa que siga igual). */
 export interface SessionView {
@@ -257,8 +254,8 @@ export class TerminalSessions {
   }
 
   /** Escribe en la ventana lo que la política ya aprobó (TermServer.send: solo el panel de chimp, verificado). */
-  async send(name: string, o: { text?: string; keys?: string[]; enter?: boolean }): Promise<void> {
-    await this.server().send(name, o)
+  async send(name: string, o: { text?: string; keys?: string[]; enter?: boolean }, expect?: { pid: number | null; started: number }): Promise<void> {
+    await this.server().send(name, o, expect)
   }
 
   async capture(name: string, lines: number): Promise<string> {
