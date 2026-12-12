@@ -10,10 +10,17 @@
 // - Cada llamada a tmux va con `env` explícito (tmuxServerEnv: PATH, HOME, LANG, USER, SHELL y TERM xterm-256color; sin
 //   llaves ni TMUX): la primera arranca el servidor y le deja ese entorno. Las ventanas no lo heredan: su comando
 //   (window-command.ts) empieza con `env -i`.
-// - El comando de una ventana: un argv (tal cual) o una cadena de shell (windowCommand), que se guarda en
-//   `<carpeta de la ventana>/run.sh` (0600) y corre con `/bin/sh run.sh` (tmux no acepta comandos de más de ~16 KB y la
-//   cadena de la jaula es larga). El comando que se muestra (`label`) y la hora de arranque van en opciones de usuario de
-//   la ventana (@chimp_cmd en base64, @chimp_started): una instancia nueva de chimp los ve igual.
+// - El comando de una ventana: la cadena de shell de windowCommand (siempre `env -i`, con la jaula o sin ella), que se
+//   guarda en `<carpeta de la ventana>/run.sh` (0600) y corre con `/bin/sh run.sh` (tmux no acepta comandos de más de
+//   ~16 KB y la cadena de la jaula es larga). start() la pide (`build`) solo después de revisar el nombre y el tope.
+// - Identidad: start() guarda en la ventana su panel (@chimp_pane), el pid del panel (@chimp_pid), si va en la jaula
+//   (@chimp_jailed), el comando que se muestra (@chimp_cmd, el `label` en base64; nunca la cadena de la jaula) y la hora
+//   (@chimp_started): una instancia nueva de chimp los ve igual. send/capture/select/stop apuntan SIEMPRE a ese panel
+//   (`-t %N`, nunca a la ventana) y fallan si ya no está o si su pid cambió: una ventana hecha a mano (`C-b c`), un
+//   panel que el usuario agregó (`C-b "`, que se vuelve el activo) o un `respawn-pane -k` corren FUERA de la jaula.
+// - Formatos de tmux: `-c` se expande como formato (`#(cmd)` correría en el servidor, sin jaula): va con tmuxPath
+//   (`#` → `##`). Los nombres son validSessionName (sin `#`), los -F son constantes y los valores de set-option no se
+//   expanden.
 // - Puertos: los de la sesión del pid del panel (tools/procs.ts, como los trabajos). Con la jaula y la red apagada
 //   (`--unshare-net`) el servidor escucha en otro espacio de red y no aparece (ni se alcanza desde fuera).
 // - stop() mata la ventana (tmux manda SIGHUP; después SIGTERM y SIGKILL a lo que quede de su sesión) y borra su carpeta
@@ -51,7 +58,7 @@ const DETACHED_SIZE = ["-x", "200", "-y", "50"]
 
 export interface TermWindow {
   name: string
-  /** El comando que se muestra (el `label` de start; si no hay, el de tmux). */
+  /** El comando que se muestra (el `label` de start, "" si no hubo; en una ajena, el proceso de su panel). */
   command: string
   alive: boolean
   /** El código de salida de una ventana terminada (null si sigue viva o si murió por una señal). */
@@ -63,6 +70,10 @@ export interface TermWindow {
   panePid: number | null
   /** Los puertos TCP en los que escucha (sin repetir, ordenados). */
   ports: number[]
+  /** ¿La creó chimp (y su panel sigue siendo el que creó)? Una ajena solo se lista. */
+  own: boolean
+  /** ¿Corre en la jaula? (false en una ajena). */
+  jailed: boolean
 }
 
 export interface TermServerOptions {
@@ -135,6 +146,13 @@ export function tmuxArg(a: string): string {
   return a.endsWith(";") ? `${a.slice(0, -1)}\\;` : a
 }
 
+/** Una ruta para un argumento que tmux expande como formato (`-c` de new-session, new-window y respawn-pane): `#` se
+ * escribe `##`. Sin esto, una carpeta llamada `x#(cmd)` correría `cmd` con /bin/sh en el servidor de tmux, FUERA de la
+ * jaula, y `C#Tests` (un `#T`) terminaría en otra carpeta. */
+export function tmuxPath(p: string): string {
+  return p.replaceAll("#", "##")
+}
+
 /** Parte un texto en trozos de a lo más `n` caracteres sin partir un carácter (los pares sustitutos van juntos). */
 function chunks(text: string, n: number): string[] {
   const cps = Array.from(text)
@@ -143,11 +161,91 @@ function chunks(text: string, n: number): string[] {
   return out
 }
 
-interface Row extends TermWindow {
-  id: string
+/** El error de una ventana o un panel que chimp no creó (en inglés: va al modelo). */
+function notOwnError(name: string): string {
+  return `the terminal session "${name}" was not started by chimp (a window or pane made by hand in tmux, or its process was replaced); chimp only writes to, reads and stops the sessions it started`
 }
 
-const FORMAT = ["#{window_id}", "#{window_name}", "#{pane_pid}", "#{pane_dead}", "#{pane_dead_status}", "#{pane_dead_signal}", "#{@chimp_started}", "#{@chimp_cmd}", "#{window_activity}", "#{pane_start_command}"].join("\t")
+/** Lo que TermServer.start corre: la cadena de shell de windowCommand (siempre con `env -i`; con la jaula o sin ella). */
+export interface WindowSpec {
+  argv: string
+  jailed: boolean
+}
+
+interface Row extends TermWindow {
+  id: string
+  /** El panel de chimp (%N) de una ventana propia; null si no es de chimp. */
+  pane: string | null
+}
+
+// Un renglón por panel de la sesión (list-panes -s): las opciones @chimp_* de la ventana se leen desde el panel. El
+// nombre va al final (una ventana hecha a mano puede tener cualquier nombre).
+const PANES = [
+  "#{window_id}",
+  "#{pane_id}",
+  "#{pane_pid}",
+  "#{pane_dead}",
+  "#{pane_dead_status}",
+  "#{pane_dead_signal}",
+  "#{pane_active}",
+  "#{window_activity}",
+  "#{@chimp_pane}",
+  "#{@chimp_pid}",
+  "#{@chimp_jailed}",
+  "#{@chimp_started}",
+  "#{@chimp_cmd}",
+  "#{pane_current_command}",
+  "#{window_name}",
+].join("\t")
+
+interface PaneLine {
+  win: string
+  pane: string
+  pid: number | null
+  dead: boolean
+  status: string
+  signal: string
+  active: boolean
+  activity: string
+  chimpPane: string
+  chimpPid: string
+  chimpJailed: string
+  started: string
+  cmd: string
+  current: string
+  name: string
+}
+
+function parsePane(line: string): PaneLine | null {
+  const f = line.split("\t")
+  if (f.length < 15) return null
+  const [win, pane, pid, dead, status, signal, active, activity, chimpPane, chimpPid, chimpJailed, started, cmd, current] = f as [string, string, string, string, string, string, string, string, string, string, string, string, string, string]
+  return {
+    win,
+    pane,
+    pid: /^\d+$/.test(pid) ? Number(pid) : null,
+    dead: dead === "1",
+    status,
+    signal,
+    active: active === "1",
+    activity,
+    chimpPane,
+    chimpPid,
+    chimpJailed,
+    started,
+    cmd,
+    current,
+    name: f.slice(14).join("\t"),
+  }
+}
+
+function decode(b64: string): string {
+  try {
+    return b64 ? Buffer.from(b64, "base64").toString("utf8") : ""
+  } catch {
+    return ""
+  }
+}
 
 export class TermServer {
   readonly socket: string
@@ -205,34 +303,44 @@ export class TermServer {
     return (await this.run(["has-session", "-t", `=${TMUX_SESSION}`])).code === 0
   }
 
+  /**
+   * Las ventanas de la sesión "chimp", en el orden de las pestañas. Una ventana es de chimp (`own`) solo si su panel
+   * @chimp_pane sigue en ella con el pid @chimp_pid (lo que start() guardó): una ventana hecha a mano (`C-b c`), un panel
+   * del usuario (`C-b "`/`%`, que se vuelve el activo) o un `respawn-pane -k` (mismo id, otro proceso) no cuentan, y todo
+   * lo de una ventana propia (vivo, código, pid, puertos) sale de SU panel, no del activo.
+   */
   private async rows(): Promise<Row[]> {
     if (!this.bin) return []
-    const r = await this.run(["list-windows", "-t", `=${TMUX_SESSION}`, "-F", FORMAT])
+    const r = await this.run(["list-panes", "-s", "-t", `=${TMUX_SESSION}`, "-F", PANES])
     if (r.code !== 0) return []
-    const out: Row[] = []
+    const wins = new Map<string, PaneLine[]>()
     for (const line of r.out.split("\n")) {
-      if (!line) continue
-      const f = line.split("\t")
-      if (f.length < 10) continue
-      const [id, name, pid, dead, status, signal, started, cmd, activity, startCmd] = f as [string, string, string, string, string, string, string, string, string, string]
-      const alive = dead !== "1"
-      const panePid = /^\d+$/.test(pid) ? Number(pid) : null
-      let command = ""
-      try {
-        command = cmd ? Buffer.from(cmd, "base64").toString("utf8") : ""
-      } catch {
-        command = ""
-      }
-      const sig = !alive && /^\d+$/.test(signal) && Number(signal) > 0 ? Number(signal) : undefined
+      const p = line ? parsePane(line) : null
+      if (!p) continue
+      const l = wins.get(p.win)
+      if (l) l.push(p)
+      else wins.set(p.win, [p])
+    }
+    const out: Row[] = []
+    for (const [id, panes] of wins) {
+      const first = panes[0]!
+      const mine = /^%\d+$/.test(first.chimpPane) && /^\d+$/.test(first.chimpPid) ? panes.find((p) => p.pane === first.chimpPane && p.pid === Number(first.chimpPid)) : undefined
+      const p = mine ?? panes.find((x) => x.active) ?? first
+      const alive = !p.dead
+      const sig = !alive && /^\d+$/.test(p.signal) && Number(p.signal) > 0 ? Number(p.signal) : undefined
       const row: Row = {
         id,
-        name,
-        command: command || startCmd,
+        pane: mine ? mine.pane : null,
+        name: first.name,
+        // el comando que se muestra: el `label` de start (nunca la cadena de la jaula); de una ajena, su proceso
+        command: mine ? decode(first.cmd) : p.current,
         alive,
-        exitCode: !alive && sig === undefined && /^-?\d+$/.test(status) ? Number(status) : null,
-        startedAt: /^\d+$/.test(started) ? Number(started) : /^\d+$/.test(activity) ? Number(activity) * 1000 : 0,
-        panePid,
-        ports: alive && panePid ? [...new Set(sessionPorts(panePid).map(portOf))].sort((a, b) => a - b) : [],
+        exitCode: !alive && sig === undefined && /^-?\d+$/.test(p.status) ? Number(p.status) : null,
+        startedAt: mine && /^\d+$/.test(first.started) ? Number(first.started) : /^\d+$/.test(first.activity) ? Number(first.activity) * 1000 : 0,
+        panePid: p.pid,
+        ports: alive && p.pid ? [...new Set(sessionPorts(p.pid).map(portOf))].sort((a, b) => a - b) : [],
+        own: !!mine,
+        jailed: !!mine && first.chimpJailed === "1",
       }
       if (sig !== undefined) row.signal = sig
       out.push(row)
@@ -240,77 +348,102 @@ export class TermServer {
     return out
   }
 
-  /** Las ventanas del proyecto (vivas y terminadas), en el orden de las pestañas. */
+  /** Las ventanas del proyecto (vivas y terminadas, propias y ajenas), en el orden de las pestañas. */
   async list(): Promise<TermWindow[]> {
-    return (await this.rows()).map(({ id: _id, ...w }) => w)
+    return (await this.rows()).map(({ id: _id, pane: _pane, ...w }) => w)
   }
 
-  private async find(name: string): Promise<Row> {
+  /** La ventana propia `name` (con su panel). Error si no hay ninguna con ese nombre o si la que hay no es de chimp. */
+  private async own(name: string): Promise<Row & { pane: string }> {
     if (!validSessionName(name)) throw new ToolError(badNameError(name))
-    const w = (await this.rows()).find((r) => r.name === name)
-    if (!w) throw new ToolError(`no terminal session named "${name}"`)
-    return w
+    const same = (await this.rows()).filter((r) => r.name === name)
+    const w = same.find((r) => r.own && r.pane)
+    if (w) return w as Row & { pane: string }
+    throw new ToolError(same.length ? notOwnError(name) : `no terminal session named "${name}"`)
   }
 
   /**
-   * Crea la ventana `name` con `argv` (un argv tal cual, o una cadena de shell de windowCommand) en `cwd`. Error si el
-   * nombre no sirve, si ya hay una VIVA con ese nombre o si ya hay `max` vivas; una terminada con ese nombre se reemplaza
-   * (respawn-window: misma pestaña). `label`: el comando que se muestra en list() (por omisión, el de tmux).
+   * Crea la ventana `name` en `cwd` con lo que devuelve `build` (windowCommand). Primero revisa el nombre, que no haya
+   * una VIVA con ese nombre, que no haya una ajena con ese nombre y el tope (`max` vivas de chimp); solo entonces llama a
+   * `build` (que prepara la carpeta de la ventana). Una terminada de chimp con ese nombre se reemplaza en el mismo panel
+   * (respawn-pane: misma pestaña). La cadena va a `<carpeta de la ventana>/run.sh` (0600) y tmux corre `/bin/sh run.sh`.
+   * Guarda en la ventana su panel, el pid del panel, si va en la jaula, el comando que se muestra (`label`, por omisión
+   * "") y la hora: send/capture/select/stop solo tocan ese panel.
    */
-  async start(name: string, argv: string[] | string, cwd: string, label?: string): Promise<TermWindow> {
+  async start(name: string, build: () => WindowSpec, cwd: string, label = ""): Promise<TermWindow> {
     if (!validSessionName(name)) throw new ToolError(badNameError(name))
-    if (Array.isArray(argv) ? argv.length === 0 || !argv[0] : !argv) throw new ToolError("a terminal session needs a command")
     const rows = await this.rows()
-    const same = rows.find((r) => r.name === name)
-    if (same?.alive) throw new ToolError(`a terminal session named "${name}" is already running; pick another name or stop it first`)
-    const running = rows.filter((r) => r.alive).length
+    const same = rows.filter((r) => r.name === name)
+    if (same.some((r) => !r.own)) throw new ToolError(`${notOwnError(name)}; close that tmux window or pick another name`)
+    const mine = same.find((r) => r.own && r.pane)
+    if (mine?.alive) throw new ToolError(`a terminal session named "${name}" is already running; pick another name or stop it first`)
+    const running = rows.filter((r) => r.own && r.alive).length
     if (running >= this.max) throw new ToolError(`too many terminal sessions (${running} running, at most ${this.max}); stop one first`)
+    let spec: WindowSpec
+    try {
+      spec = build()
+    } catch (e) {
+      throw e instanceof ToolError ? e : new ToolError((e as Error).message)
+    }
+    if (!spec?.argv) throw new ToolError("a terminal session needs a command")
     let dir: string
     try {
       dir = prepareWindowDir(this.stateDir, this.project, name)
     } catch (e) {
       throw new ToolError(`the terminal session's folder can not be prepared: ${(e as Error).message}`)
     }
-    let cmd: string[]
-    if (typeof argv === "string") {
-      const script = join(dir, "run.sh")
-      rmSync(script, { force: true })
-      // O_EXCL: nunca sigue un enlace plantado; 0600
-      const fd = openSync(script, "wx", 0o600)
-      try {
-        writeSync(fd, `${argv}\n`)
-      } finally {
-        closeSync(fd)
-      }
-      cmd = ["/bin/sh", script]
-    } else cmd = argv
-    const at = resolve(cwd)
+    const script = join(dir, "run.sh")
+    rmSync(script, { force: true })
+    // O_EXCL: nunca sigue un enlace plantado; 0600
+    const fd = openSync(script, "wx", 0o600)
+    try {
+      writeSync(fd, `${spec.argv}\n`)
+    } finally {
+      closeSync(fd)
+    }
+    const cmd = ["/bin/sh", script]
+    const at = tmuxPath(resolve(cwd))
     const startedAt = Date.now()
-    let id: string
-    if (same) {
-      await this.must(["respawn-window", "-k", "-t", same.id, "-c", at, "--", ...cmd], `could not start the terminal session "${name}"`)
-      id = same.id
-    } else id = await this.create(name, at, cmd)
-    await this.must(["set-option", "-w", "-t", id, "@chimp_cmd", Buffer.from(label ?? (typeof argv === "string" ? argv : argv.join(" ")), "utf8").toString("base64")], "could not label the terminal session")
-    await this.must(["set-option", "-w", "-t", id, "@chimp_started", String(startedAt)], "could not label the terminal session")
-    const w = (await this.rows()).find((r) => r.id === id)
+    let made: { id: string; pane: string; pid: number }
+    try {
+      if (mine?.pane) {
+        await this.must(["respawn-pane", "-k", "-t", mine.pane, "-c", at, "--", ...cmd], `could not start the terminal session "${name}"`)
+        const pid = (await this.must(["display-message", "-p", "-t", mine.pane, "#{pane_pid}"], `could not start the terminal session "${name}"`)).trim()
+        if (!/^\d+$/.test(pid)) throw new ToolError(`could not start the terminal session "${name}": its pane has no process`)
+        made = { id: mine.id, pane: mine.pane, pid: Number(pid) }
+      } else made = await this.create(name, at, cmd)
+    } catch (e) {
+      removeTree(dir)
+      throw e
+    }
+    const opts: [string, string][] = [
+      ["@chimp_pid", String(made.pid)],
+      ["@chimp_pane", made.pane],
+      ["@chimp_jailed", spec.jailed ? "1" : "0"],
+      ["@chimp_cmd", Buffer.from(label, "utf8").toString("base64")],
+      ["@chimp_started", String(startedAt)],
+    ]
+    for (const [k, v] of opts) await this.must(["set-option", "-w", "-t", made.id, k, v], "could not label the terminal session")
+    const w = (await this.rows()).find((r) => r.id === made.id)
     if (!w) throw new ToolError(`the terminal session "${name}" ended before it could be listed`)
-    const { id: _id, ...out } = w
+    const { id: _id, pane: _pane, ...out } = w
     return out
   }
 
   /** Una ventana nueva en la sesión "chimp" (o la sesión con su primera ventana, que arranca el servidor). Devuelve el
-   * id de la ventana (@N). */
-  private async create(name: string, cwd: string, cmd: string[]): Promise<string> {
+   * id de la ventana (@N), el de su panel (%N) y el pid del panel. `cwd` ya escapado (tmuxPath). */
+  private async create(name: string, cwd: string, cmd: string[]): Promise<{ id: string; pane: string; pid: number }> {
+    const fmt = "#{window_id}\t#{pane_id}\t#{pane_pid}"
     for (let attempt = 0; ; attempt++) {
       const r = (await this.alive())
-        ? await this.run(["new-window", "-d", "-t", `=${TMUX_SESSION}:`, "-n", name, "-c", cwd, "-P", "-F", "#{window_id}", "--", ...cmd])
-        : await this.run(["new-session", "-d", "-s", TMUX_SESSION, "-n", name, "-c", cwd, ...DETACHED_SIZE, "-P", "-F", "#{window_id}", "--", ...cmd])
-      const id = r.out.trim()
-      if (r.code === 0 && /^@\d+$/.test(id)) {
-        // el título del panel y la barra: chimp · <proyecto> (set-option toma un panel: "=chimp" solo no lo encuentra)
+        ? await this.run(["new-window", "-d", "-t", `=${TMUX_SESSION}:`, "-n", name, "-c", cwd, "-P", "-F", fmt, "--", ...cmd])
+        : await this.run(["new-session", "-d", "-s", TMUX_SESSION, "-n", name, "-c", cwd, ...DETACHED_SIZE, "-P", "-F", fmt, "--", ...cmd])
+      const m = /^(@\d+)\t(%\d+)\t(\d+)$/.exec(r.out.trim())
+      if (r.code === 0 && m) {
+        // el título del panel y la barra: chimp · <proyecto> (set-option toma un panel: "=chimp" solo no lo encuentra).
+        // El valor no se vuelve a expandir como formato al dibujar la barra (tmux 3.4: un `#(…)` queda literal)
         await this.run(["set-option", "-t", `=${TMUX_SESSION}:`, "@chimp_project", basename(this.project) || this.project])
-        return id
+        return { id: m[1]!, pane: m[2]!, pid: Number(m[3]) }
       }
       // otra instancia de chimp creó la sesión (o el servidor se estaba apagando) al mismo tiempo: una vez más
       if (attempt >= 1) throw new ToolError(`could not start the terminal session "${name}": ${r.err.trim().split("\n")[0] || `tmux exit code ${r.code}`}`)
@@ -318,37 +451,39 @@ export class TermServer {
     }
   }
 
-  /** Escribe en una ventana viva: `text` literal (send-keys -l), luego `keys` (solo SEND_KEYS) y, con `enter`, Enter. */
+  /** Escribe en el panel de chimp de una ventana viva: `text` literal (send-keys -l), luego `keys` (solo SEND_KEYS) y,
+   * con `enter`, Enter. Nunca a la ventana (su panel activo puede ser uno del usuario). */
   async send(name: string, o: { text?: string; keys?: string[]; enter?: boolean }): Promise<void> {
     const bad = (o.keys ?? []).filter((k) => !(SEND_KEYS as readonly string[]).includes(k))
     if (bad.length) throw new ToolError(`unknown key${bad.length > 1 ? "s" : ""} ${bad.map((k) => JSON.stringify(k)).join(", ")}: use ${SEND_KEYS.join(", ")}`)
-    const w = await this.find(name)
+    const w = await this.own(name)
     if (!w.alive) throw new ToolError(`the terminal session "${name}" has exited (${w.signal ? `signal ${w.signal}` : `exit code ${w.exitCode ?? "?"}`}); stop it or start it again`)
-    for (const part of o.text ? chunks(o.text, TEXT_CHUNK) : []) await this.must(["send-keys", "-t", w.id, "-l", "--", part], `could not write to "${name}"`)
-    if (o.keys?.length) await this.must(["send-keys", "-t", w.id, ...o.keys], `could not send keys to "${name}"`)
-    if (o.enter) await this.must(["send-keys", "-t", w.id, "Enter"], `could not send keys to "${name}"`)
+    for (const part of o.text ? chunks(o.text, TEXT_CHUNK) : []) await this.must(["send-keys", "-t", w.pane, "-l", "--", part], `could not write to "${name}"`)
+    if (o.keys?.length) await this.must(["send-keys", "-t", w.pane, ...o.keys], `could not send keys to "${name}"`)
+    if (o.enter) await this.must(["send-keys", "-t", w.pane, "Enter"], `could not send keys to "${name}"`)
   }
 
-  /** La pantalla de una ventana más las últimas `lines` líneas de su historial (capture-pane -p -J), sin las líneas
-   * vacías del final. */
+  /** La pantalla del panel de chimp de una ventana más las últimas `lines` líneas de su historial (capture-pane -p -J),
+   * sin las líneas vacías del final. */
   async capture(name: string, lines: number): Promise<string> {
-    const w = await this.find(name)
+    const w = await this.own(name)
     const n = Math.max(0, Math.min(Math.floor(Number.isFinite(lines) ? lines : 0), 10000))
-    const out = await this.must(["capture-pane", "-p", "-J", "-t", w.id, "-S", `-${n}`], `could not read "${name}"`)
+    const out = await this.must(["capture-pane", "-p", "-J", "-t", w.pane, "-S", `-${n}`], `could not read "${name}"`)
     return out.replace(/\s+$/, "")
   }
 
-  /** Mata una ventana (y su jaula) y borra su carpeta. Error si no existe (su carpeta se borra igual). */
+  /** Mata una ventana de chimp (y su jaula; también los paneles que el usuario le agregó) y borra su carpeta. Error si
+   * no existe (su carpeta se borra igual) o si no es de chimp. */
   async stop(name: string): Promise<void> {
     if (!validSessionName(name)) throw new ToolError(badNameError(name))
     const dir = windowDir(this.stateDir, this.project, name)
-    const w = (await this.rows()).find((r) => r.name === name)
-    if (!w) {
+    if (!(await this.rows()).some((r) => r.name === name)) {
       removeTree(dir)
       throw new ToolError(`no terminal session named "${name}"`)
     }
+    const w = await this.own(name)
     const pid = w.alive ? w.panePid : null
-    const r = await this.run(["kill-window", "-t", w.id])
+    const r = await this.run(["kill-window", "-t", w.pane])
     if (r.code !== 0 && (await this.rows()).some((x) => x.id === w.id)) throw new ToolError(`could not stop "${name}": ${r.err.trim().split("\n")[0] || `tmux exit code ${r.code}`}`)
     // tmux manda SIGHUP al grupo del panel; lo que quede de su sesión, SIGTERM y luego SIGKILL
     if (pid) {
@@ -364,10 +499,11 @@ export class TermServer {
     removeTree(dir)
   }
 
-  /** Hace actual la ventana `name` (la pestaña que ve un cliente adjunto). */
+  /** Hace actual la ventana `name` y su panel de chimp (la pestaña que ve un cliente adjunto). */
   async select(name: string): Promise<void> {
-    const w = await this.find(name)
-    await this.must(["select-window", "-t", w.id], `could not select "${name}"`)
+    const w = await this.own(name)
+    await this.must(["select-window", "-t", w.pane], `could not select "${name}"`)
+    await this.must(["select-pane", "-t", w.pane], `could not select "${name}"`)
   }
 
   /** Cuántos clientes están adjuntos al servidor (0 si no vive). */

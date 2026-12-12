@@ -4,11 +4,13 @@
 // si XDG_STATE_HOME la mueve fuera de HOME) y el filtro seccomp por `3<` está activo. Todo con un HOME falso en /var/tmp;
 // la cadena se corre con /bin/sh, como la corre tmux (term-tmux.test.ts la corre en tmux de verdad).
 import { afterAll, describe, expect, test } from "bun:test"
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { jailCacheDir, probeBwrap, projectHash, sandboxRuntimeDir, type SandboxSettings } from "../src/sandbox/bwrap"
+import { bwrapArgs, jailCacheDir, probeBwrap, projectHash, sandboxRuntimeDir, type SandboxPlan, type SandboxSettings } from "../src/sandbox/bwrap"
+import { BashJail, jailedArgs, jailSystem } from "../src/sandbox/runtime"
 import { badNameError, projectStateDir, shQuote, validSessionName, WINDOW_TERM, windowCommand, windowDir } from "../src/term/window-command"
 import type { JailInfo } from "../src/tools/types"
+import { chimpStateDir } from "../src/xdg"
 
 const ON: SandboxSettings = { mode: "on", network: true, writable: [], hidden: [] }
 const UID = process.getuid?.() ?? 0
@@ -104,6 +106,17 @@ describe("windowCommand without the jail (sandbox: false)", () => {
     expect((await sh(multi.argv)).out).toBe("one\ntwo;\n3\n")
   })
 
+  test("no credential reaches the string (it is written to run.sh): not by name, not by value; jailed says which one it is", () => {
+    const w = world()
+    const env = { PATH: "/usr/bin:/bin", HOME: w.home, ACME_API_KEY: "FAKE-VAL-1", MY_SECRET: "FAKE-VAL-2", DB_URI: "postgres://u:FAKE-VAL-3@db/x", OK_VAR: "fine" }
+    for (const sandbox of [false, true]) {
+      const c = windowCommand(sandbox ? w.jail : null, w.project, "env", "env", env, { sandbox, stateDir: w.stateDir })
+      for (const k of ["FAKE-VAL-1", "FAKE-VAL-2", "FAKE-VAL-3", "ACME_API_KEY", "MY_SECRET", "DB_URI"]) expect(c.argv).not.toContain(k)
+      expect(c.argv).toContain("'OK_VAR=fine'")
+      expect(c.jailed).toBe(sandbox)
+    }
+  })
+
   test("errors: a bad name, a jailed window without a jail, a relative state folder or one inside the project", () => {
     const w = world()
     const env = { PATH: "/usr/bin:/bin" }
@@ -143,6 +156,83 @@ describe("windowCommand with the jail (the string only)", () => {
     writeFileSync(join(c.tmpDir, "keep"), "x")
     windowCommand(w.jail, w.project, "dev", "echo hi", env, { sandbox: true, stateDir: w.stateDir })
     expect(readFileSync(join(c.tmpDir, "keep"), "utf8")).toBe("x")
+  })
+})
+
+// La jaula monta / en vivo y solo tapa lo que existe: la carpeta de estado de chimp (donde nacen los sockets de tmux)
+// tiene que existir ANTES de la primera jaula, o un proceso enjaulado de larga vida vería el socket cuando chimp lo crea.
+describe("chimp's state folder exists before any jail", () => {
+  /** Un HOME nuevo SIN ~/.local/state/chimp. */
+  function fresh() {
+    const root = mkdtempSync("/var/tmp/chimp-term-s-")
+    scratch.push(root)
+    const home = join(root, "home")
+    const project = join(home, "work", "p")
+    const tmpBase = join(root, "tmp")
+    for (const d of [project, tmpBase]) mkdirSync(d, { recursive: true })
+    return { root, home, project, tmpBase }
+  }
+  /** ¿Los argumentos de bwrap tapan `dir` con un tmpfs vacío? */
+  const masks = (args: string[], dir: string) => args.some((a, i) => a === "--tmpfs" && args[i + 1] === dir)
+
+  for (const moved of [false, true]) {
+    test(`BashJail.start creates ~/.local/state/chimp${moved ? " and the one XDG_STATE_HOME moves" : ""} (0700) before its first jail (the probe), and the jail masks it`, () => {
+      const f = fresh()
+      const env = moved ? { HOME: f.home, XDG_STATE_HOME: join(f.root, "xdg-state") } : { HOME: f.home }
+      const dirs = [join(f.home, ".local", "state", "chimp"), ...(moved ? [join(f.root, "xdg-state", "chimp")] : [])]
+      expect(chimpStateDir(env)).toBe(dirs[dirs.length - 1]!)
+      for (const d of dirs) expect(existsSync(d)).toBe(false)
+      const plans: SandboxPlan[] = []
+      const atProbe: boolean[] = []
+      const j = new BashJail({
+        ...jailSystem(env),
+        tmpBase: f.tmpBase,
+        settings: ON,
+        project: f.project,
+        cwd: f.project,
+        notice: () => {},
+        noSeed: true,
+        probe: () => ({ ok: true, bin: "/usr/bin/bwrap" }),
+        probePlan: (p, bin) => {
+          plans.push(p)
+          atProbe.push(...dirs.map((d) => existsSync(d)))
+          return { ok: true, bin }
+        },
+        version: () => "bubblewrap test",
+      })
+      try {
+        expect(j.start().kind).toBe("jailed")
+        expect(atProbe).toEqual(dirs.map(() => true))
+        const args = bwrapArgs(plans[0]!)
+        for (const d of dirs) {
+          expect(statSync(d).mode & 0o777).toBe(0o700)
+          expect(masks(args, d)).toBe(true)
+        }
+      } finally {
+        j.dispose()
+      }
+    })
+  }
+
+  test("jailedArgs (every jailed command: bash, jobs, verifier, formatter, opencode, windows) creates it too before planning", () => {
+    const f = fresh()
+    const state = join(f.home, ".local", "state", "chimp")
+    const jail: JailInfo = {
+      bin: probe.bin ?? "/usr/bin/bwrap",
+      project: f.project,
+      home: f.home,
+      settings: ON,
+      tmpDir: join(f.tmpBase, "chimp-sbx-x"),
+      configDir: `${f.home}/.config/chimp`,
+      runtimeDir: sandboxRuntimeDir(process.env, UID),
+      cacheHome: `${f.home}/.cache`,
+      uid: UID,
+      readonly: [],
+    }
+    expect(existsSync(state)).toBe(false)
+    const c = jailedArgs(jail, f.project, f.project, ["/bin/true"], { PATH: "/usr/bin:/bin" })
+    expect(statSync(state).mode & 0o777).toBe(0o700)
+    expect(masks(c.argv, state)).toBe(true)
   })
 })
 

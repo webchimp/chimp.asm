@@ -10,10 +10,9 @@
 //   desde un socket alcanzable se pediría a tmux una ventana FUERA de la jaula.
 // - Sin la jaula (`sandbox: false`, que la política pregunta siempre): `exec env -i <entorno> bash -c -- <comando>`.
 // - Todo va citado con comillas simples (shQuote): nada del comando ni del entorno se interpreta en la cadena de fuera.
-import { chmodSync, lstatSync, mkdirSync } from "node:fs"
 import { isAbsolute, join, relative, resolve } from "node:path"
-import { projectHash, trustedBinary } from "../sandbox/bwrap"
-import { jailedArgs } from "../sandbox/runtime"
+import { credentialEnvName, credentialEnvValue, projectHash, trustedBinary } from "../sandbox/bwrap"
+import { jailedArgs, privateDir } from "../sandbox/runtime"
 import { CHILD_ENV_DENY } from "../secrets"
 import type { JailInfo } from "../tools/types"
 
@@ -48,13 +47,7 @@ export function windowDir(stateDir: string, project: string, name: string): stri
   return join(projectStateDir(stateDir, project), name)
 }
 
-/** Crea (o revisa) una carpeta privada: 0700, del usuario y no un enlace. Lanza un Error con el motivo si no. */
-export function privateDir(dir: string, uid: number = process.getuid?.() ?? -1): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const st = lstatSync(dir)
-  if (!st.isDirectory() || (uid >= 0 && st.uid !== uid)) throw new Error(`${dir} is not a folder owned by this user`)
-  if ((st.mode & 0o777) !== 0o700) chmodSync(dir, 0o700)
-}
+export { privateDir } from "../sandbox/runtime"
 
 /** Crea la carpeta de estado de tmux y la de una ventana (cada nivel 0700). Devuelve la de la ventana. */
 export function prepareWindowDir(stateDir: string, project: string, name: string): string {
@@ -71,13 +64,15 @@ function within(p: string, root: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel))
 }
 
-/** El entorno de una ventana: sin TMUX/TMUX_PANE (el servidor de chimp, no el del usuario) ni CHILD_ENV_DENY, sin
- * nombres que `env` no aceptaría, y con el TERM de la ventana. */
+/** El entorno de una ventana: sin TMUX/TMUX_PANE (el servidor de chimp, no el del usuario), CHILD_ENV_DENY ni nada con
+ * forma de credencial (por nombre o por valor: el entorno queda escrito en run.sh), sin nombres que `env` no aceptaría,
+ * y con el TERM de la ventana. */
 function windowEnv(env: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(env)) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) || k === "TMUX" || k === "TMUX_PANE" || CHILD_ENV_DENY.includes(k)) continue
-    if (typeof v === "string") out[k] = v
+    if (typeof v !== "string" || credentialEnvName(k) || credentialEnvValue(v)) continue
+    out[k] = v
   }
   out.TERM = WINDOW_TERM
   return out
@@ -88,9 +83,19 @@ function pairs(env: Record<string, string>): string[] {
   return Object.entries(env).map(([k, v]) => `${k}=${v}`)
 }
 
+/** Lo que TermServer.start corre en una ventana: la cadena de shell y si va en la jaula (list() lo muestra). */
+export interface WindowCommand {
+  argv: string
+  /** La carpeta /tmp de la ventana ("" sin la jaula). */
+  tmpDir: string
+  jailed: boolean
+}
+
 /**
- * La cadena de shell de una ventana (ver arriba) y su carpeta /tmp (vacía sin la jaula). `env`: el entorno explícito,
- * ya sin llaves (el mismo que bash); en la jaula además pierde lo de sandboxEnvDenied y gana las cachés de la jaula y
+ * La cadena de shell de una ventana (ver arriba), su carpeta /tmp (vacía sin la jaula) y si va en la jaula. Prepara la
+ * carpeta de la ventana: TermServer.start la llama (como `build`) solo DESPUÉS de revisar el nombre repetido y el tope.
+ * `env`: el entorno explícito, ya sin llaves (el mismo que bash; aquí se le quita además todo lo que tenga forma de
+ * credencial); en la jaula además pierde lo de sandboxEnvDenied y gana las cachés de la jaula y
  * TMPDIR=/tmp. `o.cwd` (por omisión, el proyecto) es donde arranca; nunca agrega escritura. Lanza un Error si el nombre
  * no sirve, si falta `env` o `bash` de confianza, si no hay jaula con `sandbox: true`, si la carpeta de estado queda
  * dentro del proyecto o de `cwd` (no se podría tapar) o si la jaula no se puede preparar.
@@ -102,7 +107,7 @@ export function windowCommand(
   command: string,
   env: Record<string, string>,
   o: { sandbox: boolean; stateDir: string; cwd?: string },
-): { argv: string; tmpDir: string } {
+): WindowCommand {
   if (!validSessionName(name)) throw new Error(badNameError(name))
   const root = resolve(project)
   const cwd = resolve(o.cwd ?? root)
@@ -113,7 +118,7 @@ export function windowCommand(
   if (!bash) throw new Error("cannot find a trusted bash (looked in /usr/bin, /bin and the absolute PATH entries outside the project)")
   const base = windowEnv(env)
   const inner = [bash, "-c", "--", command]
-  if (!o.sandbox) return { argv: `exec ${[envBin, "-i", ...pairs(base), ...inner].map(shQuote).join(" ")}`, tmpDir: "" }
+  if (!o.sandbox) return { argv: `exec ${[envBin, "-i", ...pairs(base), ...inner].map(shQuote).join(" ")}`, tmpDir: "", jailed: false }
   if (!j) throw new Error("the sandbox is not active: a jailed terminal session needs it (or sandbox: false, which asks)")
   if (!isAbsolute(o.stateDir)) throw new Error(`the tmux state folder must be absolute: ${o.stateDir}`)
   const state = resolve(o.stateDir)
@@ -122,5 +127,5 @@ export function windowCommand(
   const wj: JailInfo = { ...j, tmpDir, hidden: [...(j.hidden ?? []), state] }
   const c = jailedArgs(wj, root, cwd, inner, base)
   const words = [envBin, "-i", ...pairs({ ...c.env, TERM: WINDOW_TERM }), ...c.argv]
-  return { argv: `exec ${words.map(shQuote).join(" ")} 3< ${shQuote(c.seccompFile)}`, tmpDir }
+  return { argv: `exec ${words.map(shQuote).join(" ")} 3< ${shQuote(c.seccompFile)}`, tmpDir, jailed: true }
 }

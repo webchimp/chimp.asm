@@ -34,12 +34,18 @@ Fuera de alcance: la página compañera en el navegador (diffs, vistas previas, 
 - **Cada ventana corre en la jaula de chimp** (mismo plan que bash: `jailedCommand`; `sandbox.network` manda). Como tmux
   lanza el comando por su cuenta (sin heredar descriptores), la ventana corre un argv preparado:
   `env -i <entorno filtrado> bwrap … --seccomp 3 … -- bash -c -- <comando> 3< <filtro>` con el filtro seccomp guardado
-  0600 en la carpeta de la sesión, y con su propia carpeta `/tmp` (no la de la sesión de chimp, que se borra al salir):
+  0444 (el que escribe `prepareSandbox`) junto a la carpeta `/tmp` de la ventana, dentro de su carpeta 0700, y con su propia carpeta `/tmp` (no la de la sesión de chimp, que se borra al salir):
   `~/.local/state/chimp/tmux/<hash>/<nombre>/tmp`, que se borra al matar la ventana. `sandbox: false` → pregunta siempre
   (bypass la aprueba marcada ⚠), como bash.
 - **La jaula tapa `~/.local/state/chimp` completa.** Un socket de tmux en una montura de solo lectura se puede seguir
   usando (connect no respeta el solo lectura en sockets): un comando enjaulado que alcanzara el socket podría pedirle a
-  tmux una ventana FUERA de la jaula. Prueba de arquitectura/seguridad que lo fija.
+  tmux una ventana FUERA de la jaula. Prueba de arquitectura/seguridad que lo fija. La carpeta (y la que mueva
+  `XDG_STATE_HOME`) se crea 0700 ANTES de lanzar cualquier jaula (`prepareHiddenState`): la jaula monta `/` en vivo y
+  solo tapa lo que existe.
+- **Solo los paneles de chimp.** `start` guarda en la ventana `@chimp_pane`, `@chimp_pid` y `@chimp_jailed`; enviar,
+  leer, seleccionar y matar apuntan a `-t %<panel>` y fallan (`"<name>" was not started by chimp`) si el panel ya no
+  está o su pid cambió (ventana hecha a mano, panel partido por el usuario, `respawn-pane -k`). Las rutas de `-c` van
+  con `#` → `##` (tmux las expande como formato: `#(cmd)` correría fuera de la jaula).
 - **Vida:** las ventanas no mueren con chimp (es el objetivo). Al arrancar, chimp ve si el servidor del proyecto vive y
   avisa: `2 terminal sessions still running (dev, test) — /sessions`. Un servidor sin ventanas se apaga solo (tmux).
   `--die-with-parent` de bwrap queda atado al proceso de la ventana (hijo del servidor de tmux), no a chimp.

@@ -19,9 +19,9 @@
 // - Al salir (dispose): se borra la carpeta /tmp de la sesión (y sus dos archivos). Los trabajos en segundo plano mueren
 //   antes (JobManager.dispose): con `--die-with-parent` y `--unshare-pid` nada de la jaula sobrevive a su bwrap.
 import { randomBytes } from "node:crypto"
-import { chmodSync, closeSync, existsSync, lstatSync, readdirSync, rmSync } from "node:fs"
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { isAbsolute, join, resolve } from "node:path"
 import type { OpencodeLauncher, OpencodeProcess } from "../opencode/server"
 import type { BashSandbox, JailInfo, SandboxStatus } from "../tools/types"
 import { chimpConfigDir, chimpDataDir, chimpStateDir } from "../xdg"
@@ -178,6 +178,35 @@ export function removeTree(dir: string): void {
   }
 }
 
+/** Crea (o revisa) una carpeta privada: 0700, del usuario y no un enlace. Lanza un Error con el motivo si no. */
+export function privateDir(dir: string, uid: number = process.getuid?.() ?? -1): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const st = lstatSync(dir)
+  if (!st.isDirectory() || (uid >= 0 && st.uid !== uid)) throw new Error(`${dir} is not a folder owned by this user`)
+  if ((st.mode & 0o777) !== 0o700) chmodSync(dir, 0o700)
+}
+
+/** La carpeta de estado de chimp relativa a HOME (los sockets de tmux; DEFAULT_HIDDEN la tapa). */
+export const CHIMP_STATE_REL = ".local/state/chimp"
+
+/**
+ * Crea (0700, privateDir) las carpetas de chimp que la jaula tapa: `~/.local/state/chimp` y cada ruta de `j.hidden` (la
+ * de estado si XDG_STATE_HOME la mueve; la de los sockets de tmux en una ventana). Corre ANTES de lanzar cualquier jaula:
+ * la jaula monta `/` en vivo (`--ro-bind / /`) y solo tapa lo que ya existe, así que una carpeta que chimp creara DESPUÉS
+ * (al arrancar su servidor de tmux, con un socket de nombre predecible) se vería desde un proceso enjaulado de larga vida
+ * (un trabajo en segundo plano, el servidor de opencode) y por ese socket pediría ventanas FUERA de la jaula. Un enlace a
+ * una carpeta vale (se revisa su destino, que es lo que la jaula tapa). Devuelve las carpetas; lanza un Error si alguna no
+ * se puede crear o no es una carpeta del usuario.
+ */
+export function prepareHiddenState(j: { home: string; hidden?: string[] }): string[] {
+  const dirs = [...new Set([join(resolve(j.home), CHIMP_STATE_REL), ...(j.hidden ?? []).filter((h) => isAbsolute(h)).map((h) => resolve(h))])]
+  for (const d of dirs) {
+    mkdirSync(d, { recursive: true, mode: 0o700 })
+    privateDir(realpathSync(d))
+  }
+  return dirs
+}
+
 /** El nombre de la carpeta /tmp de una sesión (y de sus dos archivos, `.empty` y `.seccomp`): el pid de su chimp. */
 const SESSION_TMP = /^chimp-sbx-(\d+)-[0-9a-f]+(\.empty|\.seccomp)?$/
 
@@ -281,6 +310,12 @@ export class BashJail implements BashSandbox {
     const p = (this.o.probe ?? probeBwrap)({ network: s.network, avoid: [this.o.project, this.o.cwd] })
     if (!p.ok || !p.bin) return fail(p.why ?? "bubblewrap is not available")
     const info = this.info(p.bin)
+    // la carpeta de estado de chimp existe (y se tapa) antes de la primera jaula, también la de la prueba
+    try {
+      prepareHiddenState(info)
+    } catch (e) {
+      return fail(`chimp's state folder can not be prepared: ${(e as Error).message}`)
+    }
     const plan = planFor(info, this.o.cwd, this.o.cwd)
     try {
       prepareSandbox({ tmpDir: info.tmpDir, uid: info.uid, writable: sandboxMounts(plan).writable, jailCache: jailCacheDir(info.cacheHome, info.project) })
@@ -439,6 +474,12 @@ export function jailedCommand(j: JailInfo, sessionCwd: string, chdir: string, in
  * `3< <seccompFile>` (term/window-command.ts; ahí `j.tmpDir` es la carpeta /tmp de la VENTANA, no la de la sesión).
  */
 export function jailedArgs(j: JailInfo, sessionCwd: string, chdir: string, inner: string[], env: Record<string, string>): { argv: string[]; env: Record<string, string>; writable: string[]; seccompFile: string } {
+  // antes del plan: lo que tapa la jaula se decide con lo que existe (prepareHiddenState)
+  try {
+    prepareHiddenState(j)
+  } catch (e) {
+    throw new Error(`chimp's state folder can not be prepared: ${(e as Error).message}`)
+  }
   const plan = planFor(j, sessionCwd, chdir)
   const writable = sandboxMounts(plan).writable
   const cache = jailCacheDir(j.cacheHome, j.project)
