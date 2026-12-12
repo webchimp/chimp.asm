@@ -3,6 +3,7 @@ import { accessSync, closeSync, constants, fstatSync, openSync, readSync, statSy
 import { isAbsolute, join, resolve } from "node:path"
 import { THEME_NAMES, type ChimpConfig, type ThemeName } from "./config"
 import { cacheStats, dirProblem } from "./engine/prefix-cache"
+import type { PrivacyLevel } from "./providers/types"
 
 export interface CliArgs {
   help: boolean
@@ -27,19 +28,22 @@ export interface CliArgs {
   setKey?: { provider: string; remove: boolean }
   /** --consent all|P [--remove]: da (o retira) el consentimiento global del proveedor P (o de todos) y sale. */
   consent?: { target: string; remove: boolean }
-  /** `chimp serve-api [--port N] [--host H] [--local]`: el endpoint compatible con OpenAI (spec SP9 §3), sin TUI. */
-  serveApi?: { port: number; host: string; local: boolean }
+  /** `chimp serve-api [--port N] [--host H] [--local] [--privacy L]`: el endpoint compatible con OpenAI (spec SP9 §3),
+   * sin TUI. `privacy`: solo endurece el nivel (el más estricto de la config; api/backend.ts serveApiPrivacy). */
+  serveApi?: { port: number; host: string; local: boolean; privacy?: PrivacyLevel }
 }
 
 /** Puerto por omisión de `chimp serve-api`. */
 export const SERVE_API_PORT = 4141
+/** Los niveles que acepta `--privacy` de serve-api ("ask" no: el servidor no pregunta). */
+const PRIVACY_LEVELS: readonly PrivacyLevel[] = ["local", "no-train", "any"]
 /** Los hosts que acepta `--host` de serve-api: solo loopback ("localhost" es 127.0.0.1). */
 const SERVE_API_HOSTS: Record<string, string> = { "127.0.0.1": "127.0.0.1", localhost: "127.0.0.1", "::1": "::1" }
 
 export const USAGE = `chimp — a coding agent on chimp.asm (Qwen3-30B-A3B on your CPU) or free cloud models
 
 usage: chimp [options]
-       chimp serve-api [--port N] [--host 127.0.0.1] [--local]
+       chimp serve-api [--port N] [--host 127.0.0.1] [--local] [--privacy local|no-train|any]
   --model PATH      .asmbin model (default: config modelPath or $ASMBIN)
   --engine PATH     asm-moe binary (default: build/asm-moe of the repo)
   -t, --threads N   engine threads
@@ -63,7 +67,8 @@ usage: chimp [options]
 serve-api: an OpenAI-compatible endpoint (/v1/models, /v1/chat/completions) on 127.0.0.1 (port 4141 by default,
   loopback only) backed by chimp's router: chimp/auto, chimp/fast and chimp/vision (free cloud models with fallback;
   saved consent only), plus chimp/local with --local (loads the local engine). No TUI. Key (Authorization: Bearer):
-  ~/.config/chimp/api-key, created on first run (mode 600).
+  ~/.config/chimp/api-key, created on first run (mode 600). It serves clients in any folder, so its privacy level is
+  the strictest of privacy.default and every privacy.projects level; --privacy can only make it stricter.
 
 config: ~/.config/chimp/config.json · sessions: ~/.local/share/chimp/sessions/`
 
@@ -92,7 +97,7 @@ export function parseArgs(argv: string[]): CliArgs {
   }
   // el subcomando va primero: `chimp serve-api …`
   let start = 0
-  const serve = argv[0] === "serve-api" ? { port: SERVE_API_PORT, host: "127.0.0.1", local: false } : undefined
+  const serve: CliArgs["serveApi"] = argv[0] === "serve-api" ? { port: SERVE_API_PORT, host: "127.0.0.1", local: false } : undefined
   if (serve) {
     a.serveApi = serve
     start = 1
@@ -122,6 +127,13 @@ export function parseArgs(argv: string[]): CliArgs {
       case "--local":
         onlyServe(f).local = true
         break
+      case "--privacy": {
+        const s = onlyServe(f)
+        const v = need(i++, f) as PrivacyLevel
+        if (!PRIVACY_LEVELS.includes(v)) throw new CliError(`${f} must be local, no-train or any (it can only make the configured level stricter)`)
+        s.privacy = v
+        break
+      }
       case "-h":
       case "--help":
         a.help = true
@@ -203,10 +215,11 @@ export function parseArgs(argv: string[]): CliArgs {
     if (a.setKey) a.setKey.remove = true
     if (a.consent) a.consent.remove = true
   }
+  // las opciones de la TUI (o de otra corrida) no van con serve-api: no harían nada
+  if (serve && (a.doctor || a.probe || a.setKey || a.consent || a.resume !== undefined || a.skipPermissions || a.theme !== undefined))
+    throw new CliError("chimp serve-api takes only --port, --host, --local, --privacy and the engine options (--model, --engine, -t, --ctx, --no-think, --ready-timeout, --fake)")
   if (a.setKey && a.consent) throw new CliError("--set-key and --consent go in separate runs")
   if (a.probe && !a.doctor) throw new CliError("--probe goes with --doctor (chimp --doctor --probe [provider:model…])")
-  if (serve && (a.doctor || a.setKey || a.consent || a.resume !== undefined || a.skipPermissions))
-    throw new CliError("chimp serve-api takes only --port, --host, --local and the engine options (--model, --engine, -t, --ctx, --no-think, --ready-timeout, --fake)")
   return a
 }
 

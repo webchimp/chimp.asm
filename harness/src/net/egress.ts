@@ -58,6 +58,8 @@ const PURPOSES: readonly string[] = ["llm", "catalog", "web_fetch", "link_check"
 export const SEARCH_PROVIDER: Readonly<EgressProvider> = Object.freeze({ id: "brave", host: "api.search.brave.com", dataPolicy: "no-train" })
 /** El encabezado que lleva la llave de Brave (el único lugar donde una petición de la web puede llevar una llave). */
 const SEARCH_KEY_HEADER = "x-subscription-token"
+/** Va en toda petición llm (valor 1): `chimp serve-api` rechaza la profundidad ≥ 1 (sin bucles chimp → chimp). */
+export const DEPTH_HEADER = "x-chimp-depth"
 
 export interface EgressProvider {
   id: string
@@ -408,6 +410,11 @@ export function createEgress(ctx: EgressContext): Egress {
           if (r.count > 0) log(`egress: redacted ${r.count} secret(s) in the request to ${p.id}`)
           init = { ...init, body: r.text }
         }
+        // la marca de profundidad: si el proveedor es `chimp serve-api` (un custom que apunta a 127.0.0.1), la rechaza (508)
+        // en lugar de volver a entrar al ruteo
+        const headers = new Headers(init.headers)
+        headers.set(DEPTH_HEADER, "1")
+        init = { ...init, headers }
       }
       return send(url, { ...init, redirect: "error" }, purpose, p, req.onDispatch)
     }

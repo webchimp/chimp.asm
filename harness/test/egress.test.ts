@@ -64,6 +64,14 @@ describe("egress", () => {
     expect(lines.join("\n")).toContain("[REDACTED]")
   })
 
+  test("llm requests carry X-Chimp-Depth: 1 (chimp serve-api refuses them: no loop through a custom provider); catalog and the web do not", async () => {
+    const eg = createEgress(ctx())
+    await eg({ url: "https://openrouter.ai/api/v1/chat/completions", init: { method: "POST", body: "{}", headers: { "x-chimp-depth": "0" } }, provider: or }, "llm")
+    await eg({ url: "https://openrouter.ai/api/v1/models", provider: or }, "catalog")
+    await eg({ url: "https://example.com/" }, "web_fetch")
+    expect(calls.map((c) => c.headers["x-chimp-depth"] ?? "-")).toEqual(["1", "-", "-"])
+  })
+
   test("web: never in local (unless web.inLocal); private and metadata addresses are refused", async () => {
     expect(await denied(createEgress(ctx({ lvl: "local" }))({ url: "https://example.com/" }, "web_fetch"))).toContain("local")
     await createEgress(ctx({ lvl: "local", webInLocal: true }))({ url: "https://example.com/" }, "web_fetch")

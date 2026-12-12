@@ -222,6 +222,15 @@ export class ResponseBuilder {
     return this.roleSent
   }
 
+  /** Antes del primer chunk: olvida lo guardado sin salir (una llamada sin nombre de un intento que falló). */
+  reset(): void {
+    if (this.roleSent) return
+    this.content = ""
+    this.reasoning = ""
+    this.calls.clear()
+    this.out = []
+  }
+
   private chunk(delta: Record<string, unknown>, finish: string | null = null, extra: Record<string, unknown> = {}) {
     if (!this.roleSent) {
       this.roleSent = true

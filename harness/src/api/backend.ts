@@ -6,8 +6,12 @@
 //   modelo pegado ni la clase. Su estado va a router-api.json (no al router.json de la TUI, que lo reescribiría).
 // - Fallback solo antes del primer token: en cuanto el modelo mandó algo, otro intento (otro modelo o el mismo) se corta
 //   con un error a media respuesta en lugar de empezar otra respuesta encima.
-// - Privacidad sin preguntas: el nivel del proyecto (con "ask", local) y solo los consentimientos guardados; un proveedor
-//   sin consentimiento guardado no se usa. Nunca hay proveedores de OpenCode Zen aquí (no son proveedores de chimp).
+// - Privacidad sin preguntas: el servidor atiende a cualquier cliente en cualquier carpeta, así que el nivel es el MÁS
+//   estricto de privacy.default ("ask" sin elegir = local) y de todos los de privacy.projects (--privacy solo endurece);
+//   la carpeta desde la que se lanzó no cuenta. Solo los consentimientos guardados: un proveedor sin consentimiento
+//   guardado no se usa. Nunca hay proveedores de OpenCode Zen aquí (no son proveedores de chimp).
+// - Los modelos publicados no dependen del estado del ruteo: con todos los de una clase sin cuota o en cooldown, el id
+//   sigue en /v1/models y la petición contesta 429 con Retry-After (o 503), nunca 404.
 // - El motor local es uno solo: sus peticiones van en fila. Cada una empieza de cero (RESET) con la conversación entera.
 import { dirname, join } from "node:path"
 import { parseAssistantTokens } from "../agent/parse"
@@ -19,8 +23,7 @@ import { Interrupted } from "../core/errors"
 import { EngineClient, EngineError } from "../engine/client"
 import { imagesDir, storeImage, withImageMarkers } from "../images"
 import { createEgress } from "../net/egress"
-import { ConsentStore, consentPath, resolvePrivacy } from "../privacy"
-import { projectRoot } from "../project"
+import { ConsentStore, consentPath, harden } from "../privacy"
 import { CLOUD_MIN_OUTPUT_TOKENS } from "../providers/cloud"
 import { effectiveWindow } from "../providers/estimate"
 import { SAMPLING } from "../providers/local"
@@ -30,8 +33,9 @@ import { ProviderError, type GenFinish, type GenRequest, type ModelProvider, typ
 import { FAST_MAX_OUTPUT_TOKENS } from "../router/classify"
 import { Limiter } from "../router/limiter"
 import { abortableSleep, label, Router, type Candidate, type RouteDeps } from "../router/router"
+import { expandChain } from "../router/select"
 import { RouterState } from "../router/state"
-import type { Secrets } from "../secrets"
+import { redactSecrets, type Secrets } from "../secrets"
 import { ApiFailure, loadOrCreateApiKey, startApiServer, type ApiBackend, type ApiModel, type ApiOutcome, type ApiServer } from "./server"
 import type { ChatRequest } from "./translate"
 
@@ -76,20 +80,50 @@ export class RouterBackend implements ApiBackend {
     return new Router({ ...this.o.deps, set, localReady: () => false, emit })
   }
 
-  /** Los de la clase que tienen hoy un primer modelo (con su ventana real); chimp/vision solo si algún modelo que ve se permite. */
+  /**
+   * Las clases con algún modelo con llave que el nivel permita (Router.hasAllowed; chimp/vision, uno que vea), con la
+   * ventana real del primero de su cadena. Sin estado: una cuota agotada, un cooldown o un modelo deshabilitado no quitan
+   * el id (si no, el cliente vería un 404 de un modelo que en un rato vuelve); eso lo contesta complete() con 429 o 503.
+   */
   models(): ApiModel[] {
     const out: ApiModel[] = []
     for (const [id, cls] of Object.entries(ROUTED_MODELS)) {
-      const r = this.router(() => {})
-      if (cls === "vision" && !r.hasAllowed("vision")) continue
-      r.startTask(cls)
-      const c = r.first()
+      if (!this.router(() => {}).hasAllowed(cls)) continue
+      // el primero de la cadena con un estado vacío: con el consentimiento guardado y, si ninguno lo tiene, sin él
+      let c: Candidate | null = null
+      for (const consent of [this.o.deps.consent, () => true]) {
+        const r = new Router({ ...this.o.deps, state: new RouterState({ path: null, now: this.o.deps.now }), consent, localReady: () => false, emit: () => {} })
+        r.startTask(cls)
+        c = r.first()
+        if (c) break
+      }
       const p = c ? this.o.deps.set.get(c.provider) : null
       if (!c || !p) continue
       const w = p.window(c.model)
       out.push({ id, context: w.context, maxOutput: Math.min(w.maxOutput, this.o.config.routing.cloudMaxTokens), tools: cls !== "vision", vision: p.sees?.(c.model) === true })
     }
     return out
+  }
+
+  /** Segundos hasta que vuelve el primero de la clase que está sin cuota o en cooldown; undefined si ninguno lo está. */
+  private quotaWaitS(cls: TaskClass): number | undefined {
+    const d = this.o.deps
+    const now = d.now()
+    let min = Infinity
+    for (const ref of expandChain(cls, d.level(), d.chains())) {
+      const i = ref.indexOf(":")
+      if (i <= 0) continue
+      const provider = ref.slice(0, i)
+      const p = d.set.get(provider)
+      if (!p) continue
+      // un comodín ("groq:*") son los modelos de la lista del proveedor
+      const refs = ref.slice(i + 1).startsWith("*") ? p.models().map((m) => `${provider}:${m.id}`) : [ref]
+      for (const r of refs) {
+        const st = d.state.get(r)
+        if (st.kind === "cooldown" || st.kind === "exhausted") min = Math.min(min, st.until - now)
+      }
+    }
+    return Number.isFinite(min) ? Math.min(MAX_RETRY_AFTER_S, Math.max(1, Math.ceil(min / 1000))) : undefined
   }
 
   /** La salida con la que cuenta el ruteo (como CloudSession.maxTokensFor): la de la clase, o menos si se pidió menos. Un
@@ -115,9 +149,9 @@ export class RouterBackend implements ApiBackend {
     return Math.min(budget, Math.max(Math.min(base, CLOUD_MIN_OUTPUT_TOKENS), free))
   }
 
-  async complete(req: ChatRequest, onEvent: (e: StreamEvent) => void, signal: AbortSignal, onRoute?: (ref: string) => void): Promise<ApiOutcome> {
-    const cls = ROUTED_MODELS[req.model]
-    if (!cls) throw new ApiFailure(404, `unknown model "${req.model}"`, { code: "model_not_found" })
+  async complete(req: ChatRequest, onEvent: (e: StreamEvent) => boolean, signal: AbortSignal, onRoute?: (ref: string) => void): Promise<ApiOutcome> {
+    const cls = Object.hasOwn(ROUTED_MODELS, req.model) ? ROUTED_MODELS[req.model] : undefined
+    if (!cls) throw new ApiFailure(404, `unknown model "chimp/${req.model}"`, { code: "model_not_found" })
     // el último error de un proveedor (para el status de la respuesta): cada proveedor va envuelto
     let last: ProviderError | undefined
     const wrapped = new Map<string, OpenAICompatProvider>()
@@ -172,8 +206,8 @@ export class RouterBackend implements ApiBackend {
         need,
         (e) => {
           if (e.type === "visible") return
-          started = true
-          onEvent(e)
+          // empezó solo si al cliente le salió algo (una llamada sin nombre todavía no sale: el fallback sigue posible)
+          if (onEvent(e)) started = true
         },
         signal,
       )
@@ -191,6 +225,9 @@ export class RouterBackend implements ApiBackend {
       throw new ApiFailure(400, `the conversation is too long for every model of chimp/${req.model} (about ${need} tokens with the output); compact it`, { code: "context_length_exceeded" })
     // "none" (o "local", que aquí no se usa): ninguno contestó antes del primer token
     const why = r.kind === "none" ? r.why : "no cloud model is available right now"
+    // ninguno se probó porque todos esperan cuota o cooldown: 429 con lo que falta para el primero que vuelve
+    const wait = last ? undefined : this.quotaWaitS(cls)
+    if (wait !== undefined) throw new ApiFailure(429, why, { retryAfterS: wait })
     throw failureOf(last, why, this.o.deps.now())
   }
 }
@@ -231,13 +268,13 @@ export class LocalBackend implements ApiBackend {
     return [{ id: "local", context: this.eng.ready.ctx, maxOutput: this.o.maxTokens, tools: true, vision: false }]
   }
 
-  complete(req: ChatRequest, onEvent: (e: StreamEvent) => void, signal: AbortSignal, onRoute?: (ref: string) => void): Promise<ApiOutcome> {
+  complete(req: ChatRequest, onEvent: (e: StreamEvent) => boolean, signal: AbortSignal, onRoute?: (ref: string) => void): Promise<ApiOutcome> {
     const p = this.chain.then(() => this.run(req, onEvent, signal, onRoute))
     this.chain = p.catch(() => undefined)
     return p
   }
 
-  private async run(req: ChatRequest, onEvent: (e: StreamEvent) => void, signal: AbortSignal, onRoute?: (ref: string) => void): Promise<ApiOutcome> {
+  private async run(req: ChatRequest, onEvent: (e: StreamEvent) => boolean, signal: AbortSignal, onRoute?: (ref: string) => void): Promise<ApiOutcome> {
     if (signal.aborted) throw new ApiFailure(499, "the client closed the request")
     if (!this.eng.alive) throw new ApiFailure(503, "the local engine is not running; restart chimp serve-api --local")
     onRoute?.("local")
@@ -303,15 +340,38 @@ export function apiRouteDeps(o: { set: RouteDeps["set"]; config: ChimpConfig; le
   }
 }
 
+/**
+ * El nivel de privacidad de serve-api: el MÁS estricto de privacy.default ("ask" sin elegir es local, como --doctor) y
+ * de todos los niveles de privacy.projects, porque el servidor atiende a cualquier cliente en cualquier carpeta (no
+ * sabe en cuál trabaja). `flag` (--privacy) solo endurece: uno más abierto no cambia nada.
+ */
+export function serveApiPrivacy(cfg: ChimpConfig["privacy"], flag?: PrivacyLevel): { level: PrivacyLevel; why: string } {
+  const base: PrivacyLevel = cfg.default === "ask" ? "local" : cfg.default
+  let level = base
+  for (const l of Object.values(cfg.projects)) level = harden(level, l)
+  const n = Object.keys(cfg.projects).length
+  const parts = [`the strictest of privacy.default ("${cfg.default}"${cfg.default === "ask" ? " = local until chosen in chimp" : ""})${n ? ` and ${n} privacy.projects level${n === 1 ? "" : "s"}` : ""}`]
+  if (flag !== undefined) {
+    const h = harden(level, flag)
+    parts.push(h === level && flag !== level ? `--privacy ${flag} cannot loosen it` : `--privacy ${flag}`)
+    level = h
+  }
+  return { level, why: parts.join("; ") }
+}
+
 export interface ServeApiOptions {
   config: ChimpConfig
   secrets: Secrets
-  cwd: string
   harness: string
   host: string
   port: number
+  /** --privacy: solo endurece el nivel (serveApiPrivacy). */
+  privacy?: PrivacyLevel
   /** --local: el comando del motor (y su carpeta y espera del READY); sin esto no se carga. */
   engine?: { command: string[]; cwd: string; timeoutMs: number }
+  /** SIGINT/SIGTERM durante el arranque: corta la carga del motor y no se pone a escuchar (rechaza). */
+  signal?: AbortSignal
+  /** Una línea por petición o error; llega ya redactada (redactSecrets con las llaves cargadas y la de la API). */
   log: (line: string) => void
   /** Mensajes para el usuario (stderr). */
   say: (line: string) => void
@@ -320,30 +380,30 @@ export interface ServeApiOptions {
 /** `chimp serve-api`: arma proveedores, ruteo y (con --local) el motor, y escucha. Devuelve el servidor y cómo apagarlo. */
 export async function runServeApi(o: ServeApiOptions): Promise<{ server: ApiServer; stop: () => Promise<void> }> {
   const { config, secrets } = o
-  let project = o.cwd
-  try {
-    project = await projectRoot(o.cwd)
-  } catch {
-    // sin raíz: la carpeta actual
+  const stopped = () => {
+    if (o.signal?.aborted) throw new Error("chimp serve-api: stopped while starting")
   }
-  const resolved = resolvePrivacy(config.privacy, project)
-  // sin preguntas: "ask" sin elegir es local (como --doctor)
-  const level: PrivacyLevel = resolved.level === "ask" ? "local" : resolved.level
+  stopped()
+  const privacy = serveApiPrivacy(config.privacy, o.privacy)
+  const level = privacy.level
   const consent = new ConsentStore(consentPath())
   const key = loadOrCreateApiKey(join(dirname(configPath()), "api-key"))
-  const egress = createEgress({ level: () => level, consent: async (p) => consent.get(p) === true, secretValues: () => [...secrets.values(), key.key], webInLocal: false })
+  const secretValues = () => [...secrets.values(), key.key]
+  const log = (line: string) => o.log(redactSecrets(line, secretValues()).text)
+  const egress = createEgress({ level: () => level, consent: async (p) => consent.get(p) === true, secretValues, webInLocal: false })
   const catalog = new Catalog({ bundledPath: join(o.harness, "assets", "models.json"), cachePath: join(catalogCacheDir(), "models-dev.json"), egress, level: () => level })
   catalog.load()
   void catalog.refresh()
-  const set = new ProviderSet({ secrets, egress, level: () => level, catalog, config, log: o.log, modelsCacheDir: catalogCacheDir() })
+  const set = new ProviderSet({ secrets, egress, level: () => level, catalog, config, log, modelsCacheDir: catalogCacheDir() })
   // las listas /models (comodines de las cadenas y el filtro por herramientas), antes de escuchar; caché de 6 h
   if (level !== "local")
     await Promise.allSettled(
       set.enabledIds().flatMap((id) => {
         const p = set.get(id)
-        return p && consent.get(id) === true && !p.models().length ? [p.loadModels().catch((e: unknown) => o.log(`models: ${id}: ${e instanceof Error ? e.message : String(e)}`))] : []
+        return p && consent.get(id) === true && !p.models().length ? [p.loadModels().catch((e: unknown) => log(`models: ${id}: ${e instanceof Error ? e.message : String(e)}`))] : []
       }),
     )
+  stopped()
   const deps = apiRouteDeps({
     set,
     config,
@@ -352,19 +412,26 @@ export async function runServeApi(o: ServeApiOptions): Promise<{ server: ApiServ
     statePath: join(dataDir(), "router-api.json"),
     vision: (p, m) => set.get(p)?.models().find((x) => x.id === m)?.vision ?? catalog.info(p, m)?.vision === true,
   })
-  const backends: ApiBackend[] = [new RouterBackend({ deps, config, log: o.log })]
+  const backends: ApiBackend[] = [new RouterBackend({ deps, config, log })]
   let engine: EngineClient | undefined
   if (o.engine) {
     o.say("chimp serve-api: loading the local engine (chimp/local)…")
-    engine = await EngineClient.start({ command: o.engine.command, cwd: o.engine.cwd, timeoutMs: o.engine.timeoutMs })
-    backends.push(await LocalBackend.create(engine, { maxTokens: config.maxTokensPerTurn, think: config.think }))
+    engine = await EngineClient.start({ command: o.engine.command, cwd: o.engine.cwd, timeoutMs: o.engine.timeoutMs, ...(o.signal ? { signal: o.signal } : {}) })
+    try {
+      stopped()
+      backends.push(await LocalBackend.create(engine, { maxTokens: config.maxTokensPerTurn, think: config.think }))
+      stopped()
+    } catch (e) {
+      await engine.quit().catch(() => undefined)
+      throw e
+    }
   }
-  const server = startApiServer({ host: o.host, port: o.port, key: key.key, backends, saveImage: (b) => storeImage(b, imagesDir()), log: o.log })
+  const server = startApiServer({ host: o.host, port: o.port, key: key.key, backends, saveImage: (b) => storeImage(b, imagesDir()), log, secretValues: () => secrets.values() })
   const names = backends.flatMap((b) => b.models().map((m) => `chimp/${m.id}`))
   o.say(`chimp serve-api: listening on ${server.url} (OpenAI-compatible)`)
   o.say(`  key       ${join(dirname(configPath()), "api-key")}${key.created ? " (new)" : ""} · Authorization: Bearer <key>`)
-  o.say(`  privacy   ${level} (${resolved.source}${resolved.level === "ask" ? "; ask: local until chosen in chimp" : ""}) · only providers with saved consent`)
-  o.say(`  models    ${names.length ? names.join(", ") : "none (no cloud provider with a key and consent at this level; --local adds chimp/local)"}`)
+  o.say(`  privacy   ${level} (${privacy.why}) · applies to every client, whatever folder it works in · only providers with saved consent`)
+  o.say(`  models    ${names.length ? names.join(", ") : "none (no cloud provider with a key at this level; --local adds chimp/local)"}`)
   return {
     server,
     stop: async () => {

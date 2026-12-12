@@ -22,7 +22,7 @@ import { projectRoot } from "./project"
 import { ProviderSet } from "./providers/registry"
 import { doctorSandbox, jailSystem } from "./sandbox/runtime"
 import type { PrivacyLevel } from "./providers/types"
-import { CHILD_ENV_DENY, checkKnownProvider, childScrubNames, readSecretInput, readSecretsFile, removeKey, scrubEnv, Secrets, secretsPath, setKey } from "./secrets"
+import { CHILD_ENV_DENY, checkKnownProvider, childScrubNames, readSecretInput, readSecretsFile, redactSecrets, removeKey, scrubEnv, Secrets, secretsPath, setKey } from "./secrets"
 import { SessionStore } from "./sessions"
 import { App } from "./ui/App"
 import { HistoryFile } from "./ui/history-store"
@@ -134,6 +134,19 @@ async function doctor(cwd: string, config: ChimpConfig, secrets: Secrets, probe?
  * hasta SIGINT/SIGTERM/SIGHUP (apaga el servidor y el motor). */
 async function serveApi(cwd: string, config: ChimpConfig, args: CliArgs, secrets: Secrets): Promise<void> {
   const s = args.serveApi!
+  // las señales antes de cualquier arranque: un Ctrl+C mientras --local carga el motor corta esa carga (sin un motor
+  // huérfano) y sale; ya escuchando, apaga el servidor y el motor
+  const ac = new AbortController()
+  let stop: (() => Promise<void>) | undefined
+  let quitting = false
+  const quit = () => {
+    if (quitting) return
+    quitting = true
+    ac.abort()
+    // todavía arrancando: runServeApi rechaza por la señal y se sale abajo
+    if (stop) void stop().finally(() => process.exit(0))
+  }
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.once(sig, quit)
   let engine: { command: string[]; cwd: string; timeoutMs: number } | undefined
   if (s.local) {
     if (args.fake !== undefined) {
@@ -156,14 +169,26 @@ async function serveApi(cwd: string, config: ChimpConfig, args: CliArgs, secrets
       // sin registro
     }
   }
-  let stop: () => Promise<void>
   try {
-    ;({ stop } = await runServeApi({ config, secrets, cwd, harness: HARNESS, host: s.host, port: s.port, ...(engine ? { engine } : {}), log, say: (l) => process.stderr.write(`${l}\n`) }))
+    const started = await runServeApi({
+      config,
+      secrets,
+      harness: HARNESS,
+      host: s.host,
+      port: s.port,
+      ...(s.privacy ? { privacy: s.privacy } : {}),
+      ...(engine ? { engine } : {}),
+      signal: ac.signal,
+      log,
+      say: (l) => process.stderr.write(`${l}\n`),
+    })
+    stop = started.stop
   } catch (e) {
-    fail((e as Error).message)
+    if (quitting) process.exit(0)
+    fail(redactSecrets((e as Error).message, secrets.values()).text)
   }
-  const quit = () => void stop().finally(() => process.exit(0))
-  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.once(sig, quit)
+  // la señal llegó justo al terminar de arrancar
+  if (quitting) void stop!().finally(() => process.exit(0))
 }
 
 async function main() {

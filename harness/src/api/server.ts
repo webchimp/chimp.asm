@@ -7,16 +7,22 @@
 //   (test/architecture.test.ts).
 // - `Authorization: Bearer <llave>` obligatorio en todo; la llave vive en ~/.config/chimp/api-key (0600, generada la
 //   primera vez) y se compara en tiempo constante. Nunca se imprime ni va a un log.
-// - `X-Chimp-Depth` ≥ 1 se rechaza (508): una petición que viene de un opencode lanzado por chimp no vuelve a entrar.
+// - `X-Chimp-Depth` ≥ 1 se rechaza (508): una petición que viene de un opencode lanzado por chimp no vuelve a entrar,
+//   ni una de chimp mismo (egress pone `X-Chimp-Depth: 1` en toda petición llm: un proveedor custom que apunte aquí).
+// - El tope de inactividad de Bun sigue puesto (una conexión sin llave no se queda abierta); solo una petición de
+//   chat/completions con llave lo quita (un stream puede quedarse callado mientras el modelo piensa). A lo más
+//   MAX_CONCURRENT respuestas a la vez (las demás, 429).
 // - Fallback entre modelos solo antes del primer token: la respuesta (status y encabezados) no sale hasta el primer
 //   chunk, así que un fallo antes de él es un error HTTP (429 con Retry-After o 503; opencode reintenta); después, el
 //   stream se corta con un evento de error y sin [DONE] (nunca se pegan dos respuestas).
 // - Si el cliente se va (cierra la conexión o cancela el stream), la petición al proveedor se aborta.
+// - Lo que va al log (stderr y debug.log) pasa por redactSecrets: un mensaje de error nunca lleva una llave.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs"
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, unlinkSync, writeSync } from "node:fs"
 import { dirname } from "node:path"
 import type { ImageRef, Usage } from "../core/conversation"
 import type { GenFinish, StreamEvent } from "../providers/types"
+import { redactSecrets } from "../secrets"
 import { BadRequest, parseChatRequest, ResponseBuilder, type ChatRequest } from "./translate"
 
 /** Puerto por omisión de `chimp serve-api`. */
@@ -25,6 +31,10 @@ export const DEFAULT_API_PORT = 4141
 export const LOOPBACK_HOSTS = ["127.0.0.1", "::1"]
 /** Tope del cuerpo de una petición (imágenes en base64 incluidas). */
 export const MAX_BODY_BYTES = 64 * 1024 * 1024
+/** Respuestas de chat/completions a la vez (con stream o sin él); una más es 429. */
+export const MAX_CONCURRENT = 8
+/** Retry-After (s) del 429 por demasiadas respuestas a la vez. */
+export const BUSY_RETRY_AFTER_S = 5
 
 /** Un modelo que publica un backend (`id` sin el prefijo "chimp/"). */
 export interface ApiModel {
@@ -56,9 +66,9 @@ export class ApiFailure extends Error {
 
 export interface ApiBackend {
   models(): ApiModel[]
-  /** Genera la respuesta: cada evento del modelo a `onEvent`; `onRoute` con cada modelo que se prueba. Un fallo, como
-   * ApiFailure (los demás errores son 500). */
-  complete(req: ChatRequest, onEvent: (e: StreamEvent) => void, signal: AbortSignal, onRoute?: (ref: string) => void): Promise<ApiOutcome>
+  /** Genera la respuesta: cada evento del modelo a `onEvent` (devuelve true si al cliente ya le salió algo con él: desde
+   * ahí no hay fallback); `onRoute` con cada modelo que se prueba. Un fallo, como ApiFailure (los demás errores son 500). */
+  complete(req: ChatRequest, onEvent: (e: StreamEvent) => boolean, signal: AbortSignal, onRoute?: (ref: string) => void): Promise<ApiOutcome>
 }
 
 export interface ApiServerOptions {
@@ -69,8 +79,14 @@ export interface ApiServerOptions {
   backends: ApiBackend[]
   /** Guarda una imagen `data:` de una petición (images.ts storeImage). */
   saveImage: (bytes: Uint8Array) => ImageRef
-  /** Una línea por petición o error (sin contenido de la conversación ni la llave). */
+  /** Una línea por petición o error (sin contenido de la conversación ni la llave; redactada con redactSecrets). */
   log?: (line: string) => void
+  /** Las llaves cargadas (se redactan del log, además de la de la API). */
+  secretValues?: () => string[]
+  /** Pruebas: tope del cuerpo (MAX_BODY_BYTES), respuestas a la vez (MAX_CONCURRENT), inactividad de Bun en s (su omisión). */
+  maxBodyBytes?: number
+  maxConcurrent?: number
+  idleTimeoutS?: number
 }
 
 export interface ApiServer {
@@ -86,13 +102,24 @@ export interface LoadedKey {
 }
 
 const KEY_RE = /^[A-Za-z0-9_-]{32,256}$/
+/** Lo más que se lee del archivo de la llave (una llave válida ocupa menos). */
+const KEY_FILE_MAX_BYTES = 4096
+
+/** ¿El archivo (lstat o fstat) es uno que se puede leer como llave? El problema, o null. */
+function keyFileProblem(path: string, st: { isFile(): boolean; uid: number; mode: number }, uid: number | undefined): string | null {
+  if (!st.isFile()) return `${path} must be a regular file (not a link)`
+  if (uid !== undefined && st.uid !== uid) return `${path} belongs to another user`
+  if ((st.mode & 0o077) !== 0) return `${path} is readable by others (mode ${(st.mode & 0o777).toString(8)}); run chmod 600 ${path}`
+  return null
+}
 
 /**
  * La llave de la API: la de `path` si existe (archivo regular propio, sin enlace, 0600 o más cerrado y con una llave
  * válida) o una nueva ("chimp-" + 32 bytes aleatorios) escrita con O_EXCL y 0600. Un archivo que no cumple es un error
- * (nunca se reescribe solo: puede ser de otro).
+ * (nunca se reescribe solo: puede ser de otro). Se lee como secrets.json: lstat, open con O_NOFOLLOW y las mismas
+ * comprobaciones con fstat sobre lo que de verdad se abrió. Si escribir una llave nueva falla, el archivo a medias se borra.
  */
-export function loadOrCreateApiKey(path: string): LoadedKey {
+export function loadOrCreateApiKey(path: string, uid = process.getuid?.()): LoadedKey {
   let st
   try {
     st = lstatSync(path)
@@ -100,21 +127,54 @@ export function loadOrCreateApiKey(path: string): LoadedKey {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`cannot read ${path}: ${(e as NodeJS.ErrnoException).code}`)
   }
   if (st) {
-    if (st.isSymbolicLink() || !st.isFile()) throw new Error(`${path} must be a regular file (not a link)`)
-    if (typeof process.getuid === "function" && st.uid !== process.getuid()) throw new Error(`${path} belongs to another user`)
-    if ((st.mode & 0o077) !== 0) throw new Error(`${path} is readable by others (mode ${(st.mode & 0o777).toString(8)}); run chmod 600 ${path}`)
-    const key = readFileSync(path, "utf8").trim()
+    if (st.isSymbolicLink()) throw new Error(`${path} must be a regular file (not a link)`)
+    const bad = keyFileProblem(path, st, uid)
+    if (bad) throw new Error(bad)
+    let fd: number
+    try {
+      fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
+    } catch (e) {
+      // cambió entre lstat y open (p. ej. por un enlace: ELOOP)
+      throw new Error(`cannot read ${path}: ${(e as NodeJS.ErrnoException).code}`)
+    }
+    let text: string
+    try {
+      const f = fstatSync(fd)
+      if (keyFileProblem(path, f, uid) || f.size > KEY_FILE_MAX_BYTES) throw new Error(`${path} changed while reading it`)
+      const buf = Buffer.alloc(f.size)
+      let n = 0
+      while (n < f.size) {
+        const r = readSync(fd, buf, n, f.size - n, n)
+        if (r <= 0) break
+        n += r
+      }
+      text = buf.subarray(0, n).toString("utf8")
+    } finally {
+      closeSync(fd)
+    }
+    const key = text.trim()
     if (!KEY_RE.test(key)) throw new Error(`${path} does not hold a valid key (32 to 256 letters, digits, "-" or "_"); delete it to get a new one`)
     return { key, created: false }
   }
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
   const key = `chimp-${randomBytes(32).toString("base64url")}`
   const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600)
+  let ok = false
   try {
     if ((fstatSync(fd).mode & 0o077) !== 0) throw new Error(`${path}: could not create it with mode 600`)
-    writeSync(fd, `${key}\n`)
+    const data = Buffer.from(`${key}\n`)
+    let n = 0
+    while (n < data.length) n += writeSync(fd, data, n, data.length - n)
+    ok = true
   } finally {
     closeSync(fd)
+    // O_EXCL: el archivo es el que se acaba de crear; a medias no sirve (la siguiente corrida lo rechazaría)
+    if (!ok)
+      try {
+        unlinkSync(path)
+      } catch {
+        // ya no está
+      }
   }
   return { key, created: true }
 }
@@ -154,12 +214,15 @@ export function startApiServer(o: ApiServerOptions): ApiServer {
   if (!LOOPBACK_HOSTS.includes(o.host)) throw new Error(`serve-api listens only on loopback (${LOOPBACK_HOSTS.join(" or ")}), not ${o.host}`)
   const log = (line: string) => {
     try {
-      o.log?.(line)
+      o.log?.(redactSecrets(line, [o.key, ...(o.secretValues?.() ?? [])]).text)
     } catch {
       // sin log
     }
   }
   const backendFor = (id: string) => o.backends.find((b) => b.models().some((m) => m.id === id))
+  const maxConcurrent = o.maxConcurrent ?? MAX_CONCURRENT
+  /** Respuestas de chat/completions en curso (hasta que el backend termina). */
+  let active = 0
 
   const models = () => {
     const created = Math.floor(Date.now() / 1000)
@@ -177,7 +240,7 @@ export function startApiServer(o: ApiServerOptions): ApiServer {
     return Response.json({ object: "list", data })
   }
 
-  async function chat(r: Request): Promise<Response> {
+  async function chat(r: Request, server: { timeout(r: Request, seconds: number): void }): Promise<Response> {
     let body: unknown
     try {
       body = await r.json()
@@ -192,7 +255,16 @@ export function startApiServer(o: ApiServerOptions): ApiServer {
       throw e
     }
     const backend = backendFor(req.model)
-    if (!backend) return errorResponse(404, `unknown model "${req.model}" (GET /v1/models lists them)`, { code: "model_not_found" })
+    if (!backend) {
+      const sent = (body as { model: string }).model
+      const ids = o.backends.flatMap((b) => b.models().map((m) => published(m.id)))
+      return errorResponse(404, `unknown model "${sent}"; this server has ${ids.length ? ids.join(", ") : "none"} (GET /v1/models)`, { code: "model_not_found" })
+    }
+    if (active >= maxConcurrent) return errorResponse(429, `chimp serve-api is already answering ${maxConcurrent} requests; try again shortly`, { retryAfterS: BUSY_RETRY_AFTER_S })
+    active++
+    // con llave y un modelo que existe: el stream puede quedarse callado un buen rato (cola del proveedor, razonamiento
+    // sin mandar nada), así que esta conexión ya no tiene tope de inactividad (las demás conservan el de Bun)
+    server.timeout(r, 0)
     const t0 = Date.now()
     const ac = new AbortController()
     const onGone = () => ac.abort(new Error("client gone"))
@@ -215,13 +287,18 @@ export function startApiServer(o: ApiServerOptions): ApiServer {
         req,
         (e) => {
           const chunks = b.push(e)
-          if (!chunks.length) return
+          if (!chunks.length) return false
           for (const c of chunks) queue.push(sse(c))
           firstDone()
           poke()
+          return true
         },
         ac.signal,
-        (ref) => (route = ref),
+        (ref) => {
+          route = ref
+          // otro modelo empieza: lo que el anterior dejó sin salir (una llamada sin nombre) no se le pega
+          if (!b.started) b.reset()
+        },
       )
       .then(
         (v) => {
@@ -232,6 +309,7 @@ export function startApiServer(o: ApiServerOptions): ApiServer {
         },
       )
       .finally(() => {
+        active--
         firstDone()
         poke()
       })
@@ -300,17 +378,17 @@ export function startApiServer(o: ApiServerOptions): ApiServer {
   const server = Bun.serve({
     hostname: o.host,
     port: o.port,
-    maxRequestBodySize: MAX_BODY_BYTES,
-    // una respuesta larga puede tardar en empezar (cola del proveedor, razonamiento): sin tope de inactividad
-    idleTimeout: 0,
-    async fetch(r) {
+    maxRequestBodySize: o.maxBodyBytes ?? MAX_BODY_BYTES,
+    // el tope de inactividad de Bun queda (10 s por omisión); chat() lo quita solo en su conexión (server.timeout)
+    ...(o.idleTimeoutS !== undefined ? { idleTimeout: o.idleTimeoutS } : {}),
+    async fetch(r, server) {
       const url = new URL(r.url)
       if (!authorized(r.headers.get("authorization"), o.key)) return errorResponse(401, "missing or wrong API key (Authorization: Bearer <key from ~/.config/chimp/api-key>)")
       const depth = Number(r.headers.get("x-chimp-depth") ?? "0")
       if (!Number.isFinite(depth) || depth >= 1) return errorResponse(508, "loop detected: this request comes from an agent that chimp launched (X-Chimp-Depth)", { code: "loop_detected" })
       try {
         if (r.method === "GET" && url.pathname === "/v1/models") return models()
-        if (r.method === "POST" && url.pathname === "/v1/chat/completions") return await chat(r)
+        if (r.method === "POST" && url.pathname === "/v1/chat/completions") return await chat(r, server)
         return errorResponse(404, `no route ${r.method} ${url.pathname} (GET /v1/models, POST /v1/chat/completions)`)
       } catch (e) {
         log(`serve-api: internal error: ${e instanceof Error ? e.message : String(e)}`)
