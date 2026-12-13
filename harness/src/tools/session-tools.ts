@@ -301,8 +301,13 @@ export function makeSessionTools(h: SessionToolsHost): Tool[] {
       // no son de señal (Up y Enter vuelven a correr la línea anterior)
       if (!jailed && ctx.sandbox && ctx.sandbox.status().kind !== "off") {
         const loud = [...keys, ...(enter ? ["Enter"] : [])].filter((k) => !SIGNAL_KEYS.includes(k))
-        if (text) ctx.sandbox.ranOutside(text)
-        else if (loud.length) ctx.sandbox.ranOutside(`[keys: ${loud.join(" ")}] to terminal session "${name}"`)
+        // texto y teclas en el orden real (texto, teclas, Enter), con los saltos como ⏎; el texto se recorta para que las
+        // teclas quepan en la línea que ranOutside deja
+        if (text || loud.length) {
+          const all = [...keys, ...(enter ? ["Enter"] : [])]
+          const t = text.replace(/\r?\n|\r/g, "⏎")
+          ctx.sandbox.ranOutside(`${text ? `${t.length > 120 ? `${t.slice(0, 120)}…` : t} ` : ""}${all.length ? `[then: ${all.join(" · ")}] ` : ""}to terminal session "${name}"`)
+        }
       }
       await wait(h.sendWaitMs ?? SEND_WAIT_MS, ctx.signal)
       const s = lastLines(await screen(h, m, name, SEND_LINES), SEND_LINES)

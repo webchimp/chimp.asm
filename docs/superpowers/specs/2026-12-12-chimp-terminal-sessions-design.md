@@ -41,7 +41,8 @@ Fuera de alcance: la página compañera en el navegador (diffs, vistas previas, 
   usando (connect no respeta el solo lectura en sockets): un comando enjaulado que alcanzara el socket podría pedirle a
   tmux una ventana FUERA de la jaula. Prueba de arquitectura/seguridad que lo fija. La carpeta (y la que mueva
   `XDG_STATE_HOME`) se crea 0700 ANTES de lanzar cualquier jaula (`prepareHiddenState`): la jaula monta `/` en vivo y
-  solo tapa lo que existe.
+  solo tapa lo que existe. **No borrar `~/.local/state/chimp` con sesiones o chimps abiertos** (`/sessions kill all`
+  primero): una carpeta recreada no queda tapada en las jaulas que ya viven de otras corridas.
 - **Solo los paneles de chimp.** `start` guarda en la ventana `@chimp_name`, `@chimp_pane`, `@chimp_pid` y
   `@chimp_jailed` (solo chimp escribe esas opciones: el socket no se ve desde la jaula); enviar, leer, seleccionar,
   reemplazar y matar apuntan a `-t %<panel>` y fallan (`"<name>" was not started by chimp`) si el panel ya no está o su
@@ -68,7 +69,7 @@ Fuera de alcance: la página compañera en el navegador (diffs, vistas previas, 
 | `session_start {name, command, cwd?, sandbox?}` | crea la ventana (o error si el nombre existe y vive) y devuelve las primeras líneas tras ~1 s | como `bash` con `command` (reglas `bash:` deny/allow, modos, rieles de auto, `sandbox:false` pide) |
 | `session_send {name, text?, keys?, enter?}` | escribe `text` (literal, `send-keys -l`) y/o teclas (`C-c`, `C-d`, `Enter`, `Up`… lista cerrada); `enter` por omisión true con `text` | **pregunta siempre** (abajo), salvo "allow sends to <name> for this run"; `C-c`, `C-d`, `C-z`, `Escape` solos a una ventana en la jaula: sin preguntar |
 | `session_read {name?, lines?}` | sin `name`: lista (nombre, comando, vivo/código de salida, puertos); con `name`: pantalla + últimas `lines` (por omisión 60, tope 400) con `capture-pane -p -J`, recortado a `toolOutputMaxChars` | lectura (sin preguntar) |
-| `session_stop {name}` | mata la ventana (y su jaula) y borra su `/tmp` | como `job_kill` para las que el modelo creó en esta corrida; las de una corrida anterior o de `/sessions new` preguntan (regla `session_stop`) |
+| `session_stop {name}` | mata la ventana (y su jaula) y borra su `/tmp` | como `job_kill` para las que el modelo creó en esta corrida; las de una corrida anterior o de `/sessions new` preguntan (regla `session_stop`); en modo auto no pregunta, como las demás herramientas |
 
 **Escribir en una sesión (session_send).** chimp no puede saber qué corre lo que se escribe en una terminal, así que no lo
 trata como un comando de bash (la ronda 2 de la revisión lo intentó, modelando la línea que la terminal iba a correr, y
@@ -92,7 +93,7 @@ here-doc o un `if` dejan a la shell esperando la continuación del comando anter
   enviado); no son garantía en una terminal (un texto partido en dos llamadas, una tecla remapeada o un REPL las
   esquivan: por eso todo lo demás pregunta). Un texto que podría correr algo que una deny bloquea pregunta una vez. La
   regla `bash` en deny niega también las teclas que no son de señal; una deny con el nombre de la herramienta la niega.
-- **Vista previa:** el diálogo muestra lo que se va a mandar (el texto, `[without Enter]`, `[keys: …]`) y las últimas 8
+- **Vista previa:** el diálogo muestra lo que se va a mandar (el texto y UNA fila de marcas en el orden real en que se escribe: `» then: Up · Enter` = texto, teclas y al final el Enter de `enter`; `» without Enter` solo si ni `enter` ni las teclas llevan Enter; sin texto, `» keys: …`) y las últimas 8
   líneas reales del panel (`capture-pane`, con `redactSecrets`): la línea a medio escribir, el prompt de un REPL o la
   continuación `>` de la shell donde cae el texto.
 - **Programas que leen tecla por tecla** (vim, `read -n1`, un menú): el texto actúa sin Enter; pregunta igual.

@@ -1900,7 +1900,7 @@ export class PermissionPolicy {
         ? [
             `terminal sessions: session_start (its command) follows the bash rules and modes, never the read-only auto-allow${this.sandboxed() ? "; with sandbox: false it always asks" : ""}`,
             `terminal sessions: session_send (text, or any key but the signal keys C-c, C-d, C-z and Escape) always asks, in every mode and over any allow rule, until you answer "allow sends to <name> for this run" (only that window, while it is the same one; never saved); bash: deny rules check the text as a best effort${this.sandboxed() ? "; to a session outside the sandbox, even the signal keys ask, once" : "; without the sandbox, the signal keys ask too"}`,
-            'terminal sessions: session_read does not ask; session_stop asks for sessions the model did not start in this run; an allow rule "session_start" allows nothing (only bash: rules count), a deny rule with a tool name denies it',
+            'terminal sessions: session_read does not ask; session_stop asks for sessions the model did not start in this run (not in auto mode, like the other tools); an allow rule "session_start" allows nothing (only bash: rules count), a deny rule with a tool name denies it',
           ]
         : []),
       // solo con skills (así no cambia la lista de siempre)

@@ -140,9 +140,11 @@ export function previewLines(req: { summary: string; preview: Preview; note?: st
       // controles ya neutralizados) con el relleno de continuación "  ", y las marcas (Enter y teclas) se dibujan fuera
       // de ese texto, en otro color y siempre en su propia fila desde la columna 0: el texto no puede imitarlas
       if (p.command) add([{ text: "$ ", fg: t.muted }, { text: showControls(p.command.replace(/[\r\n]/g, "⏎").replace(/\t/g, "⇥")), fg: t.fg }], undefined, [{ text: "  ", fg: t.muted }])
-      if (p.command) add([{ text: p.send.enter ? "» then Enter" : "» without Enter", fg: t.warn }])
-      const keys = [...p.send.keys, ...(!p.command && p.send.enter ? ["Enter"] : [])]
-      if (keys.length) add([{ text: `» keys: ${keys.map(showControls).join(" ")}`, fg: t.warn }])
+      // UNA fila de marcas, en el orden real en que TermServer.send escribe: texto, luego las teclas y al final el Enter
+      // de `enter`; "without Enter" solo si ni `enter` ni las teclas llevan Enter
+      const marks = [...p.send.keys, ...(p.send.enter ? ["Enter"] : [])].map(showControls)
+      if (marks.length) add([{ text: `» ${p.command ? "then" : "keys"}: ${marks.join(" · ")}`, fg: t.warn }])
+      else if (p.command) add([{ text: "» without Enter", fg: t.warn }])
     } else lines(p.command).forEach((l, i) => add(i === 0 ? [{ text: "$ ", fg: t.muted }, { text: l, fg: t.fg }] : [{ text: l, fg: t.fg }]))
     add([{ text: `in ${showControls(p.cwd)}`, fg: t.muted }])
     // session_send: las últimas líneas reales del panel (ahí cae lo que se escribe: una línea a medio escribir, un REPL)

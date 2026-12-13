@@ -452,12 +452,12 @@ proyecto y de dónde viene, la cadena del buscador y el navegador encontrado (o 
   línea a medio escribir, una continuación de la shell, un REPL, una tecla que `stty` cambió). El diálogo muestra lo que
   se va a mandar y las últimas 8 líneas reales del panel (sin llaves), y ofrece "Allow sends to <nombre> for this run":
   confianza en esa ventana, solo en memoria y mientras sea la misma. Sin preguntar solo `C-c`, `C-d`, `C-z` y `Escape` a
-  una ventana en la jaula; a una fuera de ella, con la jaula configurada, todo pregunta, una vez (sin jaula configurada las teclas de señal también preguntan, con la opción de confiar en la ventana). El diálogo dibuja el texto en una sola línea (cada salto de línea como ⏎ y cada tabulación como ⇥) y sus propias marcas («then Enter» o «without Enter», y las teclas) aparte, en otro color: el texto no puede imitarlas. Las últimas líneas son lo que el programa dibuja y pueden no mostrar dónde está el cursor (`stty -echo`, un cursor guardado y restaurado). Las reglas deny `bash:` revisan el texto como
+  una ventana en la jaula; a una fuera de ella, con la jaula configurada, todo pregunta, una vez (sin jaula configurada las teclas de señal también preguntan, con la opción de confiar en la ventana). El diálogo dibuja el texto en una sola línea (cada salto de línea como ⏎ y cada tabulación como ⇥) y su propia fila de marcas (`then: Up · Enter`, en el orden real: texto, teclas y el Enter; «without Enter» solo si no hay ninguno) aparte, en otro color: el texto no puede imitarlas. Las últimas líneas son lo que el programa dibuja y pueden no mostrar dónde está el cursor (`stty -echo`, un cursor guardado y restaurado). Las reglas deny `bash:` revisan el texto como
   mejor esfuerzo (no son garantía en una terminal); lo que el usuario escribe a mano en la ventana es suyo. `session_read`
-  no pregunta; `session_stop` solo pregunta por las que el modelo no creó en esta corrida. `/sessions` las lista.
+  no pregunta; `session_stop` solo pregunta por las que el modelo no creó en esta corrida (en modo auto no pregunta, como las demás herramientas). `/sessions` las lista.
   Cada sesión es una ventana (pestaña) de un servidor de tmux propio de chimp por proyecto (`tmux -S <socket> -f
   <config de chimp>`, nunca el tuyo ni tu `~/.tmux.conf`; socket en `~/.local/state/chimp/tmux/`, que la jaula tapa
-  completa); siguen vivas al cerrar chimp y Windows Terminal (el siguiente chimp avisa `2 terminal sessions still running
+  completa: no la borres con sesiones o chimps abiertos, `/sessions kill all` primero; una carpeta recreada no queda tapada en las jaulas ya vivas de otras corridas); siguen vivas al cerrar chimp y Windows Terminal (el siguiente chimp avisa `2 terminal sessions still running
   (dev, test) — /sessions`) y la fila de estado muestra `⧉ 2 sessions · :5173`. **Panel lateral:** dentro de Windows
   Terminal, al crear la primera sesión de la corrida (tú o el modelo) y con cada `/sessions new`, chimp abre un panel a
   la derecha con `tmux attach` (solo si no hay ningún cliente adjunto: cerrarlo solo lo desconecta y no reaparece

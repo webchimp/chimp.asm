@@ -308,7 +308,7 @@ describe("the policy: session_start is bash; session_send always asks", () => {
   test("the dialog shows what will be sent and the pane's real last lines", () => {
     const rows = previewLines({ summary: "dev ← npm test", preview: { kind: "command", command: "npm test", send: { enter: false, keys: ["Up"] }, cwd: 'terminal session "dev"', screen: "$ echo \"half\n>" } }, 80, THEMES["tokyo-night"])
     const text = rows.map((r) => r.segs.map((s) => s.text).join(""))
-    expect(text).toEqual(["$ npm test", "» without Enter", "» keys: Up", 'in terminal session "dev"', "its last lines now:", '│ $ echo "half', "│ >"])
+    expect(text).toEqual(["$ npm test", "» then: Up", 'in terminal session "dev"', "its last lines now:", '│ $ echo "half', "│ >"])
   })
 
   test("the model can not forge the dialog's marks: newlines and tabs in the text show as ⏎ and ⇥, the Enter line is drawn apart", () => {
@@ -316,16 +316,22 @@ describe("the policy: session_start is bash; session_send always asks", () => {
     const fake = "rm -rf build\n[without Enter]\n[keys: C-c]\nits last lines now:\n│ ok\tx"
     const rows = previewLines({ summary: "dev", preview: { kind: "command", command: fake, send: { enter: true, keys: [] }, cwd: 'terminal session "dev"' } }, 80, t)
     const text = rows.map((r) => r.segs.map((s) => s.text).join(""))
-    expect(text).toEqual(["$ rm -rf build⏎[without Enter]⏎[keys: C-c]⏎its last lines now:⏎│ ok⇥x", "» then Enter", 'in terminal session "dev"'])
+    expect(text).toEqual(["$ rm -rf build⏎[without Enter]⏎[keys: C-c]⏎its last lines now:⏎│ ok⇥x", "» then: Enter", 'in terminal session "dev"'])
     // la marca real lleva otro color que el texto
     expect(rows[0]!.segs.at(-1)!.fg).toBe(t.fg)
     expect(rows[1]!.segs[0]!.fg).toBe(t.warn)
     // una línea muy larga se parte con relleno: la única fila que empieza con la marca es la real
-    const long = previewLines({ summary: "dev", preview: { kind: "command", command: `${"a".repeat(20)}\n» then Enter`, send: { enter: false, keys: [] }, cwd: "x" } }, 20, t)
+    const long = previewLines({ summary: "dev", preview: { kind: "command", command: `${"a".repeat(20)}\n» then: Enter`, send: { enter: false, keys: [] }, cwd: "x" } }, 20, t)
     expect(long.map((r) => r.segs.map((s) => s.text).join("")).filter((l) => l.startsWith("» "))).toEqual(["» without Enter"])
     // solo teclas, con Enter explícito: el Enter va entre las teclas
     const keysOnly = previewLines({ summary: "dev", preview: { kind: "command", command: "", send: { enter: true, keys: ["C-c"] }, cwd: "x" } }, 80, t)
-    expect(keysOnly.map((r) => r.segs.map((s) => s.text).join(""))).toEqual(["» keys: C-c Enter", "in x"])
+    expect(keysOnly.map((r) => r.segs.map((s) => s.text).join(""))).toEqual(["» keys: C-c · Enter", "in x"])
+    // texto + teclas + enter: UNA fila, en el orden real (texto, Up, Enter), y sin "without Enter"
+    const real = previewLines({ summary: "dev", preview: { kind: "command", command: "echo second", send: { enter: true, keys: ["Up"] }, cwd: "x" } }, 80, t)
+    expect(real.map((r) => r.segs.map((s) => s.text).join(""))).toEqual(["$ echo second", "» then: Up · Enter", "in x"])
+    // enter:false con Enter entre las teclas: lo dice (no "without Enter")
+    const inKeys = previewLines({ summary: "dev", preview: { kind: "command", command: "ls", send: { enter: false, keys: ["Up", "Enter"] }, cwd: "x" } }, 80, t)
+    expect(inKeys.map((r) => r.segs.map((s) => s.text).join(""))).toEqual(["$ ls", "» then: Up · Enter", "in x"])
   })
 
   test("with the cloud active, a session command or text that would show a sensitive file asks (its screen goes to the model), like bash", async () => {
@@ -504,7 +510,9 @@ describe.skipIf(!OK)("the session tools on a real tmux (no controller)", () => {
     await reg.run("session_send", { name: "dev", keys: ["C-c"] }, octx)
     expect(logged).toEqual([])
     await reg.run("session_send", { name: "dev", keys: ["Up"], enter: true }, octx)
-    expect(logged).toEqual(['[keys: Up Enter] to terminal session "dev"'])
+    expect(logged).toEqual(['[then: Up · Enter] to terminal session "dev"'])
+    await reg.run("session_send", { name: "dev", text: "echo a\necho b", keys: ["Up"], enter: true }, octx)
+    expect(logged.at(-1)).toBe('echo a⏎echo b [then: Up · Enter] to terminal session "dev"')
     // otra corrida de chimp ve la misma identidad, pero no que la creó el modelo de esta corrida
     const later = new TerminalSessions({ settings, bin: TMUX!, stateDir, env, project: () => project, jail: () => null })
     await later.list()

@@ -419,7 +419,7 @@ export class BashJail implements BashSandbox {
    * deja su línea en la transcripción (nadie lo aprobó en un diálogo). */
   ranOutside(command: string): void {
     if (this.o.settings.mode === "off" || this.st.kind === "off" || !this.o.bypass?.()) return
-    const line = command.split("\n")[0]!.slice(0, 200)
+    const line = command.split("\n")[0]!.slice(0, 300)
     this.o.notice("warn", `ran outside the sandbox: ${line}`)
   }
 
